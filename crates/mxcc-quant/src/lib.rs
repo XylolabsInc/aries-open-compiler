@@ -1,0 +1,120 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! INT8/INT4 quantization engine and ARIES native tensor/parameter packers.
+
+pub mod pack;
+pub mod quantize;
+
+pub use pack::*;
+pub use quantize::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_unpack_int8_conv_and_interleaved_fc() {
+        let oc = 128;
+        let ic = 128;
+        let kh = 3;
+        let kw = 3;
+        let q: Vec<i8> = (0..oc * ic * kh * kw)
+            .map(|i| ((i * 17) % 251) as i8)
+            .collect();
+        let packed = pack_weights_aries_int8(&q, oc, ic, kh, kw, false);
+        assert_eq!(packed.len(), oc * ic * kh * kw);
+        let unpacked = unpack_weights_aries_int8(&packed, oc, ic, kh, kw, false);
+        assert_eq!(q, unpacked);
+
+        // Interleaved FC (>= 2048 IC, both exact multiple and non-multiple of 2048 like AlexNet 9216)
+        for fc_ic in [2048usize, 9216usize] {
+            let fc_oc = 64;
+            let qfc: Vec<i8> = (0..fc_oc * fc_ic).map(|i| ((i * 31) % 241) as i8).collect();
+            let pfc = pack_weights_aries_int8(&qfc, fc_oc, fc_ic, 1, 1, true);
+            let ufc = unpack_weights_aries_int8(&pfc, fc_oc, fc_ic, 1, 1, true);
+            assert_eq!(qfc, ufc);
+        }
+    }
+
+    #[test]
+    fn pack_unpack_int4_exact() {
+        let (oc, ic) = (64, 64);
+        let q: Vec<i8> = (0..oc * ic).map(|i| ((i % 15) as i8) - 7).collect();
+        let p = pack_weights_aries_int4(&q, oc, ic, 1, 1);
+        assert_eq!(p.len(), oc * ic / 2);
+        let u = unpack_weights_aries_int4(&p, oc, ic, 1, 1);
+        assert_eq!(q, u);
+    }
+
+    #[test]
+    fn post_mac_params_encode_decode_roundtrip() {
+        let oc = 70;
+        let bias: Vec<f32> = (0..oc).map(|i| (i as f32 - 35.0) * 0.05).collect();
+        let w_scales: Vec<f32> = (0..oc).map(|i| 0.002 + (i as f32) * 0.0001).collect();
+        let (bytes, base_shift) = encode_post_mac_params(&bias, 0.02, &w_scales, 0.05, 1.0);
+        assert_eq!(bytes.len(), 2 * 512);
+        let decoded = decode_post_mac_params(&bytes, oc);
+        assert_eq!(decoded.len(), oc);
+        for c in 0..oc {
+            let p = decoded[c];
+            let acc_scale = 0.02f64 * f64::from(w_scales[c]);
+            let eff_recon =
+                (f64::from(p.mult_pos) / 65536.0) * 2.0f64.powi(-(base_shift + i32::from(p.shift_lo)));
+            let eff_true = acc_scale / 0.05;
+            assert!((eff_recon - eff_true).abs() / eff_true < 1e-4);
+            let b_recon = f64::from(p.bias_i24) * acc_scale;
+            assert!((b_recon - f64::from(bias[c])).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn gptq_int4_reduces_weighted_output_error() {
+        let (oc, ic) = (32, 64);
+        let mut w = vec![0.0f32; oc * ic];
+        let mut x_samples = vec![0.0f32; 128 * ic];
+        let mut st = 12345u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((st >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0
+        };
+        for v in &mut w {
+            *v = next() * 0.3;
+        }
+        for n in 0..128 {
+            for j in 0..ic {
+                // Correlated activations so Hessian has non-trivial structure
+                x_samples[n * ic + j] = next() * (if j < 8 { 4.0 } else { 0.5 });
+            }
+        }
+        let mut h = vec![0.0f64; ic * ic];
+        for n in 0..128 {
+            for i in 0..ic {
+                let xi = f64::from(x_samples[n * ic + i]);
+                for j in 0..ic {
+                    h[i * ic + j] += xi * f64::from(x_samples[n * ic + j]);
+                }
+            }
+        }
+        let q_mm = quantize_per_channel_minmax(&w, oc, ic, 4);
+        let q_gptq = quantize_gptq(&w, oc, ic, &h, 4, 0.01, true, 32);
+
+        let eval_mse = |qw: &QuantizedWeight| -> f64 {
+            let mut err = 0.0f64;
+            for n in 0..128 {
+                for c in 0..oc {
+                    let mut y_fp = 0.0f64;
+                    let mut y_q = 0.0f64;
+                    for j in 0..ic {
+                        let x = f64::from(x_samples[n * ic + j]);
+                        y_fp += x * f64::from(w[c * ic + j]);
+                        y_q += x * f64::from(qw.qdata[c * ic + j]) * f64::from(qw.scales[c]);
+                    }
+                    err += (y_fp - y_q).powi(2);
+                }
+            }
+            err / (128 * oc) as f64
+        };
+        assert!(eval_mse(&q_gptq) < eval_mse(&q_mm));
+    }
+}

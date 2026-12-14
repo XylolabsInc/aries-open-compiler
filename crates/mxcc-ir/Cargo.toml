@@ -1,0 +1,14 @@
+[package]
+name = "mxcc-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SSA graph IR, shape inference, and fusion passes for Mobilint ARIES"
+
+[dependencies]
+mxcc-onnx.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "mxcc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Clean-room Mobilint ARIES MLA100 open compiler CLI"
+
+[[bin]]
+name = "mxcc"
+path = "src/main.rs"
+
+[dependencies]
+mxcc-container.workspace = true
+mxcc-isa.workspace = true
+mxcc-onnx.workspace = true
+mxcc-ir.workspace = true
+mxcc-quant.workspace = true
+mxcc-calib.workspace = true
+mxcc-target.workspace = true
+mxcc-emit.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

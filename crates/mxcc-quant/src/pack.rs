@@ -1,0 +1,330 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! ARIES MLA100 native weight packing (`0xFF4C`), post-MAC parameters (`0xFF44`), and LUTs (`0xFF48`).
+
+use mxcc_ir::FusedAct;
+
+pub const ARIES_TILE_OC: usize = 64;
+pub const ARIES_TILE_IC: usize = 64;
+
+#[inline]
+pub fn align_up(v: usize, align: usize) -> usize {
+    v.div_ceil(align) * align
+}
+
+/// Pack INT8 weights `[OC, IC, KH, KW]` into ARIES native `0xFF4C` 64x64 tiled layout:
+/// `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`.
+///
+/// When `bank_interleave_fc` is true and `KH == 1 && KW == 1 && ic_pad >= 2048`, applies the
+/// observed 2-way even/odd `ic_blk` bank interleaving per 2048-IC super-tile.
+pub fn pack_weights_aries_int8(
+    q: &[i8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<u8> {
+    let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
+    let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
+    let oc_pad = oc_blocks * ARIES_TILE_OC;
+    let ic_pad = ic_blocks * ARIES_TILE_IC;
+    let total = oc_pad * ic_pad * kh * kw;
+    let mut out = vec![0u8; total];
+
+    let use_interleave = bank_interleave_fc && kh == 1 && kw == 1 && ic_blocks >= 32;
+
+    for ob in 0..oc_blocks {
+        for ib in 0..ic_blocks {
+            let dst_ib = if use_interleave {
+                // Within each up-to-32-block (2048-IC) super-tile: even blocks first, then odd blocks
+                let super_tile = ib / 32;
+                let base_blk = super_tile * 32;
+                let tile_len = (ic_blocks - base_blk).min(32);
+                let half = tile_len.div_ceil(2);
+                let within = ib - base_blk;
+                let mapped = if within % 2 == 0 {
+                    within / 2
+                } else {
+                    half + (within / 2)
+                };
+                base_blk + mapped
+            } else {
+                ib
+            };
+
+            for h in 0..kh {
+                for w in 0..kw {
+                    let tile_base =
+                        (((ob * ic_blocks + dst_ib) * kh + h) * kw + w) * (ARIES_TILE_IC * ARIES_TILE_OC);
+                    for ii in 0..ARIES_TILE_IC {
+                        let ic_idx = ib * ARIES_TILE_IC + ii;
+                        if ic_idx >= ic {
+                            continue;
+                        }
+                        let row_base = tile_base + ii * ARIES_TILE_OC;
+                        for oo in 0..ARIES_TILE_OC {
+                            let oc_idx = ob * ARIES_TILE_OC + oo;
+                            if oc_idx >= oc {
+                                continue;
+                            }
+                            let src_idx = ((oc_idx * ic + ic_idx) * kh + h) * kw + w;
+                            out[row_base + oo] = q[src_idx] as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Unpack ARIES `0xFF4C` INT8 packed weights back into `[OC, IC, KH, KW]`.
+pub fn unpack_weights_aries_int8(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<i8> {
+    let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
+    let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
+    let use_interleave = bank_interleave_fc && kh == 1 && kw == 1 && ic_blocks >= 32;
+    let mut out = vec![0i8; oc * ic * kh * kw];
+
+    for ob in 0..oc_blocks {
+        for ib in 0..ic_blocks {
+            let dst_ib = if use_interleave {
+                let super_tile = ib / 32;
+                let base_blk = super_tile * 32;
+                let tile_len = (ic_blocks - base_blk).min(32);
+                let half = tile_len.div_ceil(2);
+                let within = ib - base_blk;
+                let mapped = if within % 2 == 0 {
+                    within / 2
+                } else {
+                    half + (within / 2)
+                };
+                base_blk + mapped
+            } else {
+                ib
+            };
+            for h in 0..kh {
+                for w in 0..kw {
+                    let tile_base =
+                        (((ob * ic_blocks + dst_ib) * kh + h) * kw + w) * (ARIES_TILE_IC * ARIES_TILE_OC);
+                    for ii in 0..ARIES_TILE_IC {
+                        let ic_idx = ib * ARIES_TILE_IC + ii;
+                        if ic_idx >= ic {
+                            continue;
+                        }
+                        let row_base = tile_base + ii * ARIES_TILE_OC;
+                        for oo in 0..ARIES_TILE_OC {
+                            let oc_idx = ob * ARIES_TILE_OC + oo;
+                            if oc_idx >= oc {
+                                continue;
+                            }
+                            let dst_idx = ((oc_idx * ic + ic_idx) * kh + h) * kw + w;
+                            out[dst_idx] = packed[row_base + oo] as i8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Pack signed INT4 weights (`[-8, 7]`) into ARIES tiled layout (two nibbles per byte).
+pub fn pack_weights_aries_int4(q: &[i8], oc: usize, ic: usize, kh: usize, kw: usize) -> Vec<u8> {
+    let i8_tiled = pack_weights_aries_int8(q, oc, ic, kh, kw, false);
+    let mut out = Vec::with_capacity(i8_tiled.len() / 2);
+    for pair in i8_tiled.as_chunks::<2>().0 {
+        let lo = (pair[0] as i8).clamp(-8, 7) as u8 & 0x0f;
+        let hi = (pair[1] as i8).clamp(-8, 7) as u8 & 0x0f;
+        out.push(lo | (hi << 4));
+    }
+    out
+}
+
+/// Unpack INT4 tiled weights back into `[OC, IC, KH, KW]` signed `i8` values in `[-8, 7]`.
+pub fn unpack_weights_aries_int4(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+) -> Vec<i8> {
+    let mut i8_tiled = Vec::with_capacity(packed.len() * 2);
+    for &b in packed {
+        let lo = ((b & 0x0f) << 4) as i8 >> 4;
+        let hi = (b & 0xf0) as i8 >> 4;
+        i8_tiled.push(lo as u8);
+        i8_tiled.push(hi as u8);
+    }
+    unpack_weights_aries_int8(&i8_tiled, oc, ic, kh, kw, false)
+}
+
+/// Decoded per-channel ARIES `0xFF44` post-MAC parameter entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostMacChannelParam {
+    /// 24-bit signed accumulator bias.
+    pub bias_i24: i32,
+    /// Normalized Q0.16 positive multiplier (`[32768..65535]`, or `0` if zero scale).
+    pub mult_pos: u16,
+    /// Normalized Q0.16 negative multiplier.
+    pub mult_neg: u16,
+    /// Right-shift nibble `0..=15` added to `base_shift`.
+    pub shift_lo: u8,
+    /// High nibble `0..=15` (negative/bias shift).
+    pub shift_hi: u8,
+}
+
+/// Decompose a positive float `eff_scale` into `(mult_q16 in [32768..65535], total_shift)`
+/// such that `eff_scale ≈ (mult_q16 / 65536.0) * 2^(-total_shift)`.
+fn decompose_multiplier(eff_scale: f64) -> (u16, i32) {
+    if eff_scale <= 0.0 || !eff_scale.is_finite() {
+        return (0, 0);
+    }
+    let mut m = eff_scale;
+    let mut sh: i32 = 0;
+    while m < 0.5 && sh < 60 {
+        m *= 2.0;
+        sh += 1;
+    }
+    while m >= 1.0 && sh > -30 {
+        m *= 0.5;
+        sh -= 1;
+    }
+    let q = (m * 65536.0).round().clamp(32768.0, 65535.0) as u16;
+    (q, sh)
+}
+
+/// Encode per-channel post-MAC parameters into ARIES `0xFF44` 64-byte channel-planar stripes
+/// (512 bytes per 64 output channels). Returns `(bytes, base_shift)`.
+pub fn encode_post_mac_params(
+    bias_fp32: &[f32],
+    in_scale: f32,
+    w_scales: &[f32],
+    out_scale: f32,
+    neg_slope: f32,
+) -> (Vec<u8>, i32) {
+    let oc = w_scales.len();
+    let mut raw_mults = Vec::with_capacity(oc);
+    let mut raw_shifts = Vec::with_capacity(oc);
+    let mut raw_biases = Vec::with_capacity(oc);
+
+    for (c, &ws) in w_scales.iter().enumerate() {
+        let acc_scale = f64::from(in_scale) * f64::from(ws);
+        let eff = acc_scale / f64::from(out_scale).max(1e-12);
+        let (m, sh) = decompose_multiplier(eff);
+        let b = if acc_scale > 1e-12 {
+            (f64::from(bias_fp32.get(c).copied().unwrap_or(0.0)) / acc_scale)
+                .round()
+                .clamp(-8_388_608.0, 8_388_607.0) as i32
+        } else {
+            0
+        };
+        raw_mults.push(m);
+        raw_shifts.push(sh);
+        raw_biases.push(b);
+    }
+
+    let base_shift = raw_shifts.iter().copied().min().unwrap_or(0);
+    let blocks = oc.div_ceil(ARIES_TILE_OC);
+    let mut out = vec![0u8; blocks * 512];
+
+    for blk in 0..blocks {
+        let base = blk * 512;
+        for lane in 0..ARIES_TILE_OC {
+            let c = blk * ARIES_TILE_OC + lane;
+            if c >= oc {
+                continue;
+            }
+            let b = raw_biases[c];
+            let m_pos = raw_mults[c];
+            let (m_neg, sh_neg) = if (neg_slope - 1.0).abs() < 1e-6 {
+                (m_pos, raw_shifts[c])
+            } else {
+                let acc_scale = f64::from(in_scale) * f64::from(w_scales[c]);
+                let eff_neg = (acc_scale * f64::from(neg_slope.abs()))
+                    / f64::from(out_scale).max(1e-12);
+                decompose_multiplier(eff_neg)
+            };
+
+            let rel_lo = (raw_shifts[c] - base_shift).clamp(0, 15) as u8;
+            let rel_hi = (sh_neg - base_shift).clamp(0, 15) as u8;
+
+            // 8 x 64-byte channel-planar stripes:
+            out[base + lane] = (b & 0xff) as u8;
+            out[base + 64 + lane] = ((b >> 8) & 0xff) as u8;
+            out[base + 128 + lane] = ((b >> 16) & 0xff) as u8;
+            out[base + 192 + lane] = (m_pos & 0xff) as u8;
+            out[base + 256 + lane] = (m_pos >> 8) as u8;
+            out[base + 320 + lane] = (m_neg & 0xff) as u8;
+            out[base + 384 + lane] = (m_neg >> 8) as u8;
+            out[base + 448 + lane] = (rel_hi << 4) | rel_lo;
+        }
+    }
+    (out, base_shift)
+}
+
+/// Decode ARIES `0xFF44` 64-byte channel-planar stripes back to per-channel parameters.
+pub fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacChannelParam> {
+    let mut out = Vec::with_capacity(oc);
+    let blocks = oc.div_ceil(ARIES_TILE_OC);
+    for blk in 0..blocks {
+        let base = blk * 512;
+        if base + 512 > bytes.len() {
+            break;
+        }
+        for lane in 0..ARIES_TILE_OC {
+            let c = blk * ARIES_TILE_OC + lane;
+            if c >= oc {
+                break;
+            }
+            let b0 = i32::from(bytes[base + lane]);
+            let b1 = i32::from(bytes[base + 64 + lane]);
+            let b2 = i32::from(bytes[base + 128 + lane] as i8);
+            let bias_i24 = b0 | (b1 << 8) | (b2 << 16);
+            let mult_pos =
+                u16::from(bytes[base + 192 + lane]) | (u16::from(bytes[base + 256 + lane]) << 8);
+            let mult_neg =
+                u16::from(bytes[base + 320 + lane]) | (u16::from(bytes[base + 384 + lane]) << 8);
+            let sh = bytes[base + 448 + lane];
+            out.push(PostMacChannelParam {
+                bias_i24,
+                mult_pos,
+                mult_neg,
+                shift_lo: sh & 0x0f,
+                shift_hi: (sh >> 4) & 0x0f,
+            });
+        }
+    }
+    out
+}
+
+/// Build a 256-entry `0xFF48` INT8 activation lookup table indexed by `x_i8 as u8`.
+pub fn build_activation_lut_i8(act: FusedAct, in_scale: f32, out_scale: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let inv_out = 1.0 / out_scale.max(1e-8);
+    for raw in 0..256u16 {
+        let x = f32::from(raw as u8 as i8) * in_scale;
+        let y = match act {
+            FusedAct::None => x,
+            FusedAct::Relu => x.max(0.0),
+            FusedAct::Clip { min, max } => x.clamp(min, max),
+            FusedAct::Gelu => {
+                // Standard tanh approximation
+                let c = (2.0f32 / std::f32::consts::PI).sqrt();
+                0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+            }
+            FusedAct::Silu => x / (1.0 + (-x).exp()),
+        };
+        let q = (y * inv_out).round().clamp(-127.0, 127.0) as i8;
+        lut[raw as usize] = q as u8;
+    }
+    lut
+}

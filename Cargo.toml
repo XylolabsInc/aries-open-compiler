@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/mxcc-container",
+    "crates/mxcc-isa",
+    "crates/mxcc-onnx",
+    "crates/mxcc-ir",
+    "crates/mxcc-quant",
+    "crates/mxcc-calib",
+    "crates/mxcc-target",
+    "crates/mxcc-emit",
+    "crates/mxcc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+authors = ["Jiyong Youn (Xylolabs Inc.)"]
+repository = "https://github.com/XylolabsInc/aries-open-compiler"
+
+[workspace.dependencies]
+mxcc-container = { path = "crates/mxcc-container" }
+mxcc-isa = { path = "crates/mxcc-isa" }
+mxcc-onnx = { path = "crates/mxcc-onnx" }
+mxcc-ir = { path = "crates/mxcc-ir" }
+mxcc-quant = { path = "crates/mxcc-quant" }
+mxcc-calib = { path = "crates/mxcc-calib" }
+mxcc-target = { path = "crates/mxcc-target" }
+mxcc-emit = { path = "crates/mxcc-emit" }
+
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+prost = "0.14"
+rayon = "1.12"
+clap = { version = "4.6", features = ["derive"] }
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 2

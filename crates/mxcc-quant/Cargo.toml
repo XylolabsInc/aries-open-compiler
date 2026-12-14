@@ -1,0 +1,15 @@
+[package]
+name = "mxcc-quant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Per-channel INT8/INT4 quantizers (MinMax, MSE, SmoothQuant, GPTQ) and ARIES native packers"
+
+[dependencies]
+mxcc-ir.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true

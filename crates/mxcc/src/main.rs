@@ -1,0 +1,561 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `mxcc`: Clean-room Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
+use mxcc_container::{BlobKind, MxqFile, TailSection};
+use mxcc_emit::{check_accuracy, compile_onnx_file, load_sim_plan, simulate_mxq};
+use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
+use mxcc_onnx::{generate_synthetic_onnx, load_file};
+use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
+use mxcc_target::{CompileTargetOptions, CoreMode};
+
+#[derive(Parser)]
+#[command(
+    name = "mxcc",
+    version,
+    about = "Open compiler and container toolkit for Mobilint ARIES (MLA100 / aries-rb) NPUs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Compile an ONNX model into a Mobilint ARIES .mxq container.
+    Compile {
+        /// Input ONNX model file.
+        model: PathBuf,
+        /// Output .mxq file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional float32 .npy calibration samples (batch on axis 0).
+        #[arg(long)]
+        calib: Option<PathBuf>,
+        /// Number of synthetic calibration samples if --calib is omitted.
+        #[arg(long, default_value_t = 4)]
+        calib_samples: usize,
+        /// Weight quantization method: minmax, mse, smoothquant, gptq.
+        #[arg(long, default_value = "mse")]
+        weights: String,
+        /// Weight bitwidth: 8 or 4.
+        #[arg(long, default_value_t = 8)]
+        bits: u8,
+        /// Activation calibration mode: minmax, mse, p99.9, p99.99.
+        #[arg(long, default_value = "p99.99")]
+        act: String,
+        /// Core allocation mode: single, multi, global4, global8, all.
+        #[arg(long, default_value = "single")]
+        mode: String,
+        /// MXQ container version: 7 or 8.
+        #[arg(long, default_value_t = 7)]
+        mxq_version: u16,
+        /// Disable per-channel bias correction.
+        #[arg(long)]
+        no_bias_correction: bool,
+    },
+
+    /// Inspect an .mxq container header, sections, tensors, blobs, and 64-bit ISA streams.
+    Inspect {
+        file: PathBuf,
+        /// Dump decoded @MMA MsgPack metadata as JSON.
+        #[arg(long)]
+        mma: bool,
+        /// Disassemble 64-bit ARIES instruction streams (up to --isa-limit words per stream).
+        #[arg(long)]
+        isa: bool,
+        #[arg(long, default_value_t = 32)]
+        isa_limit: usize,
+        /// Print @RLC / @INB relocation details.
+        #[arg(long)]
+        relocs: bool,
+    },
+
+    /// Parse and re-serialize .mxq files, verifying 100% byte-identical round-trip equality.
+    Roundtrip {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+
+    /// Run static container, address-space, relocation, and 64-bit ISA validation checks.
+    Validate {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+
+    /// Compare two .mxq files structurally and optionally disassemble ISA word differences.
+    Diff {
+        a: PathBuf,
+        b: PathBuf,
+        #[arg(long)]
+        isa: bool,
+    },
+
+    /// Execute an mxcc-compiled .mxq model on the host using ARIES INT8/INT4 arithmetic.
+    Sim {
+        file: PathBuf,
+        /// Optional float32 .npy input tensor.
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// Optional output .npy path.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Compare FP32 ONNX output against mxcc INT8/INT4 simulation on the compiled .mxq file.
+    Check {
+        model: PathBuf,
+        mxq: PathBuf,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        samples: usize,
+        /// Fail if mean cosine similarity falls below this threshold.
+        #[arg(long, default_value_t = 0.99)]
+        min_cosine: f64,
+    },
+
+    /// Generate synthetic ONNX test models (linear, conv, conv-bn-relu, mlp, transformer).
+    Testgen {
+        kind: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+}
+
+fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
+    match s.to_ascii_lowercase().as_str() {
+        "minmax" => Ok(WeightQuantMethod::MinMax),
+        "mse" => Ok(WeightQuantMethod::MseClip),
+        "smoothquant" => Ok(WeightQuantMethod::SmoothQuant { alpha: 0.5 }),
+        "gptq" => Ok(WeightQuantMethod::Gptq {
+            damp_percent: 0.01,
+            actorder: true,
+            block_size: 128,
+        }),
+        other => bail!("unknown --weights method {other:?} (expected: minmax, mse, smoothquant, gptq)"),
+    }
+}
+
+fn parse_act_method(s: &str) -> Result<ActQuantMethod> {
+    let low = s.to_ascii_lowercase();
+    if low == "minmax" {
+        Ok(ActQuantMethod::MinMax)
+    } else if low == "mse" {
+        Ok(ActQuantMethod::Mse)
+    } else if let Some(rest) = low.strip_prefix('p') {
+        let p: f32 = rest
+            .parse()
+            .with_context(|| format!("invalid percentile {s:?}"))?;
+        Ok(ActQuantMethod::Percentile(p))
+    } else {
+        bail!("unknown --act method {s:?} (expected: minmax, mse, p99.99)")
+    }
+}
+
+fn parse_core_mode(s: &str) -> Result<CoreMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "single" => Ok(CoreMode::Single),
+        "multi" => Ok(CoreMode::Multi),
+        "global4" => Ok(CoreMode::Global4),
+        "global8" => Ok(CoreMode::Global8),
+        "all" => Ok(CoreMode::All),
+        other => bail!("unknown --mode {other:?} (expected: single, multi, global4, global8, all)"),
+    }
+}
+
+fn load_mxq(path: &Path) -> Result<(Vec<u8>, MxqFile)> {
+    let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mxq = MxqFile::parse(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok((raw, mxq))
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Compile {
+            model,
+            output,
+            calib,
+            calib_samples,
+            weights,
+            bits,
+            act,
+            mode,
+            mxq_version,
+            no_bias_correction,
+        } => {
+            if bits != 8 && bits != 4 {
+                bail!("unsupported --bits {bits}; expected 8 or 4");
+            }
+            if mxq_version != 7 && mxq_version != 8 {
+                bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
+            }
+            let qcfg = QuantConfig {
+                weight_method: parse_weight_method(&weights)?,
+                bits,
+                act_method: parse_act_method(&act)?,
+                bias_correction: !no_bias_correction,
+            };
+            let opts = CompileTargetOptions {
+                core_mode: parse_core_mode(&mode)?,
+                mxq_version,
+                ..Default::default()
+            };
+            let res = compile_onnx_file(
+                &model,
+                calib.as_deref(),
+                calib_samples,
+                &qcfg,
+                &opts,
+            )?;
+            let bytes = res.mxq.to_bytes();
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+
+            println!(
+                "Compiled {} -> {} ({} bytes, MXQv{}, INT{}, mode={:?})",
+                model.display(),
+                output.display(),
+                bytes.len(),
+                res.mxq.header.format_version,
+                bits,
+                opts.core_mode,
+            );
+            println!(
+                "  Input {:?} -> Output {:?} | Fusions: conv+bn={}, rmsnorm={}, swiglu={}, gqa={}, act={}",
+                res.input_shape,
+                res.output_shape,
+                res.opt_summary.conv_bn_fused,
+                res.opt_summary.rmsnorm_fused,
+                res.opt_summary.swiglu_fused,
+                res.opt_summary.gqa_fused,
+                res.opt_summary.activations_fused,
+            );
+            println!(
+                "  Static check: {} errors, {} warnings ({} streams, {} words, {} relocs)",
+                res.validation.errors().count(),
+                res.validation.warnings().count(),
+                res.validation.streams_checked,
+                res.validation.instructions_checked,
+                res.validation.relocations_checked,
+            );
+            if !res.validation.is_ok() {
+                for e in res.validation.errors() {
+                    eprintln!("  ERROR {}: {}", e.location, e.message);
+                }
+                bail!("compiled output failed static validation");
+            }
+        }
+
+        Command::Inspect {
+            file,
+            mma,
+            isa,
+            isa_limit,
+            relocs,
+        } => {
+            let (raw, mxq) = load_mxq(&file)?;
+            println!("File: {}", file.display());
+            println!(
+                "  Size: {} bytes | Format: MXQv{} | Arch: {} | Compiler: {} | Flags: 0x{:08x} | Checksum: 0x{:08x} (OK)",
+                raw.len(),
+                mxq.header.format_version,
+                mxq.header.target_arch,
+                mxq.header.compiler_version_string(),
+                mxq.header.flags,
+                mxq.header.file_checksum,
+            );
+            println!(
+                "  Components: {} | @MMA entries: {} | @GCX: {} | @BDY bundles: {}",
+                mxq.header.components.len(),
+                mxq.mma.len(),
+                if mxq.gcx.is_some() { "present(20B)" } else { "none" },
+                mxq.bundles.len(),
+            );
+            if mma {
+                for (i, entry) in mxq.mma.iter().enumerate() {
+                    let val = entry.decode_json()?;
+                    println!("  @MMA[{i}] (flags=0x{:04x}, {}B):\n{}", entry.schema_flags, entry.payload.len(), serde_json::to_string_pretty(&val)?);
+                }
+            }
+            for (bi, b) in mxq.bundles.iter().enumerate() {
+                println!(
+                    "  Bundle[{bi}]: @CRE={} @IPT={} @OPT={} @SQL={} @BIN={} @RMI={} @CAD={}",
+                    b.cores.len(),
+                    b.inputs.len(),
+                    b.outputs.len(),
+                    b.sql.len(),
+                    b.blobs.len(),
+                    b.rmi.len(),
+                    b.cad.len(),
+                );
+                for t in &b.inputs {
+                    println!(
+                        "    IPT {:?}: orig={:?} pad={:?} flags=0x{:04x} scales={} zp={} map={}",
+                        t.name,
+                        t.orig_shape,
+                        t.padded_shape,
+                        t.tensor_flags,
+                        t.scales.len(),
+                        t.zero_points.len(),
+                        t.copy_map.as_ref().map(|m| m.src_offsets.len()).unwrap_or(0),
+                    );
+                }
+                for t in &b.outputs {
+                    println!(
+                        "    OPT {:?}: orig={:?} pad={:?} flags=0x{:04x} scales={} zp={} map={}",
+                        t.name,
+                        t.orig_shape,
+                        t.padded_shape,
+                        t.tensor_flags,
+                        t.scales.len(),
+                        t.zero_points.len(),
+                        t.copy_map.as_ref().map(|m| m.src_offsets.len()).unwrap_or(0),
+                    );
+                }
+                let mut by_kind: std::collections::BTreeMap<&'static str, (usize, usize)> =
+                    std::collections::BTreeMap::new();
+                for blob in &b.blobs {
+                    let e = by_kind.entry(blob.kind.label()).or_default();
+                    e.0 += 1;
+                    e.1 += blob.data.len();
+                }
+                println!("    @BIN summary: {:?}", by_kind);
+
+                if isa {
+                    for (idx, blob) in b.blobs.iter().enumerate() {
+                        if matches!(blob.kind, BlobKind::Instructions | BlobKind::Bootstrap) {
+                            let words = decode_stream(&blob.data).map_err(anyhow::Error::msg)?;
+                            println!(
+                                "    Disasm @BIN[{idx}] {} ({} words, addr=0x{:010x}):",
+                                blob.kind.label(),
+                                words.len(),
+                                blob.locs.first().map(|l| l.npu_addr).unwrap_or(0),
+                            );
+                            for (wi, w) in words.iter().take(isa_limit).enumerate() {
+                                println!(
+                                    "      [0x{wi:04x}] {:08x}_{:08x}  {}",
+                                    w.hi,
+                                    w.lo,
+                                    w.decode()
+                                );
+                            }
+                            if words.len() > isa_limit {
+                                println!("      ... (+{} more words)", words.len() - isa_limit);
+                            }
+                        }
+                    }
+                }
+
+                match &b.tail {
+                    TailSection::V7Rlc(groups) => {
+                        println!("    @RLC: {} relocation groups", groups.len());
+                        if relocs {
+                            for (gi, g) in groups.iter().take(8).enumerate() {
+                                println!(
+                                    "      RLC[{gi}]: regions={} patches={} targets={:?}",
+                                    g.regions.len(),
+                                    g.patches.len(),
+                                    g.target_blobs
+                                        .iter()
+                                        .map(|t| format!("0x{:x}", t.blob_addr))
+                                        .collect::<Vec<_>>()
+                                );
+                            }
+                        }
+                    }
+                    TailSection::V8InbIvg { inb, ivg } => {
+                        let total_inb: usize = inb.iter().map(|e| e.blob.data.len()).sum();
+                        println!(
+                            "    @INB: {} entries ({} bytes) | @IVG: {} modes",
+                            inb.len(),
+                            total_inb,
+                            ivg.len()
+                        );
+                        for m in ivg {
+                            let names: Vec<&str> =
+                                m.variants.iter().map(|v| v.name.as_str()).collect();
+                            println!("      IVG mode 0x{:02x}: {:?}", m.mode_id, names);
+                        }
+                    }
+                }
+            }
+        }
+
+        Command::Roundtrip { files } => {
+            for path in &files {
+                let (raw, mxq) = load_mxq(path)?;
+                let reencoded = mxq.to_bytes();
+                if raw != reencoded {
+                    let first_diff = raw
+                        .iter()
+                        .zip(&reencoded)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or_else(|| raw.len().min(reencoded.len()));
+                    bail!(
+                        "ROUNDTRIP MISMATCH on {}: orig={} bytes, reencoded={} bytes, first diff at 0x{:x}",
+                        path.display(),
+                        raw.len(),
+                        reencoded.len(),
+                        first_diff
+                    );
+                }
+                println!(
+                    "PASS roundtrip {} (MXQv{}, {} bytes, 100% byte-identical)",
+                    path.display(),
+                    mxq.header.format_version,
+                    raw.len()
+                );
+            }
+        }
+
+        Command::Validate { files } => {
+            let mut any_err = false;
+            for path in &files {
+                let (_raw, mxq) = load_mxq(path)?;
+                let rep = validate_container(&mxq);
+                let n_err = rep.errors().count();
+                let n_warn = rep.warnings().count();
+                println!(
+                    "{} {} (MXQv{}, streams={}, words={}, relocs={}, errors={}, warnings={})",
+                    if rep.is_ok() { "PASS" } else { "FAIL" },
+                    path.display(),
+                    mxq.header.format_version,
+                    rep.streams_checked,
+                    rep.instructions_checked,
+                    rep.relocations_checked,
+                    n_err,
+                    n_warn,
+                );
+                for f in rep.findings.iter().take(20) {
+                    let sev = match f.severity {
+                        Severity::Error => "ERROR",
+                        Severity::Warning => "WARN ",
+                    };
+                    println!("  [{sev}] {}: {}", f.location, f.message);
+                }
+                if !rep.is_ok() {
+                    any_err = true;
+                }
+            }
+            if any_err {
+                bail!("one or more files failed static validation");
+            }
+        }
+
+        Command::Diff { a, b, isa } => {
+            let (_, ma) = load_mxq(&a)?;
+            let (_, mb) = load_mxq(&b)?;
+            let diffs = diff_containers(&ma, &mb, isa);
+            if diffs.is_empty() {
+                println!("IDENTICAL: {} and {}", a.display(), b.display());
+            } else {
+                println!("Found {} difference(s):", diffs.len());
+                for d in diffs {
+                    println!("  {}: {}", d.path, d.detail);
+                }
+            }
+        }
+
+        Command::Sim {
+            file,
+            input,
+            output,
+        } => {
+            let (_, mxq) = load_mxq(&file)?;
+            let plan = load_sim_plan(&mxq).map_err(anyhow::Error::msg)?;
+            let inp = if let Some(p) = input {
+                let arr = read_npy_f32(&p)?;
+                TensorF32 {
+                    shape: plan.input_shape.clone(),
+                    data: arr.data,
+                }
+            } else {
+                generate_synthetic_calib(&plan.input_shape, 1, 101)
+                    .pop()
+                    .expect("sample")
+            };
+            let out = simulate_mxq(&mxq, &inp).map_err(anyhow::Error::msg)?;
+            println!(
+                "Simulated {}: input {:?} -> output {:?}, first 8 values: {:?}",
+                file.display(),
+                inp.shape,
+                out.shape,
+                &out.data[..out.data.len().min(8)]
+            );
+            if let Some(out_path) = output {
+                write_npy_f32(&out_path, &out.shape, &out.data)?;
+                println!("Wrote {}", out_path.display());
+            }
+        }
+
+        Command::Check {
+            model,
+            mxq,
+            input,
+            samples,
+            min_cosine,
+        } => {
+            let onnx_model = load_file(&model)?;
+            let (_, mxq_file) = load_mxq(&mxq)?;
+            let plan = load_sim_plan(&mxq_file).map_err(anyhow::Error::msg)?;
+            let test_samples = if let Some(p) = input {
+                let arr = read_npy_f32(&p)?;
+                vec![TensorF32 {
+                    shape: plan.input_shape.clone(),
+                    data: arr.data,
+                }]
+            } else {
+                generate_synthetic_calib(&plan.input_shape, samples.max(1), 2026)
+            };
+            let rep = check_accuracy(&onnx_model, &mxq_file, &test_samples)?;
+            println!(
+                "Check {} vs {} ({} sample(s)): mean_cos={:.6}, min_cos={:.6}, rmse={:.6}, max_abs={:.6}, top1={}/{}",
+                model.display(),
+                mxq.display(),
+                rep.samples,
+                rep.mean_cosine,
+                rep.min_cosine,
+                rep.rmse,
+                rep.max_abs_diff,
+                rep.top1_matches,
+                rep.samples,
+            );
+            if rep.mean_cosine < min_cosine {
+                bail!(
+                    "accuracy check failed: mean_cosine {:.6} < {:.6}",
+                    rep.mean_cosine,
+                    min_cosine
+                );
+            }
+        }
+
+        Command::Testgen { kind, output } => {
+            let bytes = generate_synthetic_onnx(&kind).map_err(anyhow::Error::msg)?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &bytes)?;
+            println!(
+                "Generated synthetic ONNX model ({kind}) -> {} ({} bytes)",
+                output.display(),
+                bytes.len()
+            );
+        }
+    }
+    Ok(())
+}

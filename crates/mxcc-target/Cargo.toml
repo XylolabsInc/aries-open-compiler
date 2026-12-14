@@ -1,0 +1,19 @@
+[package]
+name = "mxcc-target"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Target trait and Mobilint ARIES MLA100 (aries-rb) memory planner, partitioner, and ISA lowering"
+
+[dependencies]
+mxcc-container.workspace = true
+mxcc-isa.workspace = true
+mxcc-ir.workspace = true
+mxcc-quant.workspace = true
+mxcc-calib.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
