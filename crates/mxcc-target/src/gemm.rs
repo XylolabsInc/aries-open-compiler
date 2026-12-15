@@ -250,20 +250,15 @@ fn emit_one_oc_tile_step(
     tile_bytes: u32,
     is_w4: bool,
     knobs: AriesGemmIsaKnobs,
-    bank_parity: u8, // 0 -> Bank 0A / W0; 1 -> Bank 0B / W1
+    bank_parity: u8, // 0 -> Bank 0A; 1 -> Bank 0B
     is_first_global: bool,
+    wait_param_reload: bool,
     is_last_global: bool,
 ) {
     let out_sram = if bank_parity == 0 {
         SRAM_ACT_0A
     } else {
         SRAM_ACT_0B
-    };
-    let w_bank_off: u32 = if bank_parity == 0 { 0 } else { 0x0002_0000 };
-    let w_sram_dst = if bank_parity == 0 {
-        SRAM_WEIGHT_B0
-    } else {
-        SRAM_WEIGHT_B1
     };
 
     insts.push(Instruction::movi(36, out_sram));
@@ -280,6 +275,21 @@ fn emit_one_oc_tile_step(
         let odd_tiles = chunk_tiles - even_tiles;
         let chunk_w_bytes = chunk_tiles * tile_bytes;
         let even_w_bytes = even_tiles * tile_bytes;
+
+        // Strictly alternate Weight SRAM banks (B0 <-> B1) across EVERY consecutive K-chunk
+        // both within an OC tile and across OC-tile boundaries so pipelined u=1 prefetch for
+        // chunk ci+1 never overwrites the bank still being drained by chunk ci Pass B.
+        let w_bank_idx = if k_chunks.len().is_multiple_of(2) {
+            ci % 2
+        } else {
+            (usize::from(bank_parity) + ci) % 2
+        };
+        let w_bank_off: u32 = if w_bank_idx == 0 { 0 } else { 0x0002_0000 };
+        let w_sram_dst = if w_bank_idx == 0 {
+            SRAM_WEIGHT_B0
+        } else {
+            SRAM_WEIGHT_B1
+        };
 
         // 1. Load this K-chunk's weights via 2D u=1 DMA (line len = 2048B W4 / 4096B INT8 <= AXI4 4 KiB)
         insts.push(Instruction::movi_pair(
@@ -337,12 +347,14 @@ fn emit_one_oc_tile_step(
             DEP_MAC_ENG
         };
         // Consume SRAM_08 ch=0xd (0xc000) on the final K-chunk Pass A (matches AlexNet FC2 [0x0519..0x0526])
-        let ch3_wait_a = match (wait_u3_a, is_last_chunk) {
-            (true, true) => DEP_SRAM_REGION | DEP_SYNC_ACT_MAC | DEP_MAC_OUT,
-            (false, true) => DEP_SRAM_REGION | DEP_MAC_OUT,
-            (true, false) => DEP_SYNC_ACT_MAC | DEP_MAC_OUT,
-            (false, false) => DEP_MAC_OUT,
-        };
+        // and wait on u=3 (DEP_SYNC_ACT_MAC) when entering oct=0 or right after a mid-stream Param SRAM reload.
+        let mut ch3_wait_a = DEP_MAC_OUT;
+        if wait_u3_a || (wait_param_reload && is_first_chunk) {
+            ch3_wait_a |= DEP_SYNC_ACT_MAC;
+        }
+        if is_last_chunk {
+            ch3_wait_a |= DEP_SRAM_REGION;
+        }
         let ch3_fl_a = if a_commits || knobs.ch3_flag_all_passes {
             knobs.ch3_commit_flag
         } else {
@@ -650,25 +662,52 @@ fn emit_general_gemm_m1_stream(
             insts.push(Instruction::dma_sync(4));
         }
 
-        // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB)
+        // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB).
+        // Signal u=3 (DEP_SYNC_ACT_MAC) in addition to self so a u=3 barrier guarantees the new
+        // Param SRAM contents land BEFORE MAC_OUT (ch=0x3) prefetches 0x0090_0000 for this chunk.
         let p_wait = if global_done > 0 {
             DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD
         } else {
             DEP_DMA_SYS_LOAD
         };
         insts.push(Instruction::movi_pair(41, 42, chunk_oc as u16, 512));
-        insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, p_wait));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+            p_wait,
+        ));
         let p_dma = insts.len();
         insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
         patches.dma_load(p_addr, p_dma);
         insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
         insts.push(Instruction::movi(31, 0)); // reset param 64B-line ptr to 0 for this chunk
 
+        // Synchronize Param SRAM DMA completion via u=3:
+        // - chunk 0: join p_dma into u=3 before oct=0's wait_u3_a DMA_SYNC(3).
+        // - chunk > 0: emit u=3 -> MAC_OUT (DEP_MAC_OUT) token consumed by the peeled first tile.
+        insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+        insts.push(Instruction::movi(62, 0));
+        let p_sync_sig = if global_done > 0 {
+            DEP_SYNC_ACT_MAC | DEP_MAC_OUT
+        } else {
+            DEP_SYNC_ACT_MAC
+        };
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            p_sync_sig,
+            DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+        ));
+        insts.push(Instruction::dma_sync(3));
+
         let chunk_start = global_done;
         let chunk_end = global_done + chunk_oc;
         let mut cur = chunk_start;
 
-        // Peel first global tile (oct == 0) to consume u=3 Bank A/B handoffs cleanly
+        // Peel first tile of chunk:
+        // - oct == 0 consumes u=3 Bank A/B handoffs (which now also follow chunk 0 p_dma)
+        // - oct == chunk_start > 0 consumes the u=3 -> ch=0x3 Param SRAM reload barrier
         if cur == 0 {
             let is_last = oc_tiles == 1;
             emit_one_oc_tile_step(
@@ -682,6 +721,25 @@ fn emit_general_gemm_m1_stream(
                 is_w4,
                 knobs,
                 0,
+                true,
+                false,
+                is_last,
+            );
+            cur += 1;
+        } else {
+            let is_last = cur + 1 == oc_tiles;
+            emit_one_oc_tile_step(
+                &mut insts,
+                &mut patches,
+                w_addr,
+                out_addr,
+                k_tiles,
+                &k_chunks,
+                tile_bytes,
+                is_w4,
+                knobs,
+                (cur % 2) as u8,
+                false,
                 true,
                 is_last,
             );
@@ -705,11 +763,12 @@ fn emit_general_gemm_m1_stream(
                 1,
                 false,
                 false,
+                false,
             );
             cur += 1;
         }
 
-        // Compact hardware BR_6b ping-pong loop processing 2 OC tiles (Bank 0A/W0 + Bank 0B/W1) per iter
+        // Compact hardware BR_6b ping-pong loop processing 2 OC tiles (Bank 0A + Bank 0B) per iter
         let pairs = (loop_end_raw.saturating_sub(cur)) / 2;
         if pairs > 0 {
             let pair_target = (cur + pairs * 2) as u32;
@@ -728,6 +787,7 @@ fn emit_general_gemm_m1_stream(
                 0,
                 false,
                 false,
+                false,
             );
             emit_one_oc_tile_step(
                 &mut insts,
@@ -740,6 +800,7 @@ fn emit_general_gemm_m1_stream(
                 is_w4,
                 knobs,
                 1,
+                false,
                 false,
                 false,
             );
@@ -761,6 +822,7 @@ fn emit_general_gemm_m1_stream(
                 is_w4,
                 knobs,
                 (cur % 2) as u8,
+                false,
                 false,
                 is_last,
             );
@@ -1381,6 +1443,9 @@ mod tests {
         let mut u1_max_line = 0u32;
         let mut param_bytes = 0u64;
         let mut weight_bytes = 0u64;
+        let mut prev_w_bank: Option<u32> = None;
+        let mut expect_param_reload_ch3_wait = false;
+        let mut param_reload_count = 0usize;
         let mut out_stores = Vec::new();
         let mut mac_oc_tiles = Vec::new();
         let mut mac_commits = 0usize;
@@ -1488,6 +1553,10 @@ mod tests {
                                     bytes <= 65536,
                                     "param SRAM chunk overflow: {bytes}B > 64 KiB"
                                 );
+                                if param_bytes > 0 {
+                                    param_reload_count += 1;
+                                    expect_param_reload_ch3_wait = true;
+                                }
                                 param_bytes += bytes;
                             } else {
                                 assert!(
@@ -1495,6 +1564,14 @@ mod tests {
                                     "unexpected u=1 weight dst 0x{:x}",
                                     r[re]
                                 );
+                                assert_ne!(
+                                    prev_w_bank,
+                                    Some(r[re]),
+                                    "consecutive weight DMAs targeted same SRAM bank 0x{:x} at pc=0x{:x}",
+                                    r[re],
+                                    pc
+                                );
+                                prev_w_bank = Some(r[re]);
                                 assert!(
                                     r[ra] >= w_off,
                                     "weight DMA src below w_off: 0x{:x}",
@@ -1537,6 +1614,15 @@ mod tests {
                     }
                     // Skip the two dummy MACs in single_core_engine_init (flags == 0x20)
                     if (lo & 0xff) == 0x00 {
+                        if expect_param_reload_ch3_wait {
+                            let ch3_first_wait = pending[0x3].first().map(|&(_, w)| w).unwrap_or(0);
+                            assert_ne!(
+                                ch3_first_wait & DEP_SYNC_ACT_MAC,
+                                0,
+                                "first MAC_OUT after mid-stream Param SRAM reload must wait on u=3 (DEP_SYNC_ACT_MAC)"
+                            );
+                            expect_param_reload_ch3_wait = false;
+                        }
                         assert_eq!(r[mregs[5]], k_pad, "MAC reg5 != k_pad");
                         let w_r6 = r[mregs[6]];
                         if is_w4 {
@@ -1591,6 +1677,10 @@ mod tests {
             pc = next_pc;
         }
 
+        assert!(
+            !expect_param_reload_ch3_wait,
+            "mid-stream param reload ({param_reload_count}) was not consumed by MAC_OUT"
+        );
         drain_ready(&mut fifos, &mut tokens, &mut sram08);
         let mut deadlocks = Vec::new();
         for &ub in &units {

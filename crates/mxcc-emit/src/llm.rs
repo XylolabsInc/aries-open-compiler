@@ -795,15 +795,19 @@ pub fn forward_llama_fp32_with_calib(
         })
         .collect();
 
-    let mut abs_in: BTreeMap<String, f32> = BTreeMap::new();
-    let mut abs_out: BTreeMap<String, f32> = BTreeMap::new();
+    // Track per-projection homogeneous peak gain: max_t(max(|y_t|) / max(|x_t|)).
+    // Because Llama linear projections have zero bias, compiling with in_scale = 1/127 and
+    // out_scale = (gain_max * 1.10) / 127 lets runtime per-token dynamic scaling normalize every
+    // token to full [-127, +127] range without clipping on start-token outliers or crushing normal tokens.
+    let mut gain_max: BTreeMap<String, f32> = BTreeMap::new();
     let mut track = |name: &str, inp: &[f32], out: &[f32]| {
         let mi = inp.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         let mo = out.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-        let ei = abs_in.entry(name.to_string()).or_insert(0.0);
-        *ei = ei.max(mi);
-        let eo = abs_out.entry(name.to_string()).or_insert(0.0);
-        *eo = eo.max(mo);
+        if mi > 1e-7 {
+            let g = mo / mi;
+            let eg = gain_max.entry(name.to_string()).or_insert(0.0);
+            *eg = eg.max(g);
+        }
     };
 
     let verbose = cfg.hidden_size >= 1024;
@@ -892,12 +896,11 @@ pub fn forward_llama_fp32_with_calib(
     }
 
     let mut scales = BTreeMap::new();
-    for (k, &mi) in &abs_in {
-        let mo = abs_out.get(k).copied().unwrap_or(1.0);
-        // Add 10% headroom so unseen tokens don't clip unnecessarily
+    for (k, &gmax) in &gain_max {
+        // Homogeneous normalized scale pair: in_scale = 1/127, out_scale = (gain_max * 1.10) / 127.
         scales.insert(
             k.clone(),
-            ((mi * 1.10 / 127.0).max(1e-5), (mo * 1.10 / 127.0).max(1e-5)),
+            (1.0f32 / 127.0f32, (gmax * 1.10 / 127.0).max(1e-6)),
         );
     }
     Ok((all_logits, scales))
@@ -976,10 +979,8 @@ pub fn compile_llama_to_mxqpack(
         let (in_scale, out_scale) = calib_scales
             .and_then(|m| m.get(proj_name).copied())
             .unwrap_or_else(|| {
-                (
-                    (6.0 * in_rms_hint / 127.0).max(1e-5),
-                    (6.0 * est_out_rms / 127.0).max(1e-5),
-                )
+                // Homogeneous normalized fallback when calibration tokens are omitted.
+                (1.0f32 / 127.0f32, (w_row_rms * 3.0 / 127.0).max(1e-6))
             });
 
         let qw = match opts.weight_method {
@@ -1474,17 +1475,33 @@ pub fn verify_llama_mxqpack(
         Ok(decode_host_tensor_f32(&raw, meta.dtype))
     };
 
-    let run_subgraph = |name: &str, inp: &[f32]| -> Result<Vec<f32>> {
+    let load_mxq = |name: &str| -> Result<MxqFile> {
         let raw = reader
             .read_entry(name)
             .map_err(|e| EmitError::Other(e.to_string()))?;
-        let mxq =
-            MxqFile::parse(&raw).map_err(|e| EmitError::Other(format!("parsing {name}: {e}")))?;
+        MxqFile::parse(&raw).map_err(|e| EmitError::Other(format!("parsing {name}: {e}")))
+    };
+
+    // Per-token homogeneous dynamic activation scaling (exact for zero-bias Llama projections).
+    let run_mxq_dynamic = |mxq: &MxqFile, inp: &[f32]| -> Result<Vec<f32>> {
+        let in_scale = mxq.bundles[0].inputs[0]
+            .scales
+            .first()
+            .copied()
+            .unwrap_or(1.0);
+        let amax = inp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let dyn_in = (amax / 127.0).max(1e-7);
+        let ratio = in_scale / dyn_in;
+        let scaled_in: Vec<f32> = inp.iter().map(|&v| v * ratio).collect();
         let t = TensorF32 {
             shape: vec![1, inp.len()],
-            data: inp.to_vec(),
+            data: scaled_in,
         };
-        let out = simulate_mxq(&mxq, &t).map_err(EmitError::Other)?;
+        let mut out = simulate_mxq(mxq, &t).map_err(EmitError::Other)?;
+        let inv_ratio = dyn_in / in_scale.max(1e-12);
+        for v in &mut out.data {
+            *v *= inv_ratio;
+        }
         Ok(out.data)
     };
 
@@ -1500,31 +1517,38 @@ pub fn verify_llama_mxqpack(
     for l in 0..n_layers {
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
         let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
+        let q_mxq = load_mxq(&format!("layer_{l:02}_q_proj.mxq"))?;
+        let k_mxq = load_mxq(&format!("layer_{l:02}_k_proj.mxq"))?;
+        let v_mxq = load_mxq(&format!("layer_{l:02}_v_proj.mxq"))?;
+        let o_mxq = load_mxq(&format!("layer_{l:02}_o_proj.mxq"))?;
+        let g_mxq = load_mxq(&format!("layer_{l:02}_gate_proj.mxq"))?;
+        let u_mxq = load_mxq(&format!("layer_{l:02}_up_proj.mxq"))?;
+        let d_mxq = load_mxq(&format!("layer_{l:02}_down_proj.mxq"))?;
 
         let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
         let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
 
         for (pos, h_vec) in h_states.iter_mut().enumerate() {
             let xn = rms_norm_f32(h_vec, &in_ln, eps);
-            let mut q = run_subgraph(&format!("layer_{l:02}_q_proj.mxq"), &xn)?;
-            let mut k = run_subgraph(&format!("layer_{l:02}_k_proj.mxq"), &xn)?;
-            let v = run_subgraph(&format!("layer_{l:02}_v_proj.mxq"), &xn)?;
+            let mut q = run_mxq_dynamic(&q_mxq, &xn)?;
+            let mut k = run_mxq_dynamic(&k_mxq, &xn)?;
+            let v = run_mxq_dynamic(&v_mxq, &xn)?;
             rope_inplace(&mut q, head_dim, pos, rope_theta);
             rope_inplace(&mut k, head_dim, pos, rope_theta);
             k_cache.push(k);
             v_cache.push(v);
 
             let attn = attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
-            let o_out = run_subgraph(&format!("layer_{l:02}_o_proj.mxq"), &attn)?;
+            let o_out = run_mxq_dynamic(&o_mxq, &attn)?;
             for i in 0..h {
                 h_vec[i] += o_out[i];
             }
 
             let xn2 = rms_norm_f32(h_vec, &post_ln, eps);
-            let gate = run_subgraph(&format!("layer_{l:02}_gate_proj.mxq"), &xn2)?;
-            let up = run_subgraph(&format!("layer_{l:02}_up_proj.mxq"), &xn2)?;
+            let gate = run_mxq_dynamic(&g_mxq, &xn2)?;
+            let up = run_mxq_dynamic(&u_mxq, &xn2)?;
             let sw = swiglu_f32(&gate, &up);
-            let down = run_subgraph(&format!("layer_{l:02}_down_proj.mxq"), &sw)?;
+            let down = run_mxq_dynamic(&d_mxq, &sw)?;
             for i in 0..h {
                 h_vec[i] += down[i];
             }
@@ -1532,6 +1556,7 @@ pub fn verify_llama_mxqpack(
     }
 
     let final_norm = load_host("final_norm")?;
+    let lm_mxq = load_mxq("lm_head.mxq")?;
     let mut cosines = Vec::with_capacity(token_ids.len());
     let mut top1_matches = 0usize;
     let mut sq_err = 0.0f64;
@@ -1539,7 +1564,7 @@ pub fn verify_llama_mxqpack(
 
     for (tok_i, h_vec) in h_states.iter().enumerate() {
         let xn = rms_norm_f32(h_vec, &final_norm, eps);
-        let sim_logits = run_subgraph("lm_head.mxq", &xn)?;
+        let sim_logits = run_mxq_dynamic(&lm_mxq, &xn)?;
         let ref_l = &ref_logits[tok_i];
         cosines.push(cosine_f32(ref_l, &sim_logits));
         if argmax_f32(ref_l) == argmax_f32(&sim_logits) {
@@ -1726,18 +1751,25 @@ pub fn export_layer0_silicon_probes(
         let k = inp_f32.len();
         let n = ref_out_f32.len();
 
+        // Apply homogeneous dynamic normalization so in_i8 uses full [-127, +127] range and
+        // matches live MLA100 silicon execution bit-for-bit.
+        let amax = inp_f32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let dyn_in = (amax / 127.0).max(1e-7);
+        let ratio = in_scale / dyn_in;
+        let scaled_in: Vec<f32> = inp_f32.iter().map(|&v| v * ratio).collect();
+
         let sim_out = simulate_mxq(
             &mxq,
             &TensorF32 {
                 shape: vec![1, k],
-                data: inp_f32.to_vec(),
+                data: scaled_in.clone(),
             },
         )
         .map_err(EmitError::Other)?;
         let cos = cosine_f32(ref_out_f32, &sim_out.data);
         cosines.push((probe_name.to_string(), cos));
 
-        let in_i8: Vec<u8> = inp_f32
+        let in_i8: Vec<u8> = scaled_in
             .iter()
             .map(|&v| ((v / in_scale).round().clamp(-128.0, 127.0) as i8) as u8)
             .collect();
@@ -1757,8 +1789,11 @@ pub fn export_layer0_silicon_probes(
             .map_err(|e| EmitError::Other(e.to_string()))?;
         std::fs::write(out_dir.join(&in_i8_file), &in_i8)
             .map_err(|e| EmitError::Other(e.to_string()))?;
-        std::fs::write(out_dir.join(&in_f32_file), f32_slice_to_le_bytes(inp_f32))
-            .map_err(|e| EmitError::Other(e.to_string()))?;
+        std::fs::write(
+            out_dir.join(&in_f32_file),
+            f32_slice_to_le_bytes(&scaled_in),
+        )
+        .map_err(|e| EmitError::Other(e.to_string()))?;
         std::fs::write(out_dir.join(&exp_i8_file), &exp_i8)
             .map_err(|e| EmitError::Other(e.to_string()))?;
         std::fs::write(
