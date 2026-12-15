@@ -10,6 +10,11 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{check_accuracy, compile_onnx_file, load_sim_plan, simulate_mxq};
+use mxcc_ext::{
+    CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
+    MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
+    extract_xylo_ext_from_mxq, pack_hf_bundle_dir,
+};
 use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
@@ -126,6 +131,77 @@ enum Command {
         kind: String,
         #[arg(short, long)]
         output: PathBuf,
+    },
+
+    /// Attach or update @MMA xylo_ext metadata on an .mxq v7/v8 file while preserving @BDY bytes.
+    ExtAttach {
+        /// Input .mxq file.
+        input: PathBuf,
+        /// Path to xylo_ext JSON file.
+        #[arg(long)]
+        ext: PathBuf,
+        /// Output .mxq file path.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
+    /// Inspect @MMA xylo_ext metadata embedded inside an .mxq v7/v8 file.
+    ExtInspect {
+        file: PathBuf,
+    },
+
+    /// Build a unified .mxqpack (MXQP v1) bundle from subgraphs, host tensors, and tokenizer.
+    Bundle {
+        /// Output .mxqpack file path.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Optional XyloArch or full XyloExt JSON file.
+        #[arg(long)]
+        arch: Option<PathBuf>,
+        /// Optional full XyloExt JSON file.
+        #[arg(long)]
+        ext: Option<PathBuf>,
+        /// Packaged .mxq subgraphs in `name=path` form (repeatable).
+        #[arg(long = "mxq", required = true)]
+        mxqs: Vec<String>,
+        /// Packaged host tensors in `name=path` form (repeatable).
+        #[arg(long = "host-tensor")]
+        host_tensors: Vec<String>,
+        /// Optional tokenizer.json file.
+        #[arg(long)]
+        tokenizer: Option<PathBuf>,
+        /// Optional chat template file.
+        #[arg(long)]
+        chat_template: Option<PathBuf>,
+        /// Maximum streaming chunk size in MiB (1..=64).
+        #[arg(long, default_value_t = 64)]
+        chunk_mib: u64,
+        /// Chunk compression codec: none, lz4, zstd.
+        #[arg(long, default_value = "none")]
+        compress: String,
+    },
+
+    /// Pack a Hugging Face mobilint/*-aries-rb directory into a single .mxqpack bundle.
+    PackHfBundle {
+        /// Hugging Face bundle directory containing decoder.mxq, config.json, tokenizer.json, etc.
+        hf_dir: PathBuf,
+        /// Output .mxqpack file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Maximum streaming chunk size in MiB (1..=64).
+        #[arg(long, default_value_t = 64)]
+        chunk_mib: u64,
+        /// Chunk compression codec: none, lz4, zstd.
+        #[arg(long, default_value = "none")]
+        compress: String,
+    },
+
+    /// Inspect and optionally verify a .mxqpack (MXQP v1) unified bundle.
+    InspectBundle {
+        file: PathBuf,
+        /// Verify header, manifest, TOC, chunk, and entry CRC-32 + SHA-256 digests.
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -556,6 +632,227 @@ fn main() -> Result<()> {
                 bytes.len()
             );
         }
+
+        Command::ExtAttach { input, ext, output } => {
+            let ext_raw =
+                std::fs::read_to_string(&ext).with_context(|| format!("reading {}", ext.display()))?;
+            let xylo_ext: XyloExt = serde_json::from_str(&ext_raw)
+                .with_context(|| format!("parsing xylo_ext JSON {}", ext.display()))?;
+            let summary = attach_xylo_ext_file(&input, &output, &xylo_ext)?;
+            println!(
+                "Attached xylo_ext {} -> {} (MXQv{}, {} -> {} bytes, @MMA={}B csum=0x{:08x}, file_csum=0x{:08x}, @BDY tail={}B preserved)",
+                input.display(),
+                output.display(),
+                summary.format_version,
+                summary.original_size,
+                summary.output_size,
+                summary.mma_payload_bytes,
+                summary.mma_checksum,
+                summary.file_checksum,
+                summary.body_tail_bytes,
+            );
+        }
+
+        Command::ExtInspect { file } => {
+            let (_raw, mxq) = load_mxq(&file)?;
+            match extract_xylo_ext_from_mxq(&mxq)? {
+                Some(ext) => {
+                    println!("{}", serde_json::to_string_pretty(&ext)?);
+                }
+                None => {
+                    println!("No @MMA xylo_ext namespace found in {}", file.display());
+                }
+            }
+        }
+
+        Command::Bundle {
+            out,
+            arch,
+            ext,
+            mxqs,
+            host_tensors,
+            tokenizer,
+            chat_template,
+            chunk_mib,
+            compress,
+        } => {
+            let chunk_bytes = parse_chunk_mib(chunk_mib)?;
+            let compression = CompressionKind::from_str_name(&compress)?;
+
+            let mut xylo_ext = if let Some(ext_path) = ext {
+                let raw = std::fs::read_to_string(&ext_path)
+                    .with_context(|| format!("reading {}", ext_path.display()))?;
+                serde_json::from_str::<XyloExt>(&raw)
+                    .with_context(|| format!("parsing {}", ext_path.display()))?
+            } else {
+                XyloExt::default()
+            };
+
+            if let Some(arch_path) = arch {
+                let raw = std::fs::read_to_string(&arch_path)
+                    .with_context(|| format!("reading {}", arch_path.display()))?;
+                if let Ok(parsed_arch) = serde_json::from_str::<XyloArch>(&raw) {
+                    xylo_ext.xylo_arch = Some(parsed_arch);
+                } else {
+                    let parsed_ext: XyloExt = serde_json::from_str(&raw).with_context(|| {
+                        format!(
+                            "parsing {} as XyloArch or XyloExt JSON",
+                            arch_path.display()
+                        )
+                    })?;
+                    xylo_ext = parsed_ext;
+                }
+            }
+            if xylo_ext.xylo_dyn_params.is_none() {
+                xylo_ext.xylo_dyn_params = Some(XyloDynParams::aries_mla100_default());
+            }
+
+            let bundle_name = out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model")
+                .to_owned();
+            let mut builder = MxqPackBuilder::new(bundle_name)
+                .with_chunk_bytes(chunk_bytes)?
+                .with_compression(compression)
+                .with_xylo_ext(xylo_ext);
+
+            for spec in &mxqs {
+                let (name, path) = parse_name_path(spec)?;
+                let raw =
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                builder.add_mxq_subgraph(name, &raw)?;
+            }
+            for spec in &host_tensors {
+                let (name, path) = parse_name_path(spec)?;
+                let raw =
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                builder.add_host_tensor(
+                    name,
+                    HostTensorDtype::RawBytes,
+                    vec![raw.len() as u64],
+                    &raw,
+                )?;
+            }
+            if let Some(tok_path) = tokenizer {
+                let raw = std::fs::read(&tok_path)
+                    .with_context(|| format!("reading {}", tok_path.display()))?;
+                builder.add_tokenizer("tokenizer.json", &raw)?;
+            }
+            if let Some(tpl_path) = chat_template {
+                let text = std::fs::read_to_string(&tpl_path)
+                    .with_context(|| format!("reading {}", tpl_path.display()))?;
+                builder.add_chat_template("chat_template.jinja", &text)?;
+            }
+
+            let written = builder.write_to_file(&out)?;
+            println!(
+                "Built .mxqpack {} ({written} bytes, chunk={} MiB, compress={compress})",
+                out.display(),
+                chunk_mib
+            );
+        }
+
+        Command::PackHfBundle {
+            hf_dir,
+            output,
+            chunk_mib,
+            compress,
+        } => {
+            let chunk_bytes = parse_chunk_mib(chunk_mib)?;
+            let compression = CompressionKind::from_str_name(&compress)?;
+            let summary = pack_hf_bundle_dir(
+                &hf_dir,
+                &output,
+                PackHfOptions {
+                    chunk_bytes,
+                    compression,
+                    enrich_mxq_mma: true,
+                },
+            )?;
+            println!(
+                "Packed HF bundle {} -> {} ({} bytes, family={:?}, mxq={:?}, host_files={})",
+                hf_dir.display(),
+                output.display(),
+                summary.output_bytes,
+                summary.family,
+                summary.mxq_components,
+                summary.host_files.len(),
+            );
+        }
+
+        Command::InspectBundle { file, verify } => {
+            let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let reader = MxqPackReader::parse(&raw)?;
+            println!("Bundle:   {} ({} bytes)", file.display(), raw.len());
+            println!(
+                "Header:   MXQP v{} | flags=0x{:04x} | toc={} | payload_off=0x{:x} | hdr_crc32=0x{:08x}",
+                reader.header.version,
+                reader.header.flags,
+                reader.header.toc_count,
+                reader.header.payload_offset,
+                reader.header.header_crc32,
+            );
+            println!(
+                "Manifest: name={:?} | max_chunk={} MiB | entries={} | chunks={} | experts={}",
+                reader.manifest.bundle_name,
+                reader.manifest.stream_chunks.max_chunk_bytes / (1024 * 1024),
+                reader.manifest.entries.len(),
+                reader.manifest.stream_chunks.chunks.len(),
+                reader
+                    .manifest
+                    .expert_table
+                    .as_ref()
+                    .map(|e| e.experts.len())
+                    .unwrap_or(0),
+            );
+            if let Some(arch) = &reader.manifest.xylo_ext.xylo_arch {
+                println!(
+                    "Arch:     {:?} (model={:?}, layers={:?}, hidden={:?}, vocab={:?})",
+                    arch.family,
+                    arch.model_name,
+                    arch.num_hidden_layers,
+                    arch.hidden_size,
+                    arch.vocab_size,
+                );
+            }
+            for ent in &reader.manifest.entries {
+                println!(
+                    "  Entry {:?}: kind={:?} compress={:?} raw={}B stored={}B crc32=0x{:08x}",
+                    ent.name, ent.kind, ent.compression, ent.raw_len, ent.stored_len, ent.crc32
+                );
+            }
+            if verify {
+                let rep = MxqPackValidator::verify_all(&reader)?;
+                println!(
+                    "Verify:   PASS (toc={}, chunks={}, experts={}, entries={}, raw={}B, stored={}B)",
+                    rep.toc_entries_verified,
+                    rep.chunks_verified,
+                    rep.experts_verified,
+                    rep.entries_verified,
+                    rep.total_raw_bytes,
+                    rep.total_stored_bytes,
+                );
+            }
+        }
     }
     Ok(())
+}
+
+fn parse_chunk_mib(chunk_mib: u64) -> Result<u64> {
+    let bytes = chunk_mib.saturating_mul(1024 * 1024);
+    if bytes == 0 || bytes > MAX_STREAM_CHUNK_BYTES {
+        bail!("--chunk-mib must be between 1 and 64 (got {chunk_mib})");
+    }
+    Ok(bytes)
+}
+
+fn parse_name_path(spec: &str) -> Result<(String, PathBuf)> {
+    let Some((name, path)) = spec.split_once('=') else {
+        bail!("expected `name=path` argument, got {spec:?}");
+    };
+    if name.is_empty() || path.is_empty() {
+        bail!("invalid `name=path` argument {spec:?}");
+    }
+    Ok((name.to_owned(), PathBuf::from(path)))
 }

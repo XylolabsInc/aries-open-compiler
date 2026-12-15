@@ -27,6 +27,7 @@
 | Crate | Purpose |
 | --- | --- |
 | `crates/mxcc-container` | `.MXQ` v7 and v8 parser, serializer, wrapping byte-sum integrity, pure-Rust MsgPack codec |
+| `crates/mxcc-ext` | Backward-compatible `@MMA` `xylo_ext` metadata codec and `.mxqpack` (`MXQP` v1) streaming/MoE bundler |
 | `crates/mxcc-isa` | 64-bit ARIES instruction decoder/encoder, IMEM bootstrap emitter, static checker, container differ |
 | `crates/mxcc-onnx` | ONNX protobuf importer (`prost`) and synthetic model generator |
 | `crates/mxcc-ir` | SSA graph IR, static shape inference, and fusion passes (`Conv+BN+Act`, `RMSNorm`, `SwiGLU`, `GQA`) |
@@ -74,6 +75,14 @@ mxcc check model.onnx model.mxq --samples 4 --min-cosine 0.999
 
 # Generate synthetic ONNX graphs (linear, conv, conv-bn-relu, mlp, transformer)
 mxcc testgen transformer -o transformer.onnx
+
+# Attach or inspect backward-compatible @MMA xylo_ext metadata on an .mxq file
+mxcc ext-attach model.mxq --ext xylo_ext.json -o model_ext.mxq
+mxcc ext-inspect model_ext.mxq
+
+# Build or verify a unified .mxqpack bundle (from files or a Hugging Face *-aries-rb directory)
+mxcc pack-hf-bundle Qwen3-1.7B-aries-rb/ -o qwen3.mxqpack --chunk-mib 64 --compress lz4
+mxcc inspect-bundle qwen3.mxqpack --verify
 ```
 
 ## Status
@@ -90,6 +99,7 @@ mxcc testgen transformer -o transformer.onnx
 ## Documentation
 
 - [FORMAT.md](FORMAT.md) documents the `.MXQ` v7/v8 container format, weight/parameter layouts, 64-bit ISA decoding, and the Day-1 silicon checklist.
+- [FORMAT_EXT.md](FORMAT_EXT.md) specifies the `@MMA` `xylo_ext` namespace and the `.mxqpack` (`MXQP` v1) unified streaming and MoE bundle format.
 - [ORIGINS.md](ORIGINS.md) records every public source consulted.
 
 ## License
