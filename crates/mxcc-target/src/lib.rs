@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Hardware target abstraction and Mobilint ARIES MLA100 (`aries-rb`) lowering backend.
@@ -6,11 +6,15 @@
 pub mod gemm;
 mod layout;
 pub mod probes;
+pub mod probes_p2;
 mod program;
 pub use gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
 pub use probes::{
     GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
     generate_silicon_probe_suite,
+};
+pub use probes_p2::{
+    Phase2ManifestEntry, Phase2Probe, generate_phase2_wave1_probes, verify_probe_scoreboard,
 };
 use std::collections::BTreeMap;
 

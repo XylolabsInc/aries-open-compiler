@@ -1,0 +1,1813 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Phase-2 Wave-1 clean-room ARIES MLA100 ISA truth micro-probe suite (`P2-01..P2-08`, `P2-13`,
+//! `P2-17`).
+//!
+//! Every probe is `< 32 KiB`, statically scoreboard-checked for cold-start and re-entry deadlock
+//! freedom, and ordered from lowest to highest hang risk (`Batch A -> D -> B -> C -> E`, with
+//! `P2-17` Global Core strictly last).
+
+use mxcc_container::*;
+use mxcc_isa::{
+    DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
+    DEP_MAC_OUT, DEP_MAC1, DEP_SFU, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, DEP_VEC,
+    Instruction, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_1A, SRAM_ACT_2A, SRAM_ACT_2B,
+    SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE, SRAM_GLOBAL_SCRATCH,
+    SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, emit_imem_bootstrap, encode_stream,
+};
+use mxcc_quant::{
+    align_up, encode_post_mac_params_direct, pack_weights_aries_int4_with_interleave,
+    pack_weights_aries_int8,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::probes::{
+    GeneratedProbe, PatchBuilder, ProbeArena, build_probe_mxq, emit_probe_epilogue,
+    emit_probe_prologue, identity_sim_plan, single_loc,
+};
+
+/// Phase-2 probe wrapper carrying batch risk ordering, core mode, timeout, and diagnostic flag.
+#[derive(Debug, Clone)]
+pub struct Phase2Probe {
+    pub batch: &'static str,
+    pub core_mode: &'static str,
+    pub diagnostic: bool,
+    pub timeout_ms: u32,
+    pub probe: GeneratedProbe,
+}
+
+/// JSON manifest entry written by `mxcc probe-suite-p2` (superset of `ProbeManifestEntry`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Phase2ManifestEntry {
+    pub name: String,
+    pub description: String,
+    pub batch: String,
+    pub core_mode: String,
+    pub diagnostic: bool,
+    pub timeout_ms: u32,
+    pub mxq_file: String,
+    pub input_i8_file: String,
+    pub input_f32_file: String,
+    pub expected_i8_file: String,
+    pub expected_f32_file: String,
+    pub input_shape: Vec<usize>,
+    pub output_shape: Vec<usize>,
+    pub mxq_bytes: usize,
+    pub check_output: bool,
+}
+
+fn global4_core() -> CoreConfig {
+    CoreConfig {
+        core_id: -2,
+        cluster_id: 1,
+        mode_mask: 0x03,
+    }
+}
+
+fn global4_loc(npu_addr: u64) -> TargetLoc {
+    let c = global4_core();
+    TargetLoc {
+        core_id: c.core_id,
+        cluster_id: c.cluster_id,
+        mode_mask: c.mode_mask,
+        mem_flags: 0x3f,
+        reserved: 0,
+        npu_addr,
+    }
+}
+
+/// Emit standard single-core prologue with optional `0xFF44` param load AND optional `0xFF48` LUT
+/// load into `SRAM_LUT_BASE` (`0x00a0_0000`), matching `YOLOv10s`/`Qwen2.5` cold-start order.
+fn emit_probe_prologue_with_lut(
+    insts: &mut Vec<Instruction>,
+    patches: &mut PatchBuilder,
+    params_ref: Option<(u64, usize)>,
+    lut_ref: Option<(u64, usize)>,
+    with_engine_init: bool,
+) {
+    if lut_ref.is_none() {
+        emit_probe_prologue(insts, patches, params_ref, with_engine_init);
+        return;
+    }
+
+    for _ in 0..6 {
+        insts.push(Instruction::nop_stall());
+    }
+    let reentry_branch_idx = insts.len();
+    insts.push(Instruction::branch(0, 0x40));
+    insts.push(Instruction::fence());
+
+    // Word 8 (0x40): cold-start one-time init
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
+    insts.push(Instruction::movi(23, SRAM_LUT_BASE));
+    if let Some((p_addr, p_len)) = params_ref {
+        let p_tiles = align_up(p_len, 512) / 512;
+        let movi_idx = insts.len();
+        insts.push(Instruction::movi(
+            26,
+            (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::movi_pair(7, 6, p_tiles as u16, 512));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_SYS_LOAD,
+            DEP_DMA_SYS_LOAD,
+        ));
+        let dma_idx = insts.len();
+        insts.push(Instruction::dma_load_1d(26, 22, 7, 6));
+        patches.movi(p_addr, movi_idx);
+        patches.dma_load(p_addr, dma_idx);
+    }
+    if let Some((l_addr, l_len)) = lut_ref {
+        let l_bytes = align_up(l_len, 64).min(4096) as u16;
+        let l_lines = align_up(l_len, l_bytes as usize) / (l_bytes as usize);
+        let movi_idx = insts.len();
+        insts.push(Instruction::movi(
+            27,
+            (l_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::movi_pair(7, 6, l_lines as u16, l_bytes));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_SYS_LOAD,
+            DEP_DMA_SYS_LOAD,
+        ));
+        let dma_idx = insts.len();
+        insts.push(Instruction::dma_load_1d(27, 23, 7, 6));
+        patches.movi(l_addr, movi_idx);
+        patches.dma_load(l_addr, dma_idx);
+    }
+
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi_pair(62, 6, 0, 0));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
+    insts.push(Instruction::dma_sync(5));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
+    insts.push(Instruction::dma_sync(0));
+    let skip_reentry_idx = insts.len();
+    insts.push(Instruction::branch(0, 0));
+
+    let reentry_pc = (insts.len() * 8) as u32;
+    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
+    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
+    insts.push(Instruction::dma_sync(1));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
+    insts.push(Instruction::dma_sync(5));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
+    insts.push(Instruction::dma_sync(0));
+
+    let body_pc = (insts.len() * 8) as u32;
+    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
+
+    if with_engine_init {
+        insts.extend(Instruction::single_core_engine_init());
+    }
+}
+
+/// Configurable single-tile `MAC_EXEC` probe builder (`64x64` or `H x W x 64` Conv2D).
+struct MacProbeCfg<'a> {
+    name: &'a str,
+    description: &'a str,
+    diagnostic: bool,
+    in_hwc: [u32; 3],
+    out_hwc: [u32; 3],
+    input_i8: Vec<i8>,
+    expected_i8: Vec<i8>,
+    weights_blob: Vec<u8>,
+    w_line_bytes: u16,
+    w_lines: u16,
+    params_blob: Vec<u8>,
+    lut_blob: Option<Vec<u8>>,
+    mac_reg4: u32,
+    mac_reg5: u32,
+    mac_reg6: u32,
+    mac_reg7: u32,
+    mac_reg8: u32,
+    mac_reg9: u32,
+    mac_flags: u8,
+}
+
+fn build_mac_probe(cfg: MacProbeCfg<'_>) -> Phase2Probe {
+    let in_bytes = (cfg.in_hwc[0] * cfg.in_hwc[1] * cfg.in_hwc[2]) as usize;
+    let out_bytes = (cfg.out_hwc[0] * cfg.out_hwc[1] * cfg.out_hwc[2]) as usize;
+    let in_row_stride = cfg.in_hwc[1] * cfg.in_hwc[2];
+    let out_row_stride = cfg.out_hwc[1] * cfg.out_hwc[2];
+
+    let mut arena = ProbeArena::new();
+    let in_addr = arena.alloc(in_bytes, 64, 1);
+    let out_addr = arena.alloc(out_bytes, 64, 2);
+    let p_len = cfg.params_blob.len();
+    let p_addr = arena.alloc(p_len, 512, 4);
+    let lut_ref = cfg.lut_blob.as_ref().map(|lb| {
+        let addr = arena.alloc(lb.len(), 256, 5);
+        (addr, lb.len())
+    });
+    let w_addr = arena.alloc(cfg.weights_blob.len(), 512, 3);
+
+    let mut blobs = vec![
+        BinBlob::new(BlobKind::Params, vec![single_loc(p_addr)], cfg.params_blob),
+        BinBlob::new(
+            BlobKind::Weights,
+            vec![single_loc(w_addr)],
+            cfg.weights_blob,
+        ),
+    ];
+    if let (Some((l_addr, _)), Some(l_data)) = (lut_ref, cfg.lut_blob) {
+        blobs.push(BinBlob::new(
+            BlobKind::Lut,
+            vec![single_loc(l_addr)],
+            l_data,
+        ));
+    }
+
+    let mut insts = Vec::new();
+    let mut patches = PatchBuilder::default();
+    emit_probe_prologue_with_lut(
+        &mut insts,
+        &mut patches,
+        Some((p_addr, p_len)),
+        lut_ref,
+        true,
+    );
+
+    // 1. Declare output ActSRAM region (ch=0xd, slot=0, umask=0x4)
+    insts.push(Instruction::movi(36, SRAM_ACT_0A));
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(29, out_bytes as u32));
+    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
+
+    // 2. Load input activations DDR -> ActSRAM 0x0010_0000 via u=0 (ch=0x9)
+    insts.push(Instruction::movi(43, SRAM_ACT_1A));
+    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+    insts.push(Instruction::movi(38, in_bytes as u32));
+    let in_movi = insts.len();
+    insts.push(Instruction::movi(
+        46,
+        (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+    insts.push(Instruction::movi(54, SRAM_ACT_1A));
+    insts.push(Instruction::movi(56, in_bytes as u32));
+    insts.push(Instruction::movi(62, 0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+        DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+    ));
+    let in_dma = insts.len();
+    insts.push(Instruction::dma_load_1d_contig(0, 46, 38, 43));
+    patches.movi(in_addr, in_movi);
+    patches.dma_load(in_addr, in_dma);
+
+    // 3. Hand off ActSRAM input region to u=3 (ch=0xa)
+    insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC,
+        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+    ));
+    insts.push(Instruction::dma_sync(3));
+
+    // 4. Load weights DDR -> Weight SRAM B0 via 2D u=1 DMA (line <= 4096B AXI4 ceiling)
+    let w_movi = insts.len();
+    insts.push(Instruction::movi(
+        46,
+        (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::movi_pair(
+        41,
+        42,
+        cfg.w_lines,
+        cfg.w_line_bytes,
+    ));
+    insts.push(Instruction::movi(43, SRAM_WEIGHT_B0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_SYS_LOAD | DEP_MAC1,
+        DEP_DMA_SYS_LOAD | DEP_MAC1,
+    ));
+    let w_dma = insts.len();
+    insts.push(Instruction::dma_load_1d(46, 43, 41, 42));
+    patches.movi(w_addr, w_movi);
+    patches.dma_load(w_addr, w_dma);
+
+    // 5. Release ActSRAM input to MAC via u=3
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+        DEP_SYNC_ACT_MAC,
+    ));
+    insts.push(Instruction::dma_sync(3));
+
+    // 6. Special registers + scoreboard DEPs + MAC_EXEC
+    insts.push(Instruction::movi(51, 1));
+    insts.push(Instruction::movi(48, SRAM_ACT_1A));
+    insts.push(Instruction::movi(52, in_bytes as u32));
+    insts.push(Instruction::movi(50, 1));
+    insts.push(Instruction::movi(49, SRAM_ACT_0A));
+    insts.push(Instruction::movi(53, out_bytes as u32));
+    insts.push(Instruction::movi(58, SRAM_ACT_1A));
+    insts.push(Instruction::movi(59, SRAM_ACT_0A));
+    insts.push(Instruction::movi(60, in_row_stride));
+    insts.push(Instruction::movi(61, out_row_stride));
+    insts.push(Instruction::movi(63, 0));
+
+    insts.push(Instruction::dep_first(
+        0x9,
+        0,
+        DEP_MAC_ENG,
+        DEP_SYNC_ACT_MAC | DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+    insts.push(Instruction::dep_first(
+        0x5,
+        0,
+        DEP_MAC_ENG,
+        DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_last(
+        0x5,
+        0,
+        DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+        DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::movi(5, 0));
+    insts.push(Instruction::dep_first(
+        0x3,
+        DEP_CH3_COMMIT_FLAG,
+        DEP_MAC_OUT,
+        DEP_SRAM_REGION | DEP_SYNC_ACT_MAC | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dep_last(
+        0x3,
+        DEP_CH3_COMMIT_FLAG,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+        DEP_MAC_OUT,
+    ));
+
+    insts.push(Instruction::movi(31, 0)); // r31: param SRAM line 0
+    insts.push(Instruction::movi(20, cfg.out_hwc[0])); // r20: H_out
+    insts.push(Instruction::movi(21, cfg.out_hwc[1])); // r21: W_out
+    insts.push(Instruction::movi(22, cfg.mac_reg4)); // r22: oc_tile / OC
+    insts.push(Instruction::movi(24, cfg.mac_reg5)); // r24: IC
+    insts.push(Instruction::movi(26, cfg.mac_reg6)); // r26: weight SRAM off + mode
+    insts.push(Instruction::movi(27, cfg.mac_reg7)); // r27: pad config
+    insts.push(Instruction::movi(28, cfg.mac_reg8)); // r28: kernel/stride config
+    insts.push(Instruction::movi(30, cfg.mac_reg9)); // r30: A16 / input stride config
+    let r7_idx = if cfg.mac_reg7 == 0 { 0 } else { 27 };
+    let r8_idx = if cfg.mac_reg8 == 0 { 0 } else { 28 };
+    let r9_idx = if cfg.mac_reg9 == 0 { 0 } else { 30 };
+    let r4_idx = if cfg.mac_reg4 == 0 { 0 } else { 22 };
+    let h_idx = if cfg.out_hwc[0] == 1 { 1 } else { 20 };
+    let w_idx = if cfg.out_hwc[1] == 1 { 1 } else { 21 };
+    insts.push(Instruction::mac_exec_10(
+        [31, h_idx, w_idx, 0, r4_idx, 24, 26, r7_idx, r8_idx, r9_idx],
+        cfg.mac_flags,
+    ));
+
+    // 7. Sync u=4 -> Store ActSRAM 0x0000_0000 -> DDR output via u=5
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dma_sync(4));
+
+    insts.push(Instruction::movi(27, u32::from(DEP_DMA_STORE)));
+    let out_movi = insts.len();
+    insts.push(Instruction::movi(
+        47,
+        (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::sram_region(0xe, 0, 27, 0, 36, 29));
+    insts.push(Instruction::movi(54, SRAM_ACT_0A));
+    insts.push(Instruction::movi(56, out_bytes as u32));
+    insts.push(Instruction::movi(62, 0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE,
+        DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+    ));
+    let out_dma = insts.len();
+    insts.push(Instruction::dma_store_1d_contig(36, 29, 47));
+    patches.movi(out_addr, out_movi);
+    patches.dma_store(out_addr, out_dma);
+
+    emit_probe_epilogue(&mut insts);
+
+    let mxq = build_probe_mxq(
+        cfg.name,
+        cfg.in_hwc,
+        cfg.out_hwc,
+        &mut arena,
+        in_addr,
+        out_addr,
+        blobs,
+        &insts,
+        patches.finish(),
+        identity_sim_plan(out_bytes),
+    );
+    Phase2Probe {
+        batch: "A",
+        core_mode: "single",
+        diagnostic: cfg.diagnostic,
+        timeout_ms: 1500,
+        probe: GeneratedProbe {
+            name: cfg.name.to_string(),
+            description: cfg.description.to_string(),
+            mxq,
+            input_i8: cfg.input_i8,
+            expected_i8: cfg.expected_i8,
+            input_shape: vec![
+                cfg.in_hwc[0] as usize,
+                cfg.in_hwc[1] as usize,
+                cfg.in_hwc[2] as usize,
+            ],
+            output_shape: vec![
+                cfg.out_hwc[0] as usize,
+                cfg.out_hwc[1] as usize,
+                cfg.out_hwc[2] as usize,
+            ],
+            check_output: true,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_global4_probe_mxq(
+    name: &str,
+    in_hwc: [u32; 3],
+    out_hwc: [u32; 3],
+    arena: &mut ProbeArena,
+    in_addr: u64,
+    out_addr: u64,
+    insts: &[Instruction],
+    patches: Vec<RlcPatch>,
+) -> MxqFile {
+    let isa_bytes = encode_stream(insts);
+    let isa_len = isa_bytes.len();
+    let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6);
+
+    let mut blobs = vec![BinBlob::new(
+        BlobKind::Instructions,
+        vec![global4_loc(isa_addr)],
+        isa_bytes,
+    )];
+
+    let boot_bytes =
+        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, true).to_vec();
+    let boot_patch = RlcPatch {
+        base_addr: isa_addr,
+        movi_sites: vec![1],
+        dma_load_sites: vec![6],
+        dma_store_sites: vec![],
+    };
+    blobs.push(BinBlob::new(
+        BlobKind::Bootstrap,
+        vec![global4_loc(ARIES_IMEM_C0_GLOBAL)],
+        boot_bytes,
+    ));
+
+    let rlc_groups = vec![
+        RlcGroup {
+            regions: arena.regions.clone(),
+            patches,
+            target_blobs: vec![RlcTargetBlob {
+                blob_addr: isa_addr,
+                blob_slot: 0,
+            }],
+        },
+        RlcGroup {
+            regions: arena.regions.clone(),
+            patches: vec![boot_patch],
+            target_blobs: vec![RlcTargetBlob {
+                blob_addr: ARIES_IMEM_C0_GLOBAL,
+                blob_slot: 0x14,
+            }],
+        },
+    ];
+
+    let mut ipt = TensorDesc {
+        name: "input".to_string(),
+        locs: vec![global4_loc(in_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: 0x0002,
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: in_hwc,
+        logical_shape: in_hwc,
+        padded_shape: in_hwc,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: vec![1.0],
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            in_hwc[0], in_hwc[1], in_hwc[1], in_hwc[2],
+        )),
+    };
+    ipt.recompute_checksums();
+
+    let mut opt = TensorDesc {
+        name: "output".to_string(),
+        locs: vec![global4_loc(out_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: 0x0002,
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: out_hwc,
+        logical_shape: out_hwc,
+        padded_shape: out_hwc,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: vec![1.0],
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            out_hwc[0], out_hwc[1], out_hwc[1], out_hwc[2],
+        )),
+    };
+    opt.recompute_checksums();
+
+    let out_bytes = (out_hwc[0] * out_hwc[1] * out_hwc[2]) as usize;
+    let mma_json = serde_json::json!({
+        "info": {
+            "infTypeMap": { "sg1": "Deeplearning" },
+            "layerOrder": ["sg1"],
+            "modelInputList": ["input"],
+            "modelOutputList": ["output"],
+            "opset": 17,
+            "source": "mxcc-probe-p2",
+            "probeName": name,
+        },
+        "provenance": {
+            "compiler": "aries-open-compiler/mxcc",
+            "version": "0.1.0",
+            "targetDevice": "aries-rb",
+        },
+        "sg1": {
+            "bundleIndex": 0,
+            "inputList": ["input"],
+            "isUnsupported": false,
+            "layerName": "sg1",
+            "layerType": "DeepLearning",
+            "outputList": ["output"],
+            "removeActList": [],
+        },
+        "mxcc_sim": identity_sim_plan(out_bytes),
+    });
+
+    let mut file = MxqFile {
+        header: MxqHeader {
+            reserved0: 0,
+            format_version: 7,
+            target_arch: TARGET_ARCH_ARIES_RB,
+            compiler_patch: 0,
+            compiler_minor: 1,
+            compiler_major: 0,
+            flags: 0,
+            file_checksum: 0,
+            components: vec![
+                ComponentRev {
+                    name: "aries-open-compiler".to_string(),
+                    git_rev: *b"00000002",
+                },
+                ComponentRev {
+                    name: "mxcc-container".to_string(),
+                    git_rev: *b"00000002",
+                },
+            ],
+        },
+        mma: vec![MmaEntry::from_json(0x1fe0, &mma_json)],
+        gcx: None,
+        bundles: vec![Bundle {
+            mta: [0, 0],
+            cores: vec![global4_core()],
+            inputs: vec![ipt],
+            outputs: vec![opt],
+            sql: vec![],
+            blobs,
+            rmi: vec![
+                RmiEntry {
+                    id: 16,
+                    index: 0,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+                RmiEntry {
+                    id: 17,
+                    index: 1,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+            ],
+            cad: vec![],
+            tail: TailSection::V7Rlc(rlc_groups),
+        }],
+    };
+    file.recompute_checksums();
+    file
+}
+
+fn identity_w64_i8() -> Vec<i8> {
+    let mut w = vec![0i8; 64 * 64];
+    for i in 0..64 {
+        w[i * 64 + i] = 1;
+    }
+    w
+}
+
+/// Unity post-MAC scale (`acc * 1.0`): `mult = 32768`, `base_shift_hw = 22`, `nib = 0`
+/// (`32768 * 2^-(22 + 0 - 7) = 32768 * 2^-15 = 1.0`).
+fn unity_params_64() -> Vec<u8> {
+    encode_post_mac_params_direct(
+        &[0i32; 64],
+        &[32768u16; 64],
+        &[32768u16; 64],
+        &[0u8; 64],
+        22,
+    )
+}
+
+/// `acc / 4` post-MAC scale: `mult = 32768`, `base_shift_hw = 24`, `nib = 0` (`2^-2 = 0.25`).
+fn quarter_params_64() -> Vec<u8> {
+    encode_post_mac_params_direct(
+        &[0i32; 64],
+        &[32768u16; 64],
+        &[32768u16; 64],
+        &[0u8; 64],
+        24,
+    )
+}
+
+/// Generate the Phase-2 Wave-1 black-box ISA micro-probe suite (`P2-01..P2-08`, `P2-13`, `P2-17`).
+///
+/// Ordered strictly by ascending hang risk (`Batch A -> D -> B -> C -> E`), every `.mxq` `< 32 KiB`.
+pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
+    let mut probes = Vec::new();
+    let id_w_i8_blob = pack_weights_aries_int8(&identity_w64_i8(), 64, 64, 1, 1, false);
+    let signed_ramp: Vec<i8> = (0..64).map(|i| i as i8 - 32).collect();
+
+    // =========================================================================
+    // BATCH A: MAC_EXEC Activations, Precision Sweep, and Conv2D (lowest risk)
+    // =========================================================================
+
+    // P2-01: MAC_EXEC fl=0x01 (fused hardware ReLU)
+    {
+        let expected: Vec<i8> = signed_ramp.iter().map(|&v| v.max(0)).collect();
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_01_mac_relu_fl01",
+            description: "MAC_EXEC fl=0x01 fused hardware ReLU on 64x64 INT8 identity [-32..31]",
+            diagnostic: false,
+            in_hwc: [1, 1, 64],
+            out_hwc: [1, 1, 64],
+            input_i8: signed_ramp.clone(),
+            expected_i8: expected,
+            weights_blob: id_w_i8_blob.clone(),
+            w_line_bytes: 4096,
+            w_lines: 1,
+            params_blob: unity_params_64(),
+            lut_blob: None,
+            mac_reg4: 0,
+            mac_reg5: 64,
+            mac_reg6: 0,
+            mac_reg7: 0,
+            mac_reg8: 0,
+            mac_reg9: 0,
+            mac_flags: 0x01,
+        }));
+    }
+
+    // P2-02: MAC_EXEC fl=0x03 + 0xFF48 LUT loaded to SRAM_LUT_BASE (0x00a0_0000)
+    {
+        let mut lut = vec![0u8; 256];
+        for (idx, slot) in lut.iter_mut().enumerate() {
+            let signed_x = idx as i8;
+            let mapped = signed_x.clamp(0, 12) * 2;
+            *slot = mapped as u8;
+        }
+        let expected: Vec<i8> = signed_ramp.iter().map(|&v| v.clamp(0, 12) * 2).collect();
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_02_mac_lut_fl03",
+            description: "MAC_EXEC fl=0x03 post-MAC activation with 256B 0xFF48 LUT at 0x00a0_0000",
+            diagnostic: true,
+            in_hwc: [1, 1, 64],
+            out_hwc: [1, 1, 64],
+            input_i8: signed_ramp.clone(),
+            expected_i8: expected,
+            weights_blob: id_w_i8_blob.clone(),
+            w_line_bytes: 4096,
+            w_lines: 1,
+            params_blob: unity_params_64(),
+            lut_blob: Some(lut),
+            mac_reg4: 0,
+            mac_reg5: 64,
+            mac_reg6: 0,
+            mac_reg7: 0,
+            mac_reg8: 0,
+            mac_reg9: 0,
+            mac_flags: 0x03,
+        }));
+    }
+
+    // P2-03a..d: MAC_EXEC regs[6] precision bits (0x2000, 0x8000, 0x6000) & regs[9]=0x0080 (A16)
+    {
+        let mut one_hot_x = vec![0i8; 64];
+        one_hot_x[0] = 4; // small power-of-2 so any unpacked 2b/4b/8b weight fits cleanly in i8
+        let mut w_raw_i8 = vec![0u8; 4096];
+        for (c, slot) in w_raw_i8.iter_mut().take(64).enumerate() {
+            let lo_nib = ((c % 7) + 1) as u8;
+            let hi_nib = ((c % 5) + 1) as u8;
+            *slot = (hi_nib << 4) | lo_nib;
+        }
+        let exp_as_i8: Vec<i8> = (0..64)
+            .map(|c| {
+                let w = w_raw_i8[c] as i8;
+                (i32::from(w) * 4 / 4).clamp(-128, 127) as i8
+            })
+            .collect();
+
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_03a_mac_r6_bit13_2000",
+            description: "MAC_EXEC regs[6]=0x2000 precision-bit diagnostic (1-hot ic=0 basis)",
+            diagnostic: true,
+            in_hwc: [1, 1, 64],
+            out_hwc: [1, 1, 64],
+            input_i8: one_hot_x.clone(),
+            expected_i8: exp_as_i8.clone(),
+            weights_blob: w_raw_i8.clone(),
+            w_line_bytes: 4096,
+            w_lines: 1,
+            params_blob: quarter_params_64(),
+            lut_blob: None,
+            mac_reg4: 0,
+            mac_reg5: 64,
+            mac_reg6: 0x2000,
+            mac_reg7: 0,
+            mac_reg8: 0,
+            mac_reg9: 0,
+            mac_flags: 0x00,
+        }));
+
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_03b_mac_r6_bit15_8000",
+            description: "MAC_EXEC regs[6]=0x8000 precision-bit diagnostic (Qwen2.5 bit-15)",
+            diagnostic: true,
+            in_hwc: [1, 1, 64],
+            out_hwc: [1, 1, 64],
+            input_i8: one_hot_x.clone(),
+            expected_i8: exp_as_i8,
+            weights_blob: w_raw_i8.clone(),
+            w_line_bytes: 4096,
+            w_lines: 1,
+            params_blob: quarter_params_64(),
+            lut_blob: None,
+            mac_reg4: 0,
+            mac_reg5: 64,
+            mac_reg6: 0x8000,
+            mac_reg7: 0,
+            mac_reg8: 0,
+            mac_reg9: 0,
+            mac_flags: 0x00,
+        }));
+
+        let mut w_raw_w4 = vec![0u8; 2048];
+        w_raw_w4[..32].copy_from_slice(&w_raw_i8[..32]);
+        let exp_as_w4: Vec<i8> = (0..64)
+            .map(|c| {
+                let b = w_raw_w4[c / 2];
+                let nib = if c % 2 == 0 {
+                    b & 0x0f
+                } else {
+                    (b >> 4) & 0x0f
+                };
+                if nib >= 8 { nib as i8 - 16 } else { nib as i8 }
+            })
+            .collect();
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_03c_mac_r6_w4_bit13_6000",
+            description: "MAC_EXEC regs[6]=0x6000 (W4 | bit-13) precision-bit diagnostic",
+            diagnostic: true,
+            in_hwc: [1, 1, 64],
+            out_hwc: [1, 1, 64],
+            input_i8: one_hot_x,
+            expected_i8: exp_as_w4,
+            weights_blob: w_raw_w4,
+            w_line_bytes: 2048,
+            w_lines: 1,
+            params_blob: quarter_params_64(),
+            lut_blob: None,
+            mac_reg4: 0,
+            mac_reg5: 64,
+            mac_reg6: MAC_WEIGHT_W4_FLAG | 0x2000,
+            mac_reg7: 0,
+            mac_reg8: 0,
+            mac_reg9: 0,
+            mac_flags: 0x00,
+        }));
+
+        let x_a16: Vec<i8> = (0..64)
+            .map(|i| if i % 2 == 0 { ((i / 2) as i8) + 1 } else { 0 })
+            .collect();
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_03d_mac_r9_a16_0080",
+            description: "MAC_EXEC regs[9]=0x0080 (A16/INT16 activation bit-7 diagnostic)",
+            diagnostic: true,
+            in_hwc: [1, 1, 64],
+            out_hwc: [1, 1, 64],
+            input_i8: x_a16.clone(),
+            expected_i8: x_a16,
+            weights_blob: id_w_i8_blob,
+            w_line_bytes: 4096,
+            w_lines: 1,
+            params_blob: unity_params_64(),
+            lut_blob: None,
+            mac_reg4: 0,
+            mac_reg5: 64,
+            mac_reg6: 0,
+            mac_reg7: 0,
+            mac_reg8: 0,
+            mac_reg9: 0x0080,
+            mac_flags: 0x00,
+        }));
+    }
+
+    // P2-04: MAC_EXEC Conv2D 3x3 s=1 p=1 (W4 -> 18,432B weights, ~22 KiB total < 32 KiB)
+    {
+        let h = 4usize;
+        let w = 4usize;
+        let taps: [i8; 9] = [1, 2, 3, 4, 5, 6, 7, -1, -2];
+        let mut w_oihw = vec![0i8; 64 * 64 * 9];
+        for c in 0..64 {
+            for (t, &tv) in taps.iter().enumerate() {
+                w_oihw[(c * 64 + c) * 9 + t] = tv;
+            }
+        }
+        let w_blob = pack_weights_aries_int4_with_interleave(&w_oihw, 64, 64, 3, 3, false);
+
+        let mut x = vec![0i8; h * w * 64];
+        for c in 0..64 {
+            x[(w + 1) * 64 + c] = 16;
+        }
+        let mut expected = vec![0i8; h * w * 64];
+        for oy in 0..h {
+            for ox in 0..w {
+                let mut acc = 0i32;
+                for ky in 0..3isize {
+                    for kx in 0..3isize {
+                        let iy = oy as isize + ky - 1;
+                        let ix = ox as isize + kx - 1;
+                        if iy == 1 && ix == 1 {
+                            acc += 16 * i32::from(taps[(ky * 3 + kx) as usize]);
+                        }
+                    }
+                }
+                let q = (acc / 4).clamp(-128, 127) as i8;
+                for c in 0..64 {
+                    expected[(oy * w + ox) * 64 + c] = q;
+                }
+            }
+        }
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_04_mac_conv3x3_s1p1",
+            description: "MAC_EXEC 3x3 Conv2D s=1 p=1 (regs[7]=0x01010101, regs[8]=0x02020000, W4)",
+            diagnostic: true,
+            in_hwc: [4, 4, 64],
+            out_hwc: [4, 4, 64],
+            input_i8: x,
+            expected_i8: expected,
+            weights_blob: w_blob,
+            w_line_bytes: 2048,
+            w_lines: 9,
+            params_blob: quarter_params_64(),
+            lut_blob: None,
+            mac_reg4: 64,
+            mac_reg5: 64,
+            mac_reg6: MAC_WEIGHT_W4_FLAG,
+            mac_reg7: 0x0101_0101,
+            mac_reg8: 0x0202_0000,
+            mac_reg9: 0,
+            mac_flags: 0x00,
+        }));
+    }
+
+    // P2-05: MAC_EXEC 3x3 stride-2 + fl=0x08 (YOLOv10s bit-3 diagnostic, W4 < 32 KiB)
+    {
+        let mut w_oihw = vec![0i8; 64 * 64 * 9];
+        for c in 0..64 {
+            w_oihw[(c * 64 + c) * 9 + 4] = 4; // center tap = +4 -> * 1/4 = identity
+        }
+        let w_blob = pack_weights_aries_int4_with_interleave(&w_oihw, 64, 64, 3, 3, false);
+
+        let mut x = vec![0i8; 4 * 4 * 64];
+        for y in 0..4 {
+            for x_pos in 0..4 {
+                let val = ((y * 4 + x_pos + 1) * 4) as i8;
+                for c in 0..64 {
+                    x[(y * 4 + x_pos) * 64 + c] = val;
+                }
+            }
+        }
+        let mut expected = vec![0i8; 2 * 2 * 64];
+        for oy in 0..2 {
+            for ox in 0..2 {
+                let iy = oy * 2;
+                let ix = ox * 2;
+                let val = ((iy * 4 + ix + 1) * 4) as i8;
+                for c in 0..64 {
+                    expected[(oy * 2 + ox) * 64 + c] = val;
+                }
+            }
+        }
+        probes.push(build_mac_probe(MacProbeCfg {
+            name: "p2_05_mac_conv3x3_s2_fl08",
+            description: "MAC_EXEC stride-2 & fl=0x08 diagnostic (regs[7]=0x00010100, regs[8]=0x01000100)",
+            diagnostic: true,
+            in_hwc: [4, 4, 64],
+            out_hwc: [2, 2, 64],
+            input_i8: x,
+            expected_i8: expected,
+            weights_blob: w_blob,
+            w_line_bytes: 2048,
+            w_lines: 9,
+            params_blob: quarter_params_64(),
+            lut_blob: None,
+            mac_reg4: 64,
+            mac_reg5: 64,
+            mac_reg6: MAC_WEIGHT_W4_FLAG,
+            mac_reg7: 0x0001_0100,
+            mac_reg8: 0x0100_0100,
+            mac_reg9: 0,
+            mac_flags: 0x08,
+        }));
+    }
+
+    // =========================================================================
+    // BATCH D: Dynamic Register Scoreboard (0x00) & Scalar ALU (0x48/49/4c/4d/77)
+    // =========================================================================
+
+    // P2-06: 2-iteration DMA loopback driven by 0x00 DYN_DEP + BLT loop
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(128, 64, 1);
+        let out_addr = arena.alloc(128, 64, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, false);
+
+        // r10 = loop idx (0..2), r11 = 2, r12 = in_ddr, r13 = out_ddr, r14 = 64, r15 = SRAM_ACT_1A
+        insts.push(Instruction::movi(10, 0));
+        insts.push(Instruction::movi(11, 2));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            12,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            13,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::movi(14, 64));
+        insts.push(Instruction::movi(15, SRAM_ACT_1A));
+
+        let loop_pc = (insts.len() * 8) as u32;
+        // Dynamic DEP for u=0 load: sig = r46 = 0x0420 (u=5 | u=0), wait = r47 = 0x0020 (u=0)
+        insts.push(Instruction::movi_pair(
+            46,
+            47,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+            DEP_DMA_ACT_LOAD,
+        ));
+        insts.push(Instruction::dyn_dep(false, 0x0, 46, 47));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(0, 12, 14, 15));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        // Dynamic DEP for u=5 store: sig = r46 = 0x0400 (u=5), wait = r47 = 0x0420 (u=5 | u=0)
+        insts.push(Instruction::movi_pair(
+            46,
+            47,
+            DEP_DMA_STORE,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+        ));
+        insts.push(Instruction::dyn_dep(false, 0x0, 46, 47));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(15, 14, 13));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+
+        // Advance DDR and ActSRAM pointers by 64 (non-overlapping ActSRAM slots) and loop twice
+        insts.push(Instruction::alu_add_imm(12, 12, 64));
+        insts.push(Instruction::alu_add_imm(13, 13, 64));
+        insts.push(Instruction::alu_add_imm(15, 15, 64));
+        insts.push(Instruction::alu_add_imm(10, 10, 1));
+        insts.push(Instruction::branch_lt(10, 11, loop_pc));
+
+        emit_probe_epilogue(&mut insts);
+
+        let mxq = build_probe_mxq(
+            "p2_06_dyn_dep_00_02_cmov",
+            [1, 2, 64],
+            [1, 2, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            vec![],
+            &insts,
+            patches.finish(),
+            identity_sim_plan(128),
+        );
+        let input_i8: Vec<i8> = (0..128).map(|i| (i as i8).wrapping_sub(64)).collect();
+        probes.push(Phase2Probe {
+            batch: "D",
+            core_mode: "single",
+            diagnostic: false,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_06_dyn_dep_00_02_cmov".to_string(),
+                description: "2-iter 128B DMA loopback using 0x00 dynamic register DEP + BLT loop"
+                    .to_string(),
+                mxq,
+                expected_i8: input_i8.clone(),
+                input_i8,
+                input_shape: vec![1, 2, 64],
+                output_shape: vec![1, 2, 64],
+                check_output: true,
+            },
+        });
+    }
+
+    // P2-07: Scalar ALU truth probe (0x48 mul/and/shl/shr, 0x49 sub, 0x4c add/mul, 0x4d sub, 0x77)
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(1024, 64, 1);
+        let out_addr = arena.alloc(64, 64, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, false);
+
+        // Compute block_idx = 7 -> byte_offset = 7 * 64 = 448 using every scalar ALU opcode:
+        // r10=5, r11=3 -> r12=r10*3=15 -> r13=r12-4=11 -> r14=r13&7=3 -> r15=r14+r11=6
+        // -> r16=r15*r11=18 -> r17=r16-r13=7 -> r18=(r17<<8)>>2 = 448
+        insts.push(Instruction::ctrl_77(45, 0));
+        insts.push(Instruction::ctrl_77(44, 1));
+        insts.push(Instruction::movi_pair(10, 11, 5, 3));
+        insts.push(Instruction::alu_imm(0x8, 12, 10, 3));
+        insts.push(Instruction::alu_sub_imm(13, 12, 4));
+        insts.push(Instruction::alu_imm(0xa, 14, 13, 7));
+        insts.push(Instruction::alu_reg_4c(0x00, 15, 14, 11));
+        insts.push(Instruction::alu_reg_4c(0x20, 16, 15, 11));
+        insts.push(Instruction::alu_reg_4d(0x00, 17, 16, 13));
+        insts.push(Instruction::alu_shl_imm(18, 17, 8));
+        insts.push(Instruction::alu_shr_imm(18, 18, 2));
+
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            46,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::alu_reg_4c(0x00, 46, 46, 18)); // src = in_addr + 448
+        insts.push(Instruction::movi(43, SRAM_ACT_1A));
+        insts.push(Instruction::movi(38, 64));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+            DEP_DMA_ACT_LOAD,
+        ));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(0, 46, 38, 43));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            47,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+        ));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(43, 38, 47));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+
+        emit_probe_epilogue(&mut insts);
+
+        let mxq = build_probe_mxq(
+            "p2_07_alu_subops_and_77",
+            [1, 16, 64],
+            [1, 1, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            vec![],
+            &insts,
+            patches.finish(),
+            identity_sim_plan(64),
+        );
+        let mut input_i8 = vec![0i8; 1024];
+        for blk in 0..16 {
+            for lane in 0..64 {
+                input_i8[blk * 64 + lane] = ((blk as i32) * 7 - 50 + (lane as i32 / 4)) as i8;
+            }
+        }
+        let expected_i8 = input_i8[7 * 64..8 * 64].to_vec();
+        probes.push(Phase2Probe {
+            batch: "D",
+            core_mode: "single",
+            diagnostic: false,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_07_alu_subops_and_77".to_string(),
+                description:
+                    "Scalar ALU chain (0x48 mul/and/shl/shr, 0x49 sub, 0x4c/4d reg, 0x77) selects block 7"
+                        .to_string(),
+                mxq,
+                input_i8,
+                expected_i8,
+                input_shape: vec![1, 16, 64],
+                output_shape: vec![1, 1, 64],
+                check_output: true,
+            },
+        });
+    }
+
+    // =========================================================================
+    // BATCH B: VEC_EXEC Spatial Primitives (MaxPool 1D vertical 3x1 s=2)
+    // =========================================================================
+
+    // P2-08: VEC_EXEC fl=0x00 vertical 3x1 stride-2 MaxPool (exact AlexNet w291..w303 contract)
+    {
+        let in_bytes = 5 * 2 * 64usize; // H=5, W=2, C=64 -> 640B
+        let out_bytes = 2 * 2 * 64usize; // H_out=2, W=2, C=64 -> 256B
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(in_bytes, 64, 1);
+        let out_addr = arena.alloc(out_bytes, 64, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, true);
+
+        // 1. Load 640B input DDR -> SRAM_ACT_2A (0x0020_0000) via u=0 (ch=0x9)
+        insts.push(Instruction::movi(45, SRAM_ACT_2A));
+        insts.push(Instruction::movi(41, in_bytes as u32));
+        insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            46,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::sram_region(0x9, 0, 35, 0, 45, 41));
+        insts.push(Instruction::movi(54, SRAM_ACT_2A));
+        insts.push(Instruction::movi(56, in_bytes as u32));
+        insts.push(Instruction::movi(62, 0));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_VEC | DEP_DMA_ACT_LOAD,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+        ));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(0, 46, 41, 45));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        // 2. VEC_EXEC vertical 3x1 s=2 MaxPool: SRAM_ACT_2A (640B) -> SRAM_ACT_1A (256B)
+        insts.push(Instruction::movi(29, SRAM_ACT_1A));
+        insts.push(Instruction::movi(42, out_bytes as u32));
+        insts.push(Instruction::sram_region(0x0, 0, 0, 0, 45, 41));
+        insts.push(Instruction::movi(54, SRAM_ACT_2A));
+        insts.push(Instruction::movi(56, in_bytes as u32));
+        insts.push(Instruction::movi(44, u32::from(DEP_VEC)));
+        insts.push(Instruction::sram_region(0x3, 0, 44, 0, 29, 42));
+        insts.push(Instruction::movi(55, SRAM_ACT_1A));
+        insts.push(Instruction::movi(57, out_bytes as u32));
+        insts.push(Instruction::movi_pair(62, 63, 0, 0));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_VEC,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
+        ));
+        insts.push(Instruction::movi_pair(27, 28, 2, 2)); // r27=W=2, r28=H_out=2
+        insts.push(Instruction::movi(30, SRAM_ACT_2A));
+        insts.push(Instruction::movi(31, 0x0002_0001)); // KH-1=2, stride_h-1=1
+        insts.push(Instruction::vec_exec_10(
+            [0, 27, 28, 30, 29, 27, 27, 0, 31, 0],
+            0x00,
+        ));
+
+        // 3. Store 256B output SRAM_ACT_1A -> DDR via u=5 (ch=0xe)
+        insts.push(Instruction::movi(37, u32::from(DEP_DMA_STORE)));
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            47,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::sram_region(0xe, 0, 37, 0, 29, 42));
+        insts.push(Instruction::movi(54, SRAM_ACT_1A));
+        insts.push(Instruction::movi(56, out_bytes as u32));
+        insts.push(Instruction::movi(62, 0));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_VEC,
+        ));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(29, 42, 47));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+
+        emit_probe_epilogue(&mut insts);
+
+        let mxq = build_probe_mxq(
+            "p2_08_vec_maxpool_1d_fl00",
+            [5, 2, 64],
+            [2, 2, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            vec![],
+            &insts,
+            patches.finish(),
+            identity_sim_plan(out_bytes),
+        );
+        // Row values: y=0->-10, y=1->+20, y=2->+5, y=3->+40, y=4->+15 (+col*2 + lane/8)
+        // Window 0 (y=0..=2) max is y=1 (+20); Window 1 (y=2..=4) max is y=3 (+40)
+        let row_base: [i8; 5] = [-10, 20, 5, 40, 15];
+        let mut input_i8 = vec![0i8; in_bytes];
+        for y in 0..5 {
+            for x in 0..2 {
+                for c in 0..64 {
+                    input_i8[(y * 2 + x) * 64 + c] = row_base[y] + (x as i8) * 2 + (c as i8 / 8);
+                }
+            }
+        }
+        let mut expected_i8 = vec![0i8; out_bytes];
+        for oy in 0..2 {
+            for x in 0..2 {
+                for c in 0..64 {
+                    let m = (0..3)
+                        .map(|ky| input_i8[((oy * 2 + ky) * 2 + x) * 64 + c])
+                        .max()
+                        .unwrap();
+                    expected_i8[(oy * 2 + x) * 64 + c] = m;
+                }
+            }
+        }
+        probes.push(Phase2Probe {
+            batch: "B",
+            core_mode: "single",
+            diagnostic: true,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_08_vec_maxpool_1d_fl00".to_string(),
+                description:
+                    "VEC_EXEC fl=0x00 vertical 3x1 s=2 MaxPool (5x2x64 -> 2x2x64, AlexNet contract)"
+                        .to_string(),
+                mxq,
+                input_i8,
+                expected_i8,
+                input_shape: vec![5, 2, 64],
+                output_shape: vec![2, 2, 64],
+                check_output: true,
+            },
+        });
+    }
+
+    // =========================================================================
+    // BATCH C: SFU_EXEC Fill/Clear Primitives (exact Qwen2.5 w88..w100 contract)
+    // =========================================================================
+
+    // P2-13: SFU_EXEC fl=0x12 fill/clear on SRAM_ACT_1A
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(64, 64, 1);
+        let out_addr = arena.alloc(64, 64, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, true);
+
+        // Pre-seed SRAM_ACT_1A with non-zero input (0x55) via u=0 so SFU overwrite is unmistakable
+        insts.push(Instruction::movi(31, SRAM_ACT_1A));
+        insts.push(Instruction::movi(27, 64));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            46,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_SFU | DEP_DMA_ACT_LOAD,
+            DEP_DMA_ACT_LOAD,
+        ));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(0, 46, 27, 31));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        // Exact Qwen2.5 w91..w100 SFU fl=0x12 sequence
+        insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+        insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+        insts.push(Instruction::movi(29, SRAM_ACT_2B));
+        insts.push(Instruction::movi(62, 0));
+        insts.push(Instruction::movi(30, 0x0000_ffff));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_SFU,
+            DEP_DMA_ACT_LOAD | DEP_SFU,
+        ));
+        insts.push(Instruction::sfu_exec_10(
+            [30, 27, 1, 29, 31, 27, 27, 0, 0, 0],
+            0x12,
+        ));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_DMA_STORE | DEP_SFU,
+        ));
+        insts.push(Instruction::dma_sync(5));
+
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            47,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, DEP_DMA_STORE));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(31, 27, 47));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+
+        emit_probe_epilogue(&mut insts);
+
+        let mxq = build_probe_mxq(
+            "p2_13_sfu_fill_fl12",
+            [1, 1, 64],
+            [1, 1, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            vec![],
+            &insts,
+            patches.finish(),
+            identity_sim_plan(64),
+        );
+        probes.push(Phase2Probe {
+            batch: "C",
+            core_mode: "single",
+            diagnostic: true,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_13_sfu_fill_fl12".to_string(),
+                description: "SFU_EXEC fl=0x12 (Qwen2.5 w98 fill/clear on pre-seeded 0x55 ActSRAM)"
+                    .to_string(),
+                mxq,
+                input_i8: vec![0x55i8; 64],
+                expected_i8: vec![0i8; 64],
+                input_shape: vec![1, 1, 64],
+                output_shape: vec![1, 1, 64],
+                check_output: true,
+            },
+        });
+    }
+
+    // =========================================================================
+    // BATCH E: Global Core Controller & Cluster L2 SRAM (STRICTLY LAST!)
+    // =========================================================================
+
+    // P2-17: Cluster 0 Global Core boot + DDR -> L2 SRAM (bd=1) -> DDR loopback + Global doorbell
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(64, 64, 1);
+        let out_addr = arena.alloc(64, 64, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+
+        // Exact AlexNet Global4 controller re-entry header (words 0..7)
+        insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
+        insts.push(Instruction::nop_stall());
+        insts.push(Instruction::dma_sync(0));
+        insts.push(Instruction::nop_stall());
+        insts.push(Instruction::nop_stall());
+        insts.push(Instruction::nop_stall());
+        insts.push(Instruction::branch(0, 0x40)); // re-entry jumps to word 8
+        insts.push(Instruction::fence());
+
+        // Word 8 (0x40): Global Core u=0 DMA: DDR (bs=8) -> Global SRAM 0x08c0_0000 (bd=1)
+        insts.push(Instruction::movi(5, 64));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            2,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::movi(3, SRAM_GLOBAL_SCRATCH));
+        insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_2d(0, 2, 5, 5, 1, 3, 5, 8, 1));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        // Global Core u=0 DMA: Global SRAM 0x08c0_0000 (bs=1) -> Broadcast 0x0bc0_0000 (bd=1)
+        // (verbatim AlexNet/MobileNetV2/DeiT/ConvNeXt Global4 controller w35..w39 contract)
+        insts.push(Instruction::movi(4, SRAM_BCAST_SCRATCH));
+        insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+        insts.push(Instruction::dma_2d(0, 3, 5, 5, 1, 4, 5, 1, 1));
+
+        // Exact AlexNet Global4 completion doorbell (blob#21 words 157..169):
+        // bit-16 (0x0001_0000) sets the hardware completion/doorbell flag on dst=r2 (0x0880_0000)
+        insts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
+        insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+        insts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
+        insts.push(Instruction::fence());
+        for _ in 0..9 {
+            insts.push(Instruction::halt());
+        }
+        while !(insts.len() * 8).is_multiple_of(64) {
+            insts.push(Instruction::zero_pad());
+        }
+
+        let mxq = build_global4_probe_mxq(
+            "p2_17_global4_l2_dma_70",
+            [1, 1, 64],
+            [1, 1, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            &insts,
+            patches.finish(),
+        );
+        let input_i8: Vec<i8> = (0..64)
+            .map(|i| (i as i8).wrapping_mul(3).wrapping_sub(95))
+            .collect();
+        probes.push(Phase2Probe {
+            batch: "E",
+            core_mode: "global4",
+            diagnostic: true,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_17_global4_l2_dma_70".to_string(),
+                description:
+                    "Cluster-0 Global Core (0x1_0880_0000) DDR -> Global/Bcast SRAM + doorbell"
+                        .to_string(),
+                mxq,
+                expected_i8: input_i8.clone(),
+                input_i8,
+                input_shape: vec![1, 1, 64],
+                output_shape: vec![1, 1, 64],
+                check_output: false,
+            },
+        });
+    }
+
+    probes
+}
+
+/// Asynchronous multi-unit FIFO hardware scoreboard verifier for single-core and Global-core
+/// probes (checks cold-start and re-entry termination with zero deadlocked FIFO ops).
+pub fn verify_probe_scoreboard(
+    insts: &[Instruction],
+    start_wi: usize,
+    is_reentry: bool,
+    is_global: bool,
+) -> std::result::Result<usize, String> {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let mut r = [0u32; 64];
+    r[0] = 0;
+    r[1] = 1;
+    let mut pc = start_wi;
+
+    let units: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10];
+    let mut fifos: [VecDeque<(usize, u16, u16, bool)>; 16] =
+        std::array::from_fn(|_| VecDeque::new());
+    let mut tokens = [[0i32; 16]; 16];
+    if !is_reentry {
+        if is_global {
+            // Global 0xFF14 bootstrap executed u=0 (bit 0 on global core) with sig=0x0001
+            tokens[0][0] = 1;
+        } else {
+            // Local 0xFF14 bootstrap executed u=1 (bit 6) with sig=0x0040
+            tokens[6][6] = 1;
+        }
+    }
+    let mut sram08: BTreeMap<u32, i32> = BTreeMap::new();
+    let mut pending: [Vec<(u16, u16)>; 16] = std::array::from_fn(|_| Vec::new());
+
+    let drain_ready = |fifos: &mut [VecDeque<(usize, u16, u16, bool)>; 16],
+                       tokens: &mut [[i32; 16]; 16],
+                       sram08: &mut BTreeMap<u32, i32>| {
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            for &ubit in &units {
+                while let Some(&(_, sig, wait, check_self_peer)) = fifos[ubit].front() {
+                    let need_s8 = (wait & 0xc000) == 0xc000;
+                    let um = 1u32 << ubit;
+                    if need_s8 && *sram08.get(&um).unwrap_or(&0) <= 0 {
+                        break;
+                    }
+                    let lo_bit = if check_self_peer { 0 } else { 2 };
+                    let mut ok = true;
+                    for (sb, &tok) in tokens[ubit].iter().enumerate().take(14).skip(lo_bit) {
+                        if ((wait >> sb) & 1) != 0 && tok <= 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    fifos[ubit].pop_front();
+                    if need_s8 {
+                        *sram08.entry(um).or_default() -= 1;
+                    }
+                    for (sb, tok) in tokens[ubit].iter_mut().enumerate().take(14).skip(lo_bit) {
+                        if ((wait >> sb) & 1) != 0 {
+                            *tok -= 1;
+                        }
+                    }
+                    for (db, row) in tokens.iter_mut().enumerate().take(14) {
+                        if ((sig >> db) & 1) != 0 {
+                            row[ubit] += 1;
+                        }
+                    }
+                    progressed = true;
+                }
+            }
+        }
+    };
+
+    let mut steps = 0usize;
+    let max_steps = 100_000usize;
+    while pc < insts.len() && steps < max_steps {
+        steps += 1;
+        let ins = insts[pc];
+        let hi = ins.hi;
+        let lo = ins.lo;
+        let op = ins.major_opcode();
+
+        if hi == 0 && lo == 0 {
+            pc += 1;
+            continue;
+        }
+        match op {
+            0x7c => {
+                drain_ready(&mut fifos, &mut tokens, &mut sram08);
+                let stuck: usize = fifos.iter().map(VecDeque::len).sum();
+                if stuck != 0 {
+                    return Err(format!("HALT with {stuck} deadlocked FIFO ops"));
+                }
+                return Ok(steps);
+            }
+            0x6c => {
+                drain_ready(&mut fifos, &mut tokens, &mut sram08);
+                pc += 1;
+            }
+            0x68 => {
+                if hi == 0x6800_0040 && lo == 0 {
+                    pc += 1;
+                } else {
+                    pc = (lo / 8) as usize;
+                }
+            }
+            0x6a | 0x6b => {
+                let ra = ((hi >> 6) & 0x3f) as usize;
+                let rb = (hi & 0x3f) as usize;
+                let taken = if op == 0x6a {
+                    r[ra] == r[rb]
+                } else {
+                    r[ra] < r[rb]
+                };
+                pc = if taken { (lo / 8) as usize } else { pc + 1 };
+            }
+            0x20 => {
+                r[(hi & 0x3f) as usize] = lo;
+                pc += 1;
+            }
+            0x24 => {
+                r[((hi >> 6) & 0x3f) as usize] = lo >> 16;
+                r[(hi & 0x3f) as usize] = lo & 0xffff;
+                pc += 1;
+            }
+            0x2e => {
+                r[(hi & 0x3f) as usize] = r[((lo >> 26) & 0x3f) as usize];
+                pc += 1;
+            }
+            0x2c => {
+                let rd0 = (hi & 0x3f) as usize;
+                let rd1 = ((hi >> 6) & 0x3f) as usize;
+                let rs0 = ((lo >> 26) & 0x3f) as usize;
+                let rs1 = ((lo >> 20) & 0x3f) as usize;
+                let (v0, v1) = (r[rs0], r[rs1]);
+                r[rd0] = v0;
+                r[rd1] = v1;
+                pc += 1;
+            }
+            0x48 => {
+                let sub = (hi >> 20) & 0xf;
+                let rs = ((hi >> 6) & 0x3f) as usize;
+                let rd = (hi & 0x3f) as usize;
+                r[rd] = match sub {
+                    0x0 | 0x1 => r[rs].wrapping_add(lo),
+                    0x2 => r[rs].wrapping_shl(lo & 31),
+                    0x4 => r[rs].wrapping_shr(lo & 31),
+                    0x8 | 0x9 => r[rs].wrapping_mul(lo),
+                    0xa => r[rs] & lo,
+                    _ => r[rd],
+                };
+                pc += 1;
+            }
+            0x49 => {
+                let rs = ((hi >> 6) & 0x3f) as usize;
+                let rd = (hi & 0x3f) as usize;
+                r[rd] = r[rs].wrapping_sub(lo);
+                pc += 1;
+            }
+            0x4c => {
+                let sub = (hi >> 18) & 0x3f;
+                let rs2 = ((hi >> 12) & 0x3f) as usize;
+                let rs1 = ((hi >> 6) & 0x3f) as usize;
+                let rd = (hi & 0x3f) as usize;
+                r[rd] = match sub {
+                    0x00 => r[rs1].wrapping_add(r[rs2]),
+                    0x20 => r[rs1].wrapping_mul(r[rs2]),
+                    _ => r[rd],
+                };
+                pc += 1;
+            }
+            0x4d => {
+                let rs2 = ((hi >> 12) & 0x3f) as usize;
+                let rs1 = ((hi >> 6) & 0x3f) as usize;
+                let rd = (hi & 0x3f) as usize;
+                r[rd] = r[rs1].wrapping_sub(r[rs2]);
+                pc += 1;
+            }
+            0x00 | 0x02 => {
+                let ch = ((hi >> 20) & 0xf) as usize;
+                let wr = (lo & 0x3f) as usize;
+                let sr = ((lo >> 18) & 0x3f) as usize;
+                pending[ch].push((r[sr] as u16, r[wr] as u16));
+                pc += 1;
+            }
+            0x04..=0x06 => {
+                let ch = ((hi >> 20) & 0xf) as usize;
+                pending[ch].push(((lo >> 16) as u16, (lo & 0xffff) as u16));
+                pc += 1;
+            }
+            0x08 => {
+                let ru = ((hi >> 8) & 0x3f) as usize;
+                let um = r[ru];
+                if um != 0 {
+                    *sram08.entry(um).or_default() += 1;
+                }
+                pc += 1;
+            }
+            0x0c => {
+                let u = ((hi >> 21) & 0x7) as usize;
+                let ubit = if is_global {
+                    u
+                } else {
+                    match u {
+                        0 => 5,
+                        1 => 6,
+                        3 => 8,
+                        4 => 9,
+                        5 => 10,
+                        _ => return Err(format!("unexpected local DMA unit {u} at w{pc}")),
+                    }
+                };
+                if let Some((sig, wait)) = pending[0].pop() {
+                    fifos[ubit].push_back((pc, sig, wait, true));
+                }
+                drain_ready(&mut fifos, &mut tokens, &mut sram08);
+                pc += 1;
+            }
+            0x10..=0x13 => {
+                let mut ch9 = std::mem::take(&mut pending[9]);
+                let mut ch5 = std::mem::take(&mut pending[5]);
+                let mut ch3 = std::mem::take(&mut pending[3]);
+                for (sig, wait) in ch9.drain(..) {
+                    fifos[0].push_back((pc, sig, wait, false));
+                }
+                for (sig, wait) in ch5.drain(..) {
+                    fifos[1].push_back((pc, sig, wait, false));
+                }
+                for (sig, wait) in ch3.drain(..) {
+                    fifos[2].push_back((pc, sig, wait, false));
+                }
+                drain_ready(&mut fifos, &mut tokens, &mut sram08);
+                pc += 1;
+            }
+            0x14..=0x17 => {
+                if let Some((sig, wait)) = pending[0].pop() {
+                    fifos[3].push_back((pc, sig, wait, true));
+                }
+                drain_ready(&mut fifos, &mut tokens, &mut sram08);
+                pc += 1;
+            }
+            0x18..=0x1b => {
+                if let Some((sig, wait)) = pending[0].pop() {
+                    fifos[4].push_back((pc, sig, wait, true));
+                }
+                drain_ready(&mut fifos, &mut tokens, &mut sram08);
+                pc += 1;
+            }
+            0x70 | 0x77 => {
+                pc += 1;
+            }
+            _ => {
+                pc += 1;
+            }
+        }
+        r[0] = 0;
+        r[1] = 1;
+    }
+    Err(format!("stream did not HALT within {max_steps} steps"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mxcc_isa::{decode_stream, validate_container};
+
+    #[test]
+    fn phase2_wave1_probes_fit_under_32kib_roundtrip_and_pass_scoreboard() {
+        let probes = generate_phase2_wave1_probes();
+        assert_eq!(probes.len(), 13);
+        // Verify strict ascending hang-risk ordering: Batch A -> D -> B -> C -> E (Global4 last!)
+        assert_eq!(probes.last().unwrap().batch, "E");
+        assert_eq!(probes.last().unwrap().core_mode, "global4");
+        assert_eq!(probes.last().unwrap().probe.name, "p2_17_global4_l2_dma_70");
+
+        for p in &probes {
+            let bytes = p.probe.mxq.to_bytes();
+            assert!(
+                bytes.len() < 32 * 1024,
+                "{} is {} bytes (>= 32 KiB limit)",
+                p.probe.name,
+                bytes.len()
+            );
+            let reparsed = MxqFile::parse(&bytes)
+                .unwrap_or_else(|e| panic!("reparse {} failed: {e}", p.probe.name));
+            assert_eq!(reparsed.to_bytes(), bytes, "{} roundtrip", p.probe.name);
+
+            let vrep = validate_container(&reparsed);
+            assert!(
+                vrep.is_ok(),
+                "{} validate_container errors: {:?}",
+                p.probe.name,
+                vrep.findings
+            );
+
+            let isa_blob = reparsed.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Instructions)
+                .expect("instructions blob");
+            let insts = decode_stream(&isa_blob.data).expect("decode_stream");
+            let is_global = p.core_mode == "global4";
+            let cold_steps = verify_probe_scoreboard(&insts, 8, false, is_global)
+                .unwrap_or_else(|e| panic!("{} cold-start scoreboard: {e}", p.probe.name));
+            let warm_steps = verify_probe_scoreboard(&insts, 0, true, is_global)
+                .unwrap_or_else(|e| panic!("{} re-entry scoreboard: {e}", p.probe.name));
+            assert!(cold_steps > 5 && warm_steps > 5);
+        }
+    }
+
+    #[test]
+    fn p2_07_alu_chain_computes_block_7_exact() {
+        let probes = generate_phase2_wave1_probes();
+        let p7 = probes
+            .iter()
+            .find(|p| p.probe.name == "p2_07_alu_subops_and_77")
+            .unwrap();
+        assert_eq!(p7.probe.input_i8.len(), 1024);
+        assert_eq!(p7.probe.expected_i8, p7.probe.input_i8[448..512]);
+    }
+}

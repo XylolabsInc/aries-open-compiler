@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Mobilint ARIES 64-bit instruction encoding, decoding, and disassembly.
@@ -20,6 +20,10 @@ pub const SRAM_PARAM_BASE: u32 = 0x0090_0000;
 pub const SRAM_LUT_BASE: u32 = 0x00a0_0000;
 pub const SRAM_WEIGHT_B0: u32 = 0x00b0_0000;
 pub const SRAM_WEIGHT_B1: u32 = 0x00b2_0000;
+pub const SRAM_GLOBAL_IMEM_BASE: u32 = 0x0880_0000;
+pub const SRAM_GLOBAL_SCRATCH: u32 = 0x08c0_0000;
+pub const SRAM_CLUSTER_L2_BASE: u32 = 0x0900_0000;
+pub const SRAM_BCAST_SCRATCH: u32 = 0x0bc0_0000;
 
 // --- Verified ARIES Hardware Scoreboard Unit Bitmasks ---
 pub const DEP_MAC0: u16 = 0x0001;
@@ -122,10 +126,34 @@ impl Instruction {
                     raw_lo: self.lo,
                 }
             }
-            0x14 => DecodedOp::VecPoolExec {
-                raw_hi: self.hi & 0x00ff_ffff,
-                raw_lo: self.lo,
-            },
+            0x14..=0x17 => {
+                let word = ((self.hi as u64) << 32) | (self.lo as u64);
+                let mut regs = [0u8; 10];
+                for (i, slot) in regs.iter_mut().enumerate() {
+                    let shift = 53 - i * 5;
+                    *slot = ((word >> shift) & 0x1f) as u8;
+                }
+                DecodedOp::VecPoolExec {
+                    regs,
+                    flags: (self.lo & 0xff) as u8,
+                    raw_hi: self.hi & 0x03ff_ffff,
+                    raw_lo: self.lo,
+                }
+            }
+            0x18..=0x1b => {
+                let word = ((self.hi as u64) << 32) | (self.lo as u64);
+                let mut regs = [0u8; 10];
+                for (i, slot) in regs.iter_mut().enumerate() {
+                    let shift = 53 - i * 5;
+                    *slot = ((word >> shift) & 0x1f) as u8;
+                }
+                DecodedOp::SfuExec {
+                    regs,
+                    flags: (self.lo & 0xff) as u8,
+                    raw_hi: self.hi & 0x03ff_ffff,
+                    raw_lo: self.lo,
+                }
+            }
             op @ (0x2c | 0x2e | 0x30 | 0x32) => DecodedOp::LoopAgen {
                 op,
                 raw_hi: self.hi & 0x00ff_ffff,
@@ -167,8 +195,18 @@ impl Instruction {
                 raw_hi: self.hi & 0x00ff_ffff,
                 raw_lo: self.lo,
             },
+            0x77 => DecodedOp::Ctrl {
+                raw_hi: 0x0077_0000 | (self.hi & 0xffff),
+                raw_lo: self.lo,
+            },
             0x7c => DecodedOp::Halt,
             0x00 if self.hi == 0 && self.lo == 0 => DecodedOp::ZeroPad,
+            op @ (0x00 | 0x02) => DecodedOp::DynDep {
+                op,
+                ch: ((self.hi >> 20) & 0xf) as u8,
+                raw_hi: self.hi & 0x00ff_ffff,
+                raw_lo: self.lo,
+            },
             op => DecodedOp::Unknown {
                 op,
                 raw_hi: self.hi & 0x00ff_ffff,
@@ -383,6 +421,109 @@ impl Instruction {
         Self::new((word >> 32) as u32, word as u32)
     }
 
+    /// Encode a 64-bit `VEC_EXEC` instruction (`bits[63:58] = 0b000101`, opcodes `0x14..=0x17`).
+    pub const fn vec_exec_10(regs: [u8; 10], flags: u8) -> Self {
+        let mut word: u64 = 0b00_0101u64 << 58;
+        let mut i = 0;
+        while i < 10 {
+            let shift = 53 - i * 5;
+            word |= ((regs[i] as u64) & 0x1f) << shift;
+            i += 1;
+        }
+        word |= flags as u64;
+        Self::new((word >> 32) as u32, word as u32)
+    }
+
+    /// Encode a 64-bit `SFU_EXEC` instruction (`bits[63:58] = 0b000110`, opcodes `0x18..=0x1b`).
+    pub const fn sfu_exec_10(regs: [u8; 10], flags: u8) -> Self {
+        let mut word: u64 = 0b00_0110u64 << 58;
+        let mut i = 0;
+        while i < 10 {
+            let shift = 53 - i * 5;
+            word |= ((regs[i] as u64) & 0x1f) << shift;
+            i += 1;
+        }
+        word |= flags as u64;
+        Self::new((word >> 32) as u32, word as u32)
+    }
+
+    /// Encode register-driven dynamic scoreboard dependency `DYN_DEP_FIRST` (`0x00`) or
+    /// `DYN_DEP_LAST` (`0x02`): top 3 reg slots carry `sig_reg`, bottom 3 carry `wait_reg`.
+    pub const fn dyn_dep(is_last: bool, ch: u8, sig_reg: u8, wait_reg: u8) -> Self {
+        let sr = (sig_reg as u64) & 0x3f;
+        let wr = (wait_reg as u64) & 0x3f;
+        let mut word: u64 = if is_last {
+            0x0200_0000_0000_0000
+        } else {
+            0x0000_0000_0000_0000
+        };
+        word |= (((ch as u64) & 0xf) << 52)
+            | (sr << 30)
+            | (sr << 24)
+            | (sr << 18)
+            | (wr << 12)
+            | (wr << 6)
+            | wr;
+        Self::new((word >> 32) as u32, word as u32)
+    }
+
+    /// Encode generic `ALU_IMM` (`opcode 0x48`) with 4-bit sub-opcode in `hi[23:20]`:
+    /// `0x0`=add, `0x2`=shl, `0x4`=shr, `0x8`/`0x9`=mul, `0xa`=and.
+    pub const fn alu_imm(sub: u8, rd: u8, rs: u8, imm: u32) -> Self {
+        Self::new(
+            0x4800_0000
+                | (((sub as u32) & 0xf) << 20)
+                | ((((rs as u32) & 0x3f) << 6) | ((rd as u32) & 0x3f)),
+            imm,
+        )
+    }
+
+    /// Encode `ALU_SUB_IMM` `rd = rs - imm` (`opcode 0x49`, sub=`0x0`).
+    pub const fn alu_sub_imm(rd: u8, rs: u8, imm: u32) -> Self {
+        Self::new(
+            0x4900_0000 | ((((rs as u32) & 0x3f) << 6) | ((rd as u32) & 0x3f)),
+            imm,
+        )
+    }
+
+    /// Encode `ALU_REG` (`0x4c`): `sub=0x00` (`rd = rs1 + rs2`), `sub=0x20` (`rd = rs1 * rs2`).
+    pub const fn alu_reg_4c(sub: u8, rd: u8, rs1: u8, rs2: u8) -> Self {
+        Self::new(
+            0x4c00_0000
+                | (((sub as u32) & 0x3f) << 18)
+                | (((rs2 as u32) & 0x3f) << 12)
+                | (((rs1 as u32) & 0x3f) << 6)
+                | ((rd as u32) & 0x3f),
+            0,
+        )
+    }
+
+    /// Encode `ALU_REG` (`0x4d`): `sub=0x00` (`rd = rs1 - rs2`).
+    pub const fn alu_reg_4d(sub: u8, rd: u8, rs1: u8, rs2: u8) -> Self {
+        Self::new(
+            0x4d00_0000
+                | (((sub as u32) & 0x3f) << 18)
+                | (((rs2 as u32) & 0x3f) << 12)
+                | (((rs1 as u32) & 0x3f) << 6)
+                | ((rd as u32) & 0x3f),
+            0,
+        )
+    }
+
+    /// Encode Global-core hardware barrier (`opcode 0x70`):
+    /// `sub=0x0` intra-cluster (`Global4`), `sub=0x2` inter-cluster (`Global8`).
+    pub const fn global_barrier(sub: u32, sig: u16, wait: u16) -> Self {
+        Self::new(
+            0x7000_0000 | (sub & 0x00ff_ffff),
+            ((sig as u32) << 16) | (wait as u32),
+        )
+    }
+
+    /// Encode scalar control op `0x77` (`hi = 0x7700_0000 | reg`, `lo = mode`).
+    pub const fn ctrl_77(reg: u8, mode: u32) -> Self {
+        Self::new(0x7700_0000 | ((reg as u32) & 0x3f), mode)
+    }
+
     /// Encode single-register move `MOV rd, rs` (`opcode 0x2e`).
     pub const fn mov_reg(rd: u8, rs: u8) -> Self {
         Self::new(
@@ -584,7 +725,21 @@ pub enum DecodedOp {
         raw_hi: u32,
         raw_lo: u32,
     },
+    DynDep {
+        op: u8,
+        ch: u8,
+        raw_hi: u32,
+        raw_lo: u32,
+    },
     VecPoolExec {
+        regs: [u8; 10],
+        flags: u8,
+        raw_hi: u32,
+        raw_lo: u32,
+    },
+    SfuExec {
+        regs: [u8; 10],
+        flags: u8,
         raw_hi: u32,
         raw_lo: u32,
     },
@@ -646,7 +801,9 @@ impl DecodedOp {
             }
             Self::CoreSync { .. } => "SRAM_08",
             Self::MacExec { .. } => "MAC_EXEC",
-            Self::VecPoolExec { .. } => "VEC_POOL_EXEC",
+            Self::DynDep { .. } => "DYN_DEP",
+            Self::VecPoolExec { .. } => "VEC_EXEC",
+            Self::SfuExec { .. } => "SFU_EXEC",
             Self::LoopAgen { .. } => "LOOP_AGEN",
             Self::AluImm { .. } => "ALU_IMM",
             Self::AluReg { .. } => "ALU_REG",
@@ -665,10 +822,12 @@ impl DecodedOp {
     pub fn needs_silicon_confirmation(&self) -> bool {
         matches!(
             self,
-            Self::DmaXfer { .. }
+            Self::DynDep { .. }
+                | Self::DmaXfer { .. }
                 | Self::CoreSync { .. }
                 | Self::MacExec { .. }
                 | Self::VecPoolExec { .. }
+                | Self::SfuExec { .. }
                 | Self::LoopAgen { .. }
                 | Self::AluImm { .. }
                 | Self::AluReg { .. }
@@ -758,12 +917,23 @@ impl fmt::Display for DecodedOp {
                     regs[9]
                 )
             }
-            Self::VecPoolExec { raw_hi, raw_lo } => {
-                write!(
-                    f,
-                    "VEC_EXEC   hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]"
-                )
-            }
+            Self::DynDep {
+                op,
+                ch,
+                raw_hi,
+                raw_lo,
+            } => write!(
+                f,
+                "DYN_DEP_{op:02x} ch=0x{ch:x}, hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x}"
+            ),
+            Self::VecPoolExec { regs, flags, .. } => write!(
+                f,
+                "VEC_EXEC   regs={regs:?} fl=0x{flags:02x} [silicon-verify]"
+            ),
+            Self::SfuExec { regs, flags, .. } => write!(
+                f,
+                "SFU_EXEC   regs={regs:?} fl=0x{flags:02x} [silicon-verify]"
+            ),
             Self::LoopAgen { op, raw_hi, raw_lo } => {
                 write!(
                     f,
