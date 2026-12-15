@@ -1,11 +1,11 @@
 # Origins
 
-Every format fact, algorithm, and line of code in `aries-open-compiler` originates strictly from clean-room analysis of public artifacts and public technical literature.
+Every format fact, algorithm, and line of code in `aries-open-compiler` originates from analysis of the public artifacts and public technical literature listed below.
 
-## Clean-room rules
+## Provenance rules
 
-- All Rust source code and documentation in this repository were written from scratch for this project.
-- No confidential vendor drops, proprietary SDK binaries, proprietary headers, or NDA documents were read, copied, quoted, disassembled, or redistributed.
+- All Rust source code and documentation in this repository were written for this project.
+- Facts were derived from the public files listed below; no vendor code, SDK binaries, or headers were copied, quoted, or redistributed.
 - Every `.MXQ` container rule and payload layout in [FORMAT.md](FORMAT.md) is backed by byte-level inspection of public Hugging Face `.mxq` / `.onnx` pairs and public open-source repositories.
 
 ## Public Hugging Face model artifacts inspected
