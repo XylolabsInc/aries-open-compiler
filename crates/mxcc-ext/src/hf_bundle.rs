@@ -9,9 +9,7 @@ use serde_json::Value;
 
 use crate::error::{ExtError, Result};
 use crate::mma::attach_xylo_ext;
-use crate::mxqpack::{
-    CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder,
-};
+use crate::mxqpack::{CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder};
 use crate::schema::{ArchComponentRef, ArchFamily, XyloArch, XyloDynParams, XyloExt};
 
 /// Options controlling `pack_hf_bundle_dir`.
@@ -63,7 +61,9 @@ pub fn detect_arch_family(cfg: &Value) -> ArchFamily {
         .unwrap_or_default();
     let combined = format!("{model_type} {arch_joined}");
 
-    if combined.contains("qwen4") || combined.contains("qwen3_moe") || combined.contains("qwen2_moe")
+    if combined.contains("qwen4")
+        || combined.contains("qwen3_moe")
+        || combined.contains("qwen2_moe")
     {
         ArchFamily::Qwen4MoE
     } else if combined.contains("qwen3_5") || combined.contains("qwen3.5") {
@@ -278,7 +278,12 @@ pub fn pack_hf_bundle_dir(
             .unwrap_or("weights.safetensors")
             .to_owned();
         let raw = std::fs::read(p)?;
-        builder.add_host_tensor(name.clone(), HostTensorDtype::RawBytes, vec![raw.len() as u64], &raw)?;
+        builder.add_host_tensor(
+            name.clone(),
+            HostTensorDtype::RawBytes,
+            vec![raw.len() as u64],
+            &raw,
+        )?;
         host_files.push(name);
     }
 

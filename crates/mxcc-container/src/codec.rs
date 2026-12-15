@@ -549,8 +549,8 @@ impl MxqFile {
         let file_checksum = r.u32()?;
 
         // Verify whole-file wrapping byte-sum checksum (excluding bytes 0x14..0x18).
-        let calc_file_csum = wrapping_byte_sum(&data[..0x14])
-            .wrapping_add(wrapping_byte_sum(&data[0x18..]));
+        let calc_file_csum =
+            wrapping_byte_sum(&data[..0x14]).wrapping_add(wrapping_byte_sum(&data[0x18..]));
         if file_checksum != calc_file_csum {
             return Err(ContainerError::ChecksumMismatch {
                 context: "whole file header(0x14)",
@@ -838,15 +838,14 @@ impl MxqFile {
             }
         }
         let bytes = self.to_bytes_unchecked();
-        self.header.file_checksum = wrapping_byte_sum(&bytes[..0x14])
-            .wrapping_add(wrapping_byte_sum(&bytes[0x18..]));
+        self.header.file_checksum =
+            wrapping_byte_sum(&bytes[..0x14]).wrapping_add(wrapping_byte_sum(&bytes[0x18..]));
     }
 
     /// Serialize to bytes, automatically patching the whole-file checksum at offset `0x14`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = self.to_bytes_unchecked();
-        let csum = wrapping_byte_sum(&out[..0x14])
-            .wrapping_add(wrapping_byte_sum(&out[0x18..]));
+        let csum = wrapping_byte_sum(&out[..0x14]).wrapping_add(wrapping_byte_sum(&out[0x18..]));
         out[0x14..0x18].copy_from_slice(&csum.to_le_bytes());
         out
     }

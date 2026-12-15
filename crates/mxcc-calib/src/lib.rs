@@ -6,7 +6,10 @@
 pub mod eval;
 pub mod npy;
 
-pub use eval::{CalibrationStats, TensorF32, apply_fused_act, calibrate, eval_graph_f32, generate_synthetic_calib};
+pub use eval::{
+    CalibrationStats, TensorF32, apply_fused_act, calibrate, eval_graph_f32,
+    generate_synthetic_calib,
+};
 pub use npy::{NpyArray, NpyError, read_npy_f32, write_npy_f32};
 
 #[cfg(test)]
@@ -79,8 +82,8 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "transformer fusion max_diff={max_diff}");
 
-        let stats = calibrate(&g_opt, &samples, ActQuantMethod::Percentile(99.99), true)
-            .expect("calib");
+        let stats =
+            calibrate(&g_opt, &samples, ActQuantMethod::Percentile(99.99), true).expect("calib");
         assert!(!stats.value_scales.is_empty());
         assert!(!stats.linear_hessians.is_empty());
     }

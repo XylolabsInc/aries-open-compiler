@@ -93,7 +93,9 @@ impl<'a> Decoder<'a> {
             }
             0xcb => {
                 let v = f64::from_bits(self.read_u64()?);
-                Ok(Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null))
+                Ok(Number::from_f64(v)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null))
             }
             0xcc => Ok(Value::Number(Number::from(self.read_u8()?))),
             0xcd => Ok(Value::Number(Number::from(self.read_u16()?))),

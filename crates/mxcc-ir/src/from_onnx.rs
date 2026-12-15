@@ -147,18 +147,78 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
             .cloned()
             .unwrap_or_else(|| format!("{node_name}_out"));
 
-        let (op, inputs) = match n.op_type.as_str() {
-            "Conv" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let w_init = model.initializers.get(&n.inputs[1]).ok_or_else(|| {
-                    IrError::MissingTensor {
-                        name: n.inputs[1].clone(),
-                        node: node_name.clone(),
+        let (op, inputs) =
+            match n.op_type.as_str() {
+                "Conv" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let w_init = model.initializers.get(&n.inputs[1]).ok_or_else(|| {
+                        IrError::MissingTensor {
+                            name: n.inputs[1].clone(),
+                            node: node_name.clone(),
+                        }
+                    })?;
+                    let bias = if n.inputs.len() > 2 && !n.inputs[2].is_empty() {
+                        Some(
+                            model
+                                .initializers
+                                .get(&n.inputs[2])
+                                .ok_or_else(|| IrError::MissingTensor {
+                                    name: n.inputs[2].clone(),
+                                    node: node_name.clone(),
+                                })?
+                                .f32_data
+                                .clone(),
+                        )
+                    } else {
+                        None
+                    };
+                    let st = attr_ints(n, "strides").unwrap_or_else(|| vec![1, 1]);
+                    let pd = attr_ints(n, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
+                    let dl = attr_ints(n, "dilations").unwrap_or_else(|| vec![1, 1]);
+                    let groups = attr_int(n, "group", 1).max(1) as usize;
+                    (
+                        Op::Conv2d {
+                            weight: to_weight(w_init),
+                            bias,
+                            strides: [st[0] as usize, *st.get(1).unwrap_or(&st[0]) as usize],
+                            pads: [
+                                pd[0] as usize,
+                                *pd.get(1).unwrap_or(&0) as usize,
+                                *pd.get(2).unwrap_or(&pd[0]) as usize,
+                                *pd.get(3).unwrap_or(&pd[1]) as usize,
+                            ],
+                            dilations: [dl[0] as usize, *dl.get(1).unwrap_or(&dl[0]) as usize],
+                            groups,
+                            act: FusedAct::None,
+                        },
+                        vec![x],
+                    )
+                }
+                "Gemm" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let w_init = model.initializers.get(&n.inputs[1]).ok_or_else(|| {
+                        IrError::MissingTensor {
+                            name: n.inputs[1].clone(),
+                            node: node_name.clone(),
+                        }
+                    })?;
+                    let trans_b = attr_int(n, "transB", 0) != 0;
+                    let alpha = attr_float(n, "alpha", 1.0);
+                    let beta = attr_float(n, "beta", 1.0);
+                    let (oc, ic, mut w_data) = if trans_b {
+                        (w_init.dims[0], w_init.dims[1], w_init.f32_data.clone())
+                    } else {
+                        let rows = w_init.dims[0];
+                        let cols = w_init.dims[1];
+                        (cols, rows, transpose_2d(&w_init.f32_data, rows, cols))
+                    };
+                    if (alpha - 1.0).abs() > 1e-7 {
+                        for v in &mut w_data {
+                            *v *= alpha;
+                        }
                     }
-                })?;
-                let bias = if n.inputs.len() > 2 && !n.inputs[2].is_empty() {
-                    Some(
-                        model
+                    let bias = if n.inputs.len() > 2 && !n.inputs[2].is_empty() {
+                        let mut b = model
                             .initializers
                             .get(&n.inputs[2])
                             .ok_or_else(|| IrError::MissingTensor {
@@ -166,314 +226,255 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                                 node: node_name.clone(),
                             })?
                             .f32_data
-                            .clone(),
-                    )
-                } else {
-                    None
-                };
-                let st = attr_ints(n, "strides").unwrap_or_else(|| vec![1, 1]);
-                let pd = attr_ints(n, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
-                let dl = attr_ints(n, "dilations").unwrap_or_else(|| vec![1, 1]);
-                let groups = attr_int(n, "group", 1).max(1) as usize;
-                (
-                    Op::Conv2d {
-                        weight: to_weight(w_init),
-                        bias,
-                        strides: [st[0] as usize, *st.get(1).unwrap_or(&st[0]) as usize],
-                        pads: [
-                            pd[0] as usize,
-                            *pd.get(1).unwrap_or(&0) as usize,
-                            *pd.get(2).unwrap_or(&pd[0]) as usize,
-                            *pd.get(3).unwrap_or(&pd[1]) as usize,
-                        ],
-                        dilations: [dl[0] as usize, *dl.get(1).unwrap_or(&dl[0]) as usize],
-                        groups,
-                        act: FusedAct::None,
-                    },
-                    vec![x],
-                )
-            }
-            "Gemm" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let w_init = model.initializers.get(&n.inputs[1]).ok_or_else(|| {
-                    IrError::MissingTensor {
-                        name: n.inputs[1].clone(),
-                        node: node_name.clone(),
-                    }
-                })?;
-                let trans_b = attr_int(n, "transB", 0) != 0;
-                let alpha = attr_float(n, "alpha", 1.0);
-                let beta = attr_float(n, "beta", 1.0);
-                let (oc, ic, mut w_data) = if trans_b {
-                    (w_init.dims[0], w_init.dims[1], w_init.f32_data.clone())
-                } else {
-                    let rows = w_init.dims[0];
-                    let cols = w_init.dims[1];
-                    (cols, rows, transpose_2d(&w_init.f32_data, rows, cols))
-                };
-                if (alpha - 1.0).abs() > 1e-7 {
-                    for v in &mut w_data {
-                        *v *= alpha;
-                    }
-                }
-                let bias = if n.inputs.len() > 2 && !n.inputs[2].is_empty() {
-                    let mut b = model
-                        .initializers
-                        .get(&n.inputs[2])
-                        .ok_or_else(|| IrError::MissingTensor {
-                            name: n.inputs[2].clone(),
-                            node: node_name.clone(),
-                        })?
-                        .f32_data
-                        .clone();
-                    if (beta - 1.0).abs() > 1e-7 {
-                        for v in &mut b {
-                            *v *= beta;
+                            .clone();
+                        if (beta - 1.0).abs() > 1e-7 {
+                            for v in &mut b {
+                                *v *= beta;
+                            }
                         }
-                    }
-                    Some(b)
-                } else {
-                    None
-                };
-                (
-                    Op::Linear {
-                        weight: WeightTensor {
-                            dims: vec![oc, ic],
-                            data: w_data,
-                        },
-                        bias,
-                        act: FusedAct::None,
-                    },
-                    vec![x],
-                )
-            }
-            "MatMul" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                if let Some(w_init) = model.initializers.get(&n.inputs[1])
-                    && w_init.dims.len() == 2
-                {
-                    // ONNX MatMul(x, W[IC, OC]) -> Linear(weight[OC, IC])
-                    let ic = w_init.dims[0];
-                    let oc = w_init.dims[1];
-                    let w_t = transpose_2d(&w_init.f32_data, ic, oc);
+                        Some(b)
+                    } else {
+                        None
+                    };
                     (
                         Op::Linear {
                             weight: WeightTensor {
                                 dims: vec![oc, ic],
-                                data: w_t,
+                                data: w_data,
                             },
-                            bias: None,
+                            bias,
                             act: FusedAct::None,
                         },
-                        vec![a],
+                        vec![x],
                     )
-                } else {
-                    let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
-                    (Op::MatMul, vec![a, b])
                 }
-            }
-            "BatchNormalization" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let get_init = |idx: usize| -> Result<Vec<f32>> {
-                    Ok(model
-                        .initializers
-                        .get(&n.inputs[idx])
-                        .ok_or_else(|| IrError::MissingTensor {
-                            name: n.inputs[idx].clone(),
-                            node: node_name.clone(),
-                        })?
-                        .f32_data
-                        .clone())
-                };
-                (
-                    Op::BatchNorm {
-                        scale: get_init(1)?,
-                        bias: get_init(2)?,
-                        mean: get_init(3)?,
-                        var: get_init(4)?,
-                        eps: attr_float(n, "epsilon", 1e-5),
-                    },
-                    vec![x],
-                )
-            }
-            "Relu" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Relu, vec![x])
-            }
-            "Clip" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let min = if n.inputs.len() > 1 && !n.inputs[1].is_empty() {
-                    model
-                        .initializers
-                        .get(&n.inputs[1])
-                        .and_then(|t| t.f32_data.first().copied())
-                        .unwrap_or(f32::NEG_INFINITY)
-                } else {
-                    attr_float(n, "min", f32::NEG_INFINITY)
-                };
-                let max = if n.inputs.len() > 2 && !n.inputs[2].is_empty() {
-                    model
-                        .initializers
-                        .get(&n.inputs[2])
-                        .and_then(|t| t.f32_data.first().copied())
-                        .unwrap_or(f32::INFINITY)
-                } else {
-                    attr_float(n, "max", f32::INFINITY)
-                };
-                (Op::Clip { min, max }, vec![x])
-            }
-            "Gelu" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Gelu, vec![x])
-            }
-            "Silu" | "Swish" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Silu, vec![x])
-            }
-            "Sigmoid" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Sigmoid, vec![x])
-            }
-            "Softmax" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (
-                    Op::Softmax {
-                        axis: attr_int(n, "axis", -1) as i32,
-                    },
-                    vec![x],
-                )
-            }
-            "MaxPool" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let ks = attr_ints(n, "kernel_shape").unwrap_or_else(|| vec![2, 2]);
-                let st = attr_ints(n, "strides").unwrap_or_else(|| ks.clone());
-                let pd = attr_ints(n, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
-                (
-                    Op::MaxPool2d {
-                        kernel: [ks[0] as usize, *ks.get(1).unwrap_or(&ks[0]) as usize],
-                        strides: [st[0] as usize, *st.get(1).unwrap_or(&st[0]) as usize],
-                        pads: [
-                            pd[0] as usize,
-                            *pd.get(1).unwrap_or(&0) as usize,
-                            *pd.get(2).unwrap_or(&pd[0]) as usize,
-                            *pd.get(3).unwrap_or(&pd[1]) as usize,
-                        ],
-                    },
-                    vec![x],
-                )
-            }
-            "AveragePool" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let ks = attr_ints(n, "kernel_shape").unwrap_or_else(|| vec![2, 2]);
-                let st = attr_ints(n, "strides").unwrap_or_else(|| ks.clone());
-                let pd = attr_ints(n, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
-                (
-                    Op::AvgPool2d {
-                        kernel: [ks[0] as usize, *ks.get(1).unwrap_or(&ks[0]) as usize],
-                        strides: [st[0] as usize, *st.get(1).unwrap_or(&st[0]) as usize],
-                        pads: [
-                            pd[0] as usize,
-                            *pd.get(1).unwrap_or(&0) as usize,
-                            *pd.get(2).unwrap_or(&pd[0]) as usize,
-                            *pd.get(3).unwrap_or(&pd[1]) as usize,
-                        ],
-                    },
-                    vec![x],
-                )
-            }
-            "GlobalAveragePool" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::GlobalAvgPool, vec![x])
-            }
-            "Add" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Add, vec![a, b])
-            }
-            "Sub" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Sub, vec![a, b])
-            }
-            "Mul" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Mul, vec![a, b])
-            }
-            "Div" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Div, vec![a, b])
-            }
-            "Pow" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Pow, vec![a, b])
-            }
-            "Sqrt" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Sqrt, vec![a])
-            }
-            "ReduceMean" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let axes = if let Some(ax) = attr_ints(n, "axes") {
-                    ax
-                } else if n.inputs.len() > 1 {
-                    model
+                "MatMul" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    if let Some(w_init) = model.initializers.get(&n.inputs[1])
+                        && w_init.dims.len() == 2
+                    {
+                        // ONNX MatMul(x, W[IC, OC]) -> Linear(weight[OC, IC])
+                        let ic = w_init.dims[0];
+                        let oc = w_init.dims[1];
+                        let w_t = transpose_2d(&w_init.f32_data, ic, oc);
+                        (
+                            Op::Linear {
+                                weight: WeightTensor {
+                                    dims: vec![oc, ic],
+                                    data: w_t,
+                                },
+                                bias: None,
+                                act: FusedAct::None,
+                            },
+                            vec![a],
+                        )
+                    } else {
+                        let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+                        (Op::MatMul, vec![a, b])
+                    }
+                }
+                "BatchNormalization" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let get_init = |idx: usize| -> Result<Vec<f32>> {
+                        Ok(model
+                            .initializers
+                            .get(&n.inputs[idx])
+                            .ok_or_else(|| IrError::MissingTensor {
+                                name: n.inputs[idx].clone(),
+                                node: node_name.clone(),
+                            })?
+                            .f32_data
+                            .clone())
+                    };
+                    (
+                        Op::BatchNorm {
+                            scale: get_init(1)?,
+                            bias: get_init(2)?,
+                            mean: get_init(3)?,
+                            var: get_init(4)?,
+                            eps: attr_float(n, "epsilon", 1e-5),
+                        },
+                        vec![x],
+                    )
+                }
+                "Relu" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Relu, vec![x])
+                }
+                "Clip" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let min = if n.inputs.len() > 1 && !n.inputs[1].is_empty() {
+                        model
+                            .initializers
+                            .get(&n.inputs[1])
+                            .and_then(|t| t.f32_data.first().copied())
+                            .unwrap_or(f32::NEG_INFINITY)
+                    } else {
+                        attr_float(n, "min", f32::NEG_INFINITY)
+                    };
+                    let max = if n.inputs.len() > 2 && !n.inputs[2].is_empty() {
+                        model
+                            .initializers
+                            .get(&n.inputs[2])
+                            .and_then(|t| t.f32_data.first().copied())
+                            .unwrap_or(f32::INFINITY)
+                    } else {
+                        attr_float(n, "max", f32::INFINITY)
+                    };
+                    (Op::Clip { min, max }, vec![x])
+                }
+                "Gelu" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Gelu, vec![x])
+                }
+                "Silu" | "Swish" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Silu, vec![x])
+                }
+                "Sigmoid" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Sigmoid, vec![x])
+                }
+                "Softmax" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (
+                        Op::Softmax {
+                            axis: attr_int(n, "axis", -1) as i32,
+                        },
+                        vec![x],
+                    )
+                }
+                "MaxPool" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let ks = attr_ints(n, "kernel_shape").unwrap_or_else(|| vec![2, 2]);
+                    let st = attr_ints(n, "strides").unwrap_or_else(|| ks.clone());
+                    let pd = attr_ints(n, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
+                    (
+                        Op::MaxPool2d {
+                            kernel: [ks[0] as usize, *ks.get(1).unwrap_or(&ks[0]) as usize],
+                            strides: [st[0] as usize, *st.get(1).unwrap_or(&st[0]) as usize],
+                            pads: [
+                                pd[0] as usize,
+                                *pd.get(1).unwrap_or(&0) as usize,
+                                *pd.get(2).unwrap_or(&pd[0]) as usize,
+                                *pd.get(3).unwrap_or(&pd[1]) as usize,
+                            ],
+                        },
+                        vec![x],
+                    )
+                }
+                "AveragePool" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let ks = attr_ints(n, "kernel_shape").unwrap_or_else(|| vec![2, 2]);
+                    let st = attr_ints(n, "strides").unwrap_or_else(|| ks.clone());
+                    let pd = attr_ints(n, "pads").unwrap_or_else(|| vec![0, 0, 0, 0]);
+                    (
+                        Op::AvgPool2d {
+                            kernel: [ks[0] as usize, *ks.get(1).unwrap_or(&ks[0]) as usize],
+                            strides: [st[0] as usize, *st.get(1).unwrap_or(&st[0]) as usize],
+                            pads: [
+                                pd[0] as usize,
+                                *pd.get(1).unwrap_or(&0) as usize,
+                                *pd.get(2).unwrap_or(&pd[0]) as usize,
+                                *pd.get(3).unwrap_or(&pd[1]) as usize,
+                            ],
+                        },
+                        vec![x],
+                    )
+                }
+                "GlobalAveragePool" => {
+                    let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::GlobalAvgPool, vec![x])
+                }
+                "Add" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Add, vec![a, b])
+                }
+                "Sub" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Sub, vec![a, b])
+                }
+                "Mul" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Mul, vec![a, b])
+                }
+                "Div" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Div, vec![a, b])
+                }
+                "Pow" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Pow, vec![a, b])
+                }
+                "Sqrt" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Sqrt, vec![a])
+                }
+                "ReduceMean" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let axes = if let Some(ax) = attr_ints(n, "axes") {
+                        ax
+                    } else if n.inputs.len() > 1 {
+                        model
+                            .initializers
+                            .get(&n.inputs[1])
+                            .map(|t| t.i64_data.clone())
+                            .unwrap_or_else(|| vec![-1])
+                    } else {
+                        vec![-1]
+                    };
+                    let keepdims = attr_int(n, "keepdims", 1) != 0;
+                    (Op::ReduceMean { axes, keepdims }, vec![a])
+                }
+                "Flatten" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let axis = attr_int(n, "axis", 1).max(0) as usize;
+                    (Op::Flatten { axis }, vec![a])
+                }
+                "Reshape" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let target = model
                         .initializers
                         .get(&n.inputs[1])
                         .map(|t| t.i64_data.clone())
-                        .unwrap_or_else(|| vec![-1])
-                } else {
-                    vec![-1]
-                };
-                let keepdims = attr_int(n, "keepdims", 1) != 0;
-                (Op::ReduceMean { axes, keepdims }, vec![a])
-            }
-            "Flatten" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let axis = attr_int(n, "axis", 1).max(0) as usize;
-                (Op::Flatten { axis }, vec![a])
-            }
-            "Reshape" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let target = model
-                    .initializers
-                    .get(&n.inputs[1])
-                    .map(|t| t.i64_data.clone())
-                    .unwrap_or_default();
-                (Op::Reshape { target }, vec![a])
-            }
-            "Transpose" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                let perm = attr_ints(n, "perm")
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|v| v as usize)
-                    .collect();
-                (Op::Transpose { perm }, vec![a])
-            }
-            "Identity" | "Dropout" | "Cast" => {
-                let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                (Op::Identity, vec![a])
-            }
-            "Constant" => {
-                let wt = match n.attrs.get("value") {
-                    Some(AttrValue::Tensor(t)) => to_weight(t),
-                    _ => WeightTensor {
-                        dims: vec![1],
-                        data: vec![0.0],
-                    },
-                };
-                (Op::Constant(wt), vec![])
-            }
-            other => {
-                return Err(IrError::UnsupportedOp {
-                    op_type: other.to_string(),
-                    node: node_name,
-                });
-            }
-        };
+                        .unwrap_or_default();
+                    (Op::Reshape { target }, vec![a])
+                }
+                "Transpose" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    let perm = attr_ints(n, "perm")
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|v| v as usize)
+                        .collect();
+                    (Op::Transpose { perm }, vec![a])
+                }
+                "Identity" | "Dropout" | "Cast" => {
+                    let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+                    (Op::Identity, vec![a])
+                }
+                "Constant" => {
+                    let wt = match n.attrs.get("value") {
+                        Some(AttrValue::Tensor(t)) => to_weight(t),
+                        _ => WeightTensor {
+                            dims: vec![1],
+                            data: vec![0.0],
+                        },
+                    };
+                    (Op::Constant(wt), vec![])
+                }
+                other => {
+                    return Err(IrError::UnsupportedOp {
+                        op_type: other.to_string(),
+                        node: node_name,
+                    });
+                }
+            };
 
         let out_id = graph.add_value(
             out_name.clone(),

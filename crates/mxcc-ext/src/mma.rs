@@ -29,9 +29,9 @@ fn find_mma_span(raw: &[u8]) -> Result<(usize, usize)> {
         return Err(ExtError::MmaBoundaryNotFound);
     }
     if raw[0..4] != MXQ_MAGIC {
-        return Err(ExtError::Container(mxcc_container::ContainerError::InvalidMagic(
-            [raw[0], raw[1], raw[2], raw[3]],
-        )));
+        return Err(ExtError::Container(
+            mxcc_container::ContainerError::InvalidMagic([raw[0], raw[1], raw[2], raw[3]]),
+        ));
     }
     let comp_count = u32::from_le_bytes([raw[0x18], raw[0x19], raw[0x1A], raw[0x1B]]) as usize;
     let mut pos = 0x1Cusize;
@@ -141,8 +141,7 @@ pub fn attach_xylo_ext(mxq_bytes: &[u8], ext: &XyloExt) -> Result<Vec<u8>> {
     out.extend_from_slice(tail);
 
     // Recompute whole-file wrapping byte-sum checksum at header offset 0x14..0x18.
-    let file_csum =
-        wrapping_byte_sum(&out[..0x14]).wrapping_add(wrapping_byte_sum(&out[0x18..]));
+    let file_csum = wrapping_byte_sum(&out[..0x14]).wrapping_add(wrapping_byte_sum(&out[0x18..]));
     out[0x14..0x18].copy_from_slice(&file_csum.to_le_bytes());
 
     // Self-check byte-exact @BDY preservation and full container re-parse.

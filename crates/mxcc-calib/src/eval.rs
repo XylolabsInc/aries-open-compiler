@@ -135,7 +135,10 @@ fn eval_matmul(a: &TensorF32, b: &TensorF32) -> TensorF32 {
     let k = a.shape[rank - 1];
     let n = b.shape[b.shape.len() - 1];
     let batch: usize = a.shape[..rank - 2].iter().product::<usize>().max(1);
-    let b_batch: usize = b.shape[..b.shape.len() - 2].iter().product::<usize>().max(1);
+    let b_batch: usize = b.shape[..b.shape.len() - 2]
+        .iter()
+        .product::<usize>()
+        .max(1);
     let mut out_shape = a.shape[..rank - 2].to_vec();
     out_shape.push(m);
     out_shape.push(n);
@@ -310,7 +313,11 @@ pub fn eval_graph_f32(
                 let x = get(0)?;
                 let mut data = x.data.clone();
                 let half = head_dim / 2;
-                let seq = x.shape.get(x.shape.len().saturating_sub(2)).copied().unwrap_or(1);
+                let seq = x
+                    .shape
+                    .get(x.shape.len().saturating_sub(2))
+                    .copied()
+                    .unwrap_or(1);
                 for (row_idx, row) in data.chunks_exact_mut(*head_dim).enumerate() {
                     let pos = (row_idx % seq) as f32;
                     for i in 0..half {
@@ -377,14 +384,22 @@ pub fn eval_graph_f32(
                 let x = get(0)?;
                 TensorF32 {
                     shape: x.shape.clone(),
-                    data: x.data.iter().map(|&v| apply_fused_act(v, FusedAct::Gelu)).collect(),
+                    data: x
+                        .data
+                        .iter()
+                        .map(|&v| apply_fused_act(v, FusedAct::Gelu))
+                        .collect(),
                 }
             }
             Op::Silu => {
                 let x = get(0)?;
                 TensorF32 {
                     shape: x.shape.clone(),
-                    data: x.data.iter().map(|&v| apply_fused_act(v, FusedAct::Silu)).collect(),
+                    data: x
+                        .data
+                        .iter()
+                        .map(|&v| apply_fused_act(v, FusedAct::Silu))
+                        .collect(),
                 }
             }
             Op::Sigmoid => {
@@ -608,7 +623,9 @@ pub fn generate_synthetic_calib(shape: &[usize], num_samples: usize, seed: u64) 
     let numel: usize = shape.iter().product::<usize>().max(1);
     let mut st = seed.wrapping_add(0x517c_c1b7_2722_0a95);
     let mut next_u = || {
-        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((st >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0
     };
     (0..num_samples)

@@ -387,7 +387,9 @@ fn det_weights(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((x >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
         out.push(u * scale);
     }

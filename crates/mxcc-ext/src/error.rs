@@ -68,7 +68,10 @@ pub enum ExtError {
     UnknownEntryKind(u16),
 
     #[error("compression error ({codec}): {message}")]
-    Compression { codec: &'static str, message: String },
+    Compression {
+        codec: &'static str,
+        message: String,
+    },
 
     #[error("entry not found in .mxqpack: {0}")]
     EntryNotFound(String),
