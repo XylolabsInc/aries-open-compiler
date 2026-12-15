@@ -265,10 +265,10 @@ fn emit_one_oc_tile_step(
     } else {
         SRAM_WEIGHT_B1
     };
-    let slot_reg = bank_parity; // r0 = 0, r1 = 1
 
     insts.push(Instruction::movi(36, out_sram));
-    insts.push(Instruction::sram_region(0xd, slot_reg, 37, 0, 36, 29));
+    // r5 holds the global OC-tile index and serves as the hardware SRAM_08 ch=0xd slot register
+    insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
 
     let mut k_acc_start = 0u32;
     let mut act_half_off = 0u32;
@@ -489,10 +489,10 @@ fn emit_one_oc_tile_step(
         DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
     ));
     insts.push(Instruction::dma_sync(4));
-    insts.push(Instruction::sram_region(0xe, slot_reg, 39, 0, 36, 29));
+    insts.push(Instruction::sram_region(0xe, 5, 39, 0, 36, 29));
     insts.push(Instruction::movi(54, out_sram));
     insts.push(Instruction::movi(56, 0x40));
-    insts.push(Instruction::movi(62, u32::from(bank_parity)));
+    insts.push(Instruction::mov_reg(62, 5));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -886,6 +886,8 @@ fn emit_single_tile_stream(
     insts.push(Instruction::movi(60, act_bytes));
     insts.push(Instruction::movi(61, act_bytes));
     insts.push(Instruction::movi(63, 0));
+    // Hardware-reserved SRAM_08 ch=0xd slot register for MAC_OUT (must match ch=0xd slot=0!)
+    insts.push(Instruction::movi(5, 0));
 
     insts.push(Instruction::dep_first(
         0x9,
@@ -1407,6 +1409,18 @@ mod tests {
                     }
                     if rlo >= 2 {
                         r[rlo] = lo & 0xffff;
+                    }
+                }
+                0x2c | 0x2e => {
+                    let rd0 = (hi & 63) as usize;
+                    let rs0 = ((lo >> 26) & 63) as usize;
+                    let rd1 = ((hi >> 6) & 63) as usize;
+                    let rs1 = ((lo >> 20) & 63) as usize;
+                    if rd0 >= 2 {
+                        r[rd0] = r[rs0];
+                    }
+                    if op == 0x2c && rd1 >= 2 {
+                        r[rd1] = r[rs1];
                     }
                 }
                 0x48 => {

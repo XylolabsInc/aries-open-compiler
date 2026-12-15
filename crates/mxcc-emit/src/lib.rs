@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn silicon_probe_suite_validates_roundtrips_and_matches_host_sim() {
         let probes = mxcc_target::generate_silicon_probe_suite();
-        assert_eq!(probes.len(), 8);
+        assert_eq!(probes.len(), 12);
         for p in &probes {
             let rep = validate_container(&p.mxq);
             assert!(
