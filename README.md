@@ -97,3 +97,7 @@ mxcc testgen transformer -o transformer.onnx
 `Apache-2.0`. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [ORIGINS.md](ORIGINS.md).
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Mobilint, Inc. Mobilint and ARIES are trademarks or registered trademarks of Mobilint, Inc.
