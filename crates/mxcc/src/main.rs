@@ -22,7 +22,9 @@ use mxcc_ext::{
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
     extract_xylo_ext_from_mxq, pack_hf_bundle_dir,
 };
-use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
+use mxcc_isa::{
+    SRAM_GLOBAL_IMEM_BASE, Severity, decode_stream, diff_containers, validate_container,
+};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
 use mxcc_target::{
@@ -242,7 +244,7 @@ enum Command {
         ax31: bool,
     },
 
-    /// Generate the Phase-2 Wave-1 ARIES ISA truth micro-probe suite (all < 32 KiB, risk-ordered).
+    /// Generate the Phase-2 (Wave 1+2) ARIES ISA truth micro-probe suite (all < 32 KiB, risk-ordered).
     ProbeSuiteP2 {
         /// Output directory for generated Phase-2 .mxq probes, vectors, and manifest.json.
         #[arg(short, long)]
@@ -1102,17 +1104,26 @@ fn main() -> Result<()> {
                         rep.errors().collect::<Vec<_>>()
                     );
                 }
-                let isa_blob = p.mxq.bundles[0]
+                let isa_blobs: Vec<_> = p.mxq.bundles[0]
                     .blobs
                     .iter()
-                    .find(|b| b.kind == BlobKind::Instructions)
-                    .context("missing instructions blob")?;
-                let insts = decode_stream(&isa_blob.data).map_err(anyhow::Error::msg)?;
-                let is_global = item.core_mode == "global4";
-                verify_probe_scoreboard(&insts, 8, false, is_global)
-                    .map_err(|e| anyhow::anyhow!("{} cold-start scoreboard: {e}", p.name))?;
-                verify_probe_scoreboard(&insts, 0, true, is_global)
-                    .map_err(|e| anyhow::anyhow!("{} re-entry scoreboard: {e}", p.name))?;
+                    .filter(|b| b.kind == BlobKind::Instructions)
+                    .collect();
+                if isa_blobs.is_empty() {
+                    bail!("{} missing instructions blob", p.name);
+                }
+                for (bi, isa_blob) in isa_blobs.iter().enumerate() {
+                    let insts = decode_stream(&isa_blob.data).map_err(anyhow::Error::msg)?;
+                    let is_global = insts
+                        .iter()
+                        .any(|w| w.major_opcode() == 0x20 && w.lo == SRAM_GLOBAL_IMEM_BASE);
+                    verify_probe_scoreboard(&insts, 8, false, is_global).map_err(|e| {
+                        anyhow::anyhow!("{} blob#{bi} cold-start scoreboard: {e}", p.name)
+                    })?;
+                    verify_probe_scoreboard(&insts, 0, true, is_global).map_err(|e| {
+                        anyhow::anyhow!("{} blob#{bi} re-entry scoreboard: {e}", p.name)
+                    })?;
+                }
 
                 let mxq_file = format!("{}.mxq", p.name);
                 let input_i8_file = format!("{}.input.i8", p.name);
@@ -1169,7 +1180,7 @@ fn main() -> Result<()> {
             let manifest_path = out.join("manifest.json");
             std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
             println!(
-                "Generated {} Phase-2 Wave-1 ARIES ISA probes in {} (manifest: {})",
+                "Generated {} Phase-2 (Wave 1+2) ARIES ISA probes in {} (manifest: {})",
                 manifest.len(),
                 out.display(),
                 manifest_path.display()
