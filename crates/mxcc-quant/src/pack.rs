@@ -363,7 +363,11 @@ pub fn encode_post_mac_params_per_channel(
                 continue;
             }
             let b = raw_biases[c];
-            let m_pos = raw_mults[c];
+            let shift = (raw_shifts[c] - blk_min_sh).clamp(0, 15);
+            let scale_adj = 2f64.powi(blk_min_sh + shift - raw_shifts[c]);
+            let m_pos = (f64::from(raw_mults[c]) * scale_adj)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
             let m_neg = if (neg_slope - 1.0).abs() < 1e-6 {
                 m_pos
             } else {
@@ -374,10 +378,10 @@ pub fn encode_post_mac_params_per_channel(
                 let acc_scale = f64::from(in_scale) * f64::from(w_scales[c]);
                 let eff_neg = (acc_scale * f64::from(neg_slope.abs())) / f64::from(os).max(1e-12);
                 let (mn, _sh_neg) = decompose_multiplier(eff_neg);
-                mn
+                (f64::from(mn) * scale_adj).round().clamp(0.0, 65535.0) as u16
             };
 
-            let nib = (raw_shifts[c] - blk_min_sh).clamp(0, 15) as u8;
+            let nib = shift as u8;
 
             // 8 x 64-byte channel-planar stripes:
             out[base + lane] = (b & 0xff) as u8;

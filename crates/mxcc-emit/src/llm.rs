@@ -842,16 +842,16 @@ fn compute_per_channel_out_scales(
             *dst = dst.max(yv.abs() / sm_peak);
         }
     }
-    // Keep all 64 channels in each OC tile comfortably within the hardware 0xFF44 4-bit shift
-    // nibble range (<= 1024x within any tile, leaving 5 bits of shift margin) with 1.25x headroom.
+    // Keep all 64 channels in each OC tile within the hardware 0xFF44 4-bit shift nibble range
+    // (<= 256x within any tile) with 1.85x headroom so unseen tokens never clip active neurons at +-127.
     let mut out_scales = vec![0.0f32; oc];
     for blk in 0..oc.div_ceil(64) {
         let s0 = blk * 64;
         let s1 = (s0 + 64).min(oc);
         let tmax = gmax[s0..s1].iter().copied().fold(1e-6f32, f32::max);
-        let floor = tmax / 1024.0;
+        let floor = tmax / 256.0;
         for o in s0..s1 {
-            out_scales[o] = (gmax[o].max(floor) * 1.25 / 127.0).max(1e-7);
+            out_scales[o] = (gmax[o].max(floor) * 1.85 / 127.0).max(1e-7);
         }
     }
     out_scales
@@ -1082,10 +1082,21 @@ pub fn calibrate_llama_smooth_fp32(
         &[(&lm_head_w, cfg.vocab_size, cfg.hidden_size)],
         lm_alpha,
     );
-    calib.out_scales.insert(
-        "lm_head".to_string(),
-        compute_per_channel_out_scales(&lm_xns, &all_logits, &s_lm, cfg.vocab_size),
-    );
+    // LM head MUST use a uniform output scale across all vocabulary rows so unseen target words
+    // with high true logits (+25..+35) are never clipped by calibration-time per-token bounds.
+    let mut lm_gmax = 1e-6f32;
+    for (x, y) in lm_xns.iter().zip(all_logits.iter()) {
+        let sm_peak = x
+            .iter()
+            .zip(s_lm.iter())
+            .fold(1e-7f32, |m, (&xv, &sv)| m.max((xv / sv).abs()));
+        let y_peak = y.iter().fold(0.0f32, |m, &yv| m.max(yv.abs()));
+        lm_gmax = lm_gmax.max(y_peak / sm_peak);
+    }
+    let lm_uniform = (lm_gmax * 1.25 / 127.0).max(1e-7);
+    calib
+        .out_scales
+        .insert("lm_head".to_string(), vec![lm_uniform]);
     calib.smooth_scales.insert("lm_head".to_string(), s_lm);
 
     Ok((all_logits, calib))
