@@ -101,7 +101,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 | Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Silicon-confirmed INT8 `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`, W4 `(2c, 2c+1)` OC-pair packing, and 64-byte planar `i24`/Q0.16 stripes with per-channel output scaling |
 | IMEM bootstrap (`0xFF14`) | Bit-exact match with public single-core and global-core 128-byte bootstrap programs |
 | End-to-end ONNX compile and host sim (`mxcc check`) | Cosine >= 0.999 vs FP32 on synthetic linear, conv, conv-bn-relu, MLP, transformer block, and public AlexNet ONNX |
-| Physical MLA100 silicon execution | Bit-exact on live MLA100 hardware: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) W4A8 8-core fused generation at 14.25 tok/s |
+| Physical MLA100 silicon execution | Bit-exact on live MLA100 hardware: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) W4A8 8-core fused generation |
 
 ## Documentation
 
