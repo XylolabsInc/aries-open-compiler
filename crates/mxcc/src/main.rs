@@ -10,9 +10,10 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel, check_accuracy,
-    compile_llama_to_mxqpack, compile_onnx_file, export_layer0_silicon_probes,
-    forward_llama_fp32_with_calib, load_sim_plan, simulate_mxq, verify_llama_mxqpack,
+    CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_llama_smooth_fp32, check_accuracy, compile_llama_to_mxqpack_calibrated,
+    compile_onnx_file, export_layer0_silicon_probes, load_sim_plan, simulate_mxq,
+    verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -253,9 +254,15 @@ enum Command {
         /// Optional limit on number of transformer layers compiled.
         #[arg(long)]
         max_layers: Option<usize>,
-        /// Optional comma-separated calibration token IDs (runs exact FP32 forward calibration).
+        /// Optional comma-separated calibration token IDs (runs exact FP32 SmoothQuant + per-channel calibration).
         #[arg(long)]
         calib_tokens: Option<String>,
+        /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4; 0.0 disables).
+        #[arg(long)]
+        smooth_alpha: Option<f32>,
+        /// Output-channel shard count per projection for multi-core parallel dispatch (1, 2, 4, or 8).
+        #[arg(long, default_value_t = 1)]
+        oc_shards: usize,
         /// Export all 7 real Layer-0 projections + calibrated inputs + expected.i8 probes into DIR.
         #[arg(long)]
         export_layer0_probes: Option<PathBuf>,
@@ -995,6 +1002,8 @@ fn main() -> Result<()> {
             compress,
             max_layers,
             calib_tokens,
+            smooth_alpha,
+            oc_shards,
             export_layer0_probes,
             verify,
         } => {
@@ -1032,15 +1041,24 @@ fn main() -> Result<()> {
                 chunk_bytes: parse_chunk_mib(chunk_mib)?,
                 compression: CompressionKind::from_str_name(&compress)?,
                 max_layers,
+                smooth_alpha,
+                oc_shards: oc_shards.max(1),
                 ..Default::default()
             };
+            let eff_alpha = opts.effective_smooth_alpha();
 
             let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
                 let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
                 let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
-                let (_, calib_scales) =
-                    forward_llama_fp32_with_calib(&model, &calib_toks, max_layers)?;
-                let (bytes, sum) = compile_llama_to_mxqpack(&model, &opts, Some(&calib_scales))?;
+                let (_, calib_data) = calibrate_llama_smooth_fp32(
+                    &model,
+                    &calib_toks,
+                    max_layers,
+                    eff_alpha,
+                    opts.lm_head_bits,
+                )?;
+                let (bytes, sum) =
+                    compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib_data))?;
                 let l0 = if let Some(ref pdir) = export_layer0_probes {
                     Some(export_layer0_silicon_probes(
                         &model,
@@ -1067,13 +1085,20 @@ fn main() -> Result<()> {
                 };
                 let src = SafetensorsDir::open(&dir)?;
                 let calib_toks_ref = parsed_calib_tokens.clone();
-                let calib_scales = if let Some(ref toks) = calib_toks_ref {
-                    let (_, sc) = forward_llama_fp32_with_calib(&src, toks, max_layers)?;
-                    Some(sc)
+                let calib_data = if let Some(ref toks) = calib_toks_ref {
+                    let (_, cd) = calibrate_llama_smooth_fp32(
+                        &src,
+                        toks,
+                        max_layers,
+                        eff_alpha,
+                        opts.lm_head_bits,
+                    )?;
+                    Some(cd)
                 } else {
                     None
                 };
-                let (bytes, sum) = compile_llama_to_mxqpack(&src, &opts, calib_scales.as_ref())?;
+                let (bytes, sum) =
+                    compile_llama_to_mxqpack_calibrated(&src, &opts, calib_data.as_ref())?;
                 let l0 = if let Some(ref pdir) = export_layer0_probes {
                     let toks = calib_toks_ref.as_deref().unwrap_or(&[0, 1, 2, 3]);
                     Some(export_layer0_silicon_probes(&src, &bytes, toks, pdir)?)

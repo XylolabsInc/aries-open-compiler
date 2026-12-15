@@ -20,7 +20,8 @@ use mxcc_isa::{
 };
 use mxcc_quant::{
     ARIES_POST_MAC_SHIFT_OFFSET, align_up, encode_post_mac_params,
-    pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
+    encode_post_mac_params_per_channel, pack_weights_aries_int4_with_interleave,
+    pack_weights_aries_int8,
 };
 
 use crate::{CoreMode, SimOp, SimOpKind, SimPlan, TargetError};
@@ -81,8 +82,10 @@ pub struct AriesGemmSpec<'a> {
     pub bias: Option<&'a [f32]>,
     /// Input activation quantization scale.
     pub in_scale: f32,
-    /// Output activation quantization scale.
+    /// Scalar output activation quantization scale (used when `out_scales` is `None`).
     pub out_scale: f32,
+    /// Optional per-output-channel hardware `0xFF44` scales `[N]` (eliminates output channel outlier crushing).
+    pub out_scales: Option<&'a [f32]>,
     /// MXQ container format version (`7` or `8`).
     pub mxq_version: u16,
     /// Execution core mode (`Single` for Stage 2).
@@ -1062,8 +1065,17 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         Some(b) => b.to_vec(),
         None => vec![0.0f32; spec.n],
     };
-    let (mut p_bytes, base_shift) =
-        encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0);
+    let (mut p_bytes, base_shift) = if let Some(os) = spec.out_scales {
+        if os.len() != spec.n {
+            return Err(TargetError::Lowering {
+                node: spec.name.to_string(),
+                message: format!("out_scales length {} != N {}", os.len(), spec.n),
+            });
+        }
+        encode_post_mac_params_per_channel(&bias_vec, spec.in_scale, spec.w_scales, os, 1.0)
+    } else {
+        encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
+    };
     // Allow knobs.param_shift_offset to adjust every tile's byte[496] if calibrated on silicon
     if spec.knobs.param_shift_offset != ARIES_POST_MAC_SHIFT_OFFSET {
         let delta = spec.knobs.param_shift_offset - ARIES_POST_MAC_SHIFT_OFFSET;
@@ -1208,7 +1220,11 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         locs: vec![single_core_loc(out_addr)],
         u0: 0,
         u1: 0,
-        tensor_flags: 0x0002,
+        tensor_flags: if spec.out_scales.is_some() {
+            0x0003
+        } else {
+            0x0002
+        },
         dtype_code: 7,
         layout_ver: 1,
         orig_shape: out_hwc,
@@ -1216,7 +1232,10 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         padded_shape: out_hwc_pad,
         dynamic_axes: [-1, -1, -1],
         quant_mode: 0,
-        scales: vec![spec.out_scale],
+        scales: match spec.out_scales {
+            Some(os) => os.to_vec(),
+            None => vec![spec.out_scale],
+        },
         scales_checksum: 0,
         zero_points: vec![],
         zp_checksum: 0,

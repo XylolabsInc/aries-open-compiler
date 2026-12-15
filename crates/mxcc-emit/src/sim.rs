@@ -24,7 +24,7 @@ fn quantize_f32_to_i8(x: f32, scale: f32) -> i8 {
 fn requant_fixed(acc_i64: i64, mult_q16: u16, total_shift: i32) -> i8 {
     // Fixed-point: round(acc * mult_q16 / 2^(16 + total_shift))
     let scaled = (acc_i64 as f64) * (f64::from(mult_q16) / 65536.0) * 2.0f64.powi(-total_shift);
-    scaled.round().clamp(-127.0, 127.0) as i8
+    scaled.round().clamp(-128.0, 127.0) as i8
 }
 
 #[derive(Debug, Clone)]
@@ -84,11 +84,12 @@ pub fn simulate_mxq(mxq: &MxqFile, input: &TensorF32) -> Result<TensorF32, Strin
         .first()
         .and_then(|t| t.scales.first().copied())
         .unwrap_or(plan.input_scale);
-    let out_scale_final = bundle
+    let out_scales_final: Vec<f32> = bundle
         .outputs
         .first()
-        .and_then(|t| t.scales.first().copied())
-        .unwrap_or(plan.output_scale);
+        .filter(|t| !t.scales.is_empty())
+        .map(|t| t.scales.clone())
+        .unwrap_or_else(|| vec![plan.output_scale]);
 
     let params_bytes: &[u8] = plan
         .params_blob_idx
@@ -241,42 +242,76 @@ pub fn simulate_mxq(mxq: &MxqFile, input: &TensorF32) -> Result<TensorF32, Strin
                 let lut = lut_byte_offset.map(|off| &lut_bytes[off..off + 256]);
 
                 let mut q_out = vec![0i8; rows * (*oc)];
-                q_out
-                    .par_chunks_mut(*oc)
-                    .enumerate()
-                    .for_each(|(r, row_out)| {
-                        let x_row = &x.q[r * (*ic)..(r + 1) * (*ic)];
-                        for o in 0..*oc {
-                            let w_row = &w_q[o * (*ic)..(o + 1) * (*ic)];
-                            let p = ch_params[o];
-                            let total_shift = if p.base_shift_hw > 0 {
-                                p.total_q16_shift()
-                            } else {
-                                *base_shift + i32::from(p.shift_lo)
-                            };
-                            let acc: i64 = if let Some(sm) = smooth_scales {
-                                let mut f_acc = f64::from(p.bias_i24);
-                                for k in 0..*ic {
-                                    f_acc += (f64::from(x_row[k]) / f64::from(sm[k]))
-                                        * f64::from(w_row[k]);
-                                }
-                                f_acc.round() as i64
-                            } else {
-                                let mut a = i64::from(p.bias_i24);
-                                for k in 0..*ic {
-                                    a += i64::from(x_row[k]) * i64::from(w_row[k]);
-                                }
-                                a
-                            };
-                            let mut qv = requant_fixed(acc, p.mult_pos, total_shift);
-                            if let Some(l) = lut {
-                                qv = l[qv as u8 as usize] as i8;
-                            } else if *act == FusedAct::Relu {
-                                qv = qv.max(0);
+                if rows == 1 && *oc >= 256 {
+                    let x_row = &x.q[..*ic];
+                    q_out.par_iter_mut().enumerate().for_each(|(o, dst)| {
+                        let w_row = &w_q[o * (*ic)..(o + 1) * (*ic)];
+                        let p = ch_params[o];
+                        let total_shift = if p.base_shift_hw > 0 {
+                            p.total_q16_shift()
+                        } else {
+                            *base_shift + i32::from(p.shift_lo)
+                        };
+                        let acc: i64 = if let Some(sm) = smooth_scales {
+                            let mut f_acc = f64::from(p.bias_i24);
+                            for k in 0..*ic {
+                                f_acc +=
+                                    (f64::from(x_row[k]) / f64::from(sm[k])) * f64::from(w_row[k]);
                             }
-                            row_out[o] = qv;
+                            f_acc.round() as i64
+                        } else {
+                            let mut a = i64::from(p.bias_i24);
+                            for k in 0..*ic {
+                                a += i64::from(x_row[k]) * i64::from(w_row[k]);
+                            }
+                            a
+                        };
+                        let mut qv = requant_fixed(acc, p.mult_pos, total_shift);
+                        if let Some(l) = lut {
+                            qv = l[qv as u8 as usize] as i8;
+                        } else if *act == FusedAct::Relu {
+                            qv = qv.max(0);
                         }
+                        *dst = qv;
                     });
+                } else {
+                    q_out
+                        .par_chunks_mut(*oc)
+                        .enumerate()
+                        .for_each(|(r, row_out)| {
+                            let x_row = &x.q[r * (*ic)..(r + 1) * (*ic)];
+                            for o in 0..*oc {
+                                let w_row = &w_q[o * (*ic)..(o + 1) * (*ic)];
+                                let p = ch_params[o];
+                                let total_shift = if p.base_shift_hw > 0 {
+                                    p.total_q16_shift()
+                                } else {
+                                    *base_shift + i32::from(p.shift_lo)
+                                };
+                                let acc: i64 = if let Some(sm) = smooth_scales {
+                                    let mut f_acc = f64::from(p.bias_i24);
+                                    for k in 0..*ic {
+                                        f_acc += (f64::from(x_row[k]) / f64::from(sm[k]))
+                                            * f64::from(w_row[k]);
+                                    }
+                                    f_acc.round() as i64
+                                } else {
+                                    let mut a = i64::from(p.bias_i24);
+                                    for k in 0..*ic {
+                                        a += i64::from(x_row[k]) * i64::from(w_row[k]);
+                                    }
+                                    a
+                                };
+                                let mut qv = requant_fixed(acc, p.mult_pos, total_shift);
+                                if let Some(l) = lut {
+                                    qv = l[qv as u8 as usize] as i8;
+                                } else if *act == FusedAct::Relu {
+                                    qv = qv.max(0);
+                                }
+                                row_out[o] = qv;
+                            }
+                        });
+                }
 
                 SimTensor {
                     shape: op.out_shape.clone(),
@@ -715,13 +750,24 @@ pub fn simulate_mxq(mxq: &MxqFile, input: &TensorF32) -> Result<TensorF32, Strin
         .get(&plan.output_vid)
         .ok_or_else(|| "sim output tensor missing".to_string())?;
     let mut out = final_t.to_f32();
-    // Ensure output scale matches @OPT descriptor
-    if (final_t.scale - out_scale_final).abs() > 1e-12 {
+    // Ensure output scale(s) match @OPT descriptor (supports both scalar and per-channel scales)
+    if out_scales_final.len() > 1 {
+        let oc = out_scales_final.len();
         out.data = final_t
             .q
             .iter()
-            .map(|&v| f32::from(v) * out_scale_final)
+            .enumerate()
+            .map(|(i, &v)| f32::from(v) * out_scales_final[i % oc])
             .collect();
+    } else {
+        let out_scale_final = out_scales_final[0];
+        if (final_t.scale - out_scale_final).abs() > 1e-12 {
+            out.data = final_t
+                .q
+                .iter()
+                .map(|&v| f32::from(v) * out_scale_final)
+                .collect();
+        }
     }
     Ok(out)
 }

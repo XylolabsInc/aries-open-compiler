@@ -19,9 +19,10 @@ use mxcc_target::{AriesMla100, CompileTargetOptions, Target};
 use thiserror::Error;
 
 pub use llm::{
-    CompileLlmOptions, CompileLlmSummary, LlamaConfig, LlamaWeightSource, LlmVerifyReport,
-    SafetensorsDir, SyntheticLlamaModel, compile_llama_to_mxqpack, export_layer0_silicon_probes,
-    forward_llama_fp32_with_calib, verify_llama_mxqpack,
+    CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,
+    LlamaWeightSource, LlmVerifyReport, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_llama_smooth_fp32, compile_llama_to_mxqpack, compile_llama_to_mxqpack_calibrated,
+    export_layer0_silicon_probes, forward_llama_fp32_with_calib, verify_llama_mxqpack,
 };
 pub use sim::{load_sim_plan, simulate_mxq};
 
@@ -406,6 +407,7 @@ mod tests {
                 bias: None,
                 in_scale: 0.05,
                 out_scale: 0.05,
+                out_scales: None,
                 mxq_version: 7,
                 core_mode: CoreMode::Single,
                 knobs: mxcc_target::AriesGemmIsaKnobs::default(),
@@ -528,6 +530,27 @@ mod tests {
             "sharded BF16 W4/lm8 top1_matches {}/{} too low",
             ver.top1_matches,
             ver.tokens_checked
+        );
+
+        // Verify SmoothQuant + per-channel 0xFF44 out_scales + 2-shard multi-core OC partitioning
+        let (_, smooth_calib) =
+            calibrate_llama_smooth_fp32(&st_dir, &tokens, None, 0.75, 8).expect("smooth calib");
+        let sharded_opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::MinMax,
+            oc_shards: 2,
+            ..Default::default()
+        };
+        let (sharded_pack, sharded_sum) =
+            compile_llama_to_mxqpack_calibrated(&st_dir, &sharded_opts, Some(&smooth_calib))
+                .expect("compile sharded smooth");
+        assert_eq!(sharded_sum.subgraphs_emitted, 30);
+        let ver_sh = verify_llama_mxqpack(&st_dir, &sharded_pack, &tokens).expect("verify sharded");
+        assert!(
+            ver_sh.mean_logit_cosine > 0.99,
+            "SmoothQuant + per-channel 0xFF44 sharded W8 cosine too low: {}",
+            ver_sh.mean_logit_cosine
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

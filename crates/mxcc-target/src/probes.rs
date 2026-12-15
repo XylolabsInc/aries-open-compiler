@@ -1883,6 +1883,7 @@ pub fn build_compile_gemm_probe(
         bias: Some(&bias),
         in_scale: 1.0,
         out_scale: 1.0,
+        out_scales: None,
         mxq_version: 7,
         core_mode: CoreMode::Single,
         knobs: AriesGemmIsaKnobs::default(),

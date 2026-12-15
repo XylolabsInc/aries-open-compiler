@@ -308,12 +308,13 @@ pub fn encode_post_mac_params_direct(
 }
 
 /// Encode per-channel post-MAC parameters into ARIES `0xFF44` 64-byte channel-planar stripes
-/// (512 bytes per 64 output channels). Returns `(bytes, min_q16_shift)`.
-pub fn encode_post_mac_params(
+/// (512 bytes per 64 output channels) using an explicit per-output-channel `out_scales[oc]`.
+/// Returns `(bytes, min_q16_shift)`.
+pub fn encode_post_mac_params_per_channel(
     bias_fp32: &[f32],
     in_scale: f32,
     w_scales: &[f32],
-    out_scale: f32,
+    out_scales: &[f32],
     neg_slope: f32,
 ) -> (Vec<u8>, i32) {
     let oc = w_scales.len();
@@ -322,8 +323,12 @@ pub fn encode_post_mac_params(
     let mut raw_biases = Vec::with_capacity(oc);
 
     for (c, &ws) in w_scales.iter().enumerate() {
+        let os = out_scales
+            .get(c)
+            .copied()
+            .unwrap_or_else(|| out_scales.first().copied().unwrap_or(1.0));
         let acc_scale = f64::from(in_scale) * f64::from(ws);
-        let eff = acc_scale / f64::from(out_scale).max(1e-12);
+        let eff = acc_scale / f64::from(os).max(1e-12);
         let (m, sh) = decompose_multiplier(eff);
         let b = if acc_scale > 1e-12 {
             (f64::from(bias_fp32.get(c).copied().unwrap_or(0.0)) / acc_scale)
@@ -362,9 +367,12 @@ pub fn encode_post_mac_params(
             let m_neg = if (neg_slope - 1.0).abs() < 1e-6 {
                 m_pos
             } else {
+                let os = out_scales
+                    .get(c)
+                    .copied()
+                    .unwrap_or_else(|| out_scales.first().copied().unwrap_or(1.0));
                 let acc_scale = f64::from(in_scale) * f64::from(w_scales[c]);
-                let eff_neg =
-                    (acc_scale * f64::from(neg_slope.abs())) / f64::from(out_scale).max(1e-12);
+                let eff_neg = (acc_scale * f64::from(neg_slope.abs())) / f64::from(os).max(1e-12);
                 let (mn, _sh_neg) = decompose_multiplier(eff_neg);
                 mn
             };
@@ -388,6 +396,20 @@ pub fn encode_post_mac_params(
         out[base + 496] = base_shift_hw;
     }
     (out, global_base_shift)
+}
+
+/// Encode per-channel post-MAC parameters into ARIES `0xFF44` 64-byte channel-planar stripes
+/// (512 bytes per 64 output channels) using a single scalar `out_scale`.
+/// Returns `(bytes, min_q16_shift)`.
+pub fn encode_post_mac_params(
+    bias_fp32: &[f32],
+    in_scale: f32,
+    w_scales: &[f32],
+    out_scale: f32,
+    neg_slope: f32,
+) -> (Vec<u8>, i32) {
+    let out_scales = vec![out_scale; w_scales.len()];
+    encode_post_mac_params_per_channel(bias_fp32, in_scale, w_scales, &out_scales, neg_slope)
 }
 
 /// Decode ARIES `0xFF44` 64-byte channel-planar stripes back to per-channel parameters.

@@ -98,6 +98,28 @@ mod tests {
         assert_eq!(id_dec[0].shift_lo, 0);
         assert_eq!(id_dec[0].base_shift_hw, 22);
         assert!((id_dec[0].eff_scale_pos() - 1.0).abs() < 1e-12);
+
+        // Per-channel out_scales spanning 500x dynamic range within a single 64-channel OC tile
+        let out_scales: Vec<f32> = (0..oc)
+            .map(|c| {
+                if c == 7 {
+                    5.0
+                } else {
+                    0.01 + (c as f32) * 0.0005
+                }
+            })
+            .collect();
+        let (pc_bytes, _) =
+            encode_post_mac_params_per_channel(&bias, 0.02, &w_scales, &out_scales, 1.0);
+        let pc_dec = decode_post_mac_params(&pc_bytes, oc);
+        for c in 0..oc {
+            let eff_true = (0.02f64 * f64::from(w_scales[c])) / f64::from(out_scales[c]);
+            let eff_recon = pc_dec[c].eff_scale_pos();
+            assert!(
+                (eff_recon - eff_true).abs() / eff_true < 1e-4,
+                "ch {c}: recon={eff_recon} true={eff_true}"
+            );
+        }
     }
 
     #[test]
