@@ -5,6 +5,8 @@
 
 pub mod from_onnx;
 pub mod ir;
+mod spatial;
+pub use spatial::Spatial;
 pub mod passes;
 
 pub use from_onnx::{IrError, Result, from_onnx, infer_shapes};
@@ -42,5 +44,29 @@ mod tests {
         assert_eq!(summary.rmsnorm_fused, 2);
         assert_eq!(summary.gqa_fused, 1);
         assert_eq!(summary.swiglu_fused, 1);
+    }
+
+    #[test]
+    fn constant_relu6_and_bad_depthwise_group() {
+        let mut m = load_bytes(&generate_synthetic_onnx("inverted").unwrap()).unwrap();
+        let mut graph = from_onnx(&m).unwrap();
+        optimize(&mut graph).unwrap();
+        assert!(matches!(
+            graph.nodes[0].op,
+            Op::Conv2d {
+                act: FusedAct::Clip { min: 0., max: 6. },
+                groups: 2,
+                ..
+            }
+        ));
+        m.nodes[0]
+            .attrs
+            .insert("group".into(), mxcc_onnx::AttrValue::Int(3));
+        assert!(from_onnx(&m).is_err());
+        m.nodes[0]
+            .attrs
+            .insert("group".into(), mxcc_onnx::AttrValue::Int(2));
+        m.initializers.remove("hi");
+        assert!(from_onnx(&m).is_err());
     }
 }

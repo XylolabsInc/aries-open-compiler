@@ -156,7 +156,12 @@ impl XyloDynParams {
     }
 
     /// Append an arbitrary named BAR4 slot (for VLM, ASR, or MoE dynamic metadata).
-    pub fn with_named_slot(mut self, name: impl Into<String>, offset: u32, cluster_mask: u32) -> Self {
+    pub fn with_named_slot(
+        mut self,
+        name: impl Into<String>,
+        offset: u32,
+        cluster_mask: u32,
+    ) -> Self {
         let key = name.into();
         self.slots.push(DynParamSlot {
             name: key.clone(),

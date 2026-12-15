@@ -8,7 +8,14 @@ pub mod isa;
 pub mod validate;
 
 pub use diff::{DiffEntry, diff_containers};
-pub use isa::{DecodedOp, Instruction, decode_stream, emit_imem_bootstrap, encode_stream};
+pub use isa::{
+    DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
+    DEP_MAC_OUT, DEP_MAC0, DEP_MAC1, DEP_SFU, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT,
+    DEP_VEC, DecodedOp, Instruction, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A,
+    SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_DONE_DOORBELL, SRAM_DUMMY_SCRATCH, SRAM_IMEM_BASE,
+    SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, decode_stream,
+    emit_imem_bootstrap, encode_stream,
+};
 pub use validate::{Finding, Severity, ValidationReport, validate_container};
 
 #[cfg(test)]
@@ -51,7 +58,10 @@ mod tests {
         assert_eq!(words[0], Instruction::new(0x6800_0000, 0x0000_0040));
         assert_eq!(words[1], Instruction::new(0x2000_0008, 0x03ac_49c0));
         assert_eq!(words[2], Instruction::new(0x6800_0040, 0x0000_0000));
-        assert_eq!(words[3], Instruction::new(0x2400_0187, (0x1000u32 << 16) | 4));
+        assert_eq!(
+            words[3],
+            Instruction::new(0x2400_0187, (0x1000u32 << 16) | 4)
+        );
         assert_eq!(words[4], Instruction::new(0x2000_0009, 0x0080_0000));
         assert_eq!(words[5], Instruction::new(0x0400_0000, 0x0040_0000));
         assert_eq!(words[6], Instruction::new(0x0c24_0c30, 0xe48c_0800));
@@ -87,5 +97,48 @@ mod tests {
         assert_eq!(ep[0], Instruction::new(0x2000_0036, 0x0060_0040));
         assert_eq!(ep[4], Instruction::new(0x2000_0007, 0x0081_ffc0));
         assert_eq!(ep[5], Instruction::new(0x0c20_0000, 0x0381_0800));
+    }
+
+    #[test]
+    fn mac_exec_10_sram_region_and_engine_init_match_public_streams() {
+        // Engine init dummy MAC word observed verbatim across AlexNet, MobileNetV2, Qwen2.5
+        let init_mac = Instruction::mac_exec_10([0, 7, 1, 0, 0, 0, 0, 0, 6, 0], 0x20);
+        assert_eq!(
+            init_mac,
+            Instruction::new((0x10u32 << 24) | 0x0007_0800, 0x0000_c020)
+        );
+
+        // MobileNetV2 [0x00d6] single-tile 1x1 MAC (r0, r29, r26, r0, r0, r30, r31, r0, r0, r0)
+        let mob_mac = Instruction::mac_exec_10([0, 29, 26, 0, 0, 30, 31, 0, 0, 0], 0x00);
+        assert_eq!(
+            mob_mac,
+            Instruction::new((0x10u32 << 24) | 0x001d_d001, 0xef80_0000)
+        );
+        assert_eq!(
+            mob_mac.decode(),
+            DecodedOp::MacExec {
+                regs: [0, 29, 26, 0, 0, 30, 31, 0, 0, 0],
+                flags: 0x00,
+                raw_hi: 0x001d_d001,
+                raw_lo: 0xef80_0000,
+            }
+        );
+
+        // Qwen2.5 [0x02c0] W4 k_proj MAC_13 (r31, r1, r23, r0, r5, r24, r26, r0, r25, r0)
+        let qwen_w4 = Instruction::mac_exec_10([31, 1, 23, 0, 5, 24, 26, 0, 25, 0], 0x00);
+        assert_eq!(qwen_w4, Instruction::new(0x13e1_b80b, 0x8d03_2000));
+
+        // Qwen2.5 [0x0264] SRAM_08 ch=0x9 slot=r38 umask=r35 zero=r0 sram=r46 len=r45
+        let s8 = Instruction::sram_region(0x9, 38, 35, 0, 46, 45);
+        assert_eq!(s8, Instruction::new(0x0899_a302, 0xeb40_0801));
+
+        // Engine init is exact 48 words ending with DEP_06 ch=0x9 sig=0x0003 wait=0x0003
+        let init = Instruction::single_core_engine_init();
+        assert_eq!(init.len(), 48);
+        assert_eq!(
+            init[23],
+            Instruction::new((0x10u32 << 24) | 0x0007_0800, 0x0000_c020)
+        );
+        assert_eq!(init[47], Instruction::new(0x0690_0000, 0x0003_0003));
     }
 }

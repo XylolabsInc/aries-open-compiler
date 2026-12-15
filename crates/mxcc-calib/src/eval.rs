@@ -49,6 +49,14 @@ fn eval_conv2d(
     let oh = (ih + pads[0] + pads[2] - eff_kh) / strides[0] + 1;
     let ow = (iw + pads[1] + pads[3] - eff_kw) / strides[1] + 1;
 
+    let conv = crate::conv::ConvPlane {
+        input: [ih, iw],
+        output: [oh, ow],
+        kernel: [kh, kw],
+        strides,
+        dilations,
+        pads,
+    };
     let mut out = vec![0.0f32; n * oc * oh * ow];
     let hw_out = oh * ow;
 
@@ -62,33 +70,15 @@ fn eval_conv2d(
             let bval = bias.map(|bb| bb[o]).unwrap_or(0.0);
             let w_off_o = o * ic_g * kh * kw;
 
-            for y in 0..oh {
-                let iy_base = (y * strides[0]) as isize - pads[0] as isize;
-                for x_pos in 0..ow {
-                    let ix_base = (x_pos * strides[1]) as isize - pads[1] as isize;
-                    let mut acc = bval;
-                    for c_local in 0..ic_g {
-                        let ic_idx = ic_start + c_local;
-                        let in_ch_base = (b * ic + ic_idx) * ih * iw;
-                        let w_ch_base = w_off_o + c_local * kh * kw;
-                        for ky in 0..kh {
-                            let iy = iy_base + (ky * dilations[0]) as isize;
-                            if iy < 0 || iy >= ih as isize {
-                                continue;
-                            }
-                            let in_row = in_ch_base + (iy as usize) * iw;
-                            let w_row = w_ch_base + ky * kw;
-                            for kx in 0..kw {
-                                let ix = ix_base + (kx * dilations[1]) as isize;
-                                if ix < 0 || ix >= iw as isize {
-                                    continue;
-                                }
-                                acc += x.data[in_row + ix as usize] * w_data[w_row + kx];
-                            }
-                        }
-                    }
-                    plane[y * ow + x_pos] = apply_fused_act(acc, act);
-                }
+            let start = (b * ic + ic_start) * ih * iw;
+            plane.fill(bval);
+            conv.accumulate(
+                &x.data[start..start + ic_g * ih * iw],
+                &w_data[w_off_o..w_off_o + ic_g * kh * kw],
+                plane,
+            );
+            for v in plane {
+                *v = apply_fused_act(*v, act);
             }
         });
 
@@ -135,7 +125,10 @@ fn eval_matmul(a: &TensorF32, b: &TensorF32) -> TensorF32 {
     let k = a.shape[rank - 1];
     let n = b.shape[b.shape.len() - 1];
     let batch: usize = a.shape[..rank - 2].iter().product::<usize>().max(1);
-    let b_batch: usize = b.shape[..b.shape.len() - 2].iter().product::<usize>().max(1);
+    let b_batch: usize = b.shape[..b.shape.len() - 2]
+        .iter()
+        .product::<usize>()
+        .max(1);
     let mut out_shape = a.shape[..rank - 2].to_vec();
     out_shape.push(m);
     out_shape.push(n);
@@ -225,6 +218,19 @@ pub fn eval_graph_f32(
                 data: wt.data.clone(),
             },
             Op::Identity => get(0)?.clone(),
+            Op::Spatial(op) => {
+                let tensors = (0..node.inputs.len())
+                    .map(get)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let inputs: Vec<_> = tensors
+                    .iter()
+                    .map(|t| (t.shape.as_slice(), t.data.as_slice()))
+                    .collect();
+                TensorF32 {
+                    shape: graph.value(node.output).ty.shape.clone(),
+                    data: op.apply(&inputs, |_, v| v)?,
+                }
+            }
             Op::Conv2d {
                 weight,
                 bias,
@@ -310,7 +316,11 @@ pub fn eval_graph_f32(
                 let x = get(0)?;
                 let mut data = x.data.clone();
                 let half = head_dim / 2;
-                let seq = x.shape.get(x.shape.len().saturating_sub(2)).copied().unwrap_or(1);
+                let seq = x
+                    .shape
+                    .get(x.shape.len().saturating_sub(2))
+                    .copied()
+                    .unwrap_or(1);
                 for (row_idx, row) in data.chunks_exact_mut(*head_dim).enumerate() {
                     let pos = (row_idx % seq) as f32;
                     for i in 0..half {
@@ -377,14 +387,22 @@ pub fn eval_graph_f32(
                 let x = get(0)?;
                 TensorF32 {
                     shape: x.shape.clone(),
-                    data: x.data.iter().map(|&v| apply_fused_act(v, FusedAct::Gelu)).collect(),
+                    data: x
+                        .data
+                        .iter()
+                        .map(|&v| apply_fused_act(v, FusedAct::Gelu))
+                        .collect(),
                 }
             }
             Op::Silu => {
                 let x = get(0)?;
                 TensorF32 {
                     shape: x.shape.clone(),
-                    data: x.data.iter().map(|&v| apply_fused_act(v, FusedAct::Silu)).collect(),
+                    data: x
+                        .data
+                        .iter()
+                        .map(|&v| apply_fused_act(v, FusedAct::Silu))
+                        .collect(),
                 }
             }
             Op::Sigmoid => {
@@ -608,12 +626,14 @@ pub fn generate_synthetic_calib(shape: &[usize], num_samples: usize, seed: u64) 
     let numel: usize = shape.iter().product::<usize>().max(1);
     let mut st = seed.wrapping_add(0x517c_c1b7_2722_0a95);
     let mut next_u = || {
-        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        ((st >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0
+        st = st
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((st >> 32) as f32) / (u32::MAX as f32 * 0.5) - 1.0
     };
     (0..num_samples)
         .map(|_| {
-            // Sum of 3 uniforms approximates N(0, 1) cleanly
+            // Sum of three centered uniforms, scaled into [-1.5, 1.5]
             let data: Vec<f32> = (0..numel)
                 .map(|_| (next_u() + next_u() + next_u()) * 0.5)
                 .collect();
@@ -642,16 +662,42 @@ pub fn calibrate(
         .first()
         .ok_or_else(|| "graph has no inputs".to_string())?;
 
-    for sample in samples {
+    if samples.is_empty() {
+        return Err("empty calibration set".into());
+    }
+    // Cap storage independently of image count. MinMax observes every element.
+    let quota = (65536 / samples.len()).clamp(1, 16384);
+    for (sample_idx, sample) in samples.iter().enumerate() {
+        if sample.shape != graph.value(inp_id).ty.shape
+            || sample.data.len() != graph.value(inp_id).ty.numel()
+        {
+            return Err(format!(
+                "calibration sample {sample_idx} does not match {:?}",
+                graph.value(inp_id).ty.shape
+            ));
+        }
         let mut feed = HashMap::new();
         feed.insert(inp_id, sample.clone());
         let env = eval_graph_f32(graph, &feed)?;
 
         for (&vid, t) in &env {
             let entry = pooled.entry(vid).or_default();
-            // Subsample very large activations cleanly so RAM stays compact
-            let stride = (t.data.len() / 16384).max(1);
-            entry.extend(t.data.iter().step_by(stride).copied());
+            if t.data.iter().any(|x| !x.is_finite()) {
+                return Err(format!(
+                    "non-finite calibration value at {}",
+                    graph.value(vid).name
+                ));
+            }
+            if !matches!(act_method, ActQuantMethod::MinMax) {
+                let stride = t.data.len().div_ceil(quota).max(1);
+                entry.extend(
+                    t.data
+                        .iter()
+                        .skip(sample_idx % stride)
+                        .step_by(stride)
+                        .copied(),
+                );
+            }
 
             // Track per-channel absmax and mean (C is dim 1 for 4D NCHW, last dim otherwise)
             let c_dim = if t.shape.len() == 4 {
@@ -716,7 +762,21 @@ pub fn calibrate(
 
     let mut value_scales = HashMap::new();
     for (vid, vals) in pooled {
-        value_scales.insert(vid, compute_activation_scale(&vals, act_method));
+        let observations = if matches!(act_method, ActQuantMethod::MinMax) {
+            &ch_absmax[&vid]
+        } else {
+            &vals
+        };
+        value_scales.insert(vid, compute_activation_scale(observations, act_method));
+    }
+    // Views preserve the input bytes. Use the same scale for the following MAC.
+    for n in &graph.nodes {
+        if matches!(
+            n.op,
+            Op::Flatten { .. } | Op::Transpose { .. } | Op::Reshape { .. } | Op::Identity
+        ) {
+            value_scales.insert(n.output, value_scales[&n.inputs[0]]);
+        }
     }
     let mut value_means = HashMap::new();
     for (vid, (sums, cnt)) in means_acc {

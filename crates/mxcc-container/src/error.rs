@@ -5,7 +5,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ContainerError {
-    #[error("unexpected end of file at offset 0x{offset:x} (needed {needed} bytes, {remaining} left)")]
+    #[error(
+        "unexpected end of file at offset 0x{offset:x} (needed {needed} bytes, {remaining} left)"
+    )]
     UnexpectedEof {
         offset: usize,
         needed: usize,
@@ -28,7 +30,9 @@ pub enum ContainerError {
     #[error("expected sentinel 0x78563412 at offset 0x{offset:x}, got 0x{found:08x}")]
     InvalidSentinel { offset: usize, found: u32 },
 
-    #[error("checksum mismatch in {context} at offset 0x{offset:x}: expected 0x{expected:08x}, computed 0x{computed:08x}")]
+    #[error(
+        "checksum mismatch in {context} at offset 0x{offset:x}: expected 0x{expected:08x}, computed 0x{computed:08x}"
+    )]
     ChecksumMismatch {
         context: &'static str,
         offset: usize,

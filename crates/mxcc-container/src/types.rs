@@ -149,7 +149,7 @@ pub struct TensorDesc {
     pub locs: Vec<TargetLoc>,
     pub u0: u32,
     pub u1: u32,
-    /// Bit 0: per-channel scales (`orig_shape[2]`) vs scalar (1).
+    /// Bit 0: per-channel scales (`logical_shape[2]`) vs scalar (1).
     /// Bit 1: scatter-gather host copy map present.
     /// Bit 13 (`0x2000`): per-tensor `i8` zero-point byte present.
     pub tensor_flags: u32,

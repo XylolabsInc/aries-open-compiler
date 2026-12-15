@@ -80,7 +80,13 @@ pub fn fuse_conv_bn(graph: &mut Graph) -> usize {
         let Some(&conv_idx) = prod.get(&bn_in) else {
             continue;
         };
-        if !matches!(graph.nodes[conv_idx].op, Op::Conv2d { act: FusedAct::None, .. }) {
+        if !matches!(
+            graph.nodes[conv_idx].op,
+            Op::Conv2d {
+                act: FusedAct::None,
+                ..
+            }
+        ) {
             continue;
         }
         let scale = scale.clone();

@@ -3,10 +3,14 @@
 
 //! Calibration runner, FP32 reference graph evaluator, and `.npy` array I/O.
 
+pub mod conv;
 pub mod eval;
 pub mod npy;
 
-pub use eval::{CalibrationStats, TensorF32, apply_fused_act, calibrate, eval_graph_f32, generate_synthetic_calib};
+pub use eval::{
+    CalibrationStats, TensorF32, apply_fused_act, calibrate, eval_graph_f32,
+    generate_synthetic_calib,
+};
 pub use npy::{NpyArray, NpyError, read_npy_f32, write_npy_f32};
 
 #[cfg(test)]
@@ -79,9 +83,23 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "transformer fusion max_diff={max_diff}");
 
-        let stats = calibrate(&g_opt, &samples, ActQuantMethod::Percentile(99.99), true)
-            .expect("calib");
+        let stats =
+            calibrate(&g_opt, &samples, ActQuantMethod::Percentile(99.99), true).expect("calib");
         assert!(!stats.value_scales.is_empty());
         assert!(!stats.linear_hessians.is_empty());
+    }
+
+    #[test]
+    fn minmax_sees_outliers_and_rejects_invalid_samples() {
+        let model = load_bytes(&generate_synthetic_onnx("residual").unwrap()).unwrap();
+        let g = from_onnx(&model).unwrap();
+        let mut samples = generate_synthetic_calib(&[1, 2, 4, 4], 2, 1);
+        samples[1].data[11] = -127.;
+        let stats = calibrate(&g, &samples, ActQuantMethod::MinMax, false).unwrap();
+        assert_eq!(stats.value_scales[&g.inputs[0]], 1.);
+        samples[0].data[0] = f32::NAN;
+        assert!(calibrate(&g, &samples, ActQuantMethod::MinMax, false).is_err());
+        samples[0].data.clear();
+        assert!(calibrate(&g, &samples, ActQuantMethod::MinMax, false).is_err());
     }
 }

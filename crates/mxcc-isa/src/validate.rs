@@ -79,7 +79,9 @@ fn check_npu_addr(addr: u64, size: u64, loc: &str, report: &mut ValidationReport
     if !in_ddr && !in_bar4 {
         report.err(
             loc,
-            format!("NPU address range [0x{addr:010x}..0x{end:010x}) outside valid DDR and BAR4 windows"),
+            format!(
+                "NPU address range [0x{addr:010x}..0x{end:010x}) outside valid DDR and BAR4 windows"
+            ),
         );
         return;
     }
@@ -102,7 +104,10 @@ fn validate_isa_blob(
     let Ok(insts) = decode_stream(&blob.data) else {
         report.err(
             loc_label,
-            format!("instruction blob size {} is not 8-byte aligned", blob.data.len()),
+            format!(
+                "instruction blob size {} is not 8-byte aligned",
+                blob.data.len()
+            ),
         );
         return;
     };
@@ -131,7 +136,9 @@ fn validate_isa_blob(
                 } else if !is_bootstrap && target_byte_pc >= byte_len {
                     report.warn(
                         format!("{loc_label}[word {idx}]"),
-                        format!("branch target 0x{target_byte_pc:x} exceeds stream len 0x{byte_len:x}"),
+                        format!(
+                            "branch target 0x{target_byte_pc:x} exceeds stream len 0x{byte_len:x}"
+                        ),
                     );
                 }
             }
@@ -140,7 +147,10 @@ fn validate_isa_blob(
     }
 
     if !is_bootstrap && !has_halt {
-        report.warn(loc_label, "instruction stream has no HALT (0x7c) terminator");
+        report.warn(
+            loc_label,
+            "instruction stream has no HALT (0x7c) terminator",
+        );
     }
     if is_bootstrap && !has_branch {
         report.warn(loc_label, "IMEM bootstrap has no BRANCH (0x68) jump");
@@ -154,7 +164,10 @@ fn validate_isa_blob(
                 if wi >= insts.len() {
                     report.err(
                         loc_label,
-                        format!("L0 MOVI relocation index {wi} out of bounds (len={})", insts.len()),
+                        format!(
+                            "L0 MOVI relocation index {wi} out of bounds (len={})",
+                            insts.len()
+                        ),
                     );
                 } else if !matches!(insts[wi].decode(), DecodedOp::Movi { .. }) {
                     // Bootstrap or extended forms may patch another immediate op; flag as warning.
@@ -328,7 +341,10 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                         &mut report,
                     );
                     check_regions(&entry.regions, &format!("{btag}.@INB[{ii}]"), &mut report);
-                    if matches!(entry.blob.kind, BlobKind::Instructions | BlobKind::Bootstrap) {
+                    if matches!(
+                        entry.blob.kind,
+                        BlobKind::Instructions | BlobKind::Bootstrap
+                    ) {
                         validate_isa_blob(
                             &entry.blob,
                             Some(&entry.patches),
@@ -338,7 +354,10 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                     }
                 }
                 if ivg.is_empty() && !inb.is_empty() {
-                    report.warn(format!("{btag}.@IVG"), "MXQv8 has @INB entries but empty @IVG");
+                    report.warn(
+                        format!("{btag}.@IVG"),
+                        "MXQv8 has @INB entries but empty @IVG",
+                    );
                 }
             }
         }

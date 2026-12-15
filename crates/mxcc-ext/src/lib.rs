@@ -19,13 +19,13 @@ pub use mma::{
     extract_xylo_ext_from_mxq,
 };
 pub use mxqpack::{
-    BundleEntryMeta, CompressionKind, DEFAULT_HOT_EXPERT_DDR_BUDGET, EncodedStreamChunk,
-    EntryKind, ExpertEntry, ExpertTable, ExpertTableBuilder, FLAG_COMPRESSED_CHUNKS,
-    FLAG_HAS_EXPERT_TABLE, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype,
-    MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MxqPackBuilder,
-    MxqPackHeader, MxqPackManifest, MxqPackReader, MxqPackValidator, PAYLOAD_ALIGN,
-    StreamChunkDesc, StreamChunkSplitter, StreamChunkTable, TOC_ENTRY_SIZE, TocEntry,
-    ValidationReport, align_up, compress_bytes, decompress_bytes, hex_encode, sha256_bytes,
+    BundleEntryMeta, CompressionKind, DEFAULT_HOT_EXPERT_DDR_BUDGET, EncodedStreamChunk, EntryKind,
+    ExpertEntry, ExpertTable, ExpertTableBuilder, FLAG_COMPRESSED_CHUNKS, FLAG_HAS_EXPERT_TABLE,
+    FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype, MAX_STREAM_CHUNK_BYTES,
+    MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MxqPackBuilder, MxqPackHeader, MxqPackManifest,
+    MxqPackReader, MxqPackValidator, PAYLOAD_ALIGN, StreamChunkDesc, StreamChunkSplitter,
+    StreamChunkTable, TOC_ENTRY_SIZE, TocEntry, ValidationReport, align_up, compress_bytes,
+    decompress_bytes, hex_encode, sha256_bytes,
 };
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
@@ -347,9 +347,11 @@ mod tests {
 
         XyloExt {
             schema_version: XYLO_EXT_SCHEMA_VERSION,
-            xylo_dyn_params: Some(
-                XyloDynParams::aries_mla100_default().with_named_slot("active_expert_id", 0x10, 0x3),
-            ),
+            xylo_dyn_params: Some(XyloDynParams::aries_mla100_default().with_named_slot(
+                "active_expert_id",
+                0x10,
+                0x3,
+            )),
             xylo_arch: Some(arch),
             xylo_io_hints: Some(XyloIoHints {
                 input_layout: TensorLayout::Nhwc,
@@ -494,7 +496,10 @@ mod tests {
 
             // Re-parse with standard mxcc-container (verifying whole-file 0x14 + @MMA checksums)
             let reparsed = MxqFile::parse(&enriched).expect("standard MxqFile::parse must succeed");
-            assert_eq!(reparsed.header.format_version, orig_mxq.header.format_version);
+            assert_eq!(
+                reparsed.header.format_version,
+                orig_mxq.header.format_version
+            );
             assert_eq!(reparsed.gcx, orig_mxq.gcx);
             assert_eq!(reparsed.bundles, orig_mxq.bundles);
 
@@ -646,10 +651,8 @@ mod tests {
 
     #[test]
     fn pack_hf_bundle_dir_roundtrip() {
-        let base = std::env::temp_dir().join(format!(
-            "mxcc_ext_hf_bundle_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("mxcc_ext_hf_bundle_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let hf_dir = base.join("Qwen3-1.7B-aries-rb");
         std::fs::create_dir_all(&hf_dir).expect("mkdir");
@@ -732,7 +735,10 @@ mod tests {
         let mma_ext = extract_xylo_ext(&extracted_mxq)
             .expect("extract mma")
             .expect("xylo_ext inside decoder.mxq");
-        assert_eq!(mma_ext.xylo_arch.as_ref().unwrap().family, ArchFamily::Qwen3);
+        assert_eq!(
+            mma_ext.xylo_arch.as_ref().unwrap().family,
+            ArchFamily::Qwen3
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -751,7 +757,10 @@ mod tests {
             (json!({"model_type": "sensevoice"}), ArchFamily::SenseVoice),
             (json!({"model_type": "qwen2_5_vl"}), ArchFamily::Vlm),
             (json!({"model_type": "yolo11"}), ArchFamily::Yolo),
-            (json!({"model_type": "depth_anything"}), ArchFamily::DepthAnything),
+            (
+                json!({"model_type": "depth_anything"}),
+                ArchFamily::DepthAnything,
+            ),
             (json!({"model_type": "dinov2"}), ArchFamily::DinoV2),
             (json!({"model_type": "resnet"}), ArchFamily::Classifier),
         ];
@@ -781,8 +790,7 @@ mod tests {
 
     #[test]
     fn empty_payload_and_duplicate_guards() {
-        let mut builder = MxqPackBuilder::new("edge")
-            .with_compression(CompressionKind::Zstd);
+        let mut builder = MxqPackBuilder::new("edge").with_compression(CompressionKind::Zstd);
         builder
             .add_entry(
                 "empty.bin",

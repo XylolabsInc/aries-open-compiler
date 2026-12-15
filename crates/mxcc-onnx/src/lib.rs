@@ -3,7 +3,9 @@
 
 //! Clean-room ONNX protobuf importer and synthetic test-model generator.
 
+mod heads;
 pub mod proto;
+pub use heads::select_yolo_heads;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -208,6 +210,23 @@ pub fn decode_tensor(tp: &TensorProto) -> Result<OnnxTensor> {
         }
     }
 
+    let size = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+    let width = match tp.data_type {
+        DTYPE_FLOAT | DTYPE_INT32 => 4,
+        DTYPE_INT64 | DTYPE_DOUBLE => 8,
+        DTYPE_FLOAT16 | DTYPE_BFLOAT16 => 2,
+        _ => 1,
+    };
+    if tp.dims.iter().any(|&d| d < 0)
+        || size != Some(f32_data.len())
+        || (!tp.raw_data.is_empty()
+            && size.and_then(|n| n.checked_mul(width)) != Some(tp.raw_data.len()))
+    {
+        return Err(OnnxError::TensorData {
+            name: tp.name.clone(),
+            dtype: tp.data_type,
+        });
+    }
     Ok(OnnxTensor {
         name: tp.name.clone(),
         dims,
@@ -285,6 +304,46 @@ pub fn load_bytes(bytes: &[u8]) -> Result<OnnxModel> {
                 _ => continue,
             };
             attrs.insert(a.name.clone(), val);
+        }
+        // Torch exports use Constant nodes for Clip bounds, split sizes and shapes.
+        // Resolve those exactly like initializers, preserving the integer payload.
+        if let [name] = n.output.as_slice() {
+            let constant = match n.op_type.as_str() {
+                "Constant" => match attrs.get("value") {
+                    Some(AttrValue::Tensor(t)) => Some(t.clone()),
+                    _ => {
+                        let mut tp = TensorProto::default();
+                        if let Some(AttrValue::Float(f)) = attrs.get("value_float") {
+                            tp.data_type = DTYPE_FLOAT;
+                            tp.float_data.push(*f);
+                        } else if let Some(AttrValue::Int(i)) = attrs.get("value_int") {
+                            tp.data_type = DTYPE_INT64;
+                            tp.int64_data.push(*i);
+                        } else if let Some(AttrValue::Ints(v)) = attrs.get("value_ints") {
+                            tp.data_type = DTYPE_INT64;
+                            tp.dims.push(v.len() as i64);
+                            tp.int64_data = v.clone();
+                        } else if let Some(AttrValue::Floats(v)) = attrs.get("value_floats") {
+                            tp.data_type = DTYPE_FLOAT;
+                            tp.dims.push(v.len() as i64);
+                            tp.float_data = v.clone();
+                        } else {
+                            return Err(OnnxError::TensorData {
+                                name: name.clone(),
+                                dtype: 0,
+                            });
+                        }
+                        Some(decode_tensor(&tp)?)
+                    }
+                },
+                "Identity" => n.input.first().and_then(|i| initializers.get(i)).cloned(),
+                _ => None,
+            };
+            if let Some(mut t) = constant {
+                t.name.clone_from(name);
+                initializers.insert(name.clone(), t);
+                continue;
+            }
         }
         nodes.push(OnnxNode {
             name: n.name.clone(),
@@ -387,7 +446,9 @@ fn det_weights(seed: u64, n: usize, scale: f32) -> Vec<f32> {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((x >> 33) as f32) / (u32::MAX as f32 * 0.5) - 1.0;
         out.push(u * scale);
     }
@@ -408,9 +469,13 @@ fn wrap_model(graph: GraphProto) -> Vec<u8> {
     mp.encode_to_vec()
 }
 
+mod vision;
+
 /// Build a synthetic ONNX test model: `"linear"`, `"conv"`, `"conv-bn-relu"`, `"mlp"`, `"transformer"`.
 pub fn generate_synthetic_onnx(kind: &str) -> std::result::Result<Vec<u8>, String> {
     match kind {
+        "pyramid" => Ok(vision::pyramid()),
+        "residual" | "inverted" | "se" => Ok(vision::classifier(kind)),
         "linear" => {
             let (ic, oc) = (64, 64);
             let w = det_weights(1, oc * ic, 0.25);
@@ -888,6 +953,13 @@ pub fn generate_synthetic_onnx(kind: &str) -> std::result::Result<Vec<u8>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_trailing_partial_initializer() {
+        let mut t = make_f32_tensor("w", &[1], &[0.25]);
+        t.raw_data.push(0);
+        assert!(decode_tensor(&t).is_err());
+    }
 
     #[test]
     fn synthetic_models_roundtrip_protobuf() {

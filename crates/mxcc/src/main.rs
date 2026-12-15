@@ -3,13 +3,20 @@
 
 //! `mxcc`: Clean-room Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
 
+mod coco;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
-use mxcc_emit::{check_accuracy, compile_onnx_file, load_sim_plan, simulate_mxq};
+use mxcc_emit::{
+    CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_llama_smooth_fp32, check_accuracy, compile_file_with_outputs,
+    compile_llama_to_mxqpack_calibrated, export_layer0_silicon_probes, load_sim_plan,
+    runtime_order, simulate_outputs, verify_llama_mxqpack,
+};
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
@@ -18,7 +25,9 @@ use mxcc_ext::{
 use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
-use mxcc_target::{CompileTargetOptions, CoreMode};
+use mxcc_target::{
+    CompileTargetOptions, CoreMode, ProbeManifestEntry, generate_silicon_probe_suite,
+};
 
 #[derive(Parser)]
 #[command(
@@ -61,6 +70,9 @@ enum Command {
         /// MXQ container version: 7 or 8.
         #[arg(long, default_value_t = 7)]
         mxq_version: u16,
+        /// Export three pairs of raw YOLOv8 DFL/class logits for host decoding.
+        #[arg(long)]
+        yolo_heads: bool,
         /// Disable per-channel bias correction.
         #[arg(long)]
         no_bias_correction: bool,
@@ -108,7 +120,13 @@ enum Command {
         /// Optional float32 .npy input tensor.
         #[arg(long)]
         input: Option<PathBuf>,
-        /// Optional output .npy path.
+        /// Write the input in runtime logical order (unpacked little-endian f32).
+        #[arg(long)]
+        runtime_input: Option<PathBuf>,
+        /// Write signed bytes in runtime logical order, concatenated in @OPT order.
+        #[arg(long)]
+        raw_output: Option<PathBuf>,
+        /// Optional output .npy path (one tensor, in ONNX order).
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -126,7 +144,18 @@ enum Command {
         min_cosine: f64,
     },
 
-    /// Generate synthetic ONNX test models (linear, conv, conv-bn-relu, mlp, transformer).
+    /// Measure COCO bounding-box AP on a manifest of captured YOLOv8n heads.
+    ScoreYolo(coco::Options),
+
+    /// Decode gathered YOLOv8n 64/80-channel INT8 head pairs to [1,84,N] FP32.
+    DecodeYolo {
+        file: PathBuf,
+        raw: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
+    /// Generate synthetic ONNX models (linear, conv, conv-bn-relu, mlp, transformer, residual, inverted, se, pyramid).
     Testgen {
         kind: String,
         #[arg(short, long)]
@@ -146,9 +175,7 @@ enum Command {
     },
 
     /// Inspect @MMA xylo_ext metadata embedded inside an .mxq v7/v8 file.
-    ExtInspect {
-        file: PathBuf,
-    },
+    ExtInspect { file: PathBuf },
 
     /// Build a unified .mxqpack (MXQP v1) bundle from subgraphs, host tensors, and tokenizer.
     Bundle {
@@ -203,6 +230,71 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+
+    /// Generate the clean-room ARIES MLA100 silicon micro-probe suite (.mxq + reference vectors).
+    ProbeSuite {
+        /// Output directory for generated .mxq probes, .i8/.f32 vectors, and manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Also emit full-scale skt/A.X-3.1-Light projection shape probes (08..11: 4096x4096, 10880x4096, 4096x10880).
+        #[arg(long)]
+        ax31: bool,
+    },
+
+    /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
+    CompileLlm {
+        /// Local Hugging Face model directory (config.json + *.safetensors).
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Hugging Face repo ID in local HF cache (e.g., skt/A.X-3.1-Light).
+        #[arg(long)]
+        hf: Option<String>,
+        /// Compile a deterministic synthetic 2-layer Llama (h=256, int=512, kv_heads=4) for testing.
+        #[arg(long)]
+        synthetic_llama: bool,
+        /// Output .mxqpack bundle path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Weight bitwidth for transformer projections: 4 (W4xA8 OC_pair_B32) or 8 (W8xA8).
+        #[arg(long, default_value_t = 4)]
+        bits: u8,
+        /// Weight bitwidth for lm_head: 4 or 8.
+        #[arg(long, default_value_t = 4)]
+        lm_head_bits: u8,
+        /// Weight quantization method: mse or minmax.
+        #[arg(long, default_value = "mse")]
+        weights: String,
+        /// MXQ container version for each projection subgraph: 7 or 8.
+        #[arg(long, default_value_t = 7)]
+        mxq_version: u16,
+        /// Maximum streaming chunk size in MiB (1..=64).
+        #[arg(long, default_value_t = 64)]
+        chunk_mib: u64,
+        /// Chunk compression codec: none, lz4, zstd.
+        #[arg(long, default_value = "none")]
+        compress: String,
+        /// Optional limit on number of transformer layers compiled.
+        #[arg(long)]
+        max_layers: Option<usize>,
+        /// Optional comma-separated calibration token IDs (runs exact FP32 SmoothQuant + per-channel calibration).
+        #[arg(long)]
+        calib_tokens: Option<String>,
+        /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4; 0.0 disables).
+        #[arg(long)]
+        smooth_alpha: Option<f32>,
+        /// Output-channel shard count per projection for multi-core parallel dispatch (1, 2, 4, or 8).
+        #[arg(long, default_value_t = 1)]
+        oc_shards: usize,
+        /// Vertically fuse Q/K/V and Gate/Up projections per layer (cuts host-NPU sync waves by 43%).
+        #[arg(long)]
+        fuse_qkv_mlp: bool,
+        /// Export all 7 real Layer-0 projections + calibrated inputs + expected.i8 probes into DIR.
+        #[arg(long)]
+        export_layer0_probes: Option<PathBuf>,
+        /// Verify compiled .mxqpack logits against exact FP32 reference on CPU (best for synthetic/small models).
+        #[arg(long)]
+        verify: bool,
+    },
 }
 
 fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
@@ -215,7 +307,9 @@ fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
             actorder: true,
             block_size: 128,
         }),
-        other => bail!("unknown --weights method {other:?} (expected: minmax, mse, smoothquant, gptq)"),
+        other => {
+            bail!("unknown --weights method {other:?} (expected: minmax, mse, smoothquant, gptq)")
+        }
     }
 }
 
@@ -229,6 +323,9 @@ fn parse_act_method(s: &str) -> Result<ActQuantMethod> {
         let p: f32 = rest
             .parse()
             .with_context(|| format!("invalid percentile {s:?}"))?;
+        if !(50.0..=100.0).contains(&p) {
+            bail!("percentile must be between 50 and 100");
+        }
         Ok(ActQuantMethod::Percentile(p))
     } else {
         bail!("unknown --act method {s:?} (expected: minmax, mse, p99.99)")
@@ -265,6 +362,7 @@ fn main() -> Result<()> {
             act,
             mode,
             mxq_version,
+            yolo_heads,
             no_bias_correction,
         } => {
             if bits != 8 && bits != 4 {
@@ -284,12 +382,13 @@ fn main() -> Result<()> {
                 mxq_version,
                 ..Default::default()
             };
-            let res = compile_onnx_file(
+            let res = compile_file_with_outputs(
                 &model,
                 calib.as_deref(),
                 calib_samples,
                 &qcfg,
                 &opts,
+                yolo_heads,
             )?;
             let bytes = res.mxq.to_bytes();
             if let Some(parent) = output.parent()
@@ -319,6 +418,16 @@ fn main() -> Result<()> {
                 res.opt_summary.gqa_fused,
                 res.opt_summary.activations_fused,
             );
+            if yolo_heads {
+                println!(
+                    "  Raw detection outputs {:?}",
+                    res.mxq.bundles[0]
+                        .outputs
+                        .iter()
+                        .map(|d| d.logical_shape)
+                        .collect::<Vec<_>>()
+                );
+            }
             println!(
                 "  Static check: {} errors, {} warnings ({} streams, {} words, {} relocs)",
                 res.validation.errors().count(),
@@ -357,13 +466,22 @@ fn main() -> Result<()> {
                 "  Components: {} | @MMA entries: {} | @GCX: {} | @BDY bundles: {}",
                 mxq.header.components.len(),
                 mxq.mma.len(),
-                if mxq.gcx.is_some() { "present(20B)" } else { "none" },
+                if mxq.gcx.is_some() {
+                    "present(20B)"
+                } else {
+                    "none"
+                },
                 mxq.bundles.len(),
             );
             if mma {
                 for (i, entry) in mxq.mma.iter().enumerate() {
                     let val = entry.decode_json()?;
-                    println!("  @MMA[{i}] (flags=0x{:04x}, {}B):\n{}", entry.schema_flags, entry.payload.len(), serde_json::to_string_pretty(&val)?);
+                    println!(
+                        "  @MMA[{i}] (flags=0x{:04x}, {}B):\n{}",
+                        entry.schema_flags,
+                        entry.payload.len(),
+                        serde_json::to_string_pretty(&val)?
+                    );
                 }
             }
             for (bi, b) in mxq.bundles.iter().enumerate() {
@@ -386,7 +504,10 @@ fn main() -> Result<()> {
                         t.tensor_flags,
                         t.scales.len(),
                         t.zero_points.len(),
-                        t.copy_map.as_ref().map(|m| m.src_offsets.len()).unwrap_or(0),
+                        t.copy_map
+                            .as_ref()
+                            .map(|m| m.src_offsets.len())
+                            .unwrap_or(0),
                     );
                 }
                 for t in &b.outputs {
@@ -398,7 +519,10 @@ fn main() -> Result<()> {
                         t.tensor_flags,
                         t.scales.len(),
                         t.zero_points.len(),
-                        t.copy_map.as_ref().map(|m| m.src_offsets.len()).unwrap_or(0),
+                        t.copy_map
+                            .as_ref()
+                            .map(|m| m.src_offsets.len())
+                            .unwrap_or(0),
                     );
                 }
                 let mut by_kind: std::collections::BTreeMap<&'static str, (usize, usize)> =
@@ -548,6 +672,8 @@ fn main() -> Result<()> {
         Command::Sim {
             file,
             input,
+            runtime_input,
+            raw_output,
             output,
         } => {
             let (_, mxq) = load_mxq(&file)?;
@@ -555,7 +681,7 @@ fn main() -> Result<()> {
             let inp = if let Some(p) = input {
                 let arr = read_npy_f32(&p)?;
                 TensorF32 {
-                    shape: plan.input_shape.clone(),
+                    shape: arr.shape,
                     data: arr.data,
                 }
             } else {
@@ -563,17 +689,36 @@ fn main() -> Result<()> {
                     .pop()
                     .expect("sample")
             };
-            let out = simulate_mxq(&mxq, &inp).map_err(anyhow::Error::msg)?;
-            println!(
-                "Simulated {}: input {:?} -> output {:?}, first 8 values: {:?}",
-                file.display(),
-                inp.shape,
-                out.shape,
-                &out.data[..out.data.len().min(8)]
-            );
-            if let Some(out_path) = output {
-                write_npy_f32(&out_path, &out.shape, &out.data)?;
-                println!("Wrote {}", out_path.display());
+            let results = simulate_outputs(&mxq, &inp).map_err(anyhow::Error::msg)?;
+            if let Some(p) = runtime_input {
+                let bytes: Vec<_> = runtime_order(&inp.shape, &inp.data)
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                std::fs::write(p, bytes)?;
+            }
+            let mut raw = Vec::new();
+            for (i, t) in results.iter().enumerate() {
+                let q = runtime_order(&t.shape, &t.q);
+                println!(
+                    "Output[{i}] {:?} scales={} first_scale={} first 8 logical i8 {:?}",
+                    t.shape,
+                    t.scales.len(),
+                    t.scales[0],
+                    &q[..q.len().min(8)]
+                );
+                raw.extend(q.into_iter().map(|v| v as u8));
+            }
+            if let Some(p) = raw_output {
+                std::fs::write(p, raw)?;
+            }
+            if let Some(p) = output {
+                let [single] = results.as_slice() else {
+                    bail!("use --raw-output for multiple outputs");
+                };
+                let out = single.to_f32();
+                write_npy_f32(&p, &out.shape, &out.data)?;
+                println!("Wrote {}", p.display());
             }
         }
 
@@ -584,21 +729,27 @@ fn main() -> Result<()> {
             samples,
             min_cosine,
         } => {
-            let onnx_model = load_file(&model)?;
+            if !(-1.0..=1.0).contains(&min_cosine) || samples == 0 {
+                bail!("expected at least one sample and a cosine threshold in [-1, 1]");
+            }
+            let mut onnx_model = load_file(&model)?;
             let (_, mxq_file) = load_mxq(&mxq)?;
             let plan = load_sim_plan(&mxq_file).map_err(anyhow::Error::msg)?;
+            if plan.output_vids.len() == 6 && onnx_model.outputs.len() == 1 {
+                mxcc_onnx::select_yolo_heads(&mut onnx_model).map_err(anyhow::Error::msg)?;
+            }
             let test_samples = if let Some(p) = input {
                 let arr = read_npy_f32(&p)?;
                 vec![TensorF32 {
-                    shape: plan.input_shape.clone(),
+                    shape: arr.shape,
                     data: arr.data,
                 }]
             } else {
-                generate_synthetic_calib(&plan.input_shape, samples.max(1), 2026)
+                generate_synthetic_calib(&plan.input_shape, samples, 2026)
             };
             let rep = check_accuracy(&onnx_model, &mxq_file, &test_samples)?;
             println!(
-                "Check {} vs {} ({} sample(s)): mean_cos={:.6}, min_cos={:.6}, rmse={:.6}, max_abs={:.6}, top1={}/{}",
+                "Check {} vs {} ({} sample(s)): mean_cos={:.6}, min_cos={:.6}, rmse={:.6}, max_abs={:.6}, argmax_matches={}/{}",
                 model.display(),
                 mxq.display(),
                 rep.samples,
@@ -618,6 +769,15 @@ fn main() -> Result<()> {
             }
         }
 
+        Command::ScoreYolo(options) => coco::run(options)?,
+        Command::DecodeYolo { file, raw, output } => {
+            let (_, mxq) = load_mxq(&file)?;
+            let y = mxcc_emit::yolo::decode_yolo(&mxq, &std::fs::read(raw)?)
+                .map_err(anyhow::Error::msg)?;
+            write_npy_f32(output, &y.shape, &y.data)?;
+            println!("Decoded YOLOv8n predictions {:?}", y.shape);
+        }
+
         Command::Testgen { kind, output } => {
             let bytes = generate_synthetic_onnx(&kind).map_err(anyhow::Error::msg)?;
             if let Some(parent) = output.parent()
@@ -634,8 +794,8 @@ fn main() -> Result<()> {
         }
 
         Command::ExtAttach { input, ext, output } => {
-            let ext_raw =
-                std::fs::read_to_string(&ext).with_context(|| format!("reading {}", ext.display()))?;
+            let ext_raw = std::fs::read_to_string(&ext)
+                .with_context(|| format!("reading {}", ext.display()))?;
             let xylo_ext: XyloExt = serde_json::from_str(&ext_raw)
                 .with_context(|| format!("parsing xylo_ext JSON {}", ext.display()))?;
             let summary = attach_xylo_ext_file(&input, &output, &xylo_ext)?;
@@ -782,7 +942,8 @@ fn main() -> Result<()> {
         }
 
         Command::InspectBundle { file, verify } => {
-            let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let raw =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
             let reader = MxqPackReader::parse(&raw)?;
             println!("Bundle:   {} ({} bytes)", file.display(), raw.len());
             println!(
@@ -832,6 +993,246 @@ fn main() -> Result<()> {
                     rep.entries_verified,
                     rep.total_raw_bytes,
                     rep.total_stored_bytes,
+                );
+            }
+        }
+
+        Command::ProbeSuite { out, ax31 } => {
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("creating probe output dir {}", out.display()))?;
+            let mut probes = generate_silicon_probe_suite();
+            if ax31 {
+                probes.extend(mxcc_target::emit_ax31_shape_probes());
+            }
+            let mut manifest = Vec::with_capacity(probes.len());
+            for p in &probes {
+                let mxq_bytes = p.mxq.to_bytes();
+                let rep = validate_container(&p.mxq);
+                if !rep.is_ok() {
+                    bail!(
+                        "probe {} failed static validation: {:?}",
+                        p.name,
+                        rep.errors().collect::<Vec<_>>()
+                    );
+                }
+                let mxq_file = format!("{}.mxq", p.name);
+                let input_i8_file = format!("{}.input.i8", p.name);
+                let input_f32_file = format!("{}.input.f32", p.name);
+                let expected_i8_file = format!("{}.expected.i8", p.name);
+                let expected_f32_file = format!("{}.expected.f32", p.name);
+
+                std::fs::write(out.join(&mxq_file), &mxq_bytes)?;
+                let in_u8: Vec<u8> = p.input_i8.iter().map(|&v| v as u8).collect();
+                let exp_u8: Vec<u8> = p.expected_i8.iter().map(|&v| v as u8).collect();
+                std::fs::write(out.join(&input_i8_file), &in_u8)?;
+                std::fs::write(out.join(&expected_i8_file), &exp_u8)?;
+
+                let mut in_f32_bytes = Vec::with_capacity(p.input_i8.len() * 4);
+                for &v in &p.input_i8 {
+                    in_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&input_f32_file), &in_f32_bytes)?;
+
+                let mut exp_f32_bytes = Vec::with_capacity(p.expected_i8.len() * 4);
+                for &v in &p.expected_i8 {
+                    exp_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&expected_f32_file), &exp_f32_bytes)?;
+
+                println!(
+                    "  {:<28} {:>6} B  in={:?} out={:?}  {}",
+                    mxq_file,
+                    mxq_bytes.len(),
+                    p.input_shape,
+                    p.output_shape,
+                    p.description
+                );
+                manifest.push(ProbeManifestEntry {
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    mxq_file,
+                    input_i8_file,
+                    input_f32_file,
+                    expected_i8_file,
+                    expected_f32_file,
+                    input_shape: p.input_shape.clone(),
+                    output_shape: p.output_shape.clone(),
+                    mxq_bytes: mxq_bytes.len(),
+                    check_output: p.check_output,
+                });
+            }
+            let manifest_path = out.join("manifest.json");
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            println!(
+                "Generated {} ARIES silicon probes in {} (manifest: {})",
+                manifest.len(),
+                out.display(),
+                manifest_path.display()
+            );
+        }
+
+        Command::CompileLlm {
+            model_dir,
+            hf,
+            synthetic_llama,
+            output,
+            bits,
+            lm_head_bits,
+            weights,
+            mxq_version,
+            chunk_mib,
+            compress,
+            max_layers,
+            calib_tokens,
+            smooth_alpha,
+            oc_shards,
+            fuse_qkv_mlp,
+            export_layer0_probes,
+            verify,
+        } => {
+            if bits != 4 && bits != 8 {
+                bail!("unsupported --bits {bits}; expected 4 or 8");
+            }
+            if lm_head_bits != 4 && lm_head_bits != 8 {
+                bail!("unsupported --lm-head-bits {lm_head_bits}; expected 4 or 8");
+            }
+            if mxq_version != 7 && mxq_version != 8 {
+                bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
+            }
+            let parsed_calib_tokens: Option<Vec<usize>> = match calib_tokens {
+                Some(ref s) if !s.trim().is_empty() => {
+                    let mut out = Vec::new();
+                    for tok in s.split(',') {
+                        let t = tok.trim();
+                        if !t.is_empty() {
+                            out.push(
+                                t.parse::<usize>()
+                                    .with_context(|| format!("invalid token id {t:?}"))?,
+                            );
+                        }
+                    }
+                    if out.is_empty() { None } else { Some(out) }
+                }
+                _ => None,
+            };
+            let opts = CompileLlmOptions {
+                bits,
+                lm_head_bits,
+                weight_method: parse_weight_method(&weights)?,
+                mxq_version,
+                core_mode: CoreMode::Single,
+                chunk_bytes: parse_chunk_mib(chunk_mib)?,
+                compression: CompressionKind::from_str_name(&compress)?,
+                max_layers,
+                smooth_alpha,
+                oc_shards: oc_shards.max(1),
+                fuse_qkv_mlp,
+                ..Default::default()
+            };
+            let eff_alpha = opts.effective_smooth_alpha();
+
+            let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
+                let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
+                let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
+                let (_, calib_data) = calibrate_llama_smooth_fp32(
+                    &model,
+                    &calib_toks,
+                    max_layers,
+                    eff_alpha,
+                    opts.lm_head_bits,
+                )?;
+                let (bytes, sum) =
+                    compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib_data))?;
+                let l0 = if let Some(ref pdir) = export_layer0_probes {
+                    Some(export_layer0_silicon_probes(
+                        &model,
+                        &bytes,
+                        &calib_toks,
+                        pdir,
+                    )?)
+                } else {
+                    None
+                };
+                let vrep = if verify {
+                    Some(verify_llama_mxqpack(&model, &bytes, &calib_toks)?)
+                } else {
+                    None
+                };
+                (bytes, sum, vrep, l0)
+            } else {
+                let dir = if let Some(d) = model_dir {
+                    d
+                } else if let Some(repo) = hf {
+                    SafetensorsDir::resolve_hf_cache_dir(&repo)?
+                } else {
+                    bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
+                };
+                let src = SafetensorsDir::open(&dir)?;
+                let calib_toks_ref = parsed_calib_tokens.clone();
+                let calib_data = if let Some(ref toks) = calib_toks_ref {
+                    let (_, cd) = calibrate_llama_smooth_fp32(
+                        &src,
+                        toks,
+                        max_layers,
+                        eff_alpha,
+                        opts.lm_head_bits,
+                    )?;
+                    Some(cd)
+                } else {
+                    None
+                };
+                let (bytes, sum) =
+                    compile_llama_to_mxqpack_calibrated(&src, &opts, calib_data.as_ref())?;
+                let l0 = if let Some(ref pdir) = export_layer0_probes {
+                    let toks = calib_toks_ref.as_deref().unwrap_or(&[0, 1, 2, 3]);
+                    Some(export_layer0_silicon_probes(&src, &bytes, toks, pdir)?)
+                } else {
+                    None
+                };
+                let vrep = if verify {
+                    let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 2]);
+                    let check_slice = &vtoks[..vtoks.len().min(4)];
+                    Some(verify_llama_mxqpack(&src, &bytes, check_slice)?)
+                } else {
+                    None
+                };
+                (bytes, sum, vrep, l0)
+            };
+
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &pack_bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!(
+                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8)",
+                summary.model_name,
+                output.display(),
+                summary.mxqpack_bytes,
+                summary.layers_compiled,
+                summary.subgraphs_emitted,
+                summary.host_tensors_emitted,
+                summary.total_npu_weight_bytes as f64 / (1024.0 * 1024.0),
+                summary.bits,
+                summary.lm_head_bits,
+            );
+            if let Some(cos_list) = layer0_cos {
+                println!("  Exported Layer-0 silicon probes:");
+                for (name, cos) in cos_list {
+                    println!("    {name:<20} FP32-vs-sim cos={cos:.6}");
+                }
+            }
+            if let Some(vr) = verify_rep {
+                println!(
+                    "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, top1={}/{}, rmse={:.5}",
+                    vr.tokens_checked,
+                    vr.mean_logit_cosine,
+                    vr.min_logit_cosine,
+                    vr.top1_matches,
+                    vr.tokens_checked,
+                    vr.rmse,
                 );
             }
         }

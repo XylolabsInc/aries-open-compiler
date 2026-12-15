@@ -727,7 +727,15 @@ impl MxqPackBuilder {
     }
 
     pub fn add_tokenizer(&mut self, name: impl Into<String>, raw: &[u8]) -> Result<&mut Self> {
-        self.add_entry(name, EntryKind::Tokenizer, raw, None, Vec::new(), None, None)
+        self.add_entry(
+            name,
+            EntryKind::Tokenizer,
+            raw,
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
     }
 
     pub fn add_chat_template(&mut self, name: impl Into<String>, text: &str) -> Result<&mut Self> {
@@ -1171,9 +1179,7 @@ impl<'a> MxqPackReader<'a> {
             .experts
             .iter()
             .find(|e| e.layer_idx == layer_idx && e.expert_idx == expert_idx)
-            .ok_or_else(|| {
-                ExtError::EntryNotFound(format!("expert L{layer_idx}_E{expert_idx}"))
-            })?;
+            .ok_or_else(|| ExtError::EntryNotFound(format!("expert L{layer_idx}_E{expert_idx}")))?;
         let stored = self.toc_stored_slice(ex.toc_index as usize)?;
         let raw = decompress_bytes(stored, ex.raw_len as usize, ex.compression)?;
         let crc = crc32fast::hash(&raw);
@@ -1317,9 +1323,10 @@ impl MxqPackValidator {
         let mut experts_verified = 0usize;
         if let Some(et) = &reader.manifest.expert_table {
             for ex in &et.experts {
-                let toc = reader.toc.get(ex.toc_index as usize).ok_or_else(|| {
-                    ExtError::Validation("expert toc_index out of bounds".into())
-                })?;
+                let toc = reader
+                    .toc
+                    .get(ex.toc_index as usize)
+                    .ok_or_else(|| ExtError::Validation("expert toc_index out of bounds".into()))?;
                 if toc.file_offset != ex.file_offset
                     || toc.stored_len != ex.comp_len
                     || toc.raw_len != ex.raw_len

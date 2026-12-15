@@ -27,8 +27,8 @@ mod tests {
         let unpacked = unpack_weights_aries_int8(&packed, oc, ic, kh, kw, false);
         assert_eq!(q, unpacked);
 
-        // Interleaved FC (>= 2048 IC, both exact multiple and non-multiple of 2048 like AlexNet 9216)
-        for fc_ic in [2048usize, 9216usize] {
+        // Interleaved FC (all multi-tile K >= 128, e.g. 256, 1280, 2048, 9216)
+        for fc_ic in [256usize, 1280usize, 2048usize, 9216usize] {
             let fc_oc = 64;
             let qfc: Vec<i8> = (0..fc_oc * fc_ic).map(|i| ((i * 31) % 241) as i8).collect();
             let pfc = pack_weights_aries_int8(&qfc, fc_oc, fc_ic, 1, 1, true);
@@ -43,8 +43,25 @@ mod tests {
         let q: Vec<i8> = (0..oc * ic).map(|i| ((i % 15) as i8) - 7).collect();
         let p = pack_weights_aries_int4(&q, oc, ic, 1, 1);
         assert_eq!(p.len(), oc * ic / 2);
+        // Verify silicon-proven W4 nibble layout: byte[ic*32 + c] packs (oc=2*c in lo, oc=2*c+1 in hi)
+        for ii in 0..64 {
+            for c in 0..32 {
+                let b = p[ii * 32 + c];
+                let lo = ((b & 0x0f) << 4) as i8 >> 4;
+                let hi = (b & 0xf0) as i8 >> 4;
+                assert_eq!(lo, q[(2 * c) * 64 + ii]);
+                assert_eq!(hi, q[(2 * c + 1) * 64 + ii]);
+            }
+        }
         let u = unpack_weights_aries_int4(&p, oc, ic, 1, 1);
         assert_eq!(q, u);
+
+        // Interleaved multi-tile W4 (K = 256, N = 256)
+        let q256: Vec<i8> = (0..256 * 256).map(|i| ((i * 7) % 15) as i8 - 7).collect();
+        let p256 = pack_weights_aries_int4_with_interleave(&q256, 256, 256, 1, 1, true);
+        assert_eq!(p256.len(), 256 * 256 / 2);
+        let u256 = unpack_weights_aries_int4_with_interleave(&p256, 256, 256, 1, 1, true);
+        assert_eq!(q256, u256);
     }
 
     #[test]
@@ -52,19 +69,56 @@ mod tests {
         let oc = 70;
         let bias: Vec<f32> = (0..oc).map(|i| (i as f32 - 35.0) * 0.05).collect();
         let w_scales: Vec<f32> = (0..oc).map(|i| 0.002 + (i as f32) * 0.0001).collect();
-        let (bytes, base_shift) = encode_post_mac_params(&bias, 0.02, &w_scales, 0.05, 1.0);
+        let (bytes, _base_shift) = encode_post_mac_params(&bias, 0.02, &w_scales, 0.05, 1.0);
         assert_eq!(bytes.len(), 2 * 512);
+        // Stripe 7 bytes [480..496] and [497..512] must be zero, byte[496] holds base_shift_hw
+        for blk in 0..2 {
+            let base = blk * 512;
+            assert!(bytes[base + 480..base + 496].iter().all(|&b| b == 0));
+            assert!(bytes[base + 497..base + 512].iter().all(|&b| b == 0));
+            assert!(bytes[base + 496] >= 20);
+        }
         let decoded = decode_post_mac_params(&bytes, oc);
         assert_eq!(decoded.len(), oc);
         for c in 0..oc {
             let p = decoded[c];
             let acc_scale = 0.02f64 * f64::from(w_scales[c]);
-            let eff_recon =
-                (f64::from(p.mult_pos) / 65536.0) * 2.0f64.powi(-(base_shift + i32::from(p.shift_lo)));
+            let eff_recon = p.eff_scale_pos();
             let eff_true = acc_scale / 0.05;
             assert!((eff_recon - eff_true).abs() / eff_true < 1e-4);
             let b_recon = f64::from(p.bias_i24) * acc_scale;
             assert!((b_recon - f64::from(bias[c])).abs() < 1e-3);
+        }
+
+        // Exact identity unity check: mult=32768, nib=0, base_shift_hw=22 -> eff_scale = 1.0
+        let (id_bytes, _) = encode_post_mac_params(&vec![0.0; 64], 1.0, &vec![1.0; 64], 1.0, 1.0);
+        assert_eq!(id_bytes[496], 22);
+        let id_dec = decode_post_mac_params(&id_bytes, 64);
+        assert_eq!(id_dec[0].mult_pos, 32768);
+        assert_eq!(id_dec[0].shift_lo, 0);
+        assert_eq!(id_dec[0].base_shift_hw, 22);
+        assert!((id_dec[0].eff_scale_pos() - 1.0).abs() < 1e-12);
+
+        // Per-channel out_scales spanning 500x dynamic range within a single 64-channel OC tile
+        let out_scales: Vec<f32> = (0..oc)
+            .map(|c| {
+                if c == 7 {
+                    5.0
+                } else {
+                    0.01 + (c as f32) * 0.0005
+                }
+            })
+            .collect();
+        let (pc_bytes, _) =
+            encode_post_mac_params_per_channel(&bias, 0.02, &w_scales, &out_scales, 1.0);
+        let pc_dec = decode_post_mac_params(&pc_bytes, oc);
+        for c in 0..oc {
+            let eff_true = (0.02f64 * f64::from(w_scales[c])) / f64::from(out_scales[c]);
+            let eff_recon = pc_dec[c].eff_scale_pos();
+            assert!(
+                (eff_recon - eff_true).abs() / eff_true < 1e-4,
+                "ch {c}: recon={eff_recon} true={eff_true}"
+            );
         }
     }
 
@@ -116,5 +170,65 @@ mod tests {
             err / (128 * oc) as f64
         };
         assert!(eval_mse(&q_gptq) < eval_mse(&q_mm));
+    }
+
+    #[test]
+    fn mobile_classifier_ic_block_order() {
+        let q: Vec<_> = (0..1280).map(|i| (i / 64) as i8).collect();
+        let packed = pack_weights_aries_int8(&q, 1, 1280, 1, 1, true);
+        let order: Vec<_> = packed.iter().step_by(4096).copied().collect();
+        assert_eq!(
+            order,
+            [
+                0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19
+            ]
+        );
+        assert_eq!(unpack_weights_aries_int8(&packed, 1, 1280, 1, 1, true), q);
+    }
+
+    #[test]
+    fn depthwise_records_include_params_and_pad_final_block() {
+        use mxcc_ir::FusedAct;
+        for (k, act, header, bytes) in [
+            (3, FusedAct::Clip { min: 0., max: 6. }, 512, 1088),
+            (3, FusedAct::Silu, 640, 1216),
+            (5, FusedAct::Silu, 640, 2240),
+        ] {
+            let layout = DepthwiseLayout::new(k, k, act).unwrap();
+            let w: Vec<_> = (0..65 * k * k).map(|x| x as i8).collect();
+            let params: Vec<_> = (0..1024).map(|x| (x / 64) as u8).collect();
+            let mut packed = vec![];
+            layout.append(&mut packed, &w, &params);
+            assert_eq!(packed.len(), 2 * bytes);
+            assert_eq!(&packed[bytes..bytes + 512], &params[512..]);
+            assert_eq!(packed[header + 1], (k * k) as u8);
+            assert_eq!(packed[header + 64], 1);
+            assert_eq!(packed[bytes + header], (64 * k * k) as u8);
+            assert_eq!(packed[bytes + header + 1], 0);
+            assert_eq!(layout.unpack(&packed, 65), Some((w, params)));
+            packed.pop();
+            assert!(layout.unpack(&packed, 65).is_none());
+        }
+    }
+
+    #[test]
+    fn paired_shifts_and_base_are_encoded_at_known_offsets() {
+        let mut scales = vec![0.5; 65];
+        scales[1] = 0.125;
+        scales[2] = 0.0625;
+        scales[63] = 0.25;
+        scales[64] = 0.03125;
+        scales[3] = 0.5 / 262_144.; // needs 18 bits, only 15 nib shifts available -> mult scales down
+        let (b, base) = encode_post_mac_params(&[], 1., &scales, 1., 1.);
+        assert_eq!(base, 0);
+        assert_eq!(&b[448..450], &[0x20, 0xf3]);
+        assert_eq!(decode_post_mac_params(&b, 65)[3].mult_pos, 4096);
+        assert_eq!(b[479], 0x10);
+        assert_eq!(b[496], ARIES_POST_MAC_SHIFT_OFFSET as u8);
+        // Second 64-channel tile has its own tight min shift (4) -> nib=0, base_shift_hw = 23 + 4 = 27
+        assert_eq!(b[512 + 448], 0);
+        assert_eq!(b[512 + 496], (ARIES_POST_MAC_SHIFT_OFFSET + 4) as u8);
+        assert_eq!(decode_post_mac_params(&b, 65)[63].shift_lo, 1);
+        assert!((decode_post_mac_params(&b, 65)[64].eff_scale_pos() - 0.03125).abs() < 1e-6);
     }
 }

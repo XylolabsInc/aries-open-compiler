@@ -73,8 +73,21 @@ mxcc sim model.mxq --input x.npy -o y.npy
 # Compare float32 ONNX output against simulated ARIES INT8/INT4 output
 mxcc check model.onnx model.mxq --samples 4 --min-cosine 0.999
 
-# Generate synthetic ONNX graphs (linear, conv, conv-bn-relu, mlp, transformer)
+# Generate synthetic ONNX graphs (linear, conv, conv-bn-relu, mlp, transformer, residual, inverted, se, pyramid)
 mxcc testgen transformer -o transformer.onnx
+
+# Compile YOLOv8n detection heads, simulate raw HWC bytes, decode DFL boxes, and score COCO AP
+mxcc compile yolov8n.onnx --yolo-heads -o yolov8n.mxq --calib calib.npy --bits 8 --weights mse --act p99.99 --mode all
+mxcc sim yolov8n.mxq --input image.npy --runtime-input image.f32 --raw-output out.i8
+mxcc decode-yolo yolov8n.mxq out.i8 -o decoded.npy
+mxcc score-yolo yolov8n.mxq instances.json manifest.tsv -o detections.json
+
+# Compile a LlamaForCausalLM safetensors checkpoint (e.g., skt/A.X-3.1-Light) into a fused 8-core .mxqpack
+mxcc compile-llm --model-dir ./A.X-3.1-Light -o ax31_w4a8_8c.mxqpack \
+  --bits 4 --lm-head-bits 8 --weights mse --smooth-alpha 0.50 --oc-shards 8 --fuse-qkv-mlp
+
+# Emit the single-core MLA100 DMA and GEMM silicon micro-probe suite
+mxcc probe-suite -o ./probes/
 
 # Attach or inspect backward-compatible @MMA xylo_ext metadata on an .mxq file
 mxcc ext-attach model.mxq --ext xylo_ext.json -o model_ext.mxq
@@ -91,10 +104,14 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 | --- | --- |
 | `.MXQ` v7/v8 container parse and serialize | Byte-identical round-trip across 6 public `mobilint/*` Hugging Face `.mxq` files (525.9 MB total) |
 | Static validator (`mxcc validate`) | Zero errors across all 6 public `.mxq` files (10.3M 64-bit instruction words, 387K relocations) |
-| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Silicon-confirmed INT8 `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`, W4 `(2c, 2c+1)` OC-pair packing, and 64-byte planar `i24`/Q0.16 stripes (active on `feat/compile-llm-ax31`) |
+| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Silicon-confirmed INT8 `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`, W4 `(2c, 2c+1)` OC-pair packing, and 64-byte planar `i24`/Q0.16 stripes with per-channel output scaling |
 | IMEM bootstrap (`0xFF14`) | Bit-exact match with public single-core and global-core 128-byte bootstrap programs |
 | End-to-end ONNX compile and host sim (`mxcc check`) | Cosine >= 0.999 vs FP32 on synthetic linear, conv, conv-bn-relu, MLP, transformer block, and public AlexNet ONNX |
-| Physical MLA100 silicon execution | 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 projections, and full 32-layer `skt/A.X-3.1-Light` generation on `feat/compile-llm-ax31`; see [docs/llm-and-validation.md](docs/llm-and-validation.md) |
+| Image classifiers | Batch-one NCHW FP32 ResNet-50, MobileNetV2, and EfficientNet-B0 ONNX exports compile through logits (`residual`, `inverted`, `se` fixtures cover skip adds, compact `0xFF48` depthwise convs, scalar Clip/ReLU6, spatial mean, and squeeze/excitation) |
+| YOLOv8n detection | `--yolo-heads` lowers the six pre-DFL box/class heads with static channel `Split`/`Concat` and nearest `Resize`; `decode-yolo` runs host DFL/grid/sigmoid and `score-yolo` computes class-aware NMS and COCO AP |
+| Vision calibration and host dump | `--calib images.npy --weights mse --act p99.99` accepts finite C-order float32 `[S,C,H,W]` inputs; `mxcc sim --runtime-input x.f32 --raw-output y.i8` emits logical HWC inputs and raw signed `@OPT` bytes |
+| LLM native GEMM bundles | `mxcc compile-llm` compiles streaming Hugging Face `LlamaForCausalLM` checkpoints into SmoothQuant W8A8/W4A8 `.mxqpack` bundles with per-channel `0xFF44` scales, uniform `lm_head` scaling, vertical QKV/MLP fusion, and 8-core `--oc-shards` |
+| Physical MLA100 silicon execution | Bit-exact on live MLA100 hardware: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) W4A8 8-core fused generation; general ONNX vision streams remain `host-reference-only` until vector/pool/depthwise lowering lands; see [docs/llm-and-validation.md](docs/llm-and-validation.md) |
 
 ## Documentation
 

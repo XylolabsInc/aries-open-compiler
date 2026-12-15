@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 pub enum WeightQuantMethod {
     MinMax,
     MseClip,
-    SmoothQuant { alpha: f32 },
+    SmoothQuant {
+        alpha: f32,
+    },
     Gptq {
         damp_percent: f32,
         actorder: bool,
@@ -66,7 +68,12 @@ fn quantize_scalar(val: f32, inv_scale: f32, qmax: f32) -> i8 {
 }
 
 /// Per-channel symmetric min-max quantization over `[OC, K]`.
-pub fn quantize_per_channel_minmax(weights: &[f32], oc: usize, k: usize, bits: u8) -> QuantizedWeight {
+pub fn quantize_per_channel_minmax(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    bits: u8,
+) -> QuantizedWeight {
     let qmax = qmax_for_bits(bits);
     let results: Vec<(f32, Vec<i8>)> = (0..oc)
         .into_par_iter()
@@ -123,10 +130,7 @@ pub fn quantize_per_channel_mse(weights: &[f32], oc: usize, k: usize, bits: u8) 
                 }
             }
             let inv = 1.0 / best_scale;
-            let qrow: Vec<i8> = row
-                .iter()
-                .map(|&v| quantize_scalar(v, inv, qmax))
-                .collect();
+            let qrow: Vec<i8> = row.iter().map(|&v| quantize_scalar(v, inv, qmax)).collect();
             (best_scale, qrow)
         })
         .collect();
@@ -344,19 +348,16 @@ pub fn quantize_gptq(
 
         // Lazy inter-block rank-B update
         if i2 < k {
-            w_work
-                .par_chunks_mut(k)
-                .enumerate()
-                .for_each(|(c, w_row)| {
-                    let e_row = &err[c * count..(c + 1) * count];
-                    for j in i2..k {
-                        let mut delta = 0.0f64;
-                        for local in 0..count {
-                            delta += e_row[local] * hinv_u[(i1 + local) * k + j];
-                        }
-                        w_row[j] -= delta;
+            w_work.par_chunks_mut(k).enumerate().for_each(|(c, w_row)| {
+                let e_row = &err[c * count..(c + 1) * count];
+                for j in i2..k {
+                    let mut delta = 0.0f64;
+                    for local in 0..count {
+                        delta += e_row[local] * hinv_u[(i1 + local) * k + j];
                     }
-                });
+                    w_row[j] -= delta;
+                }
+            });
         }
         i1 = i2;
     }

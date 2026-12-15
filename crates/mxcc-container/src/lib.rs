@@ -147,6 +147,21 @@ mod tests {
     }
 
     #[test]
+    fn output_scale_count_tracks_logical_channels() {
+        let mut file = sample_v7();
+        let t = &mut file.bundles[0].outputs[0];
+        t.orig_shape = [1, 2, 64];
+        t.padded_shape = t.orig_shape;
+        t.logical_shape = [1, 1, 80];
+        t.copy_map = Some(ScatterGatherMap::build_nhwc_row_map(1, 1, 1, 80));
+        t.tensor_flags |= 1;
+        t.scales = vec![0.125; 80];
+        t.recompute_checksums();
+        file.recompute_checksums();
+        assert_eq!(MxqFile::parse(&file.to_bytes()).unwrap(), file);
+    }
+
+    #[test]
     fn corrupted_checksum_is_rejected() {
         let mut bytes = sample_v7().to_bytes();
         let last = bytes.len() - 1;

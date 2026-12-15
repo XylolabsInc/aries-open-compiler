@@ -58,17 +58,22 @@ pub fn read_npy_f32(path: impl AsRef<Path>) -> Result<NpyArray> {
         )));
     }
 
+    if header.contains("True") {
+        return Err(NpyError::InvalidHeader("expected C order".into()));
+    }
     let shape = parse_shape(header)?;
-    let expected: usize = shape.iter().copied().product::<usize>().max(1);
+    let expected = shape
+        .iter()
+        .try_fold(4usize, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| NpyError::InvalidHeader("array size overflow".into()))?;
     let raw = &bytes[data_start..];
-    if raw.len() < expected * 4 {
+    if expected == 0 || raw.len() != expected {
         return Err(NpyError::InvalidHeader(format!(
-            "data truncated: got {} bytes, need {}",
-            raw.len(),
-            expected * 4
+            "got {} bytes, expected {expected} nonempty bytes",
+            raw.len()
         )));
     }
-    let data: Vec<f32> = raw[..expected * 4]
+    let data: Vec<f32> = raw
         .as_chunks::<4>()
         .0
         .iter()

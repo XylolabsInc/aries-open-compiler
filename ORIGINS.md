@@ -21,6 +21,7 @@ All files were downloaded anonymously from `https://huggingface.co/mobilint`:
 | `mobilint/bert-base-uncased` | `bert-base-uncased.mxq`, `config.json`, `proxy_bert.py` | Legacy MXQv7 `@MMA` `entry_count = 0`, `@SQL` non-empty dynamic sequence layout with both input and output dynamic dims, `@IPT`/`@OPT` `tensor_flags = 0x0089`/`0x0088` |
 | `mobilint/Qwen2.5-0.5B-Instruct-aries-rb` | `decoder.mxq`, `HF_RUNTIME_MANIFEST.json`, `config.json`, `proxy_qwen2.py` | MXQv8 header, `@GCX` 20-byte header, `@SQL` output-dim-empty layout, 48-entry `@CAD` KV-cache descriptors, 180-entry `@INB` inline-relocated variant instruction blobs, `@IVG` 3-mode x 8-variant dispatch graph |
 | `mobilint/Llama-3.2-1B-Instruct-aries-rb` | `HF_RUNTIME_MANIFEST.json`, `config.json` | Runtime bundle manifest schema |
+| `skt/A.X-3.1-Light` | `config.json`, `tokenizer.json`, `model-*.safetensors` (Apache-2.0) | End-to-end `mxcc compile-llm` compilation and MLA100 silicon execution target |
 
 ## Public GitHub repositories consulted for facts
 
