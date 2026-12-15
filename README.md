@@ -91,16 +91,19 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 | --- | --- |
 | `.MXQ` v7/v8 container parse and serialize | Byte-identical round-trip across 6 public `mobilint/*` Hugging Face `.mxq` files (525.9 MB total) |
 | Static validator (`mxcc validate`) | Zero errors across all 6 public `.mxq` files (10.3M 64-bit instruction words, 387K relocations) |
-| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Matches public `mobilint/AlexNet` ONNX and `.mxq` layouts (`[OC/64, IC/64, KH, KW, 64_ic, 64_oc]` and 64-byte planar `i24`/Q0.16 stripes) |
+| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Silicon-confirmed INT8 `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`, W4 `(2c, 2c+1)` OC-pair packing, and 64-byte planar `i24`/Q0.16 stripes (active on `feat/compile-llm-ax31`) |
 | IMEM bootstrap (`0xFF14`) | Bit-exact match with public single-core and global-core 128-byte bootstrap programs |
 | End-to-end ONNX compile and host sim (`mxcc check`) | Cosine >= 0.999 vs FP32 on synthetic linear, conv, conv-bn-relu, MLP, transformer block, and public AlexNet ONNX |
-| Physical MLA100 silicon execution | Pending hardware card arrival; see Day-1 bringup checklist in [FORMAT.md](FORMAT.md) |
+| Physical MLA100 silicon execution | 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 projections, and full 32-layer `skt/A.X-3.1-Light` generation on `feat/compile-llm-ax31`; see [docs/llm-and-validation.md](docs/llm-and-validation.md) |
 
 ## Documentation
 
-- [FORMAT.md](FORMAT.md) documents the `.MXQ` v7/v8 container format, weight/parameter layouts, 64-bit ISA decoding, and the Day-1 silicon checklist.
-- [FORMAT_EXT.md](FORMAT_EXT.md) specifies the `@MMA` `xylo_ext` namespace and the `.mxqpack` (`MXQP` v1) unified streaming and MoE bundle format.
-- [ORIGINS.md](ORIGINS.md) records every public source consulted.
+- [docs/README.md](docs/README.md): compiler engineering documentation index and cross-links across the ARIES open stack.
+- [docs/container-format.md](docs/container-format.md): `.mxq` v7/v8 container sections, checksums, `@MMA xylo_ext`, and `.mxqpack` (`MXQP` v1).
+- [docs/isa.md](docs/isa.md): decoded 64-bit ARIES ISA reference, scoreboard, `MAC_EXEC`, `0xFF44`/`0xFF4C`/`0xFF14`/`0x8003` layouts, relocations, and open unknowns.
+- [docs/quantization.md](docs/quantization.md): INT8/INT4 per-channel quantization, MinMax/MSE/SmoothQuant/GPTQ, homogeneous dynamic A8 scaling, and unsupported formats.
+- [docs/llm-and-validation.md](docs/llm-and-validation.md): `skt/A.X-3.1-Light` clean-room `compile-llm` pipeline, 17-probe micro-suite, and vision lowering status.
+- [FORMAT.md](FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md), and [ORIGINS.md](ORIGINS.md): wire-level format specs and public artifact provenance.
 
 ## License
 
