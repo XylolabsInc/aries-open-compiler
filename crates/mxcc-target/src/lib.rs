@@ -347,7 +347,9 @@ fn loc_for(core: CoreConfig, npu_addr: u64) -> TargetLoc {
 #[allow(clippy::too_many_arguments)]
 fn emit_core_isa_program(
     input_addr: u64,
+    input_bytes: usize,
     output_addr: u64,
+    output_bytes: usize,
     scratch_addr: u64,
     params_addr: Option<(u64, usize)>,
     weight_refs: &[(u64, usize, [usize; 2], [usize; 2])], // (addr, len, strides, dilations)
@@ -358,19 +360,23 @@ fn emit_core_isa_program(
     type PatchLists = (Vec<u32>, Vec<u32>, Vec<u32>);
     let mut patch_map: HashMap<u64, PatchLists> = HashMap::new();
 
-    // Standard ARIES program prologue (matches observed AlexNet BIN[1] words 0..8)
+    // Standard ARIES program prologue (matches observed AlexNet/MobileNetV2 words 0..10):
+    // First execution enters at word 8 (0x40) after 0xFF14 overwrites IMEM; subsequent runs
+    // start at word 0 and jump via word 6 to the re-entry preamble.
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
     }
-    insts.push(Instruction::branch(0, 0x40));
+    let reentry_branch_idx = insts.len();
+    insts.push(Instruction::branch(0, 0x40)); // patched below once re-entry PC is known
     insts.push(Instruction::fence());
 
-    // Local SRAM base registers (r22=act_in, r23=act_out, r43=weight_buf)
+    // Word 8 (0x40): one-time init (local SRAM base pointers + params load)
+    insts.push(Instruction::movi(54, 0x0060_0040));
     insts.push(Instruction::movi(22, 0x0090_0000));
     insts.push(Instruction::movi(23, 0x00a0_0000));
     insts.push(Instruction::movi(43, 0x00b2_0000));
 
-    // Load post-MAC parameter table (0xFF44) into SRAM if present
+    // Load post-MAC parameter table (0xFF44) into SRAM[r22] if present (matches AlexNet w[11..14])
     if let Some((p_addr, p_len)) = params_addr {
         let movi_idx = insts.len() as u32;
         insts.push(Instruction::movi(26, (p_addr - ARIES_DRAM_BASE_ADDR) as u32));
@@ -378,81 +384,152 @@ fn emit_core_isa_program(
         insts.push(Instruction::movi_pair(7, 6, chunks, 0x1000));
         insts.push(Instruction::dma_cfg(0, 0x0040_0040));
         let dma_idx = insts.len() as u32;
-        insts.push(Instruction::dma_xfer(0x2d_0c30, 0xeb0c_0800));
-        insts.push(Instruction::fence());
+        insts.push(Instruction::dma_load_1d(26, 22, 7, 6));
         let e = patch_map.entry(p_addr).or_default();
         e.0.push(movi_idx);
         e.1.push(dma_idx);
     }
 
-    // DMA load model input tensor into local SRAM
-    {
-        let movi_idx = insts.len() as u32;
-        insts.push(Instruction::movi(47, (input_addr - ARIES_DRAM_BASE_ADDR) as u32));
-        insts.push(Instruction::dma_cfg(0, 0x0028_c020));
-        let dma_idx = insts.len() as u32;
-        insts.push(Instruction::dma_xfer(0x17_dcba, 0xd32e_0800));
-        insts.push(Instruction::fence());
+    // Drain initial DMA & jump past re-entry preamble into main body
+    insts.push(Instruction::movi(54, 0x0060_0040));
+    insts.push(Instruction::dma_cfg(0, 0x0400_0000));
+    insts.push(Instruction::dma_xfer(0xa0_0000, 0x0001_0000));
+    insts.push(Instruction::dma_cfg(0, 0x0020_0000));
+    insts.push(Instruction::dma_xfer(0x00_0000, 0x0001_0000));
+    let skip_reentry_idx = insts.len();
+    insts.push(Instruction::branch(0, 0)); // patched below to main body PC
+
+    // Re-entry preamble (runs on 2nd+ invocation when 0xFF40 is already resident in IMEM)
+    let reentry_pc = (insts.len() * 8) as u32;
+    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
+    insts.push(Instruction::movi(55, 0x0060_0040));
+    insts.push(Instruction::dma_cfg(0, 0x0040_0000));
+    insts.push(Instruction::dma_xfer(0x20_0000, 0x0001_0000));
+    insts.push(Instruction::dma_cfg(0, 0x0400_0000));
+    insts.push(Instruction::dma_xfer(0xa0_0000, 0x0001_0000));
+    insts.push(Instruction::dma_cfg(0, 0x0020_0000));
+    insts.push(Instruction::dma_xfer(0x00_0000, 0x0001_0000));
+
+    // Main body PC
+    let body_pc = (insts.len() * 8) as u32;
+    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
+
+    // Calibrated 1D DMA chunking helper: split `bytes` into `(lines, chunk_bytes)` aligned to 64B.
+    let dma_dims = |bytes: usize| -> (u16, u16) {
+        let aligned = align_up(bytes.max(64), 64);
+        if aligned <= 4096 {
+            (1, aligned as u16)
+        } else {
+            let lines = aligned.div_ceil(4096).clamp(1, u16::MAX as usize) as u16;
+            (lines, 4096)
+        }
+    };
+
+    // Pure-DMA passthrough / identity lowering when no weighted MAC layers exist:
+    // uses ONLY silicon-verified unit-0 DMA_LOAD (DDR -> Act SRAM 0x0010_0000) +
+    // unit-5 DMA_STORE (Act SRAM 0x0010_0000 -> DDR).
+    if weight_refs.is_empty() {
+        let xfer_bytes = input_bytes.min(output_bytes).max(64);
+        let (lines, chunk_len) = dma_dims(xfer_bytes);
+
+        insts.push(Instruction::movi(22, 0x0010_0000));
+        let in_movi = insts.len() as u32;
+        insts.push(Instruction::movi(26, (input_addr - ARIES_DRAM_BASE_ADDR) as u32));
+        insts.push(Instruction::movi_pair(7, 6, lines, chunk_len));
+        insts.push(Instruction::dma_cfg(0, 0x0020_0020));
+        let in_dma = insts.len() as u32;
+        insts.push(Instruction::dma_load_act_1d(26, 22, 7, 6));
+        insts.push(Instruction::dma_cfg(0, 0x0020_0020));
+        insts.push(Instruction::dma_xfer(0x00_0000, 0x0001_0000));
         let e = patch_map.entry(input_addr).or_default();
-        e.0.push(movi_idx);
-        e.1.push(dma_idx);
-    }
+        e.0.push(in_movi);
+        e.1.push(in_dma);
 
-    // Per-layer weight DMA + geometry setup + MAC/VEC execution (partitioned across shards)
-    for (layer_idx, &(w_addr, w_len, strides, dilations)) in weight_refs.iter().enumerate() {
-        let shard_bytes = (w_len / total_shards.max(1)).max(64);
-        let shard_off = (core_shard_idx * shard_bytes).min(w_len.saturating_sub(64));
-        let eff_addr = w_addr + (shard_off as u64);
-        let movi_idx = insts.len() as u32;
-        insts.push(Instruction::movi(40, (eff_addr - ARIES_DRAM_BASE_ADDR) as u32));
-        let chunks = shard_bytes.div_ceil(4096).clamp(1, u16::MAX as usize) as u16;
-        insts.push(Instruction::movi_pair(47, 46, chunks, 0x1000));
-        insts.push(Instruction::dma_cfg(0, 0x0042_0042));
-        let dma_idx = insts.len() as u32;
-        insts.push(Instruction::dma_xfer(0x34_5d75, 0xf5dc_0800));
-        insts.push(Instruction::fence());
+        let out_movi = insts.len() as u32;
+        insts.push(Instruction::movi(27, (output_addr - ARIES_DRAM_BASE_ADDR) as u32));
+        insts.push(Instruction::dma_cfg(0, 0x0400_0420));
+        let out_dma = insts.len() as u32;
+        insts.push(Instruction::dma_store_1d(22, 27, 7, 6));
+        let eo = patch_map.entry(output_addr).or_default();
+        eo.0.push(out_movi);
+        eo.2.push(out_dma);
+    } else {
+        // Calibrated DMA load of model input tensor into local SRAM[r22]
+        let (in_lines, in_chunk) = dma_dims(input_bytes);
+        {
+            let movi_idx = insts.len() as u32;
+            insts.push(Instruction::movi(26, (input_addr - ARIES_DRAM_BASE_ADDR) as u32));
+            insts.push(Instruction::movi_pair(7, 6, in_lines, in_chunk));
+            insts.push(Instruction::dma_cfg(0, 0x0040_0040));
+            let dma_idx = insts.len() as u32;
+            insts.push(Instruction::dma_load_1d(26, 22, 7, 6));
+            insts.push(Instruction::dma_cfg(0, 0x0040_0000));
+            insts.push(Instruction::dma_xfer(0x20_0000, 0x0001_0000));
+            let e = patch_map.entry(input_addr).or_default();
+            e.0.push(movi_idx);
+            e.1.push(dma_idx);
+        }
 
-        // Encode stride/dilation packed word into r30 (matches AlexNet BIN[1] word 0x0ce)
-        let sd_word = ((strides[0] as u32 & 0xff) << 24)
-            | ((strides[1] as u32 & 0xff) << 16)
-            | ((dilations[0] as u32 & 0xff) << 8)
-            | (dilations[1] as u32 & 0xff);
-        insts.push(Instruction::movi(30, sd_word));
-        insts.push(Instruction::conv_cfg(0x30_0000, 0x0204_0004));
-        // MAC_EXEC (major opcode 0x10; internal sub-fields flagged for Day-1 silicon confirmation)
-        insts.push(Instruction::mac_exec(0x1a_e03f, 0xfe83_c001));
-        insts.push(Instruction::fence());
+        // Per-layer weight DMA + geometry setup + MAC execution (partitioned across shards)
+        for (layer_idx, &(w_addr, w_len, strides, dilations)) in weight_refs.iter().enumerate() {
+            let shard_bytes = (w_len / total_shards.max(1)).max(64);
+            let shard_off = (core_shard_idx * shard_bytes).min(w_len.saturating_sub(64));
+            let eff_addr = w_addr + (shard_off as u64);
+            let (w_lines, w_chunk) = dma_dims(shard_bytes.min(256 * 1024));
+            let movi_idx = insts.len() as u32;
+            insts.push(Instruction::movi(26, (eff_addr - ARIES_DRAM_BASE_ADDR) as u32));
+            insts.push(Instruction::movi_pair(7, 6, w_lines, w_chunk));
+            insts.push(Instruction::dma_cfg(0, 0x0040_0040));
+            let dma_idx = insts.len() as u32;
+            insts.push(Instruction::dma_load_1d(26, 43, 7, 6));
+            insts.push(Instruction::dma_cfg(0, 0x0040_0000));
+            insts.push(Instruction::dma_xfer(0x20_0000, 0x0001_0000));
 
-        let e = patch_map.entry(w_addr).or_default();
-        e.0.push(movi_idx);
-        e.1.push(dma_idx);
-
-        // Intermediate scratch spill/reload on multi-layer graphs
-        if layer_idx + 1 < weight_refs.len() {
-            let s_movi = insts.len() as u32;
-            insts.push(Instruction::movi(41, (scratch_addr - ARIES_DRAM_BASE_ADDR) as u32));
-            let s_store = insts.len() as u32;
-            insts.push(Instruction::dma_xfer(0xad_4f7b, 0x7756_0008));
+            let sd_word = ((strides[0] as u32 & 0xff) << 24)
+                | ((strides[1] as u32 & 0xff) << 16)
+                | ((dilations[0] as u32 & 0xff) << 8)
+                | (dilations[1] as u32 & 0xff);
+            insts.push(Instruction::movi(30, sd_word));
+            insts.push(Instruction::conv_cfg(0x30_0000, 0x0204_0004));
+            // MAC_EXEC (major opcode 0x10; internal sub-fields pending silicon calibration)
+            insts.push(Instruction::mac_exec(0x1a_e03f, 0xfe83_c001));
             insts.push(Instruction::fence());
-            let se = patch_map.entry(scratch_addr).or_default();
-            se.0.push(s_movi);
-            se.2.push(s_store);
+
+            let e = patch_map.entry(eff_addr).or_default();
+            e.0.push(movi_idx);
+            e.1.push(dma_idx);
+
+            if layer_idx + 1 < weight_refs.len() {
+                let s_movi = insts.len() as u32;
+                insts.push(Instruction::movi(27, (scratch_addr - ARIES_DRAM_BASE_ADDR) as u32));
+                insts.push(Instruction::movi_pair(7, 6, 1, 64));
+                insts.push(Instruction::dma_cfg(0, 0x0400_0400));
+                let s_store = insts.len() as u32;
+                insts.push(Instruction::dma_store_1d(23, 27, 7, 6));
+                let se = patch_map.entry(scratch_addr).or_default();
+                se.0.push(s_movi);
+                se.2.push(s_store);
+            }
+        }
+
+        // Calibrated DMA store of final output tensor from SRAM[r23] back to DDR
+        let (out_lines, out_chunk) = dma_dims(output_bytes);
+        {
+            let movi_idx = insts.len() as u32;
+            insts.push(Instruction::movi(27, (output_addr - ARIES_DRAM_BASE_ADDR) as u32));
+            insts.push(Instruction::movi_pair(7, 6, out_lines, out_chunk));
+            insts.push(Instruction::dma_cfg(0, 0x0400_0400));
+            let dma_idx = insts.len() as u32;
+            insts.push(Instruction::dma_store_1d(23, 27, 7, 6));
+            let e = patch_map.entry(output_addr).or_default();
+            e.0.push(movi_idx);
+            e.2.push(dma_idx);
         }
     }
 
-    // DMA store final output tensor from SRAM back to DDR
-    {
-        let movi_idx = insts.len() as u32;
-        insts.push(Instruction::movi(47, (output_addr - ARIES_DRAM_BASE_ADDR) as u32));
-        let dma_idx = insts.len() as u32;
-        insts.push(Instruction::dma_xfer(0xb4_0128, 0x3700_0008));
-        insts.push(Instruction::fence());
-        let e = patch_map.entry(output_addr).or_default();
-        e.0.push(movi_idx);
-        e.2.push(dma_idx);
-    }
-
-    // Standard ARIES program epilogue: FENCE + 7 x HALT + pad to 64-byte boundary
+    // Verified 6-word ARIES single-core completion epilogue (drain + 0x0081_ffc0 DONE doorbell)
+    // followed by FENCE + 7 x HALT + pad to 64-byte boundary.
+    insts.extend_from_slice(&Instruction::single_core_done_epilogue());
     insts.push(Instruction::fence());
     for _ in 0..7 {
         insts.push(Instruction::halt());
@@ -921,7 +998,9 @@ impl Target for AriesMla100 {
             };
             let (isa_bytes, patches) = emit_core_isa_program(
                 input_addr,
+                in_bytes,
                 output_addr,
+                out_bytes,
                 scratch_addr,
                 params_ref,
                 &weight_refs,
@@ -929,7 +1008,7 @@ impl Target for AriesMla100 {
                 if mode_nibble >= 3 { total_local } else { 1 },
             );
             let isa_len = isa_bytes.len();
-            let isa_addr = arena.alloc(isa_len, 64, 6)?;
+            let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6)?;
             first_prog_for_cluster
                 .entry((mode_nibble, core.cluster_id))
                 .or_insert((isa_addr, isa_len));

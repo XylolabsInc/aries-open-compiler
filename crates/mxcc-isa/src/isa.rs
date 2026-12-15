@@ -149,6 +149,66 @@ impl Instruction {
         Self::new(0x0c00_0000 | (raw_hi & 0x00ff_ffff), raw_lo)
     }
 
+    /// Encode a verified 6-register 2D strided ARIES DMA transfer (`opcode = 0x0c`).
+    ///
+    /// - `unit = 1`: `DMA_LOAD` (DDR `b_src=8` -> local SRAM/IMEM `b_dst=0`)
+    /// - `unit = 5`: `DMA_STORE` (local SRAM `b_src=0` -> DDR `b_dst=8`)
+    #[allow(clippy::too_many_arguments)]
+    pub const fn dma_2d(
+        unit: u8,
+        src_reg: u8,
+        src_stride_reg: u8,
+        chunk_len_reg: u8,
+        num_lines_reg: u8,
+        dst_reg: u8,
+        dst_stride_reg: u8,
+        bank_src: u8,
+        bank_dst: u8,
+    ) -> Self {
+        let u = (unit as u32) & 0x7;
+        let a = (src_reg as u32) & 0x3f;
+        let b = (src_stride_reg as u32) & 0x3f;
+        let c = (chunk_len_reg as u32) & 0x3f;
+        let d = (num_lines_reg as u32) & 0x3f;
+        let e = (dst_reg as u32) & 0x3f;
+        let f = (dst_stride_reg as u32) & 0x3f;
+        let bs = (bank_src as u32) & 0xf;
+        let bd = (bank_dst as u32) & 0xf;
+
+        let hi = 0x0c00_0000 | (u << 21) | (a << 15) | (b << 9) | (c << 3) | (d >> 3);
+        let lo = ((d & 0x7) << 29) | (e << 23) | (f << 17) | (bs << 8) | bd;
+        Self::new(hi, lo)
+    }
+
+    /// Encode a contiguous 1D `DMA_LOAD` on unit 1 (DDR `[src_reg]` -> IMEM/Params/Weights `[dst_reg]`).
+    pub const fn dma_load_1d(src_reg: u8, dst_reg: u8, num_lines_reg: u8, chunk_len_reg: u8) -> Self {
+        Self::dma_2d(1, src_reg, chunk_len_reg, chunk_len_reg, num_lines_reg, dst_reg, chunk_len_reg, 8, 0)
+    }
+
+    /// Encode a contiguous 1D `DMA_LOAD` on unit 0 (DDR `[src_reg]` -> Activation SRAM `0x0010_0000` `[dst_reg]`).
+    pub const fn dma_load_act_1d(src_reg: u8, dst_reg: u8, num_lines_reg: u8, chunk_len_reg: u8) -> Self {
+        Self::dma_2d(0, src_reg, chunk_len_reg, chunk_len_reg, num_lines_reg, dst_reg, chunk_len_reg, 8, 0)
+    }
+
+    /// Encode a contiguous 1D `DMA_STORE` (local SRAM `[src_reg]` -> DDR `[dst_reg]`).
+    pub const fn dma_store_1d(src_reg: u8, dst_reg: u8, num_lines_reg: u8, chunk_len_reg: u8) -> Self {
+        Self::dma_2d(5, src_reg, chunk_len_reg, chunk_len_reg, num_lines_reg, dst_reg, chunk_len_reg, 0, 8)
+    }
+
+    /// Exact 6-word single-core completion epilogue observed in public ARIES `.mxq` streams
+    /// (`AlexNet`, `MobileNet_V2`, `ResNet50`, `YOLO11s`): drains pending DMA stores and writes
+    /// the local IMEM top doorbell (`0x0081_ffc0`) so firmware toggles `NPU_DONE_TOGGLE`.
+    pub const fn single_core_done_epilogue() -> [Self; 6] {
+        [
+            Self::movi(54, 0x0060_0040),
+            Self::dma_cfg(0, 0x0440_0400),
+            Self::dma_xfer(0xa0_0000, 0x0001_0000),
+            Self::dma_cfg(0, 0x0040_0440),
+            Self::movi(7, 0x0081_ffc0),
+            Self::dma_xfer(0x20_0000, 0x0381_0800),
+        ]
+    }
+
     pub const fn mac_exec(raw_hi: u32, raw_lo: u32) -> Self {
         Self::new((0x10u32 << 24) | (raw_hi & 0x00ff_ffff), raw_lo)
     }
