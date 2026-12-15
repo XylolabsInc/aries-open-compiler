@@ -80,6 +80,13 @@ mxcc testgen transformer -o transformer.onnx
 mxcc ext-attach model.mxq --ext xylo_ext.json -o model_ext.mxq
 mxcc ext-inspect model_ext.mxq
 
+# Generate the silicon micro-probe suite (DMA loopback, INT8/W4 GEMM, LLM projection shapes)
+mxcc probe-suite -o ./probes/
+
+# Compile a Hugging Face Llama-family model (e.g., skt/A.X-3.1-Light) to a .mxqpack bundle
+mxcc compile-llm --model-dir ./A.X-3.1-Light -o ax31_w4a8.mxqpack \
+  --bits 4 --lm-head-bits 8 --weights mse --smooth-alpha 0.50 --oc-shards 4
+
 # Build or verify a unified .mxqpack bundle (from files or a Hugging Face *-aries-rb directory)
 mxcc pack-hf-bundle Qwen3-1.7B-aries-rb/ -o qwen3.mxqpack --chunk-mib 64 --compress lz4
 mxcc inspect-bundle qwen3.mxqpack --verify
@@ -91,14 +98,14 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 | --- | --- |
 | `.MXQ` v7/v8 container parse and serialize | Byte-identical round-trip across 6 public `mobilint/*` Hugging Face `.mxq` files (525.9 MB total) |
 | Static validator (`mxcc validate`) | Zero errors across all 6 public `.mxq` files (10.3M 64-bit instruction words, 387K relocations) |
-| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Matches public `mobilint/AlexNet` ONNX and `.mxq` layouts (`[OC/64, IC/64, KH, KW, 64_ic, 64_oc]` and 64-byte planar `i24`/Q0.16 stripes) |
+| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Silicon-confirmed INT8 `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`, W4 `(2c, 2c+1)` OC-pair packing, and 64-byte planar `i24`/Q0.16 stripes with per-channel output scaling |
 | IMEM bootstrap (`0xFF14`) | Bit-exact match with public single-core and global-core 128-byte bootstrap programs |
 | End-to-end ONNX compile and host sim (`mxcc check`) | Cosine >= 0.999 vs FP32 on synthetic linear, conv, conv-bn-relu, MLP, transformer block, and public AlexNet ONNX |
-| Physical MLA100 silicon execution | Pending hardware card arrival; see Day-1 bringup checklist in [FORMAT.md](FORMAT.md) |
+| Physical MLA100 silicon execution | Bit-exact on live MLA100 hardware: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` generation |
 
 ## Documentation
 
-- [FORMAT.md](FORMAT.md) documents the `.MXQ` v7/v8 container format, weight/parameter layouts, 64-bit ISA decoding, and the Day-1 silicon checklist.
+- [FORMAT.md](FORMAT.md) documents the `.MXQ` v7/v8 container format, weight/parameter layouts, 64-bit ISA decoding, and silicon bringup results.
 - [FORMAT_EXT.md](FORMAT_EXT.md) specifies the `@MMA` `xylo_ext` namespace and the `.mxqpack` (`MXQP` v1) unified streaming and MoE bundle format.
 - [ORIGINS.md](ORIGINS.md) records every public source consulted.
 

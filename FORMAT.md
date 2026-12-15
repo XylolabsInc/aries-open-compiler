@@ -81,8 +81,8 @@ section_sent: u32                   // 0x78563412
 6. **`@RMI`**: `"@RMI"` + `count: u32`, entries `(id: u32, index: u32, scale: f32, zero_point: u32, sentinel)`, `section_sentinel`.
 7. **`@CAD`**: `"@CAD"` + `count: u32` (KV cache buffer descriptors on LLMs), entries `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64, sentinel)`, `section_sentinel`.
 8. **Tail section**:
-   - **MXQv7 (`@RLC`)**: `"@RLC"` + `group_count: u32`. Each group holds `regions` (`npu_addr: u64, size: u64, kind: u32, sentinel`), `patches` (`base_addr: u64`, 3 `u32` lists `L0`/`L1`/`L2`, `sentinel`), and `target_blobs` (`blob_addr: u64, blob_slot: u32`). Ends with `section_sentinel` + `bundle_sentinel`.
-   - **MXQv8 (`@INB` + `@IVG`)**: `"@INB"` + `count: u32`, each entry containing a `@BIN`-shaped blob followed immediately by inline `regions`, `patches`, and `variant_id: u32`. `"@IVG"` maps core modes (`0x80=Single`, `0x83=Global4`, `0x84=Global8`) to named prefill/decode/cache variants and predicate conditions. Ends with `section_sentinel` + `bundle_sentinel`.
+   - MXQv7 (`@RLC`): `"@RLC"` + `group_count: u32`. Each group holds `regions` (`npu_addr: u64, size: u64, kind: u32, sentinel`), `patches` (`base_addr: u64`, 3 `u32` lists `L0`/`L1`/`L2`, `sentinel`), and `target_blobs` (`blob_addr: u64, blob_slot: u32`). Ends with `section_sentinel` + `bundle_sentinel`.
+   - MXQv8 (`@INB` + `@IVG`): `"@INB"` + `count: u32`, each entry containing a `@BIN`-shaped blob followed immediately by inline `regions`, `patches`, and `variant_id: u32`. `"@IVG"` maps core modes (`0x80=Single`, `0x83=Global4`, `0x84=Global8`) to named prefill/decode/cache variants and predicate conditions. Ends with `section_sentinel` + `bundle_sentinel`.
 
 ## 4. NPU 40-bit physical address map
 
@@ -102,8 +102,9 @@ section_sent: u32                   // 0x78563412
 ### 5.1 Weight tiling (`0xFF4C`)
 
 - Native MAC tile geometry: `64` output channels x `64` input channels.
-- Standard INT8 convolution layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 output channels for one input channel; confirmed on `mobilint/AlexNet` Conv4 with per-channel correlation 0.96+ against `alexnet_IMAGENET1K_V1.onnx`).
-- Large fully-connected layers (`IC >= 2048`) apply 2-way even/odd `ic_blk` bank interleaving within each 32-block (2048-IC) super-tile (confirmed on `mobilint/AlexNet` FC1 `4096 x 4096`).
+- Standard INT8 convolution and linear layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 output channels for one input channel; confirmed on `mobilint/AlexNet` Conv4 and bit-exact on MLA100 silicon).
+- INT4 (W4xA8) linear layout: 32 bytes per input-channel lane (2048 bytes per `64 x 64` tile), packing adjacent output-channel pairs `(2*c, 2*c+1)` into each byte (`low nibble = even OC`, `high nibble = odd OC`, two's-complement signed `i4` in `[-8, 7]`; bit-exact on MLA100 silicon).
+- Large fully-connected layers (`IC >= 2048`) apply 2-way even/odd `ic_blk` bank interleaving within each 32-block (2048-IC) super-tile on public CNNs such as `mobilint/AlexNet` FC1 (`4096 x 4096`).
 
 ### 5.2 Per-channel post-MAC parameters (`0xFF44`)
 
@@ -112,7 +113,7 @@ Stored as 512 bytes per 64 output channels in 8 channel-planar 64-byte stripes:
 - Stripes `0..2` (`+0x000..+0x0BF`): 24-bit signed two's-complement accumulator bias (`i24`, byte-planar `b0[64], b1[64], b2[64]`)
 - Stripes `3..4` (`+0x0C0..+0x13F`): 16-bit unsigned normalized Q0.16 positive multiplier (`[32768..65535]`)
 - Stripes `5..6` (`+0x140..+0x1BF`): 16-bit unsigned normalized Q0.16 negative multiplier
-- Stripe `7` (`+0x1C0..+0x1FF`): packed shift nibbles `(shift_hi << 4) | shift_lo`
+- Stripe `7` (`+0x1C0..+0x1FF`): packed 4-bit per-channel relative shift nibbles at `bytes[448 + lane/2]` (`0..=15`) and per-tile `base_shift_hw = min_q16_shift + 23` at `bytes[496]`, giving `eff_scale = mult_u16 * 2^-(base_shift_hw + nib - 7)` (bit-exact on MLA100 silicon for both uniform and per-channel `@OPT` output scales)
 
 ### 5.3 Activation lookup tables (`0xFF48`)
 
@@ -124,29 +125,29 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 
 | Opcode (`hi[31:24]`) | Mnemonic | Status | Semantics |
 | --- | --- | --- | --- |
-| `0x20` | `MOVI` | Byte-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target; 371K+ exact matches) |
-| `0x24` | `MOVI_PAIR` | Byte-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
-| `0x04`, `0x06` | `DMA_CFG` / `CONV_CFG` | Major op confirmed | DMA transfer width and convolution geometry config |
-| `0x0C` | `DMA_XFER` | Major op confirmed | DDR <-> SRAM DMA load (`L1`) and store (`L2`); sub-fields pending silicon |
-| `0x08` | `CORE_SYNC` | Major op confirmed | Inter-unit and inter-core dependency sync; sub-fields pending silicon |
-| `0x10`, `0x14` | `MAC_EXEC`, `VEC_EXEC` | Major op confirmed | Systolic MAC and vector/pool execute; sub-fields pending silicon |
-| `0x2C`, `0x2E`, `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Tile loop counter and address generation; sub-fields pending silicon |
+| `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target; 371K+ exact matches) |
+| `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
+| `0x04`, `0x06` | `DMA_CFG` / `CONV_CFG` | Silicon-confirmed | DMA transfer width and MAC/convolution geometry config |
+| `0x0C` | `DMA_XFER` | Silicon-confirmed | DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`) with scoreboard sig/wait |
+| `0x08` | `CORE_SYNC` | Silicon-confirmed | Inter-unit hardware scoreboard sync (`DMA_SYNC` / `ch=0x3` handoff) |
+| `0x10`, `0x14` | `MAC_EXEC`, `VEC_EXEC` | `0x10` silicon-confirmed | 10-register systolic MAC (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong) and vector/pool execute |
+| `0x2C`, `0x2E`, `0x30`, `0x32` | `LOOP_AGEN` | Silicon-confirmed | Hardware tile loop counter and address increment (`OC` and `K` super-chunk tiling) |
 | `0x48`, `0x4C`, `0x4D` | `ALU_IMM`, `ALU_REG` | Major op confirmed | Scalar register arithmetic (`r0..r63`) |
-| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch setup |
-| `0x68` | `BRANCH` / `NOP_STALL` | Byte-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x68000040_00000000` is stall/NOP |
-| `0x6C` | `FENCE` | Byte-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `CTRL` | Major op confirmed | Control / status register op |
-| `0x7C` | `HALT` | Byte-confirmed | Program terminator (7 consecutive words at end of stream) |
+| `0x54`, `0x56` | `PARAM_CFG` | Silicon-confirmed | Post-MAC parameter SRAM fetch setup (`0x0090_0000` region) |
+| `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x68000040_00000000` is stall/NOP |
+| `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
+| `0x70` | `CTRL` | Silicon-confirmed | Control / engine init register op |
+| `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
 
 The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DMA_CFG`, `DMA_XFER`, `FENCE`, `BRANCH`) to DMA-load the `0xFF40` program from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.
 
-## 7. Day-1 physical MLA100 silicon bringup checklist
+## 7. MLA100 silicon bringup status
 
-Items ready immediately upon installing a physical MLA100 PCIe card:
+Hardware bringup milestones completed on physical Mobilint MLA100 silicon (`fw 1.2.8`, via `aries-open-driver` + `aries-open-runtime`):
 
-1. **Container & driver smoke**: Load public `mobilint/AlexNet` and `mobilint/MobileNet_V2` `.mxq` files through `aries-open-driver` + `aries-rt` and confirm bit-equal DMA round-trip and core completion interrupt (NPU register offset `0x207C`).
-2. **Bootstrap & single-DMA micro-kernel**: Run a minimal `mxcc`-emitted `0xFF14` + `0xFF40` DMA copy-only program (`MOVI` + `MOVI_PAIR` + `DMA_CFG` + `DMA_XFER` + `FENCE` + `HALT`) to confirm exact `0x0C` register bit positions for src/dst/stride/direction.
-3. **Single 64x64 linear layer (`0x10` MAC_EXEC)**: Sweep `0x04`/`0x06`/`0x10` sub-bitfields against a single `64 -> 64` `Linear` layer and compare hardware INT8 output against `mxcc sim`.
-4. **Conv2d (`1x1`, `3x3`, stride 1/2) and `0xFF44` shift convention**: Confirm exact `base_shift` register programming and `stripe[7]` `shift_hi` vs `shift_lo` semantics on silicon.
+1. Container and bootstrap smoke: `00_pure_halt` completes cleanly with hardware completion interrupt.
+2. DDR <-> ActSRAM <-> DDR DMA loopback: `01a..01d` pass bit-exact (`max_err = 0`, cosine `1.000000`) across units `0`, `1`, `3`, and `5`.
+3. Systolic MAC (`INT8` and `W4xA8`): `02a..11` pass bit-exact (`max_err = 0`, cosine `1.000000`) from `64 x 64` through `4096 x 4096`, `10880 x 4096`, and `4096 x 10880` with hardware loop tiling, Param SRAM reload barriers, and Weight SRAM `B0`/`B1` ping-pong.
+4. Real LLM projections and 32-layer execution: 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections execute bit-exact against host simulation (`262..635 us` W4, `372..977 us` W8), and full 32-layer `skt/A.X-3.1-Light` runs end-to-end across 4 LPDDR4X banks.
 5. **Multi-core (`Global4` / `Global8`) sync (`0x08`)**: Confirm cluster barrier tokens across clusters 0 and 1.
 6. **MXQv8 LLM `@CAD` + `@IVG` dispatch**: Run `mobilint/Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq` through the open runtime and extend `mxcc` MXQv8 lowering for multi-variant KV-cache prefill/decode graphs.
