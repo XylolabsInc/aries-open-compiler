@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Byte-exact `.MXQ` v7/v8 binary parser, serializer, and integrity verifier.

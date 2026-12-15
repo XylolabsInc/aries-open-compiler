@@ -1,6 +1,6 @@
 # Mobilint ARIES Open Format Extensions (`@MMA xylo_ext` and `.mxqpack`)
 
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 This specification defines two open extensions on top of the Mobilint ARIES (MLA100 / `aries-rb`) `.MXQ` v7 and v8 format documented in [FORMAT.md](FORMAT.md):
 

@@ -1,6 +1,6 @@
 # Mobilint ARIES `.MXQ` Container and ISA Format
 
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 This specification documents the `.MXQ` v7 and v8 binary container format, native weight and quantization parameter layouts, and 64-bit instruction stream structure for Mobilint ARIES (MLA100 / `aries-rb`) NPUs. Every byte-confirmed fact comes from inspecting public Hugging Face `.mxq` and `.onnx` model pairs and public open-source repositories listed in [ORIGINS.md](ORIGINS.md).
 

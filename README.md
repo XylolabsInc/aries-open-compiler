@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0
-     Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 <p align="center">
   <picture>
@@ -126,7 +126,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 
 `Apache-2.0`. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [ORIGINS.md](ORIGINS.md).
 
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 ## Trademarks
 
