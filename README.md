@@ -1,12 +1,32 @@
-# aries-open-compiler
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
-`aries-open-compiler` (`mxcc`) compiles ONNX models into `.MXQ` v7 and v8 containers for Mobilint ARIES (MLA100 / `aries-rb`) NPUs in Rust. It provides a byte-identical `.MXQ` container codec, a 64-bit ARIES instruction disassembler and static checker, an ONNX frontend with graph fusion passes, INT8/INT4 quantizers (MinMax, MSE clip, SmoothQuant, GPTQ), an ARIES MLA100 memory planner and lowering backend, and a host INT8/INT4 simulator.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
+    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
+
+<h1 align="center">aries-open-compiler</h1>
+
+<p align="center"><b>An open ONNX-to-MXQ compiler for Mobilint ARIES (MLA100) NPUs, written in Rust</b></p>
+
+<p align="center">
+  <img alt="Mobilint ARIES MLA100" src="https://img.shields.io/badge/Mobilint-ARIES%20MLA100-0B4F9C">
+  <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&amp;logoColor=white">
+  <img alt="ONNX input" src="https://img.shields.io/badge/ONNX-input-005CED?logo=onnx&amp;logoColor=white">
+  <img alt="MXQ v7 / v8" src="https://img.shields.io/badge/MXQ-v7%20%2F%20v8-41B9B9">
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
+</p>
+
+`aries-open-compiler` (`mxcc`) compiles ONNX models into `.MXQ` v7 and v8 containers for Mobilint ARIES (MLA100 / `aries-rb`) NPUs in Rust without vendor compiler binaries. It includes a byte-identical `.MXQ` container codec, a 64-bit ARIES instruction disassembler and static checker, an ONNX frontend with graph fusion passes, INT8/INT4 quantizers (MinMax, MSE clip, SmoothQuant, GPTQ), an ARIES MLA100 memory planner and lowering backend, and a host INT8/INT4 simulator. Compiled files target [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver).
 
 ## Workspace layout
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/mxcc-container` | `.MXQ` v7 and v8 parser, serializer, wrapping byte-sum integrity, clean-room MsgPack codec |
+| `crates/mxcc-container` | `.MXQ` v7 and v8 parser, serializer, wrapping byte-sum integrity, pure-Rust MsgPack codec |
 | `crates/mxcc-isa` | 64-bit ARIES instruction decoder/encoder, IMEM bootstrap emitter, static checker, container differ |
 | `crates/mxcc-onnx` | ONNX protobuf importer (`prost`) and synthetic model generator |
 | `crates/mxcc-ir` | SSA graph IR, static shape inference, and fusion passes (`Conv+BN+Act`, `RMSNorm`, `SwiGLU`, `GQA`) |
@@ -60,20 +80,20 @@ mxcc testgen transformer -o transformer.onnx
 
 | Area | Current state |
 | --- | --- |
-| `.MXQ` v7/v8 container parse + serialize | Byte-identical round-trip across 6 public `mobilint/*` Hugging Face `.mxq` files (525.9 MB total) |
+| `.MXQ` v7/v8 container parse and serialize | Byte-identical round-trip across 6 public `mobilint/*` Hugging Face `.mxq` files (525.9 MB total) |
 | Static validator (`mxcc validate`) | Zero errors across all 6 public `.mxq` files (10.3M 64-bit instruction words, 387K relocations) |
-| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Matches public `mobilint/AlexNet` ONNX + `.mxq` layouts (`[OC/64, IC/64, KH, KW, 64_ic, 64_oc]` and 64-byte planar `i24`/Q0.16 stripes) |
+| Weight packing (`0xFF4C`) and post-MAC stripes (`0xFF44`) | Matches public `mobilint/AlexNet` ONNX and `.mxq` layouts (`[OC/64, IC/64, KH, KW, 64_ic, 64_oc]` and 64-byte planar `i24`/Q0.16 stripes) |
 | IMEM bootstrap (`0xFF14`) | Bit-exact match with public single-core and global-core 128-byte bootstrap programs |
-| End-to-end ONNX compile + host sim (`mxcc check`) | Cosine >= 0.999 vs FP32 on synthetic linear, conv, conv-bn-relu, MLP, transformer block, and public AlexNet ONNX |
+| End-to-end ONNX compile and host sim (`mxcc check`) | Cosine >= 0.999 vs FP32 on synthetic linear, conv, conv-bn-relu, MLP, transformer block, and public AlexNet ONNX |
 | Physical MLA100 silicon execution | Pending hardware card arrival; see Day-1 bringup checklist in [FORMAT.md](FORMAT.md) |
 
 ## Documentation
 
-- [FORMAT.md](FORMAT.md) documents the clean-room `.MXQ` v7/v8 container format, weight/parameter layouts, 64-bit ISA decoding, and the Day-1 silicon confirmation checklist.
-- [ORIGINS.md](ORIGINS.md) records every public source used during clean-room engineering.
+- [FORMAT.md](FORMAT.md) documents the `.MXQ` v7/v8 container format, weight/parameter layouts, 64-bit ISA decoding, and the Day-1 silicon checklist.
+- [ORIGINS.md](ORIGINS.md) records every public source consulted.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+`Apache-2.0`. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [ORIGINS.md](ORIGINS.md).
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).

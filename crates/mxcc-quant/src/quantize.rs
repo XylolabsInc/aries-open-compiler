@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Per-channel INT8 and INT4 weight quantization (MinMax, MSE clip, SmoothQuant, GPTQ).
 

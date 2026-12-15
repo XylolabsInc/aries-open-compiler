@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end compilation pipeline (`ONNX -> IR -> Calib -> Quant -> ARIES -> .MXQ`) and accuracy checker.
 

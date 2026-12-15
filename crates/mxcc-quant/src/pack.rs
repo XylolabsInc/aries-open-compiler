@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! ARIES MLA100 native weight packing (`0xFF4C`), post-MAC parameters (`0xFF44`), and LUTs (`0xFF48`).
 
