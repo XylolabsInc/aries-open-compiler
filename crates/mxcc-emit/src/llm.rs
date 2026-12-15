@@ -23,7 +23,10 @@ use mxcc_ext::{
 };
 use mxcc_isa::validate_container;
 use mxcc_quant::{WeightQuantMethod, quantize_per_channel_minmax, quantize_per_channel_mse};
-use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
+use mxcc_target::{
+    AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, ProbeManifestEntry, compile_aries_gemm,
+};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{EmitError, Result, simulate_mxq};
@@ -639,13 +642,24 @@ fn swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
 
 fn matvec_f32(x: &[f32], w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows];
-    for (r, dst) in out.iter_mut().enumerate() {
-        let row = &w[r * cols..(r + 1) * cols];
-        let mut acc = 0.0f64;
-        for (&xi, &wi) in x.iter().zip(row.iter()) {
-            acc += f64::from(xi) * f64::from(wi);
+    if rows >= 256 {
+        out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut acc = 0.0f64;
+            for (&xi, &wi) in x.iter().zip(row.iter()) {
+                acc += f64::from(xi) * f64::from(wi);
+            }
+            *dst = acc as f32;
+        });
+    } else {
+        for (r, dst) in out.iter_mut().enumerate() {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut acc = 0.0f64;
+            for (&xi, &wi) in x.iter().zip(row.iter()) {
+                acc += f64::from(xi) * f64::from(wi);
+            }
+            *dst = acc as f32;
         }
-        *dst = acc as f32;
     }
     out
 }
@@ -792,7 +806,14 @@ pub fn forward_llama_fp32_with_calib(
         *eo = eo.max(mo);
     };
 
+    let verbose = cfg.hidden_size >= 1024;
     for l in 0..n_layers {
+        if verbose {
+            eprintln!(
+                "  [calib] layer {l:02}/{n_layers:02} ({} tokens)...",
+                token_ids.len()
+            );
+        }
         let (_, in_ln) =
             src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
         let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
@@ -1022,7 +1043,11 @@ pub fn compile_llama_to_mxqpack(
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
+    let verbose = cfg.hidden_size >= 1024;
     for l in 0..n_layers {
+        if verbose {
+            eprintln!("  [compile] layer {l:02}/{n_layers:02}...");
+        }
         let (_, in_ln) =
             src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
         let in_ln_rms = rms_vec(&in_ln);
@@ -1538,4 +1563,231 @@ pub fn verify_llama_mxqpack(
         top1_matches,
         rmse,
     })
+}
+
+/// Export all 7 real Layer-0 projections (`q, k, v, o, gate, up, down`) from a compiled `.mxqpack`
+/// together with real calibrated Layer-0 inputs and exact host-simulated `expected.i8` outputs
+/// plus a `manifest.json` compatible with `mxcc-probe-runner` for immediate live MLA100 silicon
+/// bit-exact verification.
+pub fn export_layer0_silicon_probes(
+    src: &dyn LlamaWeightSource,
+    pack_bytes: &[u8],
+    token_ids: &[usize],
+    out_dir: &Path,
+) -> Result<Vec<(String, f64)>> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| EmitError::Other(format!("creating {}: {e}", out_dir.display())))?;
+    let cfg = src.config();
+    let (_, embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let mut h_states: Vec<Vec<f32>> = token_ids
+        .iter()
+        .map(|&tid| {
+            let t = tid % cfg.vocab_size;
+            embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec()
+        })
+        .collect();
+    drop(embed);
+
+    let (_, in_ln) = src.read_tensor_f32("model.layers.0.input_layernorm.weight")?;
+    let (_, qw) = src.read_tensor_f32("model.layers.0.self_attn.q_proj.weight")?;
+    let (_, kw) = src.read_tensor_f32("model.layers.0.self_attn.k_proj.weight")?;
+    let (_, vw) = src.read_tensor_f32("model.layers.0.self_attn.v_proj.weight")?;
+    let (_, ow) = src.read_tensor_f32("model.layers.0.self_attn.o_proj.weight")?;
+    let (_, post_ln) = src.read_tensor_f32("model.layers.0.post_attention_layernorm.weight")?;
+    let (_, gw) = src.read_tensor_f32("model.layers.0.mlp.gate_proj.weight")?;
+    let (_, uw) = src.read_tensor_f32("model.layers.0.mlp.up_proj.weight")?;
+    let (_, dw) = src.read_tensor_f32("model.layers.0.mlp.down_proj.weight")?;
+
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let mut k_cache = Vec::with_capacity(token_ids.len());
+    let mut v_cache = Vec::with_capacity(token_ids.len());
+
+    let mut last_xn1 = Vec::new();
+    let mut last_q_ref = Vec::new();
+    let mut last_k_ref = Vec::new();
+    let mut last_v_ref = Vec::new();
+    let mut last_attn = Vec::new();
+    let mut last_o_ref = Vec::new();
+    let mut last_xn2 = Vec::new();
+    let mut last_gate_ref = Vec::new();
+    let mut last_up_ref = Vec::new();
+    let mut last_sw = Vec::new();
+    let mut last_down_ref = Vec::new();
+
+    for (pos, h_vec) in h_states.iter_mut().enumerate() {
+        let xn1 = rms_norm_f32(h_vec, &in_ln, cfg.rms_norm_eps);
+        let q_raw = matvec_f32(&xn1, &qw, q_dim, cfg.hidden_size);
+        let k_raw = matvec_f32(&xn1, &kw, kv_dim, cfg.hidden_size);
+        let v_raw = matvec_f32(&xn1, &vw, kv_dim, cfg.hidden_size);
+
+        let mut q = q_raw.clone();
+        let mut k = k_raw.clone();
+        rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
+        rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+        k_cache.push(k);
+        v_cache.push(v_raw.clone());
+
+        let attn = attention_step_f32(
+            &q,
+            &k_cache,
+            &v_cache,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+        );
+        let o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
+        for i in 0..cfg.hidden_size {
+            h_vec[i] += o_out[i];
+        }
+        let xn2 = rms_norm_f32(h_vec, &post_ln, cfg.rms_norm_eps);
+        let gate = matvec_f32(&xn2, &gw, cfg.intermediate_size, cfg.hidden_size);
+        let up = matvec_f32(&xn2, &uw, cfg.intermediate_size, cfg.hidden_size);
+        let sw = swiglu_f32(&gate, &up);
+        let down = matvec_f32(&sw, &dw, cfg.hidden_size, cfg.intermediate_size);
+
+        last_xn1 = xn1;
+        last_q_ref = q_raw;
+        last_k_ref = k_raw;
+        last_v_ref = v_raw;
+        last_attn = attn;
+        last_o_ref = o_out;
+        last_xn2 = xn2;
+        last_gate_ref = gate;
+        last_up_ref = up;
+        last_sw = sw;
+        last_down_ref = down;
+    }
+
+    let reader = MxqPackReader::parse(pack_bytes).map_err(|e| EmitError::Other(e.to_string()))?;
+    let specs: [(&str, &str, &[f32], &[f32]); 7] = [
+        (
+            "00_l00_q_proj",
+            "layer_00_q_proj.mxq",
+            &last_xn1,
+            &last_q_ref,
+        ),
+        (
+            "01_l00_k_proj",
+            "layer_00_k_proj.mxq",
+            &last_xn1,
+            &last_k_ref,
+        ),
+        (
+            "02_l00_v_proj",
+            "layer_00_v_proj.mxq",
+            &last_xn1,
+            &last_v_ref,
+        ),
+        (
+            "03_l00_o_proj",
+            "layer_00_o_proj.mxq",
+            &last_attn,
+            &last_o_ref,
+        ),
+        (
+            "04_l00_gate_proj",
+            "layer_00_gate_proj.mxq",
+            &last_xn2,
+            &last_gate_ref,
+        ),
+        (
+            "05_l00_up_proj",
+            "layer_00_up_proj.mxq",
+            &last_xn2,
+            &last_up_ref,
+        ),
+        (
+            "06_l00_down_proj",
+            "layer_00_down_proj.mxq",
+            &last_sw,
+            &last_down_ref,
+        ),
+    ];
+
+    let mut manifest = Vec::with_capacity(specs.len());
+    let mut cosines = Vec::with_capacity(specs.len());
+
+    for (probe_name, entry_name, inp_f32, ref_out_f32) in specs {
+        let mxq_bytes = reader
+            .read_entry(entry_name)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        let mxq = MxqFile::parse(&mxq_bytes).map_err(|e| EmitError::Other(e.to_string()))?;
+        let in_scale = mxq.bundles[0].inputs[0]
+            .scales
+            .first()
+            .copied()
+            .unwrap_or(1.0);
+        let out_scale = mxq.bundles[0].outputs[0]
+            .scales
+            .first()
+            .copied()
+            .unwrap_or(1.0);
+        let k = inp_f32.len();
+        let n = ref_out_f32.len();
+
+        let sim_out = simulate_mxq(
+            &mxq,
+            &TensorF32 {
+                shape: vec![1, k],
+                data: inp_f32.to_vec(),
+            },
+        )
+        .map_err(EmitError::Other)?;
+        let cos = cosine_f32(ref_out_f32, &sim_out.data);
+        cosines.push((probe_name.to_string(), cos));
+
+        let in_i8: Vec<u8> = inp_f32
+            .iter()
+            .map(|&v| ((v / in_scale).round().clamp(-128.0, 127.0) as i8) as u8)
+            .collect();
+        let exp_i8: Vec<u8> = sim_out
+            .data
+            .iter()
+            .map(|&v| ((v / out_scale).round().clamp(-128.0, 127.0) as i8) as u8)
+            .collect();
+
+        let mxq_file = format!("{probe_name}.mxq");
+        let in_i8_file = format!("{probe_name}.input.i8");
+        let in_f32_file = format!("{probe_name}.input.f32");
+        let exp_i8_file = format!("{probe_name}.expected.i8");
+        let exp_f32_file = format!("{probe_name}.expected.f32");
+
+        std::fs::write(out_dir.join(&mxq_file), &mxq_bytes)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        std::fs::write(out_dir.join(&in_i8_file), &in_i8)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        std::fs::write(out_dir.join(&in_f32_file), f32_slice_to_le_bytes(inp_f32))
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        std::fs::write(out_dir.join(&exp_i8_file), &exp_i8)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        std::fs::write(
+            out_dir.join(&exp_f32_file),
+            f32_slice_to_le_bytes(&sim_out.data),
+        )
+        .map_err(|e| EmitError::Other(e.to_string()))?;
+
+        manifest.push(ProbeManifestEntry {
+            name: probe_name.to_string(),
+            description: format!(
+                "Real {} {} ({}x{}, FP32-vs-sim cos={:.6})",
+                cfg.model_name, entry_name, n, k, cos
+            ),
+            mxq_file,
+            input_i8_file: in_i8_file,
+            input_f32_file: in_f32_file,
+            expected_i8_file: exp_i8_file,
+            expected_f32_file: exp_f32_file,
+            input_shape: vec![1, k],
+            output_shape: vec![1, n],
+            mxq_bytes: mxq_bytes.len(),
+            check_output: true,
+        });
+    }
+
+    let manifest_json =
+        serde_json::to_string_pretty(&manifest).map_err(|e| EmitError::Other(e.to_string()))?;
+    std::fs::write(out_dir.join("manifest.json"), manifest_json)
+        .map_err(|e| EmitError::Other(e.to_string()))?;
+    Ok(cosines)
 }

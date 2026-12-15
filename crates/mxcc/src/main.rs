@@ -11,8 +11,8 @@ use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f3
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel, check_accuracy,
-    compile_llama_to_mxqpack, compile_onnx_file, forward_llama_fp32_with_calib, load_sim_plan,
-    simulate_mxq, verify_llama_mxqpack,
+    compile_llama_to_mxqpack, compile_onnx_file, export_layer0_silicon_probes,
+    forward_llama_fp32_with_calib, load_sim_plan, simulate_mxq, verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -253,6 +253,12 @@ enum Command {
         /// Optional limit on number of transformer layers compiled.
         #[arg(long)]
         max_layers: Option<usize>,
+        /// Optional comma-separated calibration token IDs (runs exact FP32 forward calibration).
+        #[arg(long)]
+        calib_tokens: Option<String>,
+        /// Export all 7 real Layer-0 projections + calibrated inputs + expected.i8 probes into DIR.
+        #[arg(long)]
+        export_layer0_probes: Option<PathBuf>,
         /// Verify compiled .mxqpack logits against exact FP32 reference on CPU (best for synthetic/small models).
         #[arg(long)]
         verify: bool,
@@ -988,6 +994,8 @@ fn main() -> Result<()> {
             chunk_mib,
             compress,
             max_layers,
+            calib_tokens,
+            export_layer0_probes,
             verify,
         } => {
             if bits != 4 && bits != 8 {
@@ -999,6 +1007,22 @@ fn main() -> Result<()> {
             if mxq_version != 7 && mxq_version != 8 {
                 bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
             }
+            let parsed_calib_tokens: Option<Vec<usize>> = match calib_tokens {
+                Some(ref s) if !s.trim().is_empty() => {
+                    let mut out = Vec::new();
+                    for tok in s.split(',') {
+                        let t = tok.trim();
+                        if !t.is_empty() {
+                            out.push(
+                                t.parse::<usize>()
+                                    .with_context(|| format!("invalid token id {t:?}"))?,
+                            );
+                        }
+                    }
+                    if out.is_empty() { None } else { Some(out) }
+                }
+                _ => None,
+            };
             let opts = CompileLlmOptions {
                 bits,
                 lm_head_bits,
@@ -1011,18 +1035,28 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
 
-            let (pack_bytes, summary, verify_rep) = if synthetic_llama {
+            let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
                 let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
-                let calib_toks = [3usize, 17, 42, 101];
+                let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
                 let (_, calib_scales) =
                     forward_llama_fp32_with_calib(&model, &calib_toks, max_layers)?;
                 let (bytes, sum) = compile_llama_to_mxqpack(&model, &opts, Some(&calib_scales))?;
+                let l0 = if let Some(ref pdir) = export_layer0_probes {
+                    Some(export_layer0_silicon_probes(
+                        &model,
+                        &bytes,
+                        &calib_toks,
+                        pdir,
+                    )?)
+                } else {
+                    None
+                };
                 let vrep = if verify {
                     Some(verify_llama_mxqpack(&model, &bytes, &calib_toks)?)
                 } else {
                     None
                 };
-                (bytes, sum, vrep)
+                (bytes, sum, vrep, l0)
             } else {
                 let dir = if let Some(d) = model_dir {
                     d
@@ -1032,13 +1066,28 @@ fn main() -> Result<()> {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
                 let src = SafetensorsDir::open(&dir)?;
-                let (bytes, sum) = compile_llama_to_mxqpack(&src, &opts, None)?;
-                let vrep = if verify {
-                    Some(verify_llama_mxqpack(&src, &bytes, &[1, 2])?)
+                let calib_toks_ref = parsed_calib_tokens.clone();
+                let calib_scales = if let Some(ref toks) = calib_toks_ref {
+                    let (_, sc) = forward_llama_fp32_with_calib(&src, toks, max_layers)?;
+                    Some(sc)
                 } else {
                     None
                 };
-                (bytes, sum, vrep)
+                let (bytes, sum) = compile_llama_to_mxqpack(&src, &opts, calib_scales.as_ref())?;
+                let l0 = if let Some(ref pdir) = export_layer0_probes {
+                    let toks = calib_toks_ref.as_deref().unwrap_or(&[0, 1, 2, 3]);
+                    Some(export_layer0_silicon_probes(&src, &bytes, toks, pdir)?)
+                } else {
+                    None
+                };
+                let vrep = if verify {
+                    let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 2]);
+                    let check_slice = &vtoks[..vtoks.len().min(4)];
+                    Some(verify_llama_mxqpack(&src, &bytes, check_slice)?)
+                } else {
+                    None
+                };
+                (bytes, sum, vrep, l0)
             };
 
             if let Some(parent) = output.parent()
@@ -1060,6 +1109,12 @@ fn main() -> Result<()> {
                 summary.bits,
                 summary.lm_head_bits,
             );
+            if let Some(cos_list) = layer0_cos {
+                println!("  Exported Layer-0 silicon probes:");
+                for (name, cos) in cos_list {
+                    println!("    {name:<20} FP32-vs-sim cos={cos:.6}");
+                }
+            }
             if let Some(vr) = verify_rep {
                 println!(
                     "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, top1={}/{}, rmse={:.5}",

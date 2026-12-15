@@ -20,8 +20,8 @@ use thiserror::Error;
 
 pub use llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaConfig, LlamaWeightSource, LlmVerifyReport,
-    SafetensorsDir, SyntheticLlamaModel, compile_llama_to_mxqpack, forward_llama_fp32_with_calib,
-    verify_llama_mxqpack,
+    SafetensorsDir, SyntheticLlamaModel, compile_llama_to_mxqpack, export_layer0_silicon_probes,
+    forward_llama_fp32_with_calib, verify_llama_mxqpack,
 };
 pub use sim::{load_sim_plan, simulate_mxq};
 
