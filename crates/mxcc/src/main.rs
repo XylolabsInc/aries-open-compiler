@@ -213,6 +213,9 @@ enum Command {
         /// Output directory for generated .mxq probes, .i8/.f32 vectors, and manifest.json.
         #[arg(short, long)]
         out: PathBuf,
+        /// Also emit full-scale skt/A.X-3.1-Light projection shape probes (08..11: 4096x4096, 10880x4096, 4096x10880).
+        #[arg(long)]
+        ax31: bool,
     },
 
     /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
@@ -899,10 +902,13 @@ fn main() -> Result<()> {
             }
         }
 
-        Command::ProbeSuite { out } => {
+        Command::ProbeSuite { out, ax31 } => {
             std::fs::create_dir_all(&out)
                 .with_context(|| format!("creating probe output dir {}", out.display()))?;
-            let probes = generate_silicon_probe_suite();
+            let mut probes = generate_silicon_probe_suite();
+            if ax31 {
+                probes.extend(mxcc_target::emit_ax31_shape_probes());
+            }
             let mut manifest = Vec::with_capacity(probes.len());
             for p in &probes {
                 let mxq_bytes = p.mxq.to_bytes();

@@ -43,14 +43,14 @@ mod tests {
         let q: Vec<i8> = (0..oc * ic).map(|i| ((i % 15) as i8) - 7).collect();
         let p = pack_weights_aries_int4(&q, oc, ic, 1, 1);
         assert_eq!(p.len(), oc * ic / 2);
-        // Verify verified OC_pair_B32 nibble layout: byte[ic*32 + c] packs (oc=c in lo, oc=c+32 in hi)
+        // Verify silicon-proven W4 nibble layout: byte[ic*32 + c] packs (oc=2*c in lo, oc=2*c+1 in hi)
         for ii in 0..64 {
             for c in 0..32 {
                 let b = p[ii * 32 + c];
                 let lo = ((b & 0x0f) << 4) as i8 >> 4;
                 let hi = (b & 0xf0) as i8 >> 4;
-                assert_eq!(lo, q[c * 64 + ii]);
-                assert_eq!(hi, q[(c + 32) * 64 + ii]);
+                assert_eq!(lo, q[(2 * c) * 64 + ii]);
+                assert_eq!(hi, q[(2 * c + 1) * 64 + ii]);
             }
         }
         let u = unpack_weights_aries_int4(&p, oc, ic, 1, 1);

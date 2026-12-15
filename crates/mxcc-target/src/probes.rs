@@ -15,12 +15,13 @@ use mxcc_isa::{
     SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
 };
 use mxcc_quant::{
-    ARIES_POST_MAC_HW_Q7_OFFSET, align_up, encode_post_mac_params_direct,
+    ARIES_POST_MAC_HW_Q7_OFFSET, align_up, decode_post_mac_params, encode_post_mac_params_direct,
     pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{SimOp, SimOpKind, SimPlan};
+use crate::gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
+use crate::{CoreMode, SimOp, SimOpKind, SimPlan};
 
 /// One self-verifying silicon micro-probe artifact (`.mxq` + exact raw INT8 / FP32 vectors).
 #[derive(Debug, Clone)]
@@ -1815,5 +1816,142 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         });
     }
 
+    // -------------------------------------------------------------------------
+    // 07_gemm_256x256_loop_w4: validates compile_aries_gemm (BR_6b loop + W4)
+    // -------------------------------------------------------------------------
+    probes.push(build_compile_gemm_probe(
+        "07_gemm_256x256_loop_w4",
+        "compile_aries_gemm 1x256x256 W4xA8 verifying BR_6b OC ping-pong loop",
+        256,
+        256,
+        4,
+    ));
+
     probes
+}
+
+/// Build one deterministic self-verifying probe directly through `compile_aries_gemm` so the
+/// exact production LLM GEMM compiler path (`BR_6b` loop, multi-K-chunk, mid-stream Param SRAM
+/// reload) is exercised bit-for-bit on live MLA100 silicon.
+pub fn build_compile_gemm_probe(
+    name: &str,
+    description: &str,
+    k: usize,
+    n: usize,
+    bits: u8,
+) -> GeneratedProbe {
+    let m = 1usize;
+    let is_w4 = bits == 4;
+    let mut w_q = vec![0i8; n * k];
+    let mut st = 0x9e37_79b9_7f4a_7c15u64 ^ ((k as u64) << 16) ^ (n as u64) ^ u64::from(bits);
+    let mut next_u32 = || -> u32 {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        (st >> 32) as u32
+    };
+    for v in &mut w_q {
+        let r = next_u32();
+        *v = if is_w4 {
+            ((r % 15) as i32 - 7) as i8
+        } else {
+            ((r % 31) as i32 - 15) as i8
+        };
+    }
+    let input_i8: Vec<i8> = (0..k)
+        .map(|i| (((i * 29 + 11) % 55) as i32 - 27) as i8)
+        .collect();
+
+    // Scale weights inversely with sqrt(K) so outputs spread cleanly across [-90, +90] with
+    // per-channel scale variation (exercising Stripe-7 nibbles and per-tile byte[496]).
+    let base_ws = 1.0f32 / ((k as f32).sqrt() * if is_w4 { 2.5 } else { 5.0 });
+    let w_scales: Vec<f32> = (0..n)
+        .map(|o| base_ws * (0.65 + 0.70 * ((o % 7) as f32 / 6.0)))
+        .collect();
+    let bias: Vec<f32> = (0..n)
+        .map(|o| ((o as i32 % 19) - 9) as f32 * 0.45)
+        .collect();
+
+    let mxq = compile_aries_gemm(&AriesGemmSpec {
+        name,
+        m,
+        k,
+        n,
+        bits,
+        w_q: &w_q,
+        w_scales: &w_scales,
+        bias: Some(&bias),
+        in_scale: 1.0,
+        out_scale: 1.0,
+        mxq_version: 7,
+        core_mode: CoreMode::Single,
+        knobs: AriesGemmIsaKnobs::default(),
+    })
+    .expect("compile_aries_gemm probe must succeed");
+
+    // Compute exact fixed-point reference directly from the emitted 0xFF44 Param blob.
+    let p_blob = mxq.bundles[0]
+        .blobs
+        .iter()
+        .find(|b| b.kind == BlobKind::Params)
+        .expect("probe missing 0xFF44 Params blob");
+    let ch_params = decode_post_mac_params(&p_blob.data, n);
+    let mut expected_i8 = vec![0i8; n];
+    for (o, (out_slot, p)) in expected_i8.iter_mut().zip(&ch_params).enumerate() {
+        let mut acc = i64::from(p.bias_i24);
+        let row = &w_q[o * k..(o + 1) * k];
+        for j in 0..k {
+            acc += i64::from(input_i8[j]) * i64::from(row[j]);
+        }
+        let mult = if acc >= 0 { p.mult_pos } else { p.mult_neg };
+        let exp = i32::from(p.base_shift_hw) + i32::from(p.shift_lo) - ARIES_POST_MAC_HW_Q7_OFFSET;
+        let scaled = (acc as f64) * f64::from(mult) * 2.0f64.powi(-exp);
+        *out_slot = scaled.round().clamp(-128.0, 127.0) as i8;
+    }
+
+    GeneratedProbe {
+        name: name.to_string(),
+        description: description.to_string(),
+        mxq,
+        input_i8,
+        expected_i8,
+        input_shape: vec![m, k],
+        output_shape: vec![m, n],
+        check_output: true,
+    }
+}
+
+/// Emit the full-scale `skt/A.X-3.1-Light` projection-shape silicon probes (`q/k/v/o`, `gate/up`,
+/// `down`) compiled directly through `compile_aries_gemm`.
+pub fn emit_ax31_shape_probes() -> Vec<GeneratedProbe> {
+    vec![
+        build_compile_gemm_probe(
+            "08_gemm_4096x4096_i8_ax31",
+            "skt/A.X-3.1-Light q/k/v/o shape 1x4096x4096 INT8 (2 K-chunks, 64 OC tiles BR_6b)",
+            4096,
+            4096,
+            8,
+        ),
+        build_compile_gemm_probe(
+            "09_gemm_4096x4096_w4_ax31",
+            "skt/A.X-3.1-Light q/k/v/o shape 1x4096x4096 W4xA8 (2 K-chunks, 64 OC tiles BR_6b)",
+            4096,
+            4096,
+            4,
+        ),
+        build_compile_gemm_probe(
+            "10_gemm_10880x4096_w4_ax31",
+            "skt/A.X-3.1-Light gate/up shape 1x4096x10880 W4xA8 (170 OC tiles -> Param SRAM reload)",
+            4096,
+            10880,
+            4,
+        ),
+        build_compile_gemm_probe(
+            "11_gemm_4096x10880_w4_ax31",
+            "skt/A.X-3.1-Light down shape 1x10880x4096 W4xA8 (170 K-tiles = 6 super-chunks)",
+            10880,
+            4096,
+            4,
+        ),
+    ]
 }

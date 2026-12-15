@@ -141,10 +141,10 @@ pub fn unpack_weights_aries_int8(
 
 /// Pack signed INT4 weights (`[-8, 7]`) into ARIES native `0xFF4C` 64x64 W4 layout (`2048` bytes/tile).
 ///
-/// Verified against public ARIES W4 streams (`corr = +0.999747` on Gram invariance):
-/// within each `ic` row (`0..64`), `oc = c` (`0..32`) occupies the low nibble `[3:0]` and
-/// `oc = c + 32` (`32..64`) occupies the high nibble `[7:4]` of `byte[ic * 32 + c]` in signed
-/// 4-bit two's complement (`-8..=7`).
+/// Verified bit-exact on live MLA100 silicon (`04_gemm_64x64_w4_known` & `06_gemm_256x256_w4_tiled`,
+/// 512/512 exact match across all summary statistics): within each `ic` row (`0..64`), adjacent output
+/// channel pairs pack into `byte[ic * 32 + c]` (`c = 0..32`) with `oc = 2*c` in the low nibble
+/// `[3:0]` and `oc = 2*c + 1` in the high nibble `[7:4]` (signed 4-bit two's complement `-8..=7`).
 pub fn pack_weights_aries_int4_with_interleave(
     q: &[i8],
     oc: usize,
@@ -157,8 +157,8 @@ pub fn pack_weights_aries_int4_with_interleave(
     let mut out = Vec::with_capacity(i8_tiled.len() / 2);
     for row64 in i8_tiled.as_chunks::<64>().0 {
         for c in 0..32 {
-            let lo = (row64[c] as i8).clamp(-8, 7) as u8 & 0x0f;
-            let hi = (row64[c + 32] as i8).clamp(-8, 7) as u8 & 0x0f;
+            let lo = (row64[2 * c] as i8).clamp(-8, 7) as u8 & 0x0f;
+            let hi = (row64[2 * c + 1] as i8).clamp(-8, 7) as u8 & 0x0f;
             out.push(lo | (hi << 4));
         }
     }
@@ -186,8 +186,8 @@ pub fn unpack_weights_aries_int4_with_interleave(
             let b = row32[c];
             let lo = ((b & 0x0f) << 4) as i8 >> 4;
             let hi = (b & 0xf0) as i8 >> 4;
-            i8_tiled[base + c] = lo as u8;
-            i8_tiled[base + c + 32] = hi as u8;
+            i8_tiled[base + 2 * c] = lo as u8;
+            i8_tiled[base + 2 * c + 1] = hi as u8;
         }
     }
     unpack_weights_aries_int8(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc)

@@ -23,7 +23,10 @@ use thiserror::Error;
 pub mod gemm;
 pub mod probes;
 pub use gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
-pub use probes::{GeneratedProbe, ProbeManifestEntry, generate_silicon_probe_suite};
+pub use probes::{
+    GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
+    generate_silicon_probe_suite,
+};
 
 #[derive(Debug, Error)]
 pub enum TargetError {
