@@ -26,7 +26,8 @@ use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
 use mxcc_target::{
-    CompileTargetOptions, CoreMode, ProbeManifestEntry, generate_silicon_probe_suite,
+    CompileTargetOptions, CoreMode, Phase2ManifestEntry, ProbeManifestEntry,
+    generate_phase2_wave1_probes, generate_silicon_probe_suite, verify_probe_scoreboard,
 };
 
 #[derive(Parser)]
@@ -239,6 +240,13 @@ enum Command {
         /// Also emit full-scale skt/A.X-3.1-Light projection shape probes (08..11: 4096x4096, 10880x4096, 4096x10880).
         #[arg(long)]
         ax31: bool,
+    },
+
+    /// Generate the Phase-2 Wave-1 ARIES ISA truth micro-probe suite (all < 32 KiB, risk-ordered).
+    ProbeSuiteP2 {
+        /// Output directory for generated Phase-2 .mxq probes, vectors, and manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
     },
 
     /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
@@ -1065,6 +1073,103 @@ fn main() -> Result<()> {
             std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
             println!(
                 "Generated {} ARIES silicon probes in {} (manifest: {})",
+                manifest.len(),
+                out.display(),
+                manifest_path.display()
+            );
+        }
+
+        Command::ProbeSuiteP2 { out } => {
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("creating Phase-2 probe dir {}", out.display()))?;
+            let probes = generate_phase2_wave1_probes();
+            let mut manifest = Vec::with_capacity(probes.len());
+            for item in &probes {
+                let p = &item.probe;
+                let mxq_bytes = p.mxq.to_bytes();
+                if mxq_bytes.len() >= 32 * 1024 {
+                    bail!(
+                        "Phase-2 probe {} is {} bytes (>= 32 KiB cap)",
+                        p.name,
+                        mxq_bytes.len()
+                    );
+                }
+                let rep = validate_container(&p.mxq);
+                if !rep.is_ok() {
+                    bail!(
+                        "Phase-2 probe {} failed static validation: {:?}",
+                        p.name,
+                        rep.errors().collect::<Vec<_>>()
+                    );
+                }
+                let isa_blob = p.mxq.bundles[0]
+                    .blobs
+                    .iter()
+                    .find(|b| b.kind == BlobKind::Instructions)
+                    .context("missing instructions blob")?;
+                let insts = decode_stream(&isa_blob.data).map_err(anyhow::Error::msg)?;
+                let is_global = item.core_mode == "global4";
+                verify_probe_scoreboard(&insts, 8, false, is_global)
+                    .map_err(|e| anyhow::anyhow!("{} cold-start scoreboard: {e}", p.name))?;
+                verify_probe_scoreboard(&insts, 0, true, is_global)
+                    .map_err(|e| anyhow::anyhow!("{} re-entry scoreboard: {e}", p.name))?;
+
+                let mxq_file = format!("{}.mxq", p.name);
+                let input_i8_file = format!("{}.input.i8", p.name);
+                let input_f32_file = format!("{}.input.f32", p.name);
+                let expected_i8_file = format!("{}.expected.i8", p.name);
+                let expected_f32_file = format!("{}.expected.f32", p.name);
+
+                std::fs::write(out.join(&mxq_file), &mxq_bytes)?;
+                let in_u8: Vec<u8> = p.input_i8.iter().map(|&v| v as u8).collect();
+                let exp_u8: Vec<u8> = p.expected_i8.iter().map(|&v| v as u8).collect();
+                std::fs::write(out.join(&input_i8_file), &in_u8)?;
+                std::fs::write(out.join(&expected_i8_file), &exp_u8)?;
+
+                let mut in_f32_bytes = Vec::with_capacity(p.input_i8.len() * 4);
+                for &v in &p.input_i8 {
+                    in_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&input_f32_file), &in_f32_bytes)?;
+
+                let mut exp_f32_bytes = Vec::with_capacity(p.expected_i8.len() * 4);
+                for &v in &p.expected_i8 {
+                    exp_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&expected_f32_file), &exp_f32_bytes)?;
+
+                println!(
+                    "  [{}] {:<32} {:>6} B  mode={:<7} diag={:<5} in={:?} out={:?}",
+                    item.batch,
+                    mxq_file,
+                    mxq_bytes.len(),
+                    item.core_mode,
+                    item.diagnostic,
+                    p.input_shape,
+                    p.output_shape,
+                );
+                manifest.push(Phase2ManifestEntry {
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    batch: item.batch.to_string(),
+                    core_mode: item.core_mode.to_string(),
+                    diagnostic: item.diagnostic,
+                    timeout_ms: item.timeout_ms,
+                    mxq_file,
+                    input_i8_file,
+                    input_f32_file,
+                    expected_i8_file,
+                    expected_f32_file,
+                    input_shape: p.input_shape.clone(),
+                    output_shape: p.output_shape.clone(),
+                    mxq_bytes: mxq_bytes.len(),
+                    check_output: p.check_output,
+                });
+            }
+            let manifest_path = out.join("manifest.json");
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            println!(
+                "Generated {} Phase-2 Wave-1 ARIES ISA probes in {} (manifest: {})",
                 manifest.len(),
                 out.display(),
                 manifest_path.display()

@@ -12,8 +12,9 @@ pub use isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC0, DEP_MAC1, DEP_SFU, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT,
     DEP_VEC, DecodedOp, Instruction, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A,
-    SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_DONE_DOORBELL, SRAM_DUMMY_SCRATCH, SRAM_IMEM_BASE,
-    SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, decode_stream,
+    SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_BCAST_SCRATCH, SRAM_CLUSTER_L2_BASE,
+    SRAM_DONE_DOORBELL, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE, SRAM_GLOBAL_SCRATCH,
+    SRAM_IMEM_BASE, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, decode_stream,
     emit_imem_bootstrap, encode_stream,
 };
 pub use validate::{Finding, Severity, ValidationReport, validate_container};
@@ -140,5 +141,34 @@ mod tests {
             Instruction::new((0x10u32 << 24) | 0x0007_0800, 0x0000_c020)
         );
         assert_eq!(init[47], Instruction::new(0x0690_0000, 0x0003_0003));
+    }
+
+    #[test]
+    fn phase2_isa_encoders_match_public_mxq_words() {
+        // Qwen2.5 w579: DYN_DEP_00 ch=0 sig=r46 wait=r45
+        assert_eq!(
+            Instruction::dyn_dep(false, 0x0, 46, 45),
+            Instruction::new(0x0000_000b, 0xaeba_db6d)
+        );
+        // Qwen2.5 w98: SFU_EXEC fl=0x12 regs=[30, 27, 1, 29, 31, 27, 27, 0, 0, 0]
+        assert_eq!(
+            Instruction::sfu_exec_10([30, 27, 1, 29, 31, 27, 27, 0, 0, 0], 0x12),
+            Instruction::new(0x1bdb_0f7f, 0xbd80_0012)
+        );
+        // AlexNet: ALU_REG 0x4c mul (sub=0x20, rd=r37, rs1=r22, rs2=r23)
+        assert_eq!(
+            Instruction::alu_reg_4c(0x20, 37, 22, 23),
+            Instruction::new(0x4c81_75a5, 0x0000_0000)
+        );
+        // Qwen2.5 w104: ALU_REG 0x4d sub (sub=0x00, rd=r47, rs1=r27, rs2=r47)
+        assert_eq!(
+            Instruction::alu_reg_4d(0x00, 47, 27, 47),
+            Instruction::new(0x4d02_f6ef, 0x0000_0000)
+        );
+        // Qwen2.5 w80: CTRL 0x77 r45, mode=0
+        assert_eq!(
+            Instruction::ctrl_77(45, 0),
+            Instruction::new(0x7700_002d, 0x0000_0000)
+        );
     }
 }

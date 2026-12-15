@@ -53,20 +53,20 @@ pub struct ProbeManifestEntry {
     pub check_output: bool,
 }
 
-struct ProbeArena {
-    cursor: u64,
-    regions: Vec<RlcRegion>,
+pub(crate) struct ProbeArena {
+    pub(crate) cursor: u64,
+    pub(crate) regions: Vec<RlcRegion>,
 }
 
 impl ProbeArena {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cursor: 0,
             regions: Vec::new(),
         }
     }
 
-    fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
+    pub(crate) fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
         let a = align.max(64) as u64;
         let off = self.cursor.div_ceil(a) * a;
         let sz = (size.max(64) as u64).div_ceil(64) * 64;
@@ -81,7 +81,7 @@ impl ProbeArena {
     }
 }
 
-fn single_core() -> CoreConfig {
+pub(crate) fn single_core() -> CoreConfig {
     CoreConfig {
         core_id: 1,
         cluster_id: 1,
@@ -89,7 +89,7 @@ fn single_core() -> CoreConfig {
     }
 }
 
-fn single_loc(npu_addr: u64) -> TargetLoc {
+pub(crate) fn single_loc(npu_addr: u64) -> TargetLoc {
     let c = single_core();
     TargetLoc {
         core_id: c.core_id,
@@ -109,7 +109,7 @@ pub(crate) struct PatchBuilder {
 }
 
 impl PatchBuilder {
-    fn movi(&mut self, base_addr: u64, word_idx: usize) {
+    pub(crate) fn movi(&mut self, base_addr: u64, word_idx: usize) {
         self.map
             .entry(base_addr)
             .or_default()
@@ -117,7 +117,7 @@ impl PatchBuilder {
             .push(word_idx as u32);
     }
 
-    fn dma_load(&mut self, base_addr: u64, word_idx: usize) {
+    pub(crate) fn dma_load(&mut self, base_addr: u64, word_idx: usize) {
         self.map
             .entry(base_addr)
             .or_default()
@@ -125,7 +125,7 @@ impl PatchBuilder {
             .push(word_idx as u32);
     }
 
-    fn dma_store(&mut self, base_addr: u64, word_idx: usize) {
+    pub(crate) fn dma_store(&mut self, base_addr: u64, word_idx: usize) {
         self.map
             .entry(base_addr)
             .or_default()
@@ -133,7 +133,7 @@ impl PatchBuilder {
             .push(word_idx as u32);
     }
 
-    fn finish(self) -> Vec<RlcPatch> {
+    pub(crate) fn finish(self) -> Vec<RlcPatch> {
         let mut patches: Vec<RlcPatch> = self
             .map
             .into_iter()
@@ -152,7 +152,7 @@ impl PatchBuilder {
 /// Emit standard single-core ARIES prologue + optional `0xFF44` param load + re-entry + optional
 /// 48-word engine init. Leaves `u=0` (`0x20`), `u=1` (`0x40`), `u=5` (`0x400`) ready (and all
 /// engine units primed when `with_engine_init` is true).
-fn emit_probe_prologue(
+pub(crate) fn emit_probe_prologue(
     insts: &mut Vec<Instruction>,
     patches: &mut PatchBuilder,
     params_ref: Option<(u64, usize)>,
@@ -217,7 +217,7 @@ fn emit_probe_prologue(
     }
 }
 
-fn emit_probe_epilogue(insts: &mut Vec<Instruction>) {
+pub(crate) fn emit_probe_epilogue(insts: &mut Vec<Instruction>) {
     insts.extend_from_slice(&Instruction::single_core_done_epilogue());
     insts.push(Instruction::fence());
     for _ in 0..7 {
@@ -719,7 +719,7 @@ fn cpu_ref_gemm_i8(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_probe_mxq(
+pub(crate) fn build_probe_mxq(
     name: &str,
     in_hwc: [u32; 3],
     out_hwc: [u32; 3],
@@ -899,7 +899,7 @@ fn build_probe_mxq(
     file
 }
 
-fn identity_sim_plan(len: usize) -> SimPlan {
+pub(crate) fn identity_sim_plan(len: usize) -> SimPlan {
     SimPlan {
         paired_shifts: true,
         input_vid: 0,
