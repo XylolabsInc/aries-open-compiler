@@ -263,6 +263,9 @@ enum Command {
         /// Output-channel shard count per projection for multi-core parallel dispatch (1, 2, 4, or 8).
         #[arg(long, default_value_t = 1)]
         oc_shards: usize,
+        /// Vertically fuse Q/K/V and Gate/Up projections per layer (cuts host-NPU sync waves by 43%).
+        #[arg(long)]
+        fuse_qkv_mlp: bool,
         /// Export all 7 real Layer-0 projections + calibrated inputs + expected.i8 probes into DIR.
         #[arg(long)]
         export_layer0_probes: Option<PathBuf>,
@@ -1004,6 +1007,7 @@ fn main() -> Result<()> {
             calib_tokens,
             smooth_alpha,
             oc_shards,
+            fuse_qkv_mlp,
             export_layer0_probes,
             verify,
         } => {
@@ -1043,6 +1047,7 @@ fn main() -> Result<()> {
                 max_layers,
                 smooth_alpha,
                 oc_shards: oc_shards.max(1),
+                fuse_qkv_mlp,
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();

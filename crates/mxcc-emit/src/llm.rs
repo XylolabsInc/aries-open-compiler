@@ -201,6 +201,8 @@ pub struct CompileLlmOptions {
     pub smooth_alpha: Option<f32>,
     /// Number of 64-aligned output-channel shards per projection (`1` = single-core, `2`/`4`/`8` = multi-core parallel).
     pub oc_shards: usize,
+    /// Vertically fuse `q/k/v` (`qkv_proj`) and `gate/up` (`gate_up_proj`) per layer to cut host-NPU sync waves by 43%.
+    pub fuse_qkv_mlp: bool,
     /// Parameterized ARIES GEMM ISA knobs (single place to update after silicon confirmation).
     pub knobs: AriesGemmIsaKnobs,
 }
@@ -218,6 +220,7 @@ impl Default for CompileLlmOptions {
             max_layers: None,
             smooth_alpha: None,
             oc_shards: 1,
+            fuse_qkv_mlp: false,
             knobs: AriesGemmIsaKnobs::default(),
         }
     }
@@ -1288,23 +1291,40 @@ pub fn compile_llama_to_mxqpack_calibrated(
         WeightQuantMethod::Gptq { .. } => QuantMethodTag::Gptq,
     };
 
+    enum ProjWeights<'a> {
+        Tensor(&'a str),
+        Fused(Vec<f32>, Option<&'a [f32]>),
+    }
+
     let mut compile_proj = |builder: &mut MxqPackBuilder,
                             proj_name: &str,
                             role: &str,
-                            tensor_name: &str,
+                            weights_src: ProjWeights<'_>,
                             oc: usize,
                             ic: usize,
                             bits: u8,
                             in_rms_hint: f32,
                             smooth_vec: Option<&[f32]>|
      -> Result<f32> {
-        let (shape, mut w_f32) = src.read_tensor_f32(tensor_name)?;
-        if shape != [oc, ic] {
-            return Err(EmitError::Other(format!(
-                "tensor '{tensor_name}' shape mismatch: got {shape:?}, expected [{oc}, {ic}]"
-            )));
-        }
-
+        let (mut w_f32, per_ch_out, fallback_out_override) = match weights_src {
+            ProjWeights::Tensor(tensor_name) => {
+                let (shape, w) = src.read_tensor_f32(tensor_name)?;
+                if shape != [oc, ic] {
+                    return Err(EmitError::Other(format!(
+                        "tensor '{tensor_name}' shape mismatch: got {shape:?}, expected [{oc}, {ic}]"
+                    )));
+                }
+                let pco = calib
+                    .and_then(|c| c.out_scales.get(proj_name))
+                    .filter(|v| v.len() == oc)
+                    .map(Vec::as_slice);
+                let fb = calib
+                    .and_then(|c| c.out_scales.get(proj_name))
+                    .and_then(|v| v.first().copied());
+                (w, pco, fb)
+            }
+            ProjWeights::Fused(w, pco) => (w, pco, None),
+        };
         // Fold SmoothQuant migration scale into weight columns before quantization: W_eff[:, c] = W[:, c] * s[c]
         if let Some(sv) = smooth_vec
             && sv.len() == ic
@@ -1319,13 +1339,8 @@ pub fn compile_llama_to_mxqpack_calibrated(
         let w_row_rms = matrix_row_rms(&w_f32, oc, ic);
         let est_out_rms = (in_rms_hint * w_row_rms).max(1e-4);
         let in_scale = 1.0f32 / 127.0f32;
-        let per_ch_out: Option<&[f32]> = calib
-            .and_then(|c| c.out_scales.get(proj_name))
-            .filter(|v| v.len() == oc)
-            .map(Vec::as_slice);
-        let fallback_out_scale = calib
-            .and_then(|c| c.out_scales.get(proj_name))
-            .and_then(|v| v.first().copied())
+        let fallback_out_scale = fallback_out_override
+            .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
             .unwrap_or_else(|| (w_row_rms * 3.0 / 127.0).max(1e-6));
 
         let qw = match opts.weight_method {
@@ -1414,7 +1429,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
     let verbose = cfg.hidden_size >= 1024;
     for l in 0..n_layers {
         if verbose {
-            eprintln!("  [compile] layer {l:02}/{n_layers:02} (shards={oc_shards})...");
+            eprintln!(
+                "  [compile] layer {l:02}/{n_layers:02} (shards={oc_shards}, fused={})...",
+                opts.fuse_qkv_mlp
+            );
         }
         let s_qkv = calib
             .and_then(|c| c.smooth_scales.get(&format!("layer_{l:02}_qkv")))
@@ -1449,39 +1467,86 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map_err(|e| EmitError::Other(e.to_string()))?;
         host_tensors_emitted += 1;
 
-        let _q_rms = compile_proj(
-            &mut builder,
-            &format!("layer_{l:02}_q_proj"),
-            "q_proj",
-            &format!("model.layers.{l}.self_attn.q_proj.weight"),
-            q_dim,
-            cfg.hidden_size,
-            opts.bits,
-            in_ln_rms,
-            s_qkv,
-        )?;
-        let _k_rms = compile_proj(
-            &mut builder,
-            &format!("layer_{l:02}_k_proj"),
-            "k_proj",
-            &format!("model.layers.{l}.self_attn.k_proj.weight"),
-            kv_dim,
-            cfg.hidden_size,
-            opts.bits,
-            in_ln_rms,
-            s_qkv,
-        )?;
-        let v_rms = compile_proj(
-            &mut builder,
-            &format!("layer_{l:02}_v_proj"),
-            "v_proj",
-            &format!("model.layers.{l}.self_attn.v_proj.weight"),
-            kv_dim,
-            cfg.hidden_size,
-            opts.bits,
-            in_ln_rms,
-            s_qkv,
-        )?;
+        let v_rms = if opts.fuse_qkv_mlp {
+            let (qs, qw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
+            let (ks, kw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
+            let (vs, vw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
+            if qs != [q_dim, cfg.hidden_size]
+                || ks != [kv_dim, cfg.hidden_size]
+                || vs != [kv_dim, cfg.hidden_size]
+            {
+                return Err(EmitError::Other(format!(
+                    "layer {l} QKV weight shape mismatch: q={qs:?} k={ks:?} v={vs:?}"
+                )));
+            }
+            let mut w_qkv = Vec::with_capacity((q_dim + 2 * kv_dim) * cfg.hidden_size);
+            w_qkv.extend_from_slice(&qw);
+            w_qkv.extend_from_slice(&kw);
+            w_qkv.extend_from_slice(&vw);
+            drop((qw, kw, vw));
+            let fused_out: Option<Vec<f32>> = calib.and_then(|c| {
+                let q_o = c.out_scales.get(&format!("layer_{l:02}_q_proj"))?;
+                let k_o = c.out_scales.get(&format!("layer_{l:02}_k_proj"))?;
+                let v_o = c.out_scales.get(&format!("layer_{l:02}_v_proj"))?;
+                if q_o.len() == q_dim && k_o.len() == kv_dim && v_o.len() == kv_dim {
+                    let mut all = Vec::with_capacity(q_dim + 2 * kv_dim);
+                    all.extend_from_slice(q_o);
+                    all.extend_from_slice(k_o);
+                    all.extend_from_slice(v_o);
+                    Some(all)
+                } else {
+                    None
+                }
+            });
+            compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_qkv_proj"),
+                "qkv_proj",
+                ProjWeights::Fused(w_qkv, fused_out.as_deref()),
+                q_dim + 2 * kv_dim,
+                cfg.hidden_size,
+                opts.bits,
+                in_ln_rms,
+                s_qkv,
+            )?
+        } else {
+            let _q_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_q_proj"),
+                "q_proj",
+                ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.q_proj.weight")),
+                q_dim,
+                cfg.hidden_size,
+                opts.bits,
+                in_ln_rms,
+                s_qkv,
+            )?;
+            let _k_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_k_proj"),
+                "k_proj",
+                ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.k_proj.weight")),
+                kv_dim,
+                cfg.hidden_size,
+                opts.bits,
+                in_ln_rms,
+                s_qkv,
+            )?;
+            compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_v_proj"),
+                "v_proj",
+                ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.v_proj.weight")),
+                kv_dim,
+                cfg.hidden_size,
+                opts.bits,
+                in_ln_rms,
+                s_qkv,
+            )?
+        };
         if let Some(sv) = s_o {
             let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
             builder
@@ -1498,7 +1563,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             &mut builder,
             &format!("layer_{l:02}_o_proj"),
             "o_proj",
-            &format!("model.layers.{l}.self_attn.o_proj.weight"),
+            ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.o_proj.weight")),
             cfg.hidden_size,
             q_dim,
             opts.bits,
@@ -1526,28 +1591,70 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map_err(|e| EmitError::Other(e.to_string()))?;
         host_tensors_emitted += 1;
 
-        let gate_rms = compile_proj(
-            &mut builder,
-            &format!("layer_{l:02}_gate_proj"),
-            "gate_proj",
-            &format!("model.layers.{l}.mlp.gate_proj.weight"),
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            opts.bits,
-            post_ln_rms,
-            s_gu,
-        )?;
-        let up_rms = compile_proj(
-            &mut builder,
-            &format!("layer_{l:02}_up_proj"),
-            "up_proj",
-            &format!("model.layers.{l}.mlp.up_proj.weight"),
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            opts.bits,
-            post_ln_rms,
-            s_gu,
-        )?;
+        let swiglu_rms = if opts.fuse_qkv_mlp {
+            let (gs, gw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.mlp.gate_proj.weight"))?;
+            let (us, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
+            if gs != [cfg.intermediate_size, cfg.hidden_size]
+                || us != [cfg.intermediate_size, cfg.hidden_size]
+            {
+                return Err(EmitError::Other(format!(
+                    "layer {l} Gate/Up weight shape mismatch: gate={gs:?} up={us:?}"
+                )));
+            }
+            let mut w_gu = Vec::with_capacity(2 * cfg.intermediate_size * cfg.hidden_size);
+            w_gu.extend_from_slice(&gw);
+            w_gu.extend_from_slice(&uw);
+            drop((gw, uw));
+            let fused_out: Option<Vec<f32>> = calib.and_then(|c| {
+                let g_o = c.out_scales.get(&format!("layer_{l:02}_gate_proj"))?;
+                let u_o = c.out_scales.get(&format!("layer_{l:02}_up_proj"))?;
+                if g_o.len() == cfg.intermediate_size && u_o.len() == cfg.intermediate_size {
+                    let mut all = Vec::with_capacity(2 * cfg.intermediate_size);
+                    all.extend_from_slice(g_o);
+                    all.extend_from_slice(u_o);
+                    Some(all)
+                } else {
+                    None
+                }
+            });
+            let gu_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_gate_up_proj"),
+                "gate_up_proj",
+                ProjWeights::Fused(w_gu, fused_out.as_deref()),
+                2 * cfg.intermediate_size,
+                cfg.hidden_size,
+                opts.bits,
+                post_ln_rms,
+                s_gu,
+            )?;
+            (0.5 * gu_rms * gu_rms).max(1e-3)
+        } else {
+            let gate_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_gate_proj"),
+                "gate_proj",
+                ProjWeights::Tensor(&format!("model.layers.{l}.mlp.gate_proj.weight")),
+                cfg.intermediate_size,
+                cfg.hidden_size,
+                opts.bits,
+                post_ln_rms,
+                s_gu,
+            )?;
+            let up_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_up_proj"),
+                "up_proj",
+                ProjWeights::Tensor(&format!("model.layers.{l}.mlp.up_proj.weight")),
+                cfg.intermediate_size,
+                cfg.hidden_size,
+                opts.bits,
+                post_ln_rms,
+                s_gu,
+            )?;
+            (0.5 * gate_rms * up_rms).max(1e-3)
+        };
         if let Some(sv) = s_down {
             let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
             builder
@@ -1560,12 +1667,11 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 .map_err(|e| EmitError::Other(e.to_string()))?;
             host_tensors_emitted += 1;
         }
-        let swiglu_rms = (0.5 * gate_rms * up_rms).max(1e-3);
         let _down_rms = compile_proj(
             &mut builder,
             &format!("layer_{l:02}_down_proj"),
             "down_proj",
-            &format!("model.layers.{l}.mlp.down_proj.weight"),
+            ProjWeights::Tensor(&format!("model.layers.{l}.mlp.down_proj.weight")),
             cfg.hidden_size,
             cfg.intermediate_size,
             opts.bits,
@@ -1713,7 +1819,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         &mut builder,
         "lm_head",
         "lm_head",
-        lm_tensor,
+        ProjWeights::Tensor(lm_tensor),
         cfg.vocab_size,
         cfg.hidden_size,
         opts.lm_head_bits,
@@ -2003,17 +2109,33 @@ pub fn verify_llama_mxqpack(
         })
         .collect();
 
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
     for l in 0..n_layers {
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
         let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
         let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
         let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
-        let q_mxq = load_proj_shards(&format!("layer_{l:02}_q_proj"))?;
-        let k_mxq = load_proj_shards(&format!("layer_{l:02}_k_proj"))?;
-        let v_mxq = load_proj_shards(&format!("layer_{l:02}_v_proj"))?;
+        let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
+        let (q_mxq, k_mxq, v_mxq) = if qkv_mxq.is_some() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                load_proj_shards(&format!("layer_{l:02}_q_proj"))?,
+                load_proj_shards(&format!("layer_{l:02}_k_proj"))?,
+                load_proj_shards(&format!("layer_{l:02}_v_proj"))?,
+            )
+        };
         let o_mxq = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
-        let g_mxq = load_proj_shards(&format!("layer_{l:02}_gate_proj"))?;
-        let u_mxq = load_proj_shards(&format!("layer_{l:02}_up_proj"))?;
+        let gu_mxq = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")).ok();
+        let (g_mxq, u_mxq) = if gu_mxq.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                load_proj_shards(&format!("layer_{l:02}_gate_proj"))?,
+                load_proj_shards(&format!("layer_{l:02}_up_proj"))?,
+            )
+        };
         let d_mxq = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
 
         let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
@@ -2021,9 +2143,20 @@ pub fn verify_llama_mxqpack(
 
         for (pos, h_vec) in h_states.iter_mut().enumerate() {
             let xn = rms_norm_f32(h_vec, &in_ln, eps);
-            let mut q = run_proj_dynamic(&q_mxq, &xn)?;
-            let mut k = run_proj_dynamic(&k_mxq, &xn)?;
-            let v = run_proj_dynamic(&v_mxq, &xn)?;
+            let (mut q, mut k, v) = if let Some(ref qkv_s) = qkv_mxq {
+                let qkv = run_proj_dynamic(qkv_s, &xn)?;
+                (
+                    qkv[..q_dim].to_vec(),
+                    qkv[q_dim..q_dim + kv_dim].to_vec(),
+                    qkv[q_dim + kv_dim..q_dim + 2 * kv_dim].to_vec(),
+                )
+            } else {
+                (
+                    run_proj_dynamic(&q_mxq, &xn)?,
+                    run_proj_dynamic(&k_mxq, &xn)?,
+                    run_proj_dynamic(&v_mxq, &xn)?,
+                )
+            };
             rope_inplace(&mut q, head_dim, pos, rope_theta);
             rope_inplace(&mut k, head_dim, pos, rope_theta);
             k_cache.push(k);
@@ -2042,8 +2175,16 @@ pub fn verify_llama_mxqpack(
             }
 
             let xn2 = rms_norm_f32(h_vec, &post_ln, eps);
-            let gate = run_proj_dynamic(&g_mxq, &xn2)?;
-            let up = run_proj_dynamic(&u_mxq, &xn2)?;
+            let (gate, up) = if let Some(ref gu_s) = gu_mxq {
+                let gu = run_proj_dynamic(gu_s, &xn2)?;
+                let half = gu.len() / 2;
+                (gu[..half].to_vec(), gu[half..].to_vec())
+            } else {
+                (
+                    run_proj_dynamic(&g_mxq, &xn2)?,
+                    run_proj_dynamic(&u_mxq, &xn2)?,
+                )
+            };
             let mut sw = swiglu_f32(&gate, &up);
             if let Some(ref inv) = d_smooth_inv {
                 for (a, &s) in sw.iter_mut().zip(inv.iter()) {

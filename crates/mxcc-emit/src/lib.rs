@@ -552,6 +552,26 @@ mod tests {
             "SmoothQuant + per-channel 0xFF44 sharded W8 cosine too low: {}",
             ver_sh.mean_logit_cosine
         );
+
+        // Verify vertically fused QKV + Gate/Up with 4-way OC sharding (9 waves x 4 = 36 subgraphs)
+        let fused_opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::MinMax,
+            oc_shards: 4,
+            fuse_qkv_mlp: true,
+            ..Default::default()
+        };
+        let (fused_pack, fused_sum) =
+            compile_llama_to_mxqpack_calibrated(&st_dir, &fused_opts, Some(&smooth_calib))
+                .expect("compile fused 4-shard");
+        assert_eq!(fused_sum.subgraphs_emitted, 36);
+        let ver_fused = verify_llama_mxqpack(&st_dir, &fused_pack, &tokens).expect("verify fused");
+        assert!(
+            ver_fused.mean_logit_cosine > 0.99,
+            "Fused QKV+MLP 4-shard W8 cosine too low: {}",
+            ver_fused.mean_logit_cosine
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
