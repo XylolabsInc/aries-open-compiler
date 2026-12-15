@@ -8,15 +8,20 @@ use std::collections::HashMap;
 use mxcc_calib::CalibrationStats;
 use mxcc_container::*;
 use mxcc_ir::{FusedAct, Graph, Op, ValueId};
-use mxcc_isa::{Instruction, emit_imem_bootstrap, encode_stream};
+use mxcc_isa::{
+    DEP_DMA_ACT_LOAD, DEP_DMA_STORE, Instruction, SRAM_ACT_1A, emit_imem_bootstrap, encode_stream,
+};
 use mxcc_quant::{
     QuantConfig, WeightQuantMethod, align_up, apply_smoothquant_to_weights,
     build_activation_lut_i8, compute_smoothquant_scales, encode_post_mac_params,
-    pack_weights_aries_int4, pack_weights_aries_int8, quantize_gptq, quantize_per_channel_minmax,
-    quantize_per_channel_mse,
+    pack_weights_aries_int4, pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
+    quantize_gptq, quantize_per_channel_minmax, quantize_per_channel_mse,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod probes;
+pub use probes::{GeneratedProbe, ProbeManifestEntry, generate_silicon_probe_suite};
 
 #[derive(Debug, Error)]
 pub enum TargetError {
@@ -287,34 +292,114 @@ fn core_configs_for_mode(mode: CoreMode) -> Vec<CoreConfig> {
     };
     let multi = || {
         vec![
-            CoreConfig { core_id: -2, cluster_id: 1, mode_mask: 0x01 },
-            CoreConfig { core_id: 1, cluster_id: 1, mode_mask: 0x21 },
-            CoreConfig { core_id: 2, cluster_id: 1, mode_mask: 0x41 },
-            CoreConfig { core_id: 3, cluster_id: 1, mode_mask: 0x81 },
-            CoreConfig { core_id: 4, cluster_id: 1, mode_mask: 0x101 },
+            CoreConfig {
+                core_id: -2,
+                cluster_id: 1,
+                mode_mask: 0x01,
+            },
+            CoreConfig {
+                core_id: 1,
+                cluster_id: 1,
+                mode_mask: 0x21,
+            },
+            CoreConfig {
+                core_id: 2,
+                cluster_id: 1,
+                mode_mask: 0x41,
+            },
+            CoreConfig {
+                core_id: 3,
+                cluster_id: 1,
+                mode_mask: 0x81,
+            },
+            CoreConfig {
+                core_id: 4,
+                cluster_id: 1,
+                mode_mask: 0x101,
+            },
         ]
     };
     let global4 = || {
         vec![
-            CoreConfig { core_id: 1, cluster_id: 1, mode_mask: 0x23 },
-            CoreConfig { core_id: 2, cluster_id: 1, mode_mask: 0x43 },
-            CoreConfig { core_id: 3, cluster_id: 1, mode_mask: 0x83 },
-            CoreConfig { core_id: 4, cluster_id: 1, mode_mask: 0x103 },
-            CoreConfig { core_id: -2, cluster_id: 1, mode_mask: 0x03 },
+            CoreConfig {
+                core_id: 1,
+                cluster_id: 1,
+                mode_mask: 0x23,
+            },
+            CoreConfig {
+                core_id: 2,
+                cluster_id: 1,
+                mode_mask: 0x43,
+            },
+            CoreConfig {
+                core_id: 3,
+                cluster_id: 1,
+                mode_mask: 0x83,
+            },
+            CoreConfig {
+                core_id: 4,
+                cluster_id: 1,
+                mode_mask: 0x103,
+            },
+            CoreConfig {
+                core_id: -2,
+                cluster_id: 1,
+                mode_mask: 0x03,
+            },
         ]
     };
     let global8 = || {
         vec![
-            CoreConfig { core_id: 1, cluster_id: 1, mode_mask: 0x24 },
-            CoreConfig { core_id: 2, cluster_id: 1, mode_mask: 0x44 },
-            CoreConfig { core_id: 3, cluster_id: 1, mode_mask: 0x84 },
-            CoreConfig { core_id: 4, cluster_id: 1, mode_mask: 0x104 },
-            CoreConfig { core_id: -2, cluster_id: 1, mode_mask: 0x04 },
-            CoreConfig { core_id: 1, cluster_id: 2, mode_mask: 0x24 },
-            CoreConfig { core_id: 2, cluster_id: 2, mode_mask: 0x44 },
-            CoreConfig { core_id: 3, cluster_id: 2, mode_mask: 0x84 },
-            CoreConfig { core_id: 4, cluster_id: 2, mode_mask: 0x104 },
-            CoreConfig { core_id: -2, cluster_id: 2, mode_mask: 0x04 },
+            CoreConfig {
+                core_id: 1,
+                cluster_id: 1,
+                mode_mask: 0x24,
+            },
+            CoreConfig {
+                core_id: 2,
+                cluster_id: 1,
+                mode_mask: 0x44,
+            },
+            CoreConfig {
+                core_id: 3,
+                cluster_id: 1,
+                mode_mask: 0x84,
+            },
+            CoreConfig {
+                core_id: 4,
+                cluster_id: 1,
+                mode_mask: 0x104,
+            },
+            CoreConfig {
+                core_id: -2,
+                cluster_id: 1,
+                mode_mask: 0x04,
+            },
+            CoreConfig {
+                core_id: 1,
+                cluster_id: 2,
+                mode_mask: 0x24,
+            },
+            CoreConfig {
+                core_id: 2,
+                cluster_id: 2,
+                mode_mask: 0x44,
+            },
+            CoreConfig {
+                core_id: 3,
+                cluster_id: 2,
+                mode_mask: 0x84,
+            },
+            CoreConfig {
+                core_id: 4,
+                cluster_id: 2,
+                mode_mask: 0x104,
+            },
+            CoreConfig {
+                core_id: -2,
+                cluster_id: 2,
+                mode_mask: 0x04,
+            },
         ]
     };
     match mode {
@@ -379,7 +464,10 @@ fn emit_core_isa_program(
     // Load post-MAC parameter table (0xFF44) into SRAM[r22] if present (matches AlexNet w[11..14])
     if let Some((p_addr, p_len)) = params_addr {
         let movi_idx = insts.len() as u32;
-        insts.push(Instruction::movi(26, (p_addr - ARIES_DRAM_BASE_ADDR) as u32));
+        insts.push(Instruction::movi(
+            26,
+            (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
         let chunks = p_len.div_ceil(4096).clamp(1, u16::MAX as usize) as u16;
         insts.push(Instruction::movi_pair(7, 6, chunks, 0x1000));
         insts.push(Instruction::dma_cfg(0, 0x0040_0040));
@@ -426,28 +514,45 @@ fn emit_core_isa_program(
     };
 
     // Pure-DMA passthrough / identity lowering when no weighted MAC layers exist:
-    // uses ONLY silicon-verified unit-0 DMA_LOAD (DDR -> Act SRAM 0x0010_0000) +
-    // unit-5 DMA_STORE (Act SRAM 0x0010_0000 -> DDR).
+    // uses silicon-verified unit-0 DMA_LOAD (DDR -> Act SRAM 0x0010_0000) signaling unit 5
+    // (0x0420) followed by unit-5 DMA_STORE (Act SRAM 0x0010_0000 -> DDR) waiting on 0x0420.
     if weight_refs.is_empty() {
         let xfer_bytes = input_bytes.min(output_bytes).max(64);
         let (lines, chunk_len) = dma_dims(xfer_bytes);
 
-        insts.push(Instruction::movi(22, 0x0010_0000));
+        insts.push(Instruction::movi(22, SRAM_ACT_1A));
         let in_movi = insts.len() as u32;
-        insts.push(Instruction::movi(26, (input_addr - ARIES_DRAM_BASE_ADDR) as u32));
+        insts.push(Instruction::movi(
+            26,
+            (input_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
         insts.push(Instruction::movi_pair(7, 6, lines, chunk_len));
-        insts.push(Instruction::dma_cfg(0, 0x0020_0020));
+        insts.push(Instruction::movi(54, SRAM_ACT_1A));
+        insts.push(Instruction::movi(56, align_up(xfer_bytes, 64) as u32));
+        insts.push(Instruction::movi(62, 0));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+            DEP_DMA_ACT_LOAD,
+        ));
         let in_dma = insts.len() as u32;
         insts.push(Instruction::dma_load_act_1d(26, 22, 7, 6));
-        insts.push(Instruction::dma_cfg(0, 0x0020_0020));
-        insts.push(Instruction::dma_xfer(0x00_0000, 0x0001_0000));
         let e = patch_map.entry(input_addr).or_default();
         e.0.push(in_movi);
         e.1.push(in_dma);
 
         let out_movi = insts.len() as u32;
-        insts.push(Instruction::movi(27, (output_addr - ARIES_DRAM_BASE_ADDR) as u32));
-        insts.push(Instruction::dma_cfg(0, 0x0400_0420));
+        insts.push(Instruction::movi(
+            27,
+            (output_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+        ));
         let out_dma = insts.len() as u32;
         insts.push(Instruction::dma_store_1d(22, 27, 7, 6));
         let eo = patch_map.entry(output_addr).or_default();
@@ -458,7 +563,10 @@ fn emit_core_isa_program(
         let (in_lines, in_chunk) = dma_dims(input_bytes);
         {
             let movi_idx = insts.len() as u32;
-            insts.push(Instruction::movi(26, (input_addr - ARIES_DRAM_BASE_ADDR) as u32));
+            insts.push(Instruction::movi(
+                26,
+                (input_addr - ARIES_DRAM_BASE_ADDR) as u32,
+            ));
             insts.push(Instruction::movi_pair(7, 6, in_lines, in_chunk));
             insts.push(Instruction::dma_cfg(0, 0x0040_0040));
             let dma_idx = insts.len() as u32;
@@ -477,7 +585,10 @@ fn emit_core_isa_program(
             let eff_addr = w_addr + (shard_off as u64);
             let (w_lines, w_chunk) = dma_dims(shard_bytes.min(256 * 1024));
             let movi_idx = insts.len() as u32;
-            insts.push(Instruction::movi(26, (eff_addr - ARIES_DRAM_BASE_ADDR) as u32));
+            insts.push(Instruction::movi(
+                26,
+                (eff_addr - ARIES_DRAM_BASE_ADDR) as u32,
+            ));
             insts.push(Instruction::movi_pair(7, 6, w_lines, w_chunk));
             insts.push(Instruction::dma_cfg(0, 0x0040_0040));
             let dma_idx = insts.len() as u32;
@@ -501,7 +612,10 @@ fn emit_core_isa_program(
 
             if layer_idx + 1 < weight_refs.len() {
                 let s_movi = insts.len() as u32;
-                insts.push(Instruction::movi(27, (scratch_addr - ARIES_DRAM_BASE_ADDR) as u32));
+                insts.push(Instruction::movi(
+                    27,
+                    (scratch_addr - ARIES_DRAM_BASE_ADDR) as u32,
+                ));
                 insts.push(Instruction::movi_pair(7, 6, 1, 64));
                 insts.push(Instruction::dma_cfg(0, 0x0400_0400));
                 let s_store = insts.len() as u32;
@@ -516,7 +630,10 @@ fn emit_core_isa_program(
         let (out_lines, out_chunk) = dma_dims(output_bytes);
         {
             let movi_idx = insts.len() as u32;
-            insts.push(Instruction::movi(27, (output_addr - ARIES_DRAM_BASE_ADDR) as u32));
+            insts.push(Instruction::movi(
+                27,
+                (output_addr - ARIES_DRAM_BASE_ADDR) as u32,
+            ));
             insts.push(Instruction::movi_pair(7, 6, out_lines, out_chunk));
             insts.push(Instruction::dma_cfg(0, 0x0400_0400));
             let dma_idx = insts.len() as u32;
@@ -601,7 +718,8 @@ impl Target for AriesMla100 {
         let (in_hwc, in_hwc_pad) = shape_to_hwc(&inp_info.ty.shape);
         let (out_hwc, out_hwc_pad) = shape_to_hwc(&out_info.ty.shape);
 
-        let in_bytes = (in_hwc_pad[0] as usize) * (in_hwc_pad[1] as usize) * (in_hwc_pad[2] as usize);
+        let in_bytes =
+            (in_hwc_pad[0] as usize) * (in_hwc_pad[1] as usize) * (in_hwc_pad[2] as usize);
         let out_bytes =
             ((out_hwc_pad[0] as usize) * (out_hwc_pad[1] as usize) * (out_hwc_pad[2] as usize))
                 .max(4096);
@@ -635,38 +753,37 @@ impl Target for AriesMla100 {
                 .max(1e-6)
         };
 
-        let quantize_matrix =
-            |node_idx: usize, w: &[f32], oc: usize, k: usize, in_vid: ValueId| {
-                let mut smooth_used: Option<Vec<f32>> = None;
-                let qw = match qcfg.weight_method {
-                    WeightQuantMethod::MinMax => quantize_per_channel_minmax(w, oc, k, qcfg.bits),
-                    WeightQuantMethod::MseClip => quantize_per_channel_mse(w, oc, k, qcfg.bits),
-                    WeightQuantMethod::SmoothQuant { alpha } => {
-                        if let Some(am) = calib.value_ch_absmax.get(&in_vid)
-                            && am.len() == k
-                        {
-                            let s = compute_smoothquant_scales(am, w, oc, k, alpha);
-                            let w_rot = apply_smoothquant_to_weights(w, oc, k, &s);
-                            smooth_used = Some(s);
-                            quantize_per_channel_mse(&w_rot, oc, k, qcfg.bits)
-                        } else {
-                            quantize_per_channel_mse(w, oc, k, qcfg.bits)
-                        }
+        let quantize_matrix = |node_idx: usize, w: &[f32], oc: usize, k: usize, in_vid: ValueId| {
+            let mut smooth_used: Option<Vec<f32>> = None;
+            let qw = match qcfg.weight_method {
+                WeightQuantMethod::MinMax => quantize_per_channel_minmax(w, oc, k, qcfg.bits),
+                WeightQuantMethod::MseClip => quantize_per_channel_mse(w, oc, k, qcfg.bits),
+                WeightQuantMethod::SmoothQuant { alpha } => {
+                    if let Some(am) = calib.value_ch_absmax.get(&in_vid)
+                        && am.len() == k
+                    {
+                        let s = compute_smoothquant_scales(am, w, oc, k, alpha);
+                        let w_rot = apply_smoothquant_to_weights(w, oc, k, &s);
+                        smooth_used = Some(s);
+                        quantize_per_channel_mse(&w_rot, oc, k, qcfg.bits)
+                    } else {
+                        quantize_per_channel_mse(w, oc, k, qcfg.bits)
                     }
-                    WeightQuantMethod::Gptq {
-                        damp_percent,
-                        actorder,
-                        block_size,
-                    } => {
-                        if let Some(h) = calib.linear_hessians.get(&node_idx) {
-                            quantize_gptq(w, oc, k, h, qcfg.bits, damp_percent, actorder, block_size)
-                        } else {
-                            quantize_per_channel_mse(w, oc, k, qcfg.bits)
-                        }
+                }
+                WeightQuantMethod::Gptq {
+                    damp_percent,
+                    actorder,
+                    block_size,
+                } => {
+                    if let Some(h) = calib.linear_hessians.get(&node_idx) {
+                        quantize_gptq(w, oc, k, h, qcfg.bits, damp_percent, actorder, block_size)
+                    } else {
+                        quantize_per_channel_mse(w, oc, k, qcfg.bits)
                     }
-                };
-                (qw, smooth_used)
+                }
             };
+            (qw, smooth_used)
+        };
 
         for (node_idx, node) in graph.nodes.iter().enumerate() {
             let in_vid = node.inputs.first().copied().unwrap_or(inp_vid);
@@ -725,8 +842,7 @@ impl Target for AriesMla100 {
                                 for hw in 0..(kh * kw) {
                                     let idx = (c * ic_g + ci) * (kh * kw) + hw;
                                     let w_fp = f64::from(weight.data[idx]);
-                                    let w_dq =
-                                        f64::from(qw.qdata[idx]) * f64::from(qw.scales[c]);
+                                    let w_dq = f64::from(qw.qdata[idx]) * f64::from(qw.scales[c]);
                                     err += (w_fp - w_dq) * m;
                                 }
                             }
@@ -739,15 +855,15 @@ impl Target for AriesMla100 {
                         encode_post_mac_params(&b_vec, in_scale, &qw.scales, out_scale, 1.0);
                     params_buf.extend_from_slice(&p_bytes);
 
-                    let lut_off = if matches!(act, FusedAct::Clip { .. } | FusedAct::Gelu | FusedAct::Silu)
-                    {
-                        let o = lut_buf.len();
-                        let lut = build_activation_lut_i8(*act, out_scale, out_scale);
-                        lut_buf.extend_from_slice(&lut);
-                        Some(o)
-                    } else {
-                        None
-                    };
+                    let lut_off =
+                        if matches!(act, FusedAct::Clip { .. } | FusedAct::Gelu | FusedAct::Silu) {
+                            let o = lut_buf.len();
+                            let lut = build_activation_lut_i8(*act, out_scale, out_scale);
+                            lut_buf.extend_from_slice(&lut);
+                            Some(o)
+                        } else {
+                            None
+                        };
 
                     SimOpKind::Conv2d {
                         weight_blob_idx: w_blob_idx,
@@ -771,9 +887,16 @@ impl Target for AriesMla100 {
                     let (oc, ic) = (weight.dims[0], weight.dims[1]);
                     let (qw, smooth_scales) =
                         quantize_matrix(node_idx, &weight.data, oc, ic, in_vid);
-                    let bank_interleaved = qcfg.bits == 8 && ic >= 2048;
+                    let bank_interleaved = ic >= 128;
                     let packed = if qcfg.bits == 4 {
-                        pack_weights_aries_int4(&qw.qdata, oc, ic, 1, 1)
+                        pack_weights_aries_int4_with_interleave(
+                            &qw.qdata,
+                            oc,
+                            ic,
+                            1,
+                            1,
+                            bank_interleaved,
+                        )
                     } else {
                         pack_weights_aries_int8(&qw.qdata, oc, ic, 1, 1, bank_interleaved)
                     };
@@ -809,15 +932,15 @@ impl Target for AriesMla100 {
                         encode_post_mac_params(&b_vec, in_scale, &qw.scales, out_scale, 1.0);
                     params_buf.extend_from_slice(&p_bytes);
 
-                    let lut_off = if matches!(act, FusedAct::Clip { .. } | FusedAct::Gelu | FusedAct::Silu)
-                    {
-                        let o = lut_buf.len();
-                        let lut = build_activation_lut_i8(*act, out_scale, out_scale);
-                        lut_buf.extend_from_slice(&lut);
-                        Some(o)
-                    } else {
-                        None
-                    };
+                    let lut_off =
+                        if matches!(act, FusedAct::Clip { .. } | FusedAct::Gelu | FusedAct::Silu) {
+                            let o = lut_buf.len();
+                            let lut = build_activation_lut_i8(*act, out_scale, out_scale);
+                            lut_buf.extend_from_slice(&lut);
+                            Some(o)
+                        } else {
+                            None
+                        };
 
                     SimOpKind::Linear {
                         weight_blob_idx: w_blob_idx,
@@ -1054,9 +1177,12 @@ impl Target for AriesMla100 {
                 cluster_id,
                 mode_mask: if is_global { mode_nibble } else { 0x20 },
             };
-            let boot_bytes =
-                emit_imem_bootstrap((prog_addr - ARIES_DRAM_BASE_ADDR) as u32, prog_len, is_global)
-                    .to_vec();
+            let boot_bytes = emit_imem_bootstrap(
+                (prog_addr - ARIES_DRAM_BASE_ADDR) as u32,
+                prog_len,
+                is_global,
+            )
+            .to_vec();
             let boot_patch = RlcPatch {
                 base_addr: prog_addr,
                 movi_sites: vec![1],

@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use mxcc_calib::{TensorF32, apply_fused_act};
 use mxcc_container::MxqFile;
 use mxcc_ir::FusedAct;
-use mxcc_quant::{decode_post_mac_params, unpack_weights_aries_int4, unpack_weights_aries_int8};
+use mxcc_quant::{
+    decode_post_mac_params, unpack_weights_aries_int4, unpack_weights_aries_int4_with_interleave,
+    unpack_weights_aries_int8,
+};
 use mxcc_target::{SimOpKind, SimPlan};
 use rayon::prelude::*;
 
@@ -61,9 +64,9 @@ pub fn load_sim_plan(mxq: &MxqFile) -> Result<SimPlan, String> {
         .first()
         .ok_or_else(|| "MXQ file has no @MMA metadata".to_string())?;
     let json = mma.decode_json().map_err(|e| e.to_string())?;
-    let sim_val = json
-        .get("mxcc_sim")
-        .ok_or_else(|| "MXQ @MMA has no mxcc_sim execution metadata (not compiled by mxcc)".to_string())?;
+    let sim_val = json.get("mxcc_sim").ok_or_else(|| {
+        "MXQ @MMA has no mxcc_sim execution metadata (not compiled by mxcc)".to_string()
+    })?;
     serde_json::from_value(sim_val.clone()).map_err(|e| e.to_string())
 }
 
@@ -156,7 +159,11 @@ pub fn simulate_mxq(mxq: &MxqFile, input: &TensorF32) -> Result<TensorF32, Strin
                         let ic_start = g * *ic;
                         let w_off_o = o * (*ic) * (*kh) * (*kw);
                         let p = ch_params[o];
-                        let total_shift = *base_shift + i32::from(p.shift_lo);
+                        let total_shift = if p.base_shift_hw > 0 {
+                            p.total_q16_shift()
+                        } else {
+                            *base_shift + i32::from(p.shift_lo)
+                        };
 
                         for y in 0..oh {
                             let iy_base = (y * strides[0]) as isize - pads[0] as isize;
@@ -218,7 +225,14 @@ pub fn simulate_mxq(mxq: &MxqFile, input: &TensorF32) -> Result<TensorF32, Strin
                 let rows = x.q.len() / *ic;
                 let w_blob = &bundle.blobs[*weight_blob_idx].data;
                 let w_q = if *bits == 4 {
-                    unpack_weights_aries_int4(w_blob, *oc, *ic, 1, 1)
+                    unpack_weights_aries_int4_with_interleave(
+                        w_blob,
+                        *oc,
+                        *ic,
+                        1,
+                        1,
+                        *bank_interleaved,
+                    )
                 } else {
                     unpack_weights_aries_int8(w_blob, *oc, *ic, 1, 1, *bank_interleaved)
                 };
@@ -227,35 +241,42 @@ pub fn simulate_mxq(mxq: &MxqFile, input: &TensorF32) -> Result<TensorF32, Strin
                 let lut = lut_byte_offset.map(|off| &lut_bytes[off..off + 256]);
 
                 let mut q_out = vec![0i8; rows * (*oc)];
-                q_out.par_chunks_mut(*oc).enumerate().for_each(|(r, row_out)| {
-                    let x_row = &x.q[r * (*ic)..(r + 1) * (*ic)];
-                    for o in 0..*oc {
-                        let w_row = &w_q[o * (*ic)..(o + 1) * (*ic)];
-                        let p = ch_params[o];
-                        let total_shift = *base_shift + i32::from(p.shift_lo);
-                        let acc: i64 = if let Some(sm) = smooth_scales {
-                            let mut f_acc = f64::from(p.bias_i24);
-                            for k in 0..*ic {
-                                f_acc += (f64::from(x_row[k]) / f64::from(sm[k]))
-                                    * f64::from(w_row[k]);
+                q_out
+                    .par_chunks_mut(*oc)
+                    .enumerate()
+                    .for_each(|(r, row_out)| {
+                        let x_row = &x.q[r * (*ic)..(r + 1) * (*ic)];
+                        for o in 0..*oc {
+                            let w_row = &w_q[o * (*ic)..(o + 1) * (*ic)];
+                            let p = ch_params[o];
+                            let total_shift = if p.base_shift_hw > 0 {
+                                p.total_q16_shift()
+                            } else {
+                                *base_shift + i32::from(p.shift_lo)
+                            };
+                            let acc: i64 = if let Some(sm) = smooth_scales {
+                                let mut f_acc = f64::from(p.bias_i24);
+                                for k in 0..*ic {
+                                    f_acc += (f64::from(x_row[k]) / f64::from(sm[k]))
+                                        * f64::from(w_row[k]);
+                                }
+                                f_acc.round() as i64
+                            } else {
+                                let mut a = i64::from(p.bias_i24);
+                                for k in 0..*ic {
+                                    a += i64::from(x_row[k]) * i64::from(w_row[k]);
+                                }
+                                a
+                            };
+                            let mut qv = requant_fixed(acc, p.mult_pos, total_shift);
+                            if let Some(l) = lut {
+                                qv = l[qv as u8 as usize] as i8;
+                            } else if *act == FusedAct::Relu {
+                                qv = qv.max(0);
                             }
-                            f_acc.round() as i64
-                        } else {
-                            let mut a = i64::from(p.bias_i24);
-                            for k in 0..*ic {
-                                a += i64::from(x_row[k]) * i64::from(w_row[k]);
-                            }
-                            a
-                        };
-                        let mut qv = requant_fixed(acc, p.mult_pos, total_shift);
-                        if let Some(l) = lut {
-                            qv = l[qv as u8 as usize] as i8;
-                        } else if *act == FusedAct::Relu {
-                            qv = qv.max(0);
+                            row_out[o] = qv;
                         }
-                        row_out[o] = qv;
-                    }
-                });
+                    });
 
                 SimTensor {
                     shape: op.out_shape.clone(),

@@ -1,0 +1,1535 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Clean-room ARIES MLA100 silicon micro-probe suite generator (`< 64 KiB` self-verifying `.mxq`
+//! test containers covering pure halt, DMA loopback, single-tile INT8/W4 GEMM, and multi-tile
+//! K-accumulated GEMM).
+
+use std::collections::HashMap;
+
+use mxcc_container::*;
+use mxcc_isa::{
+    DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
+    DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
+    MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_DUMMY_SCRATCH,
+    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
+};
+use mxcc_quant::{
+    ARIES_POST_MAC_HW_Q7_OFFSET, align_up, encode_post_mac_params_direct,
+    pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{SimOp, SimOpKind, SimPlan};
+
+/// One self-verifying silicon micro-probe artifact (`.mxq` + exact raw INT8 / FP32 vectors).
+#[derive(Debug, Clone)]
+pub struct GeneratedProbe {
+    pub name: String,
+    pub description: String,
+    pub mxq: MxqFile,
+    pub input_i8: Vec<i8>,
+    pub expected_i8: Vec<i8>,
+    pub input_shape: Vec<usize>,
+    pub output_shape: Vec<usize>,
+    /// True if output bytes must be checked against `expected_i8` (false for `00_pure_halt`).
+    pub check_output: bool,
+}
+
+/// JSON manifest entry written by `mxcc probe-suite`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeManifestEntry {
+    pub name: String,
+    pub description: String,
+    pub mxq_file: String,
+    pub input_i8_file: String,
+    pub input_f32_file: String,
+    pub expected_i8_file: String,
+    pub expected_f32_file: String,
+    pub input_shape: Vec<usize>,
+    pub output_shape: Vec<usize>,
+    pub mxq_bytes: usize,
+    pub check_output: bool,
+}
+
+struct ProbeArena {
+    cursor: u64,
+    regions: Vec<RlcRegion>,
+}
+
+impl ProbeArena {
+    fn new() -> Self {
+        Self {
+            cursor: 0,
+            regions: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
+        let a = align.max(64) as u64;
+        let off = self.cursor.div_ceil(a) * a;
+        let sz = (size.max(64) as u64).div_ceil(64) * 64;
+        self.cursor = off + sz;
+        let addr = ARIES_DRAM_BASE_ADDR + off;
+        self.regions.push(RlcRegion {
+            npu_addr: addr,
+            size: sz,
+            kind,
+        });
+        addr
+    }
+}
+
+fn single_core() -> CoreConfig {
+    CoreConfig {
+        core_id: 1,
+        cluster_id: 1,
+        mode_mask: 0x20,
+    }
+}
+
+fn single_loc(npu_addr: u64) -> TargetLoc {
+    let c = single_core();
+    TargetLoc {
+        core_id: c.core_id,
+        cluster_id: c.cluster_id,
+        mode_mask: c.mode_mask,
+        mem_flags: 0x3f,
+        reserved: 0,
+        npu_addr,
+    }
+}
+
+type PatchTriple = (Vec<u32>, Vec<u32>, Vec<u32>);
+
+#[derive(Default)]
+pub(crate) struct PatchBuilder {
+    map: HashMap<u64, PatchTriple>,
+}
+
+impl PatchBuilder {
+    fn movi(&mut self, base_addr: u64, word_idx: usize) {
+        self.map
+            .entry(base_addr)
+            .or_default()
+            .0
+            .push(word_idx as u32);
+    }
+
+    fn dma_load(&mut self, base_addr: u64, word_idx: usize) {
+        self.map
+            .entry(base_addr)
+            .or_default()
+            .1
+            .push(word_idx as u32);
+    }
+
+    fn dma_store(&mut self, base_addr: u64, word_idx: usize) {
+        self.map
+            .entry(base_addr)
+            .or_default()
+            .2
+            .push(word_idx as u32);
+    }
+
+    fn finish(self) -> Vec<RlcPatch> {
+        let mut patches: Vec<RlcPatch> = self
+            .map
+            .into_iter()
+            .map(|(base_addr, (l0, l1, l2))| RlcPatch {
+                base_addr,
+                movi_sites: l0,
+                dma_load_sites: l1,
+                dma_store_sites: l2,
+            })
+            .collect();
+        patches.sort_by_key(|p| p.base_addr);
+        patches
+    }
+}
+
+/// Emit standard single-core ARIES prologue + optional `0xFF44` param load + re-entry + optional
+/// 48-word engine init. Leaves `u=0` (`0x20`), `u=1` (`0x40`), `u=5` (`0x400`) ready (and all
+/// engine units primed when `with_engine_init` is true).
+fn emit_probe_prologue(
+    insts: &mut Vec<Instruction>,
+    patches: &mut PatchBuilder,
+    params_ref: Option<(u64, usize)>,
+    with_engine_init: bool,
+) {
+    for _ in 0..6 {
+        insts.push(Instruction::nop_stall());
+    }
+    let reentry_branch_idx = insts.len();
+    insts.push(Instruction::branch(0, 0x40));
+    insts.push(Instruction::fence());
+
+    // Word 8 (0x40): cold-start one-time init
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
+    if let Some((p_addr, p_len)) = params_ref {
+        let movi_idx = insts.len();
+        insts.push(Instruction::movi(
+            26,
+            (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::movi(6, align_up(p_len, 64) as u32));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_SYS_LOAD,
+            DEP_DMA_SYS_LOAD,
+        ));
+        let dma_idx = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(1, 26, 6, 22));
+        patches.movi(p_addr, movi_idx);
+        patches.dma_load(p_addr, dma_idx);
+    }
+
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
+    insts.push(Instruction::dma_sync(5));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
+    insts.push(Instruction::dma_sync(0));
+    let skip_reentry_idx = insts.len();
+    insts.push(Instruction::branch(0, 0));
+
+    // Re-entry preamble (2nd+ run when 0xFF40 is already in IMEM)
+    let reentry_pc = (insts.len() * 8) as u32;
+    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
+    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
+    insts.push(Instruction::dma_sync(1));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
+    insts.push(Instruction::dma_sync(5));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
+    insts.push(Instruction::dma_sync(0));
+
+    let body_pc = (insts.len() * 8) as u32;
+    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
+
+    if with_engine_init {
+        insts.extend(Instruction::single_core_engine_init());
+    }
+}
+
+fn emit_probe_epilogue(insts: &mut Vec<Instruction>) {
+    insts.extend_from_slice(&Instruction::single_core_done_epilogue());
+    insts.push(Instruction::fence());
+    for _ in 0..7 {
+        insts.push(Instruction::halt());
+    }
+    while !(insts.len() * 8).is_multiple_of(64) {
+        insts.push(Instruction::zero_pad());
+    }
+}
+
+/// Emit a verified single-tile `M x 64 x 64` GEMM (INT8 or W4xA8) after engine init.
+#[allow(clippy::too_many_arguments)]
+fn emit_single_tile_gemm_body(
+    insts: &mut Vec<Instruction>,
+    patches: &mut PatchBuilder,
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    m_rows: u32,
+    is_w4: bool,
+) {
+    let act_bytes = m_rows * 64;
+    let w_bytes: u32 = if is_w4 { 2048 } else { 4096 };
+    let w_mode_reg6: u32 = if is_w4 { MAC_WEIGHT_W4_FLAG } else { 0 };
+
+    // 1. Declare output ActSRAM region (0x0000_0000, ch=0xd, umask=0x4)
+    insts.push(Instruction::movi(36, SRAM_ACT_0A));
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(29, act_bytes));
+    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
+
+    // 2. Load input activations DDR -> ActSRAM 0x0010_0000 via u=0 (ch=0x9)
+    insts.push(Instruction::movi(43, SRAM_ACT_1A));
+    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+    insts.push(Instruction::movi(38, act_bytes));
+    let in_movi = insts.len();
+    insts.push(Instruction::movi(
+        46,
+        (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+    insts.push(Instruction::movi(54, SRAM_ACT_1A));
+    insts.push(Instruction::movi(56, act_bytes));
+    insts.push(Instruction::movi(62, 0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+        DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+    ));
+    let in_dma = insts.len();
+    insts.push(Instruction::dma_load_1d_contig(0, 46, 38, 43));
+    patches.movi(in_addr, in_movi);
+    patches.dma_load(in_addr, in_dma);
+
+    // 3. Hand off ActSRAM input region to u=3 (ch=0xa, umask=r0=0; exact Qwen2.5 [0x029d..0x02a0])
+    insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC,
+        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+    ));
+    insts.push(Instruction::dma_sync(3));
+
+    // 4. Load 64x64 weight tile DDR -> Weight SRAM 0x00b0_0000 via u=1
+    let w_movi = insts.len();
+    insts.push(Instruction::movi(
+        46,
+        (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::movi(42, w_bytes));
+    insts.push(Instruction::movi(43, SRAM_WEIGHT_B0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_SYS_LOAD | DEP_MAC1,
+        DEP_DMA_SYS_LOAD | DEP_MAC1,
+    ));
+    let w_dma = insts.len();
+    insts.push(Instruction::dma_load_1d_contig(1, 46, 42, 43));
+    patches.movi(w_addr, w_movi);
+    patches.dma_load(w_addr, w_dma);
+
+    // 5. Release ActSRAM input to MAC via u=3 (sig=0x0105)
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+        DEP_SYNC_ACT_MAC,
+    ));
+    insts.push(Instruction::dma_sync(3));
+
+    // 6. Configure MAC special registers & scoreboard DEPs, then execute single-pass MAC_EXEC
+    insts.push(Instruction::movi(51, 1));
+    insts.push(Instruction::movi(48, SRAM_ACT_1A));
+    insts.push(Instruction::movi(52, act_bytes));
+    insts.push(Instruction::movi(50, 1));
+    insts.push(Instruction::movi(49, SRAM_ACT_0A));
+    insts.push(Instruction::movi(53, act_bytes));
+    insts.push(Instruction::movi(58, SRAM_ACT_1A));
+    insts.push(Instruction::movi(59, SRAM_ACT_0A));
+    insts.push(Instruction::movi(60, act_bytes));
+    insts.push(Instruction::movi(61, act_bytes));
+    insts.push(Instruction::movi(63, 0));
+
+    insts.push(Instruction::dep_first(
+        0x9,
+        0,
+        DEP_MAC_ENG,
+        DEP_SYNC_ACT_MAC | DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+    insts.push(Instruction::dep_first(
+        0x5,
+        0,
+        DEP_MAC_ENG,
+        DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_last(
+        0x5,
+        0,
+        DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+        DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_first(
+        0x3,
+        DEP_CH3_COMMIT_FLAG,
+        DEP_MAC_OUT,
+        DEP_SRAM_REGION | DEP_SYNC_ACT_MAC | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dep_last(
+        0x3,
+        DEP_CH3_COMMIT_FLAG,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+        DEP_MAC_OUT,
+    ));
+
+    insts.push(Instruction::movi(31, 0)); // reg0: param SRAM line 0
+    insts.push(Instruction::movi(20, m_rows)); // reg1: M (H_out)
+    insts.push(Instruction::movi(24, 64)); // reg5: K = 64
+    insts.push(Instruction::movi(26, w_mode_reg6)); // reg6: weight off=0 + mode
+    insts.push(Instruction::mac_exec_10(
+        [31, 20, 1, 0, 0, 24, 26, 0, 0, 0],
+        0x00,
+    ));
+
+    // 7. Sync u=4 -> Store ActSRAM 0x0000_0000 -> DDR output via u=5
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dma_sync(4));
+
+    insts.push(Instruction::movi(27, u32::from(DEP_DMA_STORE)));
+    let out_movi = insts.len();
+    insts.push(Instruction::movi(
+        47,
+        (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::sram_region(0xe, 0, 27, 0, 36, 29));
+    insts.push(Instruction::movi(54, SRAM_ACT_0A));
+    insts.push(Instruction::movi(56, act_bytes));
+    insts.push(Instruction::movi(62, 0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE,
+        DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+    ));
+    let out_dma = insts.len();
+    insts.push(Instruction::dma_store_1d_contig(36, 29, 47));
+    patches.movi(out_addr, out_movi);
+    patches.dma_store(out_addr, out_dma);
+}
+
+/// Emit a verified multi-tile `1 x K x N` GEMM (`K >= 128` even multiple of 128, `N` multiple of 64)
+/// using 2-pass Bank-A (even K-tiles) + Bank-B (odd K-tiles) on-chip K-accumulation and double-
+/// buffered weight & output SRAM banks (`0x00b0_0000`/`0x00b2_0000` and `0x0000_0000`/`0x0030_0000`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_multitile_gemm_m1_body(
+    insts: &mut Vec<Instruction>,
+    patches: &mut PatchBuilder,
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    k_dim: usize,
+    n_dim: usize,
+    is_w4: bool,
+    param_base_line: u16,
+) {
+    assert!(k_dim >= 128 && k_dim.is_multiple_of(128));
+    assert!(n_dim >= 64 && n_dim.is_multiple_of(64));
+
+    let k_tiles = (k_dim / 64) as u32;
+    let half_k = k_tiles / 2;
+    let oc_tiles = (n_dim / 64) as u32;
+    let bank_act_bytes = half_k * 64;
+    let tile_bytes: u32 = if is_w4 { 2048 } else { 4096 };
+    let oc_w_bytes = k_tiles * tile_bytes;
+    let half_w_bytes = half_k * tile_bytes;
+
+    // 1. Load even K-tiles (0, 2, ...) into ActSRAM Bank A (0x0010_0000, slot=0)
+    //    and odd K-tiles (1, 3, ...) into ActSRAM Bank B (0x0040_0000, slot=1).
+    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+    insts.push(Instruction::movi(27, 0x80)); // DDR stride between same-parity K-tiles = 128B
+    insts.push(Instruction::movi(29, 0x40)); // 64B per K-tile
+    insts.push(Instruction::movi(23, half_k)); // nlin = K_tiles / 2
+    insts.push(Instruction::movi(38, bank_act_bytes));
+
+    for parity in 0u32..2 {
+        let sram_dst = if parity == 0 {
+            SRAM_ACT_1A
+        } else {
+            SRAM_ACT_1B
+        };
+        let slot_reg = parity as u8; // r0 = 0, r1 = 1
+        let ddr_off = (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + parity * 64;
+        insts.push(Instruction::movi(43, sram_dst));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(46, ddr_off));
+        insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+        insts.push(Instruction::movi(54, sram_dst));
+        insts.push(Instruction::movi(56, bank_act_bytes));
+        insts.push(Instruction::movi(62, parity));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+        ));
+        let in_dma = insts.len();
+        // 2D strided gather: DDR stride=128B (r27), len=64B (r29), nlin=half_k (r23) -> ActSRAM contig dstr=64B (r29)
+        insts.push(Instruction::dma_2d(0, 46, 27, 29, 23, 43, 29, 8, 0));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_SYNC_ACT_MAC,
+            DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+        ));
+        insts.push(Instruction::dma_sync(3));
+    }
+
+    // Constant registers shared across all OC tiles
+    insts.push(Instruction::movi(24, k_dim as u32)); // reg5 = K
+    insts.push(Instruction::movi(25, (half_k - 1) << 16)); // reg8 = (half_k - 1) << 16
+    insts.push(Instruction::movi(30, k_tiles - 1)); // reg3 on Pass 2 = total_K_tiles - 1
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(39, u32::from(DEP_DMA_STORE)));
+    insts.push(Instruction::movi(42, oc_w_bytes));
+    insts.push(Instruction::movi(60, 0x40));
+    insts.push(Instruction::movi(61, 0x40));
+    insts.push(Instruction::movi(63, 0));
+
+    for oct in 0..oc_tiles {
+        let is_first = oct == 0;
+        let is_last = oct + 1 == oc_tiles;
+        let out_sram = if oct % 2 == 0 {
+            SRAM_ACT_0A
+        } else {
+            SRAM_ACT_0B
+        };
+        let w_bank_off: u32 = if oct % 2 == 0 { 0 } else { 0x0002_0000 };
+        let w_sram_dst = if oct % 2 == 0 {
+            SRAM_WEIGHT_B0
+        } else {
+            SRAM_WEIGHT_B1
+        };
+        let param_ptr = (u32::from(param_base_line) << 16)
+            | u32::from(param_base_line.wrapping_add((oct * 8) as u16));
+
+        insts.push(Instruction::movi(5, oct));
+        insts.push(Instruction::movi(36, out_sram));
+        insts.push(Instruction::movi(31, param_ptr));
+
+        // Declare output ActSRAM region for this OC tile
+        insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+
+        // Load OC tile weights (even K-tiles first, then odd K-tiles) via u=1
+        let w_movi = insts.len();
+        insts.push(Instruction::movi(
+            46,
+            (w_addr - ARIES_DRAM_BASE_ADDR) as u32 + oct * oc_w_bytes,
+        ));
+        insts.push(Instruction::movi(43, w_sram_dst));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_SYS_LOAD | DEP_MAC1,
+            DEP_DMA_SYS_LOAD | DEP_MAC1,
+        ));
+        let w_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(1, 46, 42, 43));
+        patches.movi(w_addr, w_movi);
+        patches.dma_load(w_addr, w_dma);
+
+        // Pass 1 (Bank A: even K-tiles)
+        if is_first {
+            insts.push(Instruction::movi(62, 0));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+                DEP_SYNC_ACT_MAC,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        }
+        if is_last {
+            insts.push(Instruction::movi(51, 1));
+            insts.push(Instruction::movi(48, SRAM_ACT_1A));
+            insts.push(Instruction::movi(52, bank_act_bytes));
+        } else {
+            insts.push(Instruction::movi(51, 0));
+        }
+        insts.push(Instruction::movi(50, 0));
+        insts.push(Instruction::movi(58, SRAM_ACT_1A));
+        insts.push(Instruction::movi(59, out_sram));
+
+        let ch9_wait = if is_first {
+            DEP_SYNC_ACT_MAC | DEP_MAC_ENG
+        } else {
+            DEP_MAC_ENG
+        };
+        let ch3_p1_wait = if is_first {
+            DEP_SRAM_REGION | DEP_SYNC_ACT_MAC | DEP_MAC_OUT
+        } else {
+            DEP_SRAM_REGION | DEP_MAC_OUT
+        };
+        insts.push(Instruction::dep_first(0x9, 0, DEP_MAC_ENG, ch9_wait));
+        insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_first(
+            0x5,
+            0,
+            DEP_MAC_ENG,
+            DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+        ));
+        insts.push(Instruction::dep_last(0x5, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_first(0x3, 0, DEP_MAC_OUT, ch3_p1_wait));
+        insts.push(Instruction::dep_last(0x3, 0, DEP_MAC_OUT, DEP_MAC_OUT));
+
+        let w_reg6_p1 = if is_w4 {
+            (w_bank_off << 11) | MAC_WEIGHT_W4_FLAG
+        } else {
+            w_bank_off << 10
+        };
+        insts.push(Instruction::movi(26, w_reg6_p1));
+        insts.push(Instruction::mac_exec_10(
+            [31, 1, 23, 0, 5, 24, 26, 0, 25, 0],
+            0x00,
+        ));
+
+        // Pass 2 (Bank B: odd K-tiles -> finalize & write quantized INT8 output)
+        if is_first {
+            insts.push(Instruction::movi(62, 1));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+                DEP_SYNC_ACT_MAC,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        }
+        if is_last {
+            insts.push(Instruction::movi(51, 1));
+            insts.push(Instruction::movi(48, SRAM_ACT_1B));
+            insts.push(Instruction::movi(52, bank_act_bytes));
+        } else {
+            insts.push(Instruction::movi(51, 0));
+        }
+        insts.push(Instruction::movi(50, 1));
+        insts.push(Instruction::movi(49, out_sram));
+        insts.push(Instruction::movi(53, 0x40));
+        insts.push(Instruction::movi(58, SRAM_ACT_1B));
+
+        let ch3_p2_wait = if is_first {
+            DEP_SYNC_ACT_MAC | DEP_MAC_OUT
+        } else {
+            DEP_MAC_OUT
+        };
+        insts.push(Instruction::dep_first(0x9, 0, DEP_MAC_ENG, ch9_wait));
+        insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_first(0x5, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_last(
+            0x5,
+            0,
+            DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+            DEP_MAC_ENG,
+        ));
+        insts.push(Instruction::dep_first(
+            0x3,
+            DEP_CH3_COMMIT_FLAG,
+            DEP_MAC_OUT,
+            ch3_p2_wait,
+        ));
+        insts.push(Instruction::dep_last(
+            0x3,
+            DEP_CH3_COMMIT_FLAG,
+            DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+            DEP_MAC_OUT,
+        ));
+
+        let w_reg6_p2 = if is_w4 {
+            ((w_bank_off + half_w_bytes) << 11) | MAC_WEIGHT_W4_FLAG
+        } else {
+            (w_bank_off + half_w_bytes) << 10
+        };
+        insts.push(Instruction::movi(26, w_reg6_p2));
+        insts.push(Instruction::mac_exec_10(
+            [31, 1, 23, 30, 5, 24, 26, 0, 25, 0],
+            0x00,
+        ));
+
+        // Sync u=4 -> Store 64B OC tile to DDR output via u=5
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+            DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+        ));
+        insts.push(Instruction::dma_sync(4));
+
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            47,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32 + oct * 64,
+        ));
+        insts.push(Instruction::sram_region(0xe, 5, 39, 0, 36, 29));
+        insts.push(Instruction::movi(54, out_sram));
+        insts.push(Instruction::movi(56, 0x40));
+        insts.push(Instruction::movi(62, oct));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+        ));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(36, 29, 47));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+    }
+}
+
+/// Exact ARIES fixed-point GEMM reference matching `0xFF44` hardware post-MAC formula:
+/// `y_i8 = clamp(round((sum_k x[r,k]*w[o,k] + bias_i24[o]) * mult[o] * 2^-(base_shift_hw + nib[o] - 7)), -128, 127)`.
+#[allow(clippy::too_many_arguments)]
+fn cpu_ref_gemm_i8(
+    x: &[i8],
+    w: &[i8], // [N, K] row-major
+    bias_i24: &[i32],
+    mult_pos: &[u16],
+    shift_nibs: &[u8],
+    base_shift_hw: u8,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Vec<i8> {
+    let mut out = vec![0i8; m * n];
+    for r in 0..m {
+        for o in 0..n {
+            let mut acc = i64::from(bias_i24[o]);
+            for j in 0..k {
+                acc += i64::from(x[r * k + j]) * i64::from(w[o * k + j]);
+            }
+            let exp =
+                i32::from(base_shift_hw) + i32::from(shift_nibs[o]) - ARIES_POST_MAC_HW_Q7_OFFSET;
+            let scaled = (acc as f64) * f64::from(mult_pos[o]) * 2.0f64.powi(-exp);
+            out[r * n + o] = scaled.round().clamp(-128.0, 127.0) as i8;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_probe_mxq(
+    name: &str,
+    in_hwc: [u32; 3],
+    out_hwc: [u32; 3],
+    arena: &mut ProbeArena,
+    in_addr: u64,
+    out_addr: u64,
+    mut blobs: Vec<BinBlob>,
+    insts: &[Instruction],
+    patches: Vec<RlcPatch>,
+    sim_plan: SimPlan,
+) -> MxqFile {
+    let isa_bytes = encode_stream(insts);
+    let isa_len = isa_bytes.len();
+    let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6);
+
+    blobs.push(BinBlob::new(
+        BlobKind::Instructions,
+        vec![single_loc(isa_addr)],
+        isa_bytes,
+    ));
+
+    let boot_bytes =
+        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
+    let boot_patch = RlcPatch {
+        base_addr: isa_addr,
+        movi_sites: vec![1],
+        dma_load_sites: vec![6],
+        dma_store_sites: vec![],
+    };
+    blobs.push(BinBlob::new(
+        BlobKind::Bootstrap,
+        vec![single_loc(ARIES_IMEM_C0_LOCAL0)],
+        boot_bytes,
+    ));
+
+    let rlc_groups = vec![
+        RlcGroup {
+            regions: arena.regions.clone(),
+            patches,
+            target_blobs: vec![RlcTargetBlob {
+                blob_addr: isa_addr,
+                blob_slot: 0,
+            }],
+        },
+        RlcGroup {
+            regions: arena.regions.clone(),
+            patches: vec![boot_patch],
+            target_blobs: vec![RlcTargetBlob {
+                blob_addr: ARIES_IMEM_C0_LOCAL0,
+                blob_slot: 0x14,
+            }],
+        },
+    ];
+
+    let mut ipt = TensorDesc {
+        name: "input".to_string(),
+        locs: vec![single_loc(in_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: 0x0002,
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: in_hwc,
+        logical_shape: in_hwc,
+        padded_shape: in_hwc,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: vec![1.0],
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            in_hwc[0], in_hwc[1], in_hwc[1], in_hwc[2],
+        )),
+    };
+    ipt.recompute_checksums();
+
+    let mut opt = TensorDesc {
+        name: "output".to_string(),
+        locs: vec![single_loc(out_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: 0x0002,
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: out_hwc,
+        logical_shape: out_hwc,
+        padded_shape: out_hwc,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: vec![1.0],
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            out_hwc[0], out_hwc[1], out_hwc[1], out_hwc[2],
+        )),
+    };
+    opt.recompute_checksums();
+
+    let mma_json = serde_json::json!({
+        "info": {
+            "infTypeMap": { "sg1": "Deeplearning" },
+            "layerOrder": ["sg1"],
+            "modelInputList": ["input"],
+            "modelOutputList": ["output"],
+            "opset": 17,
+            "source": "mxcc-probe",
+            "probeName": name,
+        },
+        "provenance": {
+            "compiler": "aries-open-compiler/mxcc",
+            "version": "0.1.0",
+            "targetDevice": "aries-rb",
+        },
+        "sg1": {
+            "bundleIndex": 0,
+            "inputList": ["input"],
+            "isUnsupported": false,
+            "layerName": "sg1",
+            "layerType": "DeepLearning",
+            "outputList": ["output"],
+            "removeActList": [],
+        },
+        "mxcc_sim": sim_plan,
+    });
+
+    let mut file = MxqFile {
+        header: MxqHeader {
+            reserved0: 0,
+            format_version: 7,
+            target_arch: TARGET_ARCH_ARIES_RB,
+            compiler_patch: 0,
+            compiler_minor: 1,
+            compiler_major: 0,
+            flags: 0,
+            file_checksum: 0,
+            components: vec![
+                ComponentRev {
+                    name: "aries-open-compiler".to_string(),
+                    git_rev: *b"00000002",
+                },
+                ComponentRev {
+                    name: "mxcc-container".to_string(),
+                    git_rev: *b"00000002",
+                },
+            ],
+        },
+        mma: vec![MmaEntry::from_json(0x1fe0, &mma_json)],
+        gcx: None,
+        bundles: vec![Bundle {
+            mta: [0, 0],
+            cores: vec![single_core()],
+            inputs: vec![ipt],
+            outputs: vec![opt],
+            sql: vec![],
+            blobs,
+            rmi: vec![
+                RmiEntry {
+                    id: 16,
+                    index: 0,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+                RmiEntry {
+                    id: 17,
+                    index: 1,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+            ],
+            cad: vec![],
+            tail: TailSection::V7Rlc(rlc_groups),
+        }],
+    };
+    file.recompute_checksums();
+    file
+}
+
+fn identity_sim_plan(len: usize) -> SimPlan {
+    SimPlan {
+        input_vid: 0,
+        output_vid: 1,
+        input_shape: vec![1, len],
+        output_shape: vec![1, len],
+        input_scale: 1.0,
+        output_scale: 1.0,
+        params_blob_idx: None,
+        lut_blob_idx: None,
+        ops: vec![SimOp {
+            name: "identity".to_string(),
+            inputs: vec![0],
+            output: 1,
+            out_shape: vec![1, len],
+            in_scale: 1.0,
+            out_scale: 1.0,
+            kind: SimOpKind::Identity,
+        }],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_sim_plan(
+    m: usize,
+    k: usize,
+    n: usize,
+    bits: u8,
+    bank_interleaved: bool,
+    weight_blob_idx: usize,
+    params_blob_idx: usize,
+    base_shift_q16: i32,
+) -> SimPlan {
+    SimPlan {
+        input_vid: 0,
+        output_vid: 1,
+        input_shape: vec![m, k],
+        output_shape: vec![m, n],
+        input_scale: 1.0,
+        output_scale: 1.0,
+        params_blob_idx: Some(params_blob_idx),
+        lut_blob_idx: None,
+        ops: vec![SimOp {
+            name: "linear".to_string(),
+            inputs: vec![0],
+            output: 1,
+            out_shape: vec![m, n],
+            in_scale: 1.0,
+            out_scale: 1.0,
+            kind: SimOpKind::Linear {
+                weight_blob_idx,
+                param_byte_offset: 0,
+                base_shift: base_shift_q16,
+                lut_byte_offset: None,
+                oc: n,
+                ic: k,
+                bits,
+                bank_interleaved,
+                act: mxcc_ir::FusedAct::None,
+                w_scales: vec![1.0; n],
+                smooth_scales: None,
+            },
+        }],
+    }
+}
+
+/// Generate the full clean-room silicon micro-probe suite (all single-core MXQv7, tiny `< 80 KiB`).
+pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
+    let mut probes = Vec::new();
+
+    // -------------------------------------------------------------------------
+    // 00_pure_halt: known-good silicon control (doorbell + FENCE + 7x HALT)
+    // -------------------------------------------------------------------------
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(64, 4096, 1);
+        let out_addr = arena.alloc(64, 4096, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, false);
+        emit_probe_epilogue(&mut insts);
+        let input_i8: Vec<i8> = (1..=64).map(|i| i as i8).collect();
+        let mxq = build_probe_mxq(
+            "00_pure_halt",
+            [1, 1, 64],
+            [1, 1, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            Vec::new(),
+            &insts,
+            patches.finish(),
+            identity_sim_plan(64),
+        );
+        probes.push(GeneratedProbe {
+            name: "00_pure_halt".to_string(),
+            description: "Known-good silicon control: cold boot + DONE doorbell + HALT".to_string(),
+            mxq,
+            expected_i8: vec![0i8; 64],
+            input_i8,
+            input_shape: vec![1, 64],
+            output_shape: vec![1, 64],
+            check_output: false,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 01a_dma_minimal: scoreboard-fixed DDR -> ActSRAM -> DDR loopback (no init/SRAM_08)
+    // -------------------------------------------------------------------------
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(64, 4096, 1);
+        let out_addr = arena.alloc(64, 4096, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, false);
+
+        insts.push(Instruction::movi(22, SRAM_ACT_1A));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            26,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            27,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        insts.push(Instruction::movi(6, 0x40));
+        insts.push(Instruction::movi(54, SRAM_ACT_1A));
+        insts.push(Instruction::movi(56, 0x40));
+        insts.push(Instruction::movi(62, 0));
+        // Scoreboard fix vs stalled identity.mxq: u=0 signals u=5 (0x0400) | self (0x0020)
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+            DEP_DMA_ACT_LOAD,
+        ));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(0, 26, 6, 22));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+        ));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(22, 6, 27));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+
+        emit_probe_epilogue(&mut insts);
+        let input_i8: Vec<i8> = (0i32..64).map(|i| ((i * 3) - 95) as i8).collect();
+        let mxq = build_probe_mxq(
+            "01a_dma_minimal",
+            [1, 1, 64],
+            [1, 1, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            Vec::new(),
+            &insts,
+            patches.finish(),
+            identity_sim_plan(64),
+        );
+        probes.push(GeneratedProbe {
+            name: "01a_dma_minimal".to_string(),
+            description: "Minimal scoreboard-fixed u=0 DDR->ActSRAM -> u=5 ActSRAM->DDR copy (64B)"
+                .to_string(),
+            mxq,
+            expected_i8: input_i8.clone(),
+            input_i8,
+            input_shape: vec![1, 64],
+            output_shape: vec![1, 64],
+            check_output: true,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 01b_dma_init_sram08: exact public Qwen2.5 [0x0264..0x026b] loopback (128B)
+    // -------------------------------------------------------------------------
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(128, 4096, 1);
+        let out_addr = arena.alloc(128, 4096, 2);
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, None, true);
+
+        insts.push(Instruction::movi(46, SRAM_ACT_0A));
+        insts.push(Instruction::movi(45, 0x80));
+        insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+        insts.push(Instruction::movi(26, u32::from(DEP_DMA_STORE)));
+        let in_movi = insts.len();
+        insts.push(Instruction::movi(
+            43,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+        let out_movi = insts.len();
+        insts.push(Instruction::movi(
+            47,
+            (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+        ));
+
+        insts.push(Instruction::sram_region(0x9, 0, 35, 0, 46, 45));
+        insts.push(Instruction::movi(54, SRAM_ACT_0A));
+        insts.push(Instruction::movi(56, 0x80));
+        insts.push(Instruction::movi(62, 0));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+        ));
+        let in_dma = insts.len();
+        insts.push(Instruction::dma_load_1d_contig(0, 43, 45, 46));
+        patches.movi(in_addr, in_movi);
+        patches.dma_load(in_addr, in_dma);
+
+        insts.push(Instruction::sram_region(0xe, 0, 26, 0, 46, 45));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_STORE,
+            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
+        ));
+        let out_dma = insts.len();
+        insts.push(Instruction::dma_store_1d_contig(46, 45, 47));
+        patches.movi(out_addr, out_movi);
+        patches.dma_store(out_addr, out_dma);
+
+        emit_probe_epilogue(&mut insts);
+        let input_i8: Vec<i8> = (0i32..128).map(|i| (i - 64) as i8).collect();
+        let mxq = build_probe_mxq(
+            "01b_dma_init_sram08",
+            [1, 1, 128],
+            [1, 1, 128],
+            &mut arena,
+            in_addr,
+            out_addr,
+            Vec::new(),
+            &insts,
+            patches.finish(),
+            identity_sim_plan(128),
+        );
+        probes.push(GeneratedProbe {
+            name: "01b_dma_init_sram08".to_string(),
+            description: "Full engine-init + SRAM_08 ch=0x9/0xe DDR->ActSRAM->DDR loopback (128B)"
+                .to_string(),
+            mxq,
+            expected_i8: input_i8.clone(),
+            input_i8,
+            input_shape: vec![1, 128],
+            output_shape: vec![1, 128],
+            check_output: true,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 02_gemm_64x64_i8_identity: 1 x 64 x 64 INT8 GEMM (X * I = X bit-exact!)
+    // -------------------------------------------------------------------------
+    {
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(64, 4096, 1);
+        let out_addr = arena.alloc(64, 4096, 2);
+
+        let mut w_eye = vec![0i8; 64 * 64];
+        for i in 0..64 {
+            w_eye[i * 64 + i] = 1;
+        }
+        let w_packed = pack_weights_aries_int8(&w_eye, 64, 64, 1, 1, false);
+        let w_addr = arena.alloc(w_packed.len(), 64, 5);
+
+        let bias_i24 = vec![0i32; 64];
+        let mult_pos = vec![32768u16; 64];
+        let shift_nibs = vec![0u8; 64];
+        let base_shift_hw = 22u8; // 32768 * 2^-(22 + 0 - 7) = 1.0 exact!
+        let p_bytes = encode_post_mac_params_direct(
+            &bias_i24,
+            &mult_pos,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+        );
+        let p_addr = arena.alloc(p_bytes.len(), 64, 6);
+
+        let blobs = vec![
+            BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
+            BinBlob::new(BlobKind::Params, vec![single_loc(p_addr)], p_bytes),
+        ];
+
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_single_tile_gemm_body(
+            &mut insts,
+            &mut patches,
+            in_addr,
+            out_addr,
+            w_addr,
+            1,
+            false,
+        );
+        emit_probe_epilogue(&mut insts);
+
+        let input_i8: Vec<i8> = (0i32..64).map(|i| ((i * 3) - 94) as i8).collect();
+        let expected_i8 = cpu_ref_gemm_i8(
+            &input_i8,
+            &w_eye,
+            &bias_i24,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+            1,
+            64,
+            64,
+        );
+        assert_eq!(expected_i8, input_i8);
+
+        let mxq = build_probe_mxq(
+            "02_gemm_64x64_i8_identity",
+            [1, 1, 64],
+            [1, 1, 64],
+            &mut arena,
+            in_addr,
+            out_addr,
+            blobs,
+            &insts,
+            patches.finish(),
+            linear_sim_plan(1, 64, 64, 8, false, 0, 1, -1),
+        );
+        probes.push(GeneratedProbe {
+            name: "02_gemm_64x64_i8_identity".to_string(),
+            description: "Single-tile 1x64x64 INT8 GEMM with W=I_64, eff_scale=1.0 (X*I=X)"
+                .to_string(),
+            mxq,
+            input_i8,
+            expected_i8,
+            input_shape: vec![1, 64],
+            output_shape: vec![1, 64],
+            check_output: true,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 03_gemm_64x64_i8_known: M=4, K=64, N=64 non-trivial INT8 GEMM + bias + per-ch shifts
+    // -------------------------------------------------------------------------
+    {
+        let (m, k, n) = (4usize, 64usize, 64usize);
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(m * k, 4096, 1);
+        let out_addr = arena.alloc(m * n, 4096, 2);
+
+        let mut w_mat = vec![0i8; n * k];
+        for o in 0..n {
+            for j in 0..k {
+                let v = (((o * 37 + j * 13 + 7) % 31) as i32) - 15;
+                w_mat[o * k + j] = v as i8;
+            }
+        }
+        let w_packed = pack_weights_aries_int8(&w_mat, n, k, 1, 1, false);
+        let w_addr = arena.alloc(w_packed.len(), 64, 5);
+
+        let bias_i24: Vec<i32> = (0..n).map(|o| ((o as i32) - 32) * 19).collect();
+        let mult_pos: Vec<u16> = (0..n).map(|o| 36000u16 + (o as u16) * 320).collect();
+        let shift_nibs: Vec<u8> = (0..n).map(|o| (o % 3) as u8).collect();
+        let base_shift_hw = 27u8; // total shift = 27 + nib - 7 = 20..22 (divides ~1024..4096 -> clean INT8 range)
+        let p_bytes = encode_post_mac_params_direct(
+            &bias_i24,
+            &mult_pos,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+        );
+        let p_addr = arena.alloc(p_bytes.len(), 64, 6);
+
+        let blobs = vec![
+            BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
+            BinBlob::new(BlobKind::Params, vec![single_loc(p_addr)], p_bytes),
+        ];
+
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_single_tile_gemm_body(
+            &mut insts,
+            &mut patches,
+            in_addr,
+            out_addr,
+            w_addr,
+            m as u32,
+            false,
+        );
+        emit_probe_epilogue(&mut insts);
+
+        let input_i8: Vec<i8> = (0..m * k)
+            .map(|i| (((i * 29 + 11) % 61) as i32 - 30) as i8)
+            .collect();
+        let expected_i8 = cpu_ref_gemm_i8(
+            &input_i8,
+            &w_mat,
+            &bias_i24,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+            m,
+            k,
+            n,
+        );
+
+        let mxq = build_probe_mxq(
+            "03_gemm_64x64_i8_known",
+            [m as u32, 1, k as u32],
+            [m as u32, 1, n as u32],
+            &mut arena,
+            in_addr,
+            out_addr,
+            blobs,
+            &insts,
+            patches.finish(),
+            linear_sim_plan(m, k, n, 8, false, 0, 1, i32::from(base_shift_hw) - 23),
+        );
+        probes.push(GeneratedProbe {
+            name: "03_gemm_64x64_i8_known".to_string(),
+            description: "Non-trivial 4x64x64 INT8 GEMM with per-channel bias/mult/shift nibbles"
+                .to_string(),
+            mxq,
+            input_i8,
+            expected_i8,
+            input_shape: vec![m, k],
+            output_shape: vec![m, n],
+            check_output: true,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 04_gemm_64x64_w4_known: M=4, K=64, N=64 W4xA8 GEMM (verifies OC_pair_B32 & 0x4000!)
+    // -------------------------------------------------------------------------
+    {
+        let (m, k, n) = (4usize, 64usize, 64usize);
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(m * k, 4096, 1);
+        let out_addr = arena.alloc(m * n, 4096, 2);
+
+        let mut w_mat = vec![0i8; n * k];
+        for o in 0..n {
+            for j in 0..k {
+                // Distinct patterns for oc=0..31 (low nibble) vs oc=32..63 (high nibble)
+                let v = if o < 32 {
+                    (((o * 11 + j * 5 + 3) % 15) as i32) - 7
+                } else {
+                    (((o * 19 + j * 7 + 1) % 15) as i32) - 7
+                };
+                w_mat[o * k + j] = v as i8;
+            }
+        }
+        let w_packed = pack_weights_aries_int4_with_interleave(&w_mat, n, k, 1, 1, false);
+        let w_addr = arena.alloc(w_packed.len(), 64, 5);
+
+        let bias_i24: Vec<i32> = (0..n).map(|o| ((o as i32) - 32) * 11).collect();
+        let mult_pos: Vec<u16> = (0..n).map(|o| 40000u16 + (o as u16) * 256).collect();
+        let shift_nibs: Vec<u8> = (0..n).map(|o| (o % 2) as u8).collect();
+        let base_shift_hw = 26u8;
+        let p_bytes = encode_post_mac_params_direct(
+            &bias_i24,
+            &mult_pos,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+        );
+        let p_addr = arena.alloc(p_bytes.len(), 64, 6);
+
+        let blobs = vec![
+            BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
+            BinBlob::new(BlobKind::Params, vec![single_loc(p_addr)], p_bytes),
+        ];
+
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_single_tile_gemm_body(
+            &mut insts,
+            &mut patches,
+            in_addr,
+            out_addr,
+            w_addr,
+            m as u32,
+            true,
+        );
+        emit_probe_epilogue(&mut insts);
+
+        let input_i8: Vec<i8> = (0..m * k)
+            .map(|i| (((i * 23 + 5) % 51) as i32 - 25) as i8)
+            .collect();
+        let expected_i8 = cpu_ref_gemm_i8(
+            &input_i8,
+            &w_mat,
+            &bias_i24,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+            m,
+            k,
+            n,
+        );
+
+        let mxq = build_probe_mxq(
+            "04_gemm_64x64_w4_known",
+            [m as u32, 1, k as u32],
+            [m as u32, 1, n as u32],
+            &mut arena,
+            in_addr,
+            out_addr,
+            blobs,
+            &insts,
+            patches.finish(),
+            linear_sim_plan(m, k, n, 4, false, 0, 1, i32::from(base_shift_hw) - 23),
+        );
+        probes.push(GeneratedProbe {
+            name: "04_gemm_64x64_w4_known".to_string(),
+            description: "Non-trivial 4x64x64 W4xA8 GEMM verifying OC_pair_B32 & MAC W4 bit 14"
+                .to_string(),
+            mxq,
+            input_i8,
+            expected_i8,
+            input_shape: vec![m, k],
+            output_shape: vec![m, n],
+            check_output: true,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 05_gemm_256x256_tiled: M=1, K=256, N=256 INT8 2-pass K-accumulated + 4 OC-tile GEMM
+    // 06_gemm_256x256_w4_tiled: M=1, K=256, N=256 W4xA8 2-pass K-accumulated + 4 OC-tile GEMM
+    // -------------------------------------------------------------------------
+    for &(probe_name, is_w4, desc) in &[
+        (
+            "05_gemm_256x256_tiled",
+            false,
+            "Multi-tile 1x256x256 INT8 GEMM (4 K-tiles 2-pass Bank A/B + 4 OC-tiles)",
+        ),
+        (
+            "06_gemm_256x256_w4_tiled",
+            true,
+            "Multi-tile 1x256x256 W4xA8 GEMM (4 K-tiles 2-pass Bank A/B + 4 OC-tiles, < 40 KiB)",
+        ),
+    ] {
+        let (m, k, n) = (1usize, 256usize, 256usize);
+        let mut arena = ProbeArena::new();
+        let in_addr = arena.alloc(m * k, 4096, 1);
+        let out_addr = arena.alloc(m * n, 4096, 2);
+
+        let mut w_mat = vec![0i8; n * k];
+        for o in 0..n {
+            for j in 0..k {
+                let v = if is_w4 {
+                    (((o * 17 + j * 11 + 5) % 15) as i32) - 7
+                } else {
+                    (((o * 31 + j * 19 + 3) % 29) as i32) - 14
+                };
+                w_mat[o * k + j] = v as i8;
+            }
+        }
+        let w_packed = if is_w4 {
+            pack_weights_aries_int4_with_interleave(&w_mat, n, k, 1, 1, true)
+        } else {
+            pack_weights_aries_int8(&w_mat, n, k, 1, 1, true)
+        };
+        let w_addr = arena.alloc(w_packed.len(), 64, 5);
+
+        let bias_i24: Vec<i32> = (0..n).map(|o| ((o as i32) - 128) * 13).collect();
+        let mult_pos: Vec<u16> = (0..n).map(|o| 36000u16 + ((o % 64) as u16) * 320).collect();
+        let shift_nibs: Vec<u8> = (0..n).map(|o| (o % 2) as u8).collect();
+        let base_shift_hw = 28u8;
+        let p_bytes = encode_post_mac_params_direct(
+            &bias_i24,
+            &mult_pos,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+        );
+        let p_len = p_bytes.len();
+        let p_addr = arena.alloc(p_len, 64, 6);
+
+        let blobs = vec![
+            BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
+            BinBlob::new(BlobKind::Params, vec![single_loc(p_addr)], p_bytes),
+        ];
+
+        let mut insts = Vec::new();
+        let mut patches = PatchBuilder::default();
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, p_len)), true);
+        emit_multitile_gemm_m1_body(
+            &mut insts,
+            &mut patches,
+            in_addr,
+            out_addr,
+            w_addr,
+            k,
+            n,
+            is_w4,
+            0,
+        );
+        emit_probe_epilogue(&mut insts);
+
+        let input_i8: Vec<i8> = (0..m * k)
+            .map(|i| (((i * 29 + 7) % 55) as i32 - 27) as i8)
+            .collect();
+        let expected_i8 = cpu_ref_gemm_i8(
+            &input_i8,
+            &w_mat,
+            &bias_i24,
+            &mult_pos,
+            &shift_nibs,
+            base_shift_hw,
+            m,
+            k,
+            n,
+        );
+
+        let mxq = build_probe_mxq(
+            probe_name,
+            [m as u32, 1, k as u32],
+            [m as u32, 1, n as u32],
+            &mut arena,
+            in_addr,
+            out_addr,
+            blobs,
+            &insts,
+            patches.finish(),
+            linear_sim_plan(
+                m,
+                k,
+                n,
+                if is_w4 { 4 } else { 8 },
+                true,
+                0,
+                1,
+                i32::from(base_shift_hw) - 23,
+            ),
+        );
+        probes.push(GeneratedProbe {
+            name: probe_name.to_string(),
+            description: desc.to_string(),
+            mxq,
+            input_i8,
+            expected_i8,
+            input_shape: vec![m, k],
+            output_shape: vec![m, n],
+            check_output: true,
+        });
+    }
+
+    probes
+}

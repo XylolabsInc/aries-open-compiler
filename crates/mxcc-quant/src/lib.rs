@@ -27,8 +27,8 @@ mod tests {
         let unpacked = unpack_weights_aries_int8(&packed, oc, ic, kh, kw, false);
         assert_eq!(q, unpacked);
 
-        // Interleaved FC (>= 2048 IC, both exact multiple and non-multiple of 2048 like AlexNet 9216)
-        for fc_ic in [2048usize, 9216usize] {
+        // Interleaved FC (all multi-tile K >= 128, e.g. 256, 1280, 2048, 9216)
+        for fc_ic in [256usize, 1280usize, 2048usize, 9216usize] {
             let fc_oc = 64;
             let qfc: Vec<i8> = (0..fc_oc * fc_ic).map(|i| ((i * 31) % 241) as i8).collect();
             let pfc = pack_weights_aries_int8(&qfc, fc_oc, fc_ic, 1, 1, true);
@@ -43,8 +43,25 @@ mod tests {
         let q: Vec<i8> = (0..oc * ic).map(|i| ((i % 15) as i8) - 7).collect();
         let p = pack_weights_aries_int4(&q, oc, ic, 1, 1);
         assert_eq!(p.len(), oc * ic / 2);
+        // Verify verified OC_pair_B32 nibble layout: byte[ic*32 + c] packs (oc=c in lo, oc=c+32 in hi)
+        for ii in 0..64 {
+            for c in 0..32 {
+                let b = p[ii * 32 + c];
+                let lo = ((b & 0x0f) << 4) as i8 >> 4;
+                let hi = (b & 0xf0) as i8 >> 4;
+                assert_eq!(lo, q[c * 64 + ii]);
+                assert_eq!(hi, q[(c + 32) * 64 + ii]);
+            }
+        }
         let u = unpack_weights_aries_int4(&p, oc, ic, 1, 1);
         assert_eq!(q, u);
+
+        // Interleaved multi-tile W4 (K = 256, N = 256)
+        let q256: Vec<i8> = (0..256 * 256).map(|i| ((i * 7) % 15) as i8 - 7).collect();
+        let p256 = pack_weights_aries_int4_with_interleave(&q256, 256, 256, 1, 1, true);
+        assert_eq!(p256.len(), 256 * 256 / 2);
+        let u256 = unpack_weights_aries_int4_with_interleave(&p256, 256, 256, 1, 1, true);
+        assert_eq!(q256, u256);
     }
 
     #[test]
@@ -52,20 +69,35 @@ mod tests {
         let oc = 70;
         let bias: Vec<f32> = (0..oc).map(|i| (i as f32 - 35.0) * 0.05).collect();
         let w_scales: Vec<f32> = (0..oc).map(|i| 0.002 + (i as f32) * 0.0001).collect();
-        let (bytes, base_shift) = encode_post_mac_params(&bias, 0.02, &w_scales, 0.05, 1.0);
+        let (bytes, _base_shift) = encode_post_mac_params(&bias, 0.02, &w_scales, 0.05, 1.0);
         assert_eq!(bytes.len(), 2 * 512);
+        // Stripe 7 bytes [480..496] and [497..512] must be zero, byte[496] holds base_shift_hw
+        for blk in 0..2 {
+            let base = blk * 512;
+            assert!(bytes[base + 480..base + 496].iter().all(|&b| b == 0));
+            assert!(bytes[base + 497..base + 512].iter().all(|&b| b == 0));
+            assert!(bytes[base + 496] >= 20);
+        }
         let decoded = decode_post_mac_params(&bytes, oc);
         assert_eq!(decoded.len(), oc);
         for c in 0..oc {
             let p = decoded[c];
             let acc_scale = 0.02f64 * f64::from(w_scales[c]);
-            let eff_recon =
-                (f64::from(p.mult_pos) / 65536.0) * 2.0f64.powi(-(base_shift + i32::from(p.shift_lo)));
+            let eff_recon = p.eff_scale_pos();
             let eff_true = acc_scale / 0.05;
             assert!((eff_recon - eff_true).abs() / eff_true < 1e-4);
             let b_recon = f64::from(p.bias_i24) * acc_scale;
             assert!((b_recon - f64::from(bias[c])).abs() < 1e-3);
         }
+
+        // Exact identity unity check: mult=32768, nib=0, base_shift_hw=22 -> eff_scale = 1.0
+        let (id_bytes, _) = encode_post_mac_params(&vec![0.0; 64], 1.0, &vec![1.0; 64], 1.0, 1.0);
+        assert_eq!(id_bytes[496], 22);
+        let id_dec = decode_post_mac_params(&id_bytes, 64);
+        assert_eq!(id_dec[0].mult_pos, 32768);
+        assert_eq!(id_dec[0].shift_lo, 0);
+        assert_eq!(id_dec[0].base_shift_hw, 22);
+        assert!((id_dec[0].eff_scale_pos() - 1.0).abs() < 1e-12);
     }
 
     #[test]

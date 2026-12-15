@@ -75,7 +75,11 @@ pub fn load_calibration_samples(
             per_sample
         )));
     }
-    Ok(generate_synthetic_calib(input_shape, num_synthetic.max(1), 42))
+    Ok(generate_synthetic_calib(
+        input_shape,
+        num_synthetic.max(1),
+        42,
+    ))
 }
 
 /// Compile an in-memory ONNX model to an ARIES `.MXQ` container.
@@ -101,8 +105,8 @@ pub fn compile_onnx_model(
     };
 
     let need_hessians = matches!(qcfg.weight_method, WeightQuantMethod::Gptq { .. });
-    let stats = calibrate(&graph, samples, qcfg.act_method, need_hessians)
-        .map_err(EmitError::Other)?;
+    let stats =
+        calibrate(&graph, samples, qcfg.act_method, need_hessians).map_err(EmitError::Other)?;
 
     let target = AriesMla100;
     let mxq = target.compile(&graph, &stats, qcfg, opts)?;
@@ -163,11 +167,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
         nb += yf * yf;
     }
     let denom = na.sqrt() * nb.sqrt();
-    if denom < 1e-12 {
-        1.0
-    } else {
-        dot / denom
-    }
+    if denom < 1e-12 { 1.0 } else { dot / denom }
 }
 
 fn argmax(v: &[f32]) -> usize {
@@ -301,5 +301,46 @@ mod tests {
         let raw = res.mxq.to_bytes();
         let parsed = MxqFile::parse(&raw).expect("parse v8");
         assert_eq!(parsed.to_bytes(), raw);
+    }
+
+    #[test]
+    fn silicon_probe_suite_validates_roundtrips_and_matches_host_sim() {
+        let probes = mxcc_target::generate_silicon_probe_suite();
+        assert_eq!(probes.len(), 8);
+        for p in &probes {
+            let rep = validate_container(&p.mxq);
+            assert!(
+                rep.is_ok(),
+                "probe {} validation errors: {:?}",
+                p.name,
+                rep.errors().collect::<Vec<_>>()
+            );
+            let raw = p.mxq.to_bytes();
+            let parsed = MxqFile::parse(&raw).expect("parse probe mxq");
+            assert_eq!(
+                parsed.to_bytes(),
+                raw,
+                "probe {} roundtrip mismatch",
+                p.name
+            );
+
+            if p.check_output {
+                let inp = TensorF32 {
+                    shape: p.input_shape.clone(),
+                    data: p.input_i8.iter().map(|&v| f32::from(v)).collect(),
+                };
+                let sim_out = simulate_mxq(&parsed, &inp).expect("simulate probe");
+                let got_i8: Vec<i8> = sim_out
+                    .data
+                    .iter()
+                    .map(|&v| v.round().clamp(-128.0, 127.0) as i8)
+                    .collect();
+                assert_eq!(
+                    got_i8, p.expected_i8,
+                    "probe {} host sim output != exact CPU fixed-point reference",
+                    p.name
+                );
+            }
+        }
     }
 }

@@ -6,6 +6,40 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+// --- Verified ARIES Local Core SRAM Memory Map ---
+pub const SRAM_ACT_0A: u32 = 0x0000_0000;
+pub const SRAM_ACT_1A: u32 = 0x0010_0000;
+pub const SRAM_ACT_2A: u32 = 0x0020_0000;
+pub const SRAM_ACT_0B: u32 = 0x0030_0000;
+pub const SRAM_ACT_1B: u32 = 0x0040_0000;
+pub const SRAM_ACT_2B: u32 = 0x0050_0000;
+pub const SRAM_DUMMY_SCRATCH: u32 = 0x0060_0040;
+pub const SRAM_IMEM_BASE: u32 = 0x0080_0000;
+pub const SRAM_DONE_DOORBELL: u32 = 0x0081_ffc0;
+pub const SRAM_PARAM_BASE: u32 = 0x0090_0000;
+pub const SRAM_LUT_BASE: u32 = 0x00a0_0000;
+pub const SRAM_WEIGHT_B0: u32 = 0x00b0_0000;
+pub const SRAM_WEIGHT_B1: u32 = 0x00b2_0000;
+
+// --- Verified ARIES Hardware Scoreboard Unit Bitmasks ---
+pub const DEP_MAC0: u16 = 0x0001;
+pub const DEP_MAC1: u16 = 0x0002;
+pub const DEP_MAC_ENG: u16 = DEP_MAC0 | DEP_MAC1;
+pub const DEP_MAC_OUT: u16 = 0x0004;
+pub const DEP_VEC: u16 = 0x0008;
+pub const DEP_SFU: u16 = 0x0010;
+pub const DEP_DMA_ACT_LOAD: u16 = 0x0020; // DMA unit 0 (DDR -> ActSRAM)
+pub const DEP_DMA_SYS_LOAD: u16 = 0x0040; // DMA unit 1 (DDR -> IMEM/Param/LUT/Weight SRAM)
+pub const DEP_SYNC_ACT_MAC: u16 = 0x0100; // Sync unit 3 (ActSRAM -> MAC barrier)
+pub const DEP_SYNC_MAC_OUT: u16 = 0x0200; // Sync unit 4 (MAC -> ActSRAM / DMA_STORE barrier)
+pub const DEP_DMA_STORE: u16 = 0x0400; // DMA unit 5 (ActSRAM -> DDR)
+pub const DEP_SRAM_REGION: u16 = 0xc000; // SRAM_08 region hazard/coherency tracker bits
+
+/// `DEP ch=0x3` bit-18 commit flag (`hi = 0x0434_0000` / `0x0634_0000` when writing final INT8 output).
+pub const DEP_CH3_COMMIT_FLAG: u32 = 0x04_0000;
+/// `MAC_EXEC reg6` bit-14 flag selecting W4xA8 weight unpacking (2048B per 64x64 tile).
+pub const MAC_WEIGHT_W4_FLAG: u32 = 0x4000;
+
 /// Raw 64-bit little-endian ARIES instruction word `(lo, hi)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Instruction {
@@ -57,6 +91,10 @@ impl Instruction {
                 subop: self.hi & 0x00ff_ffff,
                 cfg: self.lo,
             },
+            0x05 => DecodedOp::DepMid {
+                subop: self.hi & 0x00ff_ffff,
+                cfg: self.lo,
+            },
             0x06 => DecodedOp::ConvCfg {
                 subop: self.hi & 0x00ff_ffff,
                 cfg: self.lo,
@@ -70,10 +108,20 @@ impl Instruction {
                 raw_hi: self.hi & 0x00ff_ffff,
                 raw_lo: self.lo,
             },
-            0x10 => DecodedOp::MacExec {
-                raw_hi: self.hi & 0x00ff_ffff,
-                raw_lo: self.lo,
-            },
+            0x10..=0x13 => {
+                let word = ((self.hi as u64) << 32) | (self.lo as u64);
+                let mut regs = [0u8; 10];
+                for (i, slot) in regs.iter_mut().enumerate() {
+                    let shift = 53 - i * 5;
+                    *slot = ((word >> shift) & 0x1f) as u8;
+                }
+                DecodedOp::MacExec {
+                    regs,
+                    flags: (self.lo & 0xff) as u8,
+                    raw_hi: self.hi & 0x03ff_ffff,
+                    raw_lo: self.lo,
+                }
+            }
             0x14 => DecodedOp::VecPoolExec {
                 raw_hi: self.hi & 0x00ff_ffff,
                 raw_lo: self.lo,
@@ -83,11 +131,11 @@ impl Instruction {
                 raw_hi: self.hi & 0x00ff_ffff,
                 raw_lo: self.lo,
             },
-            0x48 => DecodedOp::AluImm {
+            0x48 | 0x49 => DecodedOp::AluImm {
                 raw_hi: self.hi & 0x00ff_ffff,
                 imm: self.lo,
             },
-            op @ (0x4c | 0x4d) => DecodedOp::AluReg {
+            op @ (0x4c | 0x4d | 0x50) => DecodedOp::AluReg {
                 op,
                 raw_hi: self.hi & 0x00ff_ffff,
                 raw_lo: self.lo,
@@ -107,6 +155,10 @@ impl Instruction {
                     }
                 }
             }
+            0x6a | 0x6b => DecodedOp::Branch {
+                cond: ((self.major_opcode() as u32) << 24) | (self.hi & 0x00ff_ffff),
+                target_byte_pc: self.lo,
+            },
             0x6c => DecodedOp::Fence {
                 flags: self.hi & 0x00ff_ffff,
                 mask: self.lo,
@@ -145,6 +197,60 @@ impl Instruction {
         Self::new(0x0600_0000 | (subop & 0x00ff_ffff), cfg)
     }
 
+    /// Encode scoreboard dependency `DEP_FIRST` (`0x04`): `lo = (sig << 16) | wait`.
+    pub const fn dep_first(ch: u8, flags: u32, sig: u16, wait: u16) -> Self {
+        let hi = 0x0400_0000 | (((ch as u32) & 0xf) << 20) | (flags & 0x000f_ffff);
+        let lo = ((sig as u32) << 16) | (wait as u32);
+        Self::new(hi, lo)
+    }
+
+    /// Encode scoreboard dependency `DEP_MID` (`0x05`): `lo = (sig << 16) | wait`.
+    pub const fn dep_mid(ch: u8, flags: u32, sig: u16, wait: u16) -> Self {
+        let hi = 0x0500_0000 | (((ch as u32) & 0xf) << 20) | (flags & 0x000f_ffff);
+        let lo = ((sig as u32) << 16) | (wait as u32);
+        Self::new(hi, lo)
+    }
+
+    /// Encode scoreboard dependency `DEP_LAST` (`0x06`): `lo = (sig << 16) | wait`.
+    pub const fn dep_last(ch: u8, flags: u32, sig: u16, wait: u16) -> Self {
+        let hi = 0x0600_0000 | (((ch as u32) & 0xf) << 20) | (flags & 0x000f_ffff);
+        let lo = ((sig as u32) << 16) | (wait as u32);
+        Self::new(hi, lo)
+    }
+
+    /// Encode `SRAM_08` (`0x08`) region coherency/hazard tracker instruction.
+    ///
+    /// Channels observed in public ARIES streams:
+    /// - `0x9`: `u=0` DDR->ActSRAM load (`umask=0x20`)
+    /// - `0xa`/`0xb`: `u=3` ActSRAM->MAC reader (`umask=0x0` after `u=0`, `0x100` after VEC)
+    /// - `0xd`: `ch=0x3` MAC post-processor output (`umask=0x4`)
+    /// - `0xe`: `u=5` ActSRAM->DDR store (`umask=0x400`)
+    pub const fn sram_region(
+        ch: u8,
+        slot_reg: u8,
+        umask_reg: u8,
+        zero_reg: u8,
+        sram_addr_reg: u8,
+        len_reg: u8,
+    ) -> Self {
+        let c = (ch as u32) & 0xf;
+        let r_slot = (slot_reg as u32) & 0x3f;
+        let r_um = (umask_reg as u32) & 0x3f;
+        let r_z = (zero_reg as u32) & 0x3f;
+        let r_addr = (sram_addr_reg as u32) & 0x3f;
+        let r_len = (len_reg as u32) & 0x3f;
+
+        let hi =
+            0x0800_0000 | (c << 20) | (r_slot << 14) | (r_um << 8) | (r_z << 2) | (r_addr >> 4);
+        let lo = ((r_addr & 0xf) << 28) | (r_len << 22) | 0x0801;
+        Self::new(hi, lo)
+    }
+
+    /// Encode a `DMA_SYNC` barrier on DMA/sync unit `unit` (`0, 1, 3, 4, 5`).
+    pub const fn dma_sync(unit: u8) -> Self {
+        Self::new(0x0c00_0000 | (((unit as u32) & 0x7) << 21), 0x0001_0000)
+    }
+
     pub const fn dma_xfer(raw_hi: u32, raw_lo: u32) -> Self {
         Self::new(0x0c00_0000 | (raw_hi & 0x00ff_ffff), raw_lo)
     }
@@ -181,18 +287,214 @@ impl Instruction {
     }
 
     /// Encode a contiguous 1D `DMA_LOAD` on unit 1 (DDR `[src_reg]` -> IMEM/Params/Weights `[dst_reg]`).
-    pub const fn dma_load_1d(src_reg: u8, dst_reg: u8, num_lines_reg: u8, chunk_len_reg: u8) -> Self {
-        Self::dma_2d(1, src_reg, chunk_len_reg, chunk_len_reg, num_lines_reg, dst_reg, chunk_len_reg, 8, 0)
+    pub const fn dma_load_1d(
+        src_reg: u8,
+        dst_reg: u8,
+        num_lines_reg: u8,
+        chunk_len_reg: u8,
+    ) -> Self {
+        Self::dma_2d(
+            1,
+            src_reg,
+            chunk_len_reg,
+            chunk_len_reg,
+            num_lines_reg,
+            dst_reg,
+            chunk_len_reg,
+            8,
+            0,
+        )
     }
 
     /// Encode a contiguous 1D `DMA_LOAD` on unit 0 (DDR `[src_reg]` -> Activation SRAM `0x0010_0000` `[dst_reg]`).
-    pub const fn dma_load_act_1d(src_reg: u8, dst_reg: u8, num_lines_reg: u8, chunk_len_reg: u8) -> Self {
-        Self::dma_2d(0, src_reg, chunk_len_reg, chunk_len_reg, num_lines_reg, dst_reg, chunk_len_reg, 8, 0)
+    pub const fn dma_load_act_1d(
+        src_reg: u8,
+        dst_reg: u8,
+        num_lines_reg: u8,
+        chunk_len_reg: u8,
+    ) -> Self {
+        Self::dma_2d(
+            0,
+            src_reg,
+            chunk_len_reg,
+            chunk_len_reg,
+            num_lines_reg,
+            dst_reg,
+            chunk_len_reg,
+            8,
+            0,
+        )
     }
 
     /// Encode a contiguous 1D `DMA_STORE` (local SRAM `[src_reg]` -> DDR `[dst_reg]`).
-    pub const fn dma_store_1d(src_reg: u8, dst_reg: u8, num_lines_reg: u8, chunk_len_reg: u8) -> Self {
-        Self::dma_2d(5, src_reg, chunk_len_reg, chunk_len_reg, num_lines_reg, dst_reg, chunk_len_reg, 0, 8)
+    pub const fn dma_store_1d(
+        src_reg: u8,
+        dst_reg: u8,
+        num_lines_reg: u8,
+        chunk_len_reg: u8,
+    ) -> Self {
+        Self::dma_2d(
+            5,
+            src_reg,
+            chunk_len_reg,
+            chunk_len_reg,
+            num_lines_reg,
+            dst_reg,
+            chunk_len_reg,
+            0,
+            8,
+        )
+    }
+
+    /// Encode a single-line contiguous 1D `DMA_LOAD` using hardwired `r0=0` stride and `r1=1` line count.
+    pub const fn dma_load_1d_contig(unit: u8, src_reg: u8, len_reg: u8, dst_reg: u8) -> Self {
+        Self::dma_2d(unit, src_reg, 0, len_reg, 1, dst_reg, 0, 8, 0)
+    }
+
+    /// Encode a single-line contiguous 1D `DMA_STORE` using hardwired `r0=0` stride and `r1=1` line count.
+    pub const fn dma_store_1d_contig(src_reg: u8, len_reg: u8, dst_reg: u8) -> Self {
+        Self::dma_2d(5, src_reg, 0, len_reg, 1, dst_reg, 0, 0, 8)
+    }
+
+    /// Encode a verified 64-bit `MAC_EXEC` instruction (`bits[63:58] = 0b000100`, opcodes `0x10..=0x13`).
+    ///
+    /// Takes 10 5-bit register indices (`r0..=r31`) and an 8-bit mode `flags` (`0x00`=linear, `0x01`=ReLU):
+    /// - `regs[0]`: `0xFF44` Param SRAM 64B-line pointer `(layer_base_line << 16) | cur_oc_tile_line`
+    /// - `regs[1]`: `H_out` (= `M`, number of token rows)
+    /// - `regs[2]`: `W_out * K_tiles_this_pass` (= `K_tiles_this_pass` for 1D Linear)
+    /// - `regs[3]`: K-accumulation progress (`0` on Pass 1 / single-pass, `total_K_tiles - 1` on Final Pass)
+    /// - `regs[4]`: `oc_tile` index (`0..N/64`)
+    /// - `regs[5]`: total `K` input channels (multiple of 64)
+    /// - `regs[6]`: Weight SRAM offset & precision:
+    ///   - INT8: `(weight_sram_off << 10)`
+    ///   - INT4 (`W4xA8`): `(weight_sram_off << 11) | MAC_WEIGHT_W4_FLAG`
+    /// - `regs[7]`: conv kernel/padding config (`r0 = 0` for 1x1 / Linear)
+    /// - `regs[8]`: `((K_tiles_this_pass - 1) << 16)`
+    /// - `regs[9]`: INT16 activation config (`r0 = 0` for INT8 activations)
+    pub const fn mac_exec_10(regs: [u8; 10], flags: u8) -> Self {
+        let mut word: u64 = 0b00_0100u64 << 58;
+        let mut i = 0;
+        while i < 10 {
+            let shift = 53 - i * 5;
+            word |= ((regs[i] as u64) & 0x1f) << shift;
+            i += 1;
+        }
+        word |= flags as u64;
+        Self::new((word >> 32) as u32, word as u32)
+    }
+
+    /// Encode single-register move `MOV rd, rs` (`opcode 0x2e`).
+    pub const fn mov_reg(rd: u8, rs: u8) -> Self {
+        Self::new(
+            0x2e00_0000 | ((rd as u32) & 0x3f),
+            ((rs as u32) & 0x3f) << 26,
+        )
+    }
+
+    /// Encode dual-register move `MOV rd0=rs0, rd1=rs1` (`opcode 0x2c`).
+    pub const fn mov_pair(rd0: u8, rs0: u8, rd1: u8, rs1: u8) -> Self {
+        let hi = 0x2c00_0000 | ((((rd1 as u32) & 0x3f) << 6) | ((rd0 as u32) & 0x3f));
+        let lo = (((rs0 as u32) & 0x3f) << 26) | (((rs1 as u32) & 0x3f) << 20);
+        Self::new(hi, lo)
+    }
+
+    /// Encode `ALU_IMM` `rd = rs + imm` (`opcode 0x48`, sub=`0x00`).
+    pub const fn alu_add_imm(rd: u8, rs: u8, imm: u32) -> Self {
+        Self::new(
+            0x4800_0000 | ((((rs as u32) & 0x3f) << 6) | ((rd as u32) & 0x3f)),
+            imm,
+        )
+    }
+
+    /// Encode `ALU_IMM` `rd = rs << sh` (`opcode 0x48`, sub=`0x20`).
+    pub const fn alu_shl_imm(rd: u8, rs: u8, sh: u32) -> Self {
+        Self::new(
+            0x4820_0000 | ((((rs as u32) & 0x3f) << 6) | ((rd as u32) & 0x3f)),
+            sh,
+        )
+    }
+
+    /// Encode `ALU_IMM` `rd = rs >> sh` (`opcode 0x48`, sub=`0x40`).
+    pub const fn alu_shr_imm(rd: u8, rs: u8, sh: u32) -> Self {
+        Self::new(
+            0x4840_0000 | ((((rs as u32) & 0x3f) << 6) | ((rd as u32) & 0x3f)),
+            sh,
+        )
+    }
+
+    /// Encode `BLT r[ra] < r[rb] -> target_byte_pc` (`opcode 0x6b`).
+    pub const fn branch_lt(ra: u8, rb: u8, target_byte_pc: u32) -> Self {
+        Self::new(
+            0x6b00_0000 | ((((ra as u32) & 0x3f) << 6) | ((rb as u32) & 0x3f)),
+            target_byte_pc,
+        )
+    }
+
+    /// Encode `BEQ r[ra] == r[rb] -> target_byte_pc` (`opcode 0x6a`).
+    pub const fn branch_eq(ra: u8, rb: u8, target_byte_pc: u32) -> Self {
+        Self::new(
+            0x6a00_0000 | ((((ra as u32) & 0x3f) << 6) | ((rb as u32) & 0x3f)),
+            target_byte_pc,
+        )
+    }
+
+    /// Exact 48-word single-core engine priming sequence observed verbatim across public ARIES
+    /// `.mxq` streams (`AlexNet`, `MobileNet_V2`, `ResNet50`, `DeiT-Tiny`, `Qwen2.5-0.5B`).
+    ///
+    /// Issues two dummy MAC cycles plus one VEC (`0x14`) and one SFU (`0x18`) init cycle, then
+    /// drains all scoreboard tokens (`0x0278`) and primes `ch=0x9` so subsequent DMA/MAC ops
+    /// execute from a clean, deterministic hardware state.
+    pub fn single_core_engine_init() -> Vec<Self> {
+        vec![
+            Self::movi(48, SRAM_DUMMY_SCRATCH),
+            Self::movi(49, SRAM_DUMMY_SCRATCH),
+            Self::movi(55, SRAM_DUMMY_SCRATCH),
+            Self::movi(51, 1),
+            Self::dep_first(0x5, 0, 0x0003, 0x0000),
+            Self::dep_mid(0x5, 0, 0x0003, 0x0003),
+            Self::dep_last(0x5, 0, 0x0043, 0x0003),
+            Self::dep_first(0x9, 0, 0x0003, 0x0102),
+            Self::dep_mid(0x9, 0, 0x0003, 0x0003),
+            Self::dep_last(0x9, 0, 0x0043, 0x0003),
+            Self::dep_first(0x3, 0, 0x0004, 0x0000),
+            Self::dep_mid(0x3, 0, 0x0004, 0x0004),
+            Self::dep_last(0x3, 0, 0x0244, 0x0004),
+            Self::dep_first(0x0, 0, 0x0101, 0x0000),
+            Self::dma_sync(3),
+            Self::dep_first(0x0, 0, 0x0203, 0x0004),
+            Self::dma_sync(4),
+            Self::movi(7, 2),
+            Self::movi(6, 0x0100_0000),
+            Self::movi(58, SRAM_ACT_0A),
+            Self::movi(60, 0x80),
+            Self::movi(59, SRAM_ACT_1A),
+            Self::movi(61, 0x40),
+            Self::mac_exec_10([0, 7, 1, 0, 0, 0, 0, 0, 6, 0], 0x20),
+            Self::dep_first(0x5, 0, 0x0003, 0x0202),
+            Self::dep_mid(0x5, 0, 0x0003, 0x0003),
+            Self::dep_last(0x5, 0, 0x0043, 0x0003),
+            Self::dep_first(0x9, 0, 0x0003, 0x0203),
+            Self::dep_mid(0x9, 0, 0x0003, 0x0003),
+            Self::dep_last(0x9, 0, 0x0043, 0x0003),
+            Self::dep_first(0x3, 0, 0x0004, 0x0004),
+            Self::dep_mid(0x3, 0, 0x0004, 0x0004),
+            Self::dep_last(0x3, 0, 0x0244, 0x0004),
+            Self::dep_first(0x0, 0, 0x0220, 0x0204),
+            Self::dma_sync(4),
+            Self::mac_exec_10([0, 7, 1, 0, 0, 0, 0, 0, 6, 0], 0x20),
+            Self::movi(7, SRAM_ACT_0B),
+            Self::movi(8, SRAM_ACT_1B),
+            Self::dep_first(0x0, 0, 0x0028, 0x0000),
+            Self::vec_pool_exec(0x01_09d0, (0x10u32 << 24) | 0x0080_0000),
+            Self::movi(7, SRAM_ACT_2A),
+            Self::dep_first(0x0, 0, 0x0030, 0x0000),
+            Self::new(0x1801_080e, 0x009c_2010),
+            Self::dep_first(0x0, 0, 0x0060, 0x0040),
+            Self::dma_sync(1),
+            Self::dep_first(0x0, 0, 0x0020, 0x0278),
+            Self::dma_sync(0),
+            Self::dep_last(0x9, 0, 0x0003, 0x0003),
+        ]
     }
 
     /// Exact 6-word single-core completion epilogue observed in public ARIES `.mxq` streams
@@ -259,6 +561,10 @@ pub enum DecodedOp {
         subop: u32,
         cfg: u32,
     },
+    DepMid {
+        subop: u32,
+        cfg: u32,
+    },
     ConvCfg {
         subop: u32,
         cfg: u32,
@@ -273,6 +579,8 @@ pub enum DecodedOp {
         raw_lo: u32,
     },
     MacExec {
+        regs: [u8; 10],
+        flags: u8,
         raw_hi: u32,
         raw_lo: u32,
     },
@@ -326,8 +634,9 @@ impl DecodedOp {
         match self {
             Self::Movi { .. } => "MOVI",
             Self::MoviPair { .. } => "MOVI_PAIR",
-            Self::DmaCfg { .. } => "DMA_CFG",
-            Self::ConvCfg { .. } => "CONV_CFG",
+            Self::DmaCfg { .. } => "DEP_04",
+            Self::DepMid { .. } => "DEP_05",
+            Self::ConvCfg { .. } => "DEP_06",
             Self::DmaXfer { is_store_hint, .. } => {
                 if *is_store_hint {
                     "DMA_STORE"
@@ -335,7 +644,7 @@ impl DecodedOp {
                     "DMA_LOAD"
                 }
             }
-            Self::CoreSync { .. } => "CORE_SYNC",
+            Self::CoreSync { .. } => "SRAM_08",
             Self::MacExec { .. } => "MAC_EXEC",
             Self::VecPoolExec { .. } => "VEC_POOL_EXEC",
             Self::LoopAgen { .. } => "LOOP_AGEN",
@@ -384,10 +693,34 @@ impl fmt::Display for DecodedOp {
                 "MOVI_PAIR  r{reg_hi:<2}=0x{imm_hi:04x}, r{reg_lo:<2}=0x{imm_lo:04x}"
             ),
             Self::DmaCfg { subop, cfg } => {
-                write!(f, "DMA_CFG    sub=0x{subop:06x}, cfg=0x{cfg:08x}")
+                let sig = (cfg >> 16) as u16;
+                let wait = (cfg & 0xffff) as u16;
+                write!(
+                    f,
+                    "DEP_04     ch=0x{:x} flags=0x{:05x} sig=0x{sig:04x} wait=0x{wait:04x}",
+                    (subop >> 20) & 0xf,
+                    subop & 0xf_ffff
+                )
+            }
+            Self::DepMid { subop, cfg } => {
+                let sig = (cfg >> 16) as u16;
+                let wait = (cfg & 0xffff) as u16;
+                write!(
+                    f,
+                    "DEP_05     ch=0x{:x} flags=0x{:05x} sig=0x{sig:04x} wait=0x{wait:04x}",
+                    (subop >> 20) & 0xf,
+                    subop & 0xf_ffff
+                )
             }
             Self::ConvCfg { subop, cfg } => {
-                write!(f, "CONV_CFG   sub=0x{subop:06x}, cfg=0x{cfg:08x}")
+                let sig = (cfg >> 16) as u16;
+                let wait = (cfg & 0xffff) as u16;
+                write!(
+                    f,
+                    "DEP_06     ch=0x{:x} flags=0x{:05x} sig=0x{sig:04x} wait=0x{wait:04x}",
+                    (subop >> 20) & 0xf,
+                    subop & 0xf_ffff
+                )
             }
             Self::DmaXfer {
                 raw_hi,
@@ -395,20 +728,47 @@ impl fmt::Display for DecodedOp {
                 is_store_hint,
             } => write!(
                 f,
-                "{:<10} hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]",
-                if is_store_hint { "DMA_STORE" } else { "DMA_LOAD" }
+                "{:<10} hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x}",
+                if is_store_hint {
+                    "DMA_STORE"
+                } else {
+                    "DMA_LOAD"
+                }
             ),
             Self::CoreSync { raw_hi, raw_lo } => {
-                write!(f, "CORE_SYNC  hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]")
+                write!(
+                    f,
+                    "SRAM_08    ch=0x{:x}, hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x}",
+                    (raw_hi >> 20) & 0xf
+                )
             }
-            Self::MacExec { raw_hi, raw_lo } => {
-                write!(f, "MAC_EXEC   hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]")
+            Self::MacExec { regs, flags, .. } => {
+                write!(
+                    f,
+                    "MAC_EXEC   p=r{} M=r{} wk=r{} kacc=r{} oct=r{} K=r{} w=r{} kcfg=r{} kt=r{} a16=r{} fl=0x{flags:02x}",
+                    regs[0],
+                    regs[1],
+                    regs[2],
+                    regs[3],
+                    regs[4],
+                    regs[5],
+                    regs[6],
+                    regs[7],
+                    regs[8],
+                    regs[9]
+                )
             }
             Self::VecPoolExec { raw_hi, raw_lo } => {
-                write!(f, "VEC_EXEC   hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]")
+                write!(
+                    f,
+                    "VEC_EXEC   hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]"
+                )
             }
             Self::LoopAgen { op, raw_hi, raw_lo } => {
-                write!(f, "LOOP_0x{op:02x}  hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]")
+                write!(
+                    f,
+                    "LOOP_0x{op:02x}  hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [silicon-verify]"
+                )
             }
             Self::AluImm { raw_hi, imm } => {
                 write!(f, "ALU_IMM    hi=0x{raw_hi:06x}, imm=0x{imm:08x}")
@@ -437,7 +797,10 @@ impl fmt::Display for DecodedOp {
             Self::Halt => write!(f, "HALT"),
             Self::ZeroPad => write!(f, "ZERO_PAD"),
             Self::Unknown { op, raw_hi, raw_lo } => {
-                write!(f, "OP_0x{op:02x}    hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [unknown]")
+                write!(
+                    f,
+                    "OP_0x{op:02x}    hi=0x{raw_hi:06x}, lo=0x{raw_lo:08x} [unknown]"
+                )
             }
         }
     }

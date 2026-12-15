@@ -18,7 +18,9 @@ use mxcc_ext::{
 use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
-use mxcc_target::{CompileTargetOptions, CoreMode};
+use mxcc_target::{
+    CompileTargetOptions, CoreMode, ProbeManifestEntry, generate_silicon_probe_suite,
+};
 
 #[derive(Parser)]
 #[command(
@@ -146,9 +148,7 @@ enum Command {
     },
 
     /// Inspect @MMA xylo_ext metadata embedded inside an .mxq v7/v8 file.
-    ExtInspect {
-        file: PathBuf,
-    },
+    ExtInspect { file: PathBuf },
 
     /// Build a unified .mxqpack (MXQP v1) bundle from subgraphs, host tensors, and tokenizer.
     Bundle {
@@ -203,6 +203,13 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+
+    /// Generate the clean-room ARIES MLA100 silicon micro-probe suite (.mxq + reference vectors).
+    ProbeSuite {
+        /// Output directory for generated .mxq probes, .i8/.f32 vectors, and manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
 }
 
 fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
@@ -215,7 +222,9 @@ fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
             actorder: true,
             block_size: 128,
         }),
-        other => bail!("unknown --weights method {other:?} (expected: minmax, mse, smoothquant, gptq)"),
+        other => {
+            bail!("unknown --weights method {other:?} (expected: minmax, mse, smoothquant, gptq)")
+        }
     }
 }
 
@@ -284,13 +293,7 @@ fn main() -> Result<()> {
                 mxq_version,
                 ..Default::default()
             };
-            let res = compile_onnx_file(
-                &model,
-                calib.as_deref(),
-                calib_samples,
-                &qcfg,
-                &opts,
-            )?;
+            let res = compile_onnx_file(&model, calib.as_deref(), calib_samples, &qcfg, &opts)?;
             let bytes = res.mxq.to_bytes();
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
@@ -357,13 +360,22 @@ fn main() -> Result<()> {
                 "  Components: {} | @MMA entries: {} | @GCX: {} | @BDY bundles: {}",
                 mxq.header.components.len(),
                 mxq.mma.len(),
-                if mxq.gcx.is_some() { "present(20B)" } else { "none" },
+                if mxq.gcx.is_some() {
+                    "present(20B)"
+                } else {
+                    "none"
+                },
                 mxq.bundles.len(),
             );
             if mma {
                 for (i, entry) in mxq.mma.iter().enumerate() {
                     let val = entry.decode_json()?;
-                    println!("  @MMA[{i}] (flags=0x{:04x}, {}B):\n{}", entry.schema_flags, entry.payload.len(), serde_json::to_string_pretty(&val)?);
+                    println!(
+                        "  @MMA[{i}] (flags=0x{:04x}, {}B):\n{}",
+                        entry.schema_flags,
+                        entry.payload.len(),
+                        serde_json::to_string_pretty(&val)?
+                    );
                 }
             }
             for (bi, b) in mxq.bundles.iter().enumerate() {
@@ -386,7 +398,10 @@ fn main() -> Result<()> {
                         t.tensor_flags,
                         t.scales.len(),
                         t.zero_points.len(),
-                        t.copy_map.as_ref().map(|m| m.src_offsets.len()).unwrap_or(0),
+                        t.copy_map
+                            .as_ref()
+                            .map(|m| m.src_offsets.len())
+                            .unwrap_or(0),
                     );
                 }
                 for t in &b.outputs {
@@ -398,7 +413,10 @@ fn main() -> Result<()> {
                         t.tensor_flags,
                         t.scales.len(),
                         t.zero_points.len(),
-                        t.copy_map.as_ref().map(|m| m.src_offsets.len()).unwrap_or(0),
+                        t.copy_map
+                            .as_ref()
+                            .map(|m| m.src_offsets.len())
+                            .unwrap_or(0),
                     );
                 }
                 let mut by_kind: std::collections::BTreeMap<&'static str, (usize, usize)> =
@@ -634,8 +652,8 @@ fn main() -> Result<()> {
         }
 
         Command::ExtAttach { input, ext, output } => {
-            let ext_raw =
-                std::fs::read_to_string(&ext).with_context(|| format!("reading {}", ext.display()))?;
+            let ext_raw = std::fs::read_to_string(&ext)
+                .with_context(|| format!("reading {}", ext.display()))?;
             let xylo_ext: XyloExt = serde_json::from_str(&ext_raw)
                 .with_context(|| format!("parsing xylo_ext JSON {}", ext.display()))?;
             let summary = attach_xylo_ext_file(&input, &output, &xylo_ext)?;
@@ -782,7 +800,8 @@ fn main() -> Result<()> {
         }
 
         Command::InspectBundle { file, verify } => {
-            let raw = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let raw =
+                std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
             let reader = MxqPackReader::parse(&raw)?;
             println!("Bundle:   {} ({} bytes)", file.display(), raw.len());
             println!(
@@ -834,6 +853,77 @@ fn main() -> Result<()> {
                     rep.total_stored_bytes,
                 );
             }
+        }
+
+        Command::ProbeSuite { out } => {
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("creating probe output dir {}", out.display()))?;
+            let probes = generate_silicon_probe_suite();
+            let mut manifest = Vec::with_capacity(probes.len());
+            for p in &probes {
+                let mxq_bytes = p.mxq.to_bytes();
+                let rep = validate_container(&p.mxq);
+                if !rep.is_ok() {
+                    bail!(
+                        "probe {} failed static validation: {:?}",
+                        p.name,
+                        rep.errors().collect::<Vec<_>>()
+                    );
+                }
+                let mxq_file = format!("{}.mxq", p.name);
+                let input_i8_file = format!("{}.input.i8", p.name);
+                let input_f32_file = format!("{}.input.f32", p.name);
+                let expected_i8_file = format!("{}.expected.i8", p.name);
+                let expected_f32_file = format!("{}.expected.f32", p.name);
+
+                std::fs::write(out.join(&mxq_file), &mxq_bytes)?;
+                let in_u8: Vec<u8> = p.input_i8.iter().map(|&v| v as u8).collect();
+                let exp_u8: Vec<u8> = p.expected_i8.iter().map(|&v| v as u8).collect();
+                std::fs::write(out.join(&input_i8_file), &in_u8)?;
+                std::fs::write(out.join(&expected_i8_file), &exp_u8)?;
+
+                let mut in_f32_bytes = Vec::with_capacity(p.input_i8.len() * 4);
+                for &v in &p.input_i8 {
+                    in_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&input_f32_file), &in_f32_bytes)?;
+
+                let mut exp_f32_bytes = Vec::with_capacity(p.expected_i8.len() * 4);
+                for &v in &p.expected_i8 {
+                    exp_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&expected_f32_file), &exp_f32_bytes)?;
+
+                println!(
+                    "  {:<28} {:>6} B  in={:?} out={:?}  {}",
+                    mxq_file,
+                    mxq_bytes.len(),
+                    p.input_shape,
+                    p.output_shape,
+                    p.description
+                );
+                manifest.push(ProbeManifestEntry {
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    mxq_file,
+                    input_i8_file,
+                    input_f32_file,
+                    expected_i8_file,
+                    expected_f32_file,
+                    input_shape: p.input_shape.clone(),
+                    output_shape: p.output_shape.clone(),
+                    mxq_bytes: mxq_bytes.len(),
+                    check_output: p.check_output,
+                });
+            }
+            let manifest_path = out.join("manifest.json");
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            println!(
+                "Generated {} ARIES silicon probes in {} (manifest: {})",
+                manifest.len(),
+                out.display(),
+                manifest_path.display()
+            );
         }
     }
     Ok(())
