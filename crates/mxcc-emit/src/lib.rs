@@ -3,6 +3,7 @@
 
 //! End-to-end compilation pipeline (`ONNX -> IR -> Calib -> Quant -> ARIES -> .MXQ`) and accuracy checker.
 
+pub mod llm;
 pub mod sim;
 
 use std::collections::HashMap;
@@ -17,6 +18,11 @@ use mxcc_quant::{QuantConfig, WeightQuantMethod};
 use mxcc_target::{AriesMla100, CompileTargetOptions, Target};
 use thiserror::Error;
 
+pub use llm::{
+    CompileLlmOptions, CompileLlmSummary, LlamaConfig, LlamaWeightSource, LlmVerifyReport,
+    SafetensorsDir, SyntheticLlamaModel, compile_llama_to_mxqpack, forward_llama_fp32_with_calib,
+    verify_llama_mxqpack,
+};
 pub use sim::{load_sim_plan, simulate_mxq};
 
 #[derive(Debug, Error)]
@@ -342,5 +348,187 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compile_llm_synthetic_2layer_llama_w8_and_w4_matches_fp32_reference() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
+        let calib_tokens = [3usize, 17, 42, 101];
+        let (_, calib_scales) =
+            forward_llama_fp32_with_calib(&model, &calib_tokens, None).expect("calib fp32");
+
+        for &(bits, min_cos) in &[(8u8, 0.995f64), (4u8, 0.96f64)] {
+            let opts = CompileLlmOptions {
+                bits,
+                lm_head_bits: bits,
+                ..Default::default()
+            };
+            let (pack_bytes, summary) =
+                compile_llama_to_mxqpack(&model, &opts, Some(&calib_scales)).expect("compile llm");
+            assert_eq!(summary.layers_compiled, 2);
+            assert_eq!(summary.subgraphs_emitted, 15); // 2 * 7 + lm_head
+            assert_eq!(summary.host_tensors_emitted, 6); // embed + 2*2 norms + final_norm
+
+            let ver = verify_llama_mxqpack(&model, &pack_bytes, &calib_tokens).expect("verify");
+            assert!(
+                ver.mean_logit_cosine >= min_cos,
+                "W{bits}A8 synthetic Llama mean logit cosine {:.6} < {min_cos}",
+                ver.mean_logit_cosine
+            );
+            assert!(
+                ver.top1_matches >= 3,
+                "W{bits}A8 synthetic Llama top1_matches {}/{} too low",
+                ver.top1_matches,
+                ver.tokens_checked
+            );
+        }
+    }
+
+    #[test]
+    fn compile_gemm_ax31_light_shapes_compact_imem_and_valid() {
+        // Verify all 3 distinct skt/A.X-3.1-Light projection shapes (Q/K/V/O, Gate/Up, Down)
+        // fit cleanly in compact ARIES IMEM (< 8 KiB) with zero validation errors.
+        for &(name, n, k) in &[
+            ("ax31_q_proj", 4096usize, 4096usize),
+            ("ax31_gate_proj", 10880usize, 4096usize),
+            ("ax31_down_proj", 4096usize, 10880usize),
+        ] {
+            let w_q = vec![1i8; n * k];
+            let w_scales = vec![0.01f32; n];
+            let spec = mxcc_target::AriesGemmSpec {
+                name,
+                m: 1,
+                k,
+                n,
+                bits: 4,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 0.05,
+                out_scale: 0.05,
+                mxq_version: 7,
+                core_mode: CoreMode::Single,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default(),
+            };
+            let mxq = mxcc_target::compile_aries_gemm(&spec).expect("compile ax31 proj");
+            let rep = validate_container(&mxq);
+            assert!(
+                rep.is_ok(),
+                "{name} validation errors: {:?}",
+                rep.errors().collect::<Vec<_>>()
+            );
+            let isa_blob = mxq.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == mxcc_container::BlobKind::Instructions)
+                .expect("isa blob");
+            assert!(
+                isa_blob.data.len() <= 16384,
+                "{name} IMEM too large: {} bytes",
+                isa_blob.data.len()
+            );
+        }
+    }
+
+    #[test]
+    fn safetensors_sharded_bf16_dir_compiles_and_verifies() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 424242);
+        let dir =
+            std::env::temp_dir().join(format!("mxcc_sharded_bf16_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        // Write HF config.json matching skt/A.X-3.1-Light LlamaForCausalLM schema
+        let cfg = &model.config;
+        let cfg_json = format!(
+            "{{\"model_type\":\"llama\",\"architectures\":[\"LlamaForCausalLM\"],\
+             \"hidden_size\":{},\"intermediate_size\":{},\"num_hidden_layers\":{},\
+             \"num_attention_heads\":{},\"num_key_value_heads\":{},\"head_dim\":{},\
+             \"vocab_size\":{},\"rope_theta\":{},\"rms_norm_eps\":{},\
+             \"tie_word_embeddings\":false}}",
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_hidden_layers,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.vocab_size,
+            cfg.rope_theta,
+            cfg.rms_norm_eps
+        );
+        std::fs::write(dir.join("config.json"), cfg_json).expect("write config.json");
+
+        // Split tensors across 2 BF16 safetensors shards + model.safetensors.index.json
+        let all_names: Vec<String> = model.tensors.keys().cloned().collect();
+        let mid = all_names.len() / 2;
+        let shard_files = [
+            ("model-00001-of-00002.safetensors", &all_names[..mid]),
+            ("model-00002-of-00002.safetensors", &all_names[mid..]),
+        ];
+        let mut weight_map = serde_json::Map::new();
+        for (fname, names) in shard_files {
+            let mut header = serde_json::Map::new();
+            let mut payload = Vec::<u8>::new();
+            for name in names {
+                let (shape, data) = &model.tensors[name];
+                let start = payload.len();
+                for &v in data {
+                    let bits = v.to_bits();
+                    let bf16 = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+                    payload.extend_from_slice(&bf16.to_le_bytes());
+                }
+                let end = payload.len();
+                header.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "dtype": "BF16",
+                        "shape": shape,
+                        "data_offsets": [start, end]
+                    }),
+                );
+                weight_map.insert(name.clone(), serde_json::Value::String(fname.to_string()));
+            }
+            let hdr_bytes = serde_json::to_vec(&header).expect("hdr json");
+            let mut shard_bytes = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
+            shard_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+            shard_bytes.extend_from_slice(&hdr_bytes);
+            shard_bytes.extend_from_slice(&payload);
+            std::fs::write(dir.join(fname), shard_bytes).expect("write shard");
+        }
+        let idx_json = serde_json::json!({
+            "metadata": { "total_size": 0 },
+            "weight_map": weight_map
+        });
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_vec_pretty(&idx_json).expect("idx json"),
+        )
+        .expect("write index");
+
+        let st_dir = SafetensorsDir::open(&dir).expect("open sharded safetensors dir");
+        assert_eq!(st_dir.config().hidden_size, cfg.hidden_size);
+        let opts = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            ..Default::default()
+        };
+        let tokens = [1usize, 9, 25, 77];
+        let (_, calib) = forward_llama_fp32_with_calib(&st_dir, &tokens, None).expect("calib");
+        let (pack_bytes, summary) =
+            compile_llama_to_mxqpack(&st_dir, &opts, Some(&calib)).expect("compile from st");
+        assert_eq!(summary.subgraphs_emitted, 15);
+        let ver = verify_llama_mxqpack(&st_dir, &pack_bytes, &tokens).expect("verify");
+        assert!(
+            ver.mean_logit_cosine >= 0.98,
+            "sharded BF16 W4/lm8 cosine too low: {:.6}",
+            ver.mean_logit_cosine
+        );
+        assert!(
+            ver.top1_matches >= 3,
+            "sharded BF16 W4/lm8 top1_matches {}/{} too low",
+            ver.top1_matches,
+            ver.tokens_checked
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

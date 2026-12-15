@@ -10,6 +10,7 @@ description = "End-to-end ONNX-to-MXQ compilation pipeline, ARIES INT8/INT4 host
 
 [dependencies]
 mxcc-container.workspace = true
+mxcc-ext.workspace = true
 mxcc-isa.workspace = true
 mxcc-onnx.workspace = true
 mxcc-ir.workspace = true
@@ -17,5 +18,6 @@ mxcc-quant.workspace = true
 mxcc-calib.workspace = true
 mxcc-target.workspace = true
 rayon.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

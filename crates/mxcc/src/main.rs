@@ -9,7 +9,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
-use mxcc_emit::{check_accuracy, compile_onnx_file, load_sim_plan, simulate_mxq};
+use mxcc_emit::{
+    CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel, check_accuracy,
+    compile_llama_to_mxqpack, compile_onnx_file, forward_llama_fp32_with_calib, load_sim_plan,
+    simulate_mxq, verify_llama_mxqpack,
+};
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
@@ -209,6 +213,46 @@ enum Command {
         /// Output directory for generated .mxq probes, .i8/.f32 vectors, and manifest.json.
         #[arg(short, long)]
         out: PathBuf,
+    },
+
+    /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
+    CompileLlm {
+        /// Local Hugging Face model directory (config.json + *.safetensors).
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Hugging Face repo ID in local HF cache (e.g., skt/A.X-3.1-Light).
+        #[arg(long)]
+        hf: Option<String>,
+        /// Compile a deterministic synthetic 2-layer Llama (h=256, int=512, kv_heads=4) for testing.
+        #[arg(long)]
+        synthetic_llama: bool,
+        /// Output .mxqpack bundle path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Weight bitwidth for transformer projections: 4 (W4xA8 OC_pair_B32) or 8 (W8xA8).
+        #[arg(long, default_value_t = 4)]
+        bits: u8,
+        /// Weight bitwidth for lm_head: 4 or 8.
+        #[arg(long, default_value_t = 4)]
+        lm_head_bits: u8,
+        /// Weight quantization method: mse or minmax.
+        #[arg(long, default_value = "mse")]
+        weights: String,
+        /// MXQ container version for each projection subgraph: 7 or 8.
+        #[arg(long, default_value_t = 7)]
+        mxq_version: u16,
+        /// Maximum streaming chunk size in MiB (1..=64).
+        #[arg(long, default_value_t = 64)]
+        chunk_mib: u64,
+        /// Chunk compression codec: none, lz4, zstd.
+        #[arg(long, default_value = "none")]
+        compress: String,
+        /// Optional limit on number of transformer layers compiled.
+        #[arg(long)]
+        max_layers: Option<usize>,
+        /// Verify compiled .mxqpack logits against exact FP32 reference on CPU (best for synthetic/small models).
+        #[arg(long)]
+        verify: bool,
     },
 }
 
@@ -924,6 +968,103 @@ fn main() -> Result<()> {
                 out.display(),
                 manifest_path.display()
             );
+        }
+
+        Command::CompileLlm {
+            model_dir,
+            hf,
+            synthetic_llama,
+            output,
+            bits,
+            lm_head_bits,
+            weights,
+            mxq_version,
+            chunk_mib,
+            compress,
+            max_layers,
+            verify,
+        } => {
+            if bits != 4 && bits != 8 {
+                bail!("unsupported --bits {bits}; expected 4 or 8");
+            }
+            if lm_head_bits != 4 && lm_head_bits != 8 {
+                bail!("unsupported --lm-head-bits {lm_head_bits}; expected 4 or 8");
+            }
+            if mxq_version != 7 && mxq_version != 8 {
+                bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
+            }
+            let opts = CompileLlmOptions {
+                bits,
+                lm_head_bits,
+                weight_method: parse_weight_method(&weights)?,
+                mxq_version,
+                core_mode: CoreMode::Single,
+                chunk_bytes: parse_chunk_mib(chunk_mib)?,
+                compression: CompressionKind::from_str_name(&compress)?,
+                max_layers,
+                ..Default::default()
+            };
+
+            let (pack_bytes, summary, verify_rep) = if synthetic_llama {
+                let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
+                let calib_toks = [3usize, 17, 42, 101];
+                let (_, calib_scales) =
+                    forward_llama_fp32_with_calib(&model, &calib_toks, max_layers)?;
+                let (bytes, sum) = compile_llama_to_mxqpack(&model, &opts, Some(&calib_scales))?;
+                let vrep = if verify {
+                    Some(verify_llama_mxqpack(&model, &bytes, &calib_toks)?)
+                } else {
+                    None
+                };
+                (bytes, sum, vrep)
+            } else {
+                let dir = if let Some(d) = model_dir {
+                    d
+                } else if let Some(repo) = hf {
+                    SafetensorsDir::resolve_hf_cache_dir(&repo)?
+                } else {
+                    bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
+                };
+                let src = SafetensorsDir::open(&dir)?;
+                let (bytes, sum) = compile_llama_to_mxqpack(&src, &opts, None)?;
+                let vrep = if verify {
+                    Some(verify_llama_mxqpack(&src, &bytes, &[1, 2])?)
+                } else {
+                    None
+                };
+                (bytes, sum, vrep)
+            };
+
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &pack_bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!(
+                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8)",
+                summary.model_name,
+                output.display(),
+                summary.mxqpack_bytes,
+                summary.layers_compiled,
+                summary.subgraphs_emitted,
+                summary.host_tensors_emitted,
+                summary.total_npu_weight_bytes as f64 / (1024.0 * 1024.0),
+                summary.bits,
+                summary.lm_head_bits,
+            );
+            if let Some(vr) = verify_rep {
+                println!(
+                    "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, top1={}/{}, rmse={:.5}",
+                    vr.tokens_checked,
+                    vr.mean_logit_cosine,
+                    vr.min_logit_cosine,
+                    vr.top1_matches,
+                    vr.tokens_checked,
+                    vr.rmse,
+                );
+            }
         }
     }
     Ok(())

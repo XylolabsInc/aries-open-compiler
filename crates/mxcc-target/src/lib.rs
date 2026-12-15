@@ -20,7 +20,9 @@ use mxcc_quant::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod gemm;
 pub mod probes;
+pub use gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
 pub use probes::{GeneratedProbe, ProbeManifestEntry, generate_silicon_probe_suite};
 
 #[derive(Debug, Error)]
