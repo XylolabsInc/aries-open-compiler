@@ -585,6 +585,10 @@ pub fn parse_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
             "gdn_z" | "gdn_z_proj" | "in_proj_z" => "gdn_z_proj",
             "gdn_out" | "gdn_out_proj" | "out_proj" => "gdn_out_proj",
             "lm" | "lm_head" => "lm_head",
+            "ple_gate" | "per_layer_input_gate" => "ple_gate",
+            "ple_proj" | "per_layer_projection" => "ple_proj",
+            "ple_model_proj" | "per_layer_model_projection" => "ple_model_proj",
+            "qk" | "qk_proj" => "qk_proj",
             other => {
                 return Err(EmitError::Other(format!(
                     "unknown projection '{other}' in --mixed-w8-projs (expected q_proj, k_proj, v_proj, o_proj, qkv_proj, gate_proj, up_proj, gate_up_proj, down_proj, gdn_in_proj, gdn_qkv_proj, gdn_z_proj, gdn_out_proj, lm_head)"
@@ -751,12 +755,12 @@ pub trait LlamaWeightSource {
 }
 
 #[derive(Debug, Clone)]
-struct SafetensorEntry {
-    file_path: PathBuf,
-    dtype: String,
-    shape: Vec<usize>,
-    data_start: u64,
-    byte_len: usize,
+pub(crate) struct SafetensorEntry {
+    pub(crate) file_path: PathBuf,
+    pub(crate) dtype: String,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) data_start: u64,
+    pub(crate) byte_len: usize,
 }
 
 /// Pure-Rust, zero-dependency streaming Hugging Face `safetensors` directory reader.
@@ -769,7 +773,7 @@ pub struct SafetensorsDir {
     index: HashMap<String, SafetensorEntry>,
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1) << 31;
     let exp = u32::from((bits >> 10) & 0x1f);
     let mant = u32::from(bits & 0x03ff);
@@ -795,7 +799,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 #[inline]
-fn bf16_to_f32(bits: u16) -> f32 {
+pub(crate) fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
@@ -806,7 +810,10 @@ fn f32_to_bf16(v: f32) -> u16 {
     (bits.wrapping_add(round_bias) >> 16) as u16
 }
 
-fn index_safetensors_file(path: &Path, out: &mut HashMap<String, SafetensorEntry>) -> Result<()> {
+pub(crate) fn index_safetensors_file(
+    path: &Path,
+    out: &mut HashMap<String, SafetensorEntry>,
+) -> Result<()> {
     let mut f = File::open(path)
         .map_err(|e| EmitError::Other(format!("opening {}: {e}", path.display())))?;
     let mut len_buf = [0u8; 8];
@@ -1275,7 +1282,7 @@ pub fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
     }
 }
 
-fn fwht_vecs(xs: &[Vec<f32>], max_block: usize) -> Vec<Vec<f32>> {
+pub(crate) fn fwht_vecs(xs: &[Vec<f32>], max_block: usize) -> Vec<Vec<f32>> {
     if max_block <= 1 {
         return xs.to_vec();
     }
@@ -1288,14 +1295,14 @@ fn fwht_vecs(xs: &[Vec<f32>], max_block: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn rms_norm_f32(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
+pub(crate) fn rms_norm_f32(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
     let d = gamma.len();
     let mean_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (d as f64);
     let inv = (mean_sq + f64::from(eps)).sqrt().recip() as f32;
     (0..d).map(|i| x[i] * inv * gamma[i]).collect()
 }
 
-fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
+pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
     let d = gamma.len();
     if d == 0 {
         return;
@@ -1550,7 +1557,7 @@ fn swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-fn matvec_f32(x: &[f32], w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+pub(crate) fn matvec_f32(x: &[f32], w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows];
     if rows >= 256 {
         out.par_iter_mut().enumerate().for_each(|(r, dst)| {
@@ -1575,7 +1582,12 @@ fn matvec_f32(x: &[f32], w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 /// Cache-friendly batched FP32 matmul reading each weight row once per <=128-token micro-batch.
-fn matmul_batch_f32(xs: &[Vec<f32>], w: &[f32], rows: usize, cols: usize) -> Vec<Vec<f32>> {
+pub(crate) fn matmul_batch_f32(
+    xs: &[Vec<f32>],
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Vec<Vec<f32>> {
     let n_tok = xs.len();
     if n_tok == 0 {
         return Vec::new();
@@ -1668,7 +1680,7 @@ fn attention_step_f32(
     out
 }
 
-fn rms_vec(v: &[f32]) -> f32 {
+pub(crate) fn rms_vec(v: &[f32]) -> f32 {
     if v.is_empty() {
         return 1.0;
     }
@@ -1676,7 +1688,7 @@ fn rms_vec(v: &[f32]) -> f32 {
     (ms.sqrt() as f32).max(1e-5)
 }
 
-fn matrix_row_rms(w: &[f32], rows: usize, cols: usize) -> f32 {
+pub(crate) fn matrix_row_rms(w: &[f32], rows: usize, cols: usize) -> f32 {
     if rows == 0 || cols == 0 {
         return 1.0;
     }
@@ -1684,7 +1696,7 @@ fn matrix_row_rms(w: &[f32], rows: usize, cols: usize) -> f32 {
     ((sum_sq / (rows as f64)).sqrt() as f32).max(1e-5)
 }
 
-fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for &x in v {
         out.extend_from_slice(&x.to_le_bytes());
@@ -1700,7 +1712,7 @@ fn f32_slice_to_bf16_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
-fn decode_host_tensor_f32(raw: &[u8], dtype: Option<HostTensorDtype>) -> Vec<f32> {
+pub(crate) fn decode_host_tensor_f32(raw: &[u8], dtype: Option<HostTensorDtype>) -> Vec<f32> {
     match dtype {
         Some(HostTensorDtype::Bf16) => raw
             .as_chunks::<2>()
@@ -1740,7 +1752,7 @@ pub struct LlamaCalibData {
     pub calib_inputs: BTreeMap<String, Vec<Vec<f32>>>,
 }
 
-fn compute_smooth_group(
+pub(crate) fn compute_smooth_group(
     xs: &[Vec<f32>],
     ws_list: &[(&[f32], usize, usize)],
     alpha: f32,
@@ -1769,7 +1781,7 @@ fn compute_smooth_group(
         .collect()
 }
 
-fn compute_per_channel_out_scales(
+pub(crate) fn compute_per_channel_out_scales(
     xs: &[Vec<f32>],
     ys: &[Vec<f32>],
     smooth: &[f32],
@@ -1801,7 +1813,7 @@ fn compute_per_channel_out_scales(
 }
 
 /// Partition `oc` output channels into `shards` 64-aligned `(start, len)` ranges.
-fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
+pub(crate) fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
     let n_shards = shards.max(1);
     let tiles = oc.div_ceil(64);
     if n_shards <= 1 || tiles < n_shards {
@@ -3691,7 +3703,7 @@ pub struct LlmVerifyReport {
     pub rmse: f64,
 }
 
-fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
+pub(crate) fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
     if p_logits.is_empty() || p_logits.len() != q_logits.len() {
         return 0.0;
     }
@@ -3719,7 +3731,7 @@ fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
     kl.max(0.0)
 }
 
-fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
+pub(crate) fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
@@ -3734,7 +3746,7 @@ fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-fn argmax_f32(v: &[f32]) -> usize {
+pub(crate) fn argmax_f32(v: &[f32]) -> usize {
     v.iter()
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
@@ -3762,7 +3774,7 @@ pub struct LlmEvalReport {
     pub rmse: f64,
 }
 
-fn nll_for_target(logits: &[f32], target_id: usize) -> f64 {
+pub(crate) fn nll_for_target(logits: &[f32], target_id: usize) -> f64 {
     if logits.is_empty() || target_id >= logits.len() {
         return 0.0;
     }

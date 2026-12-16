@@ -12,9 +12,12 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileLlmOptions, LlamaConfig, LlamaWeightSource, SafetensorsDir, SyntheticLlamaModel,
+    CompileLlmOptions, Gemma4SafetensorsDir, Gemma4WeightSource, LlamaConfig, LlamaWeightSource,
+    SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
     calibrate_llama_smooth_fp32_chunks_rot, check_accuracy, compile_file_with_outputs,
-    compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks, export_layer0_silicon_probes,
+    compile_gemma4_to_mxqpack_calibrated, compile_llama_to_mxqpack_calibrated,
+    eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks, export_gemma4_layer0_probes,
+    export_layer0_silicon_probes, forward_gemma4_fp32_with_hooks, is_gemma4_config_json,
     load_sim_plan, parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs,
     verify_llama_mxqpack,
 };
@@ -384,6 +387,16 @@ enum Command {
         /// Optional JSON summary output path.
         #[arg(long)]
         json_out: Option<PathBuf>,
+    },
+
+    /// Verify exact FP32 Gemma 4 forward pass against a Hugging Face PyTorch golden JSON.
+    CheckGemma4Golden {
+        /// Local Hugging Face Gemma 4 model directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Golden JSON file produced by Hugging Face transformers FP32 reference.
+        #[arg(long)]
+        golden_json: PathBuf,
     },
 }
 
@@ -1769,45 +1782,95 @@ fn main() -> Result<()> {
                 } else {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
-                let src = SafetensorsDir::open(&dir)?;
-                let n_layers_eff = max_layers
-                    .unwrap_or(src.config().num_hidden_layers)
-                    .min(src.config().num_hidden_layers);
-                if let Some(ref spec) = mixed_w8_layers {
-                    opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                if is_gemma4_config_json(&dir.join("config.json")) {
+                    let src = Gemma4SafetensorsDir::open(&dir)?;
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_gemma4_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            eff_alpha,
+                            opts.effective_bits_for(None, "lm_head"),
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) =
+                        compile_gemma4_to_mxqpack_calibrated(&src, &opts, calib_data.as_ref())?;
+                    let l0 = if let Some(ref pdir) = export_layer0_probes {
+                        let toks = calib_toks_ref.as_deref().unwrap_or(&[2, 818, 5279]);
+                        Some(export_gemma4_layer0_probes(&src, &bytes, toks, pdir)?)
+                    } else {
+                        None
+                    };
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[2, 818, 5279]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        let er = eval_gemma4_mxqpack_chunks(&src, &bytes, &[check_slice])?;
+                        Some(mxcc_emit::LlmVerifyReport {
+                            tokens_checked: er.tokens_checked,
+                            mean_logit_cosine: er.mean_logit_cosine,
+                            min_logit_cosine: er.min_logit_cosine,
+                            mean_kl_div: er.mean_kl_div,
+                            top1_matches: er.top1_matches,
+                            rmse: er.rmse,
+                        })
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, l0)
+                } else {
+                    let src = SafetensorsDir::open(&dir)?;
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_llama_smooth_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            eff_alpha,
+                            opts.effective_bits_for(None, "lm_head"),
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) =
+                        compile_llama_to_mxqpack_calibrated(&src, &opts, calib_data.as_ref())?;
+                    let l0 = if let Some(ref pdir) = export_layer0_probes {
+                        let toks = calib_toks_ref.as_deref().unwrap_or(&[0, 1, 2, 3]);
+                        Some(export_layer0_silicon_probes(&src, &bytes, toks, pdir)?)
+                    } else {
+                        None
+                    };
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 2]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        Some(verify_llama_mxqpack(&src, &bytes, check_slice)?)
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, l0)
                 }
-                let calib_toks_ref = parsed_calib_tokens.clone();
-                let calib_data = if let Some(ref toks) = calib_toks_ref {
-                    let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
-                    let (_, cd) = calibrate_llama_smooth_fp32_chunks_rot(
-                        &src,
-                        &chunk_slices,
-                        max_layers,
-                        eff_alpha,
-                        opts.effective_bits_for(None, "lm_head"),
-                        collect_gptq_inputs,
-                        opts.hadamard_max_block,
-                    )?;
-                    Some(cd)
-                } else {
-                    None
-                };
-                let (bytes, sum) =
-                    compile_llama_to_mxqpack_calibrated(&src, &opts, calib_data.as_ref())?;
-                let l0 = if let Some(ref pdir) = export_layer0_probes {
-                    let toks = calib_toks_ref.as_deref().unwrap_or(&[0, 1, 2, 3]);
-                    Some(export_layer0_silicon_probes(&src, &bytes, toks, pdir)?)
-                } else {
-                    None
-                };
-                let vrep = if verify {
-                    let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 2]);
-                    let check_slice = &vtoks[..vtoks.len().min(4)];
-                    Some(verify_llama_mxqpack(&src, &bytes, check_slice)?)
-                } else {
-                    None
-                };
-                (bytes, sum, vrep, l0)
             };
 
             if let Some(parent) = output.parent()
@@ -1868,7 +1931,6 @@ fn main() -> Result<()> {
             } else {
                 bail!("specify one of --model-dir <dir> or --hf <repo>");
             };
-            let src = SafetensorsDir::open(&dir)?;
             let pack_bytes =
                 std::fs::read(&pack).with_context(|| format!("reading {}", pack.display()))?;
             let raw_toks = std::fs::read_to_string(&tokens_file)
@@ -1891,11 +1953,21 @@ fn main() -> Result<()> {
                 .filter(|c| c.len() >= 2)
                 .take(max_chunks.max(1))
                 .collect();
-            let rep = eval_llm_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+            let (model_name, rep) = if is_gemma4_config_json(&dir.join("config.json")) {
+                let src = Gemma4SafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_gemma4_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+                (mname, r)
+            } else {
+                let src = SafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_llm_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+                (mname, r)
+            };
             println!(
                 "Eval {} vs {} ({} chunks x {} = {} tokens, {} NLL pos):",
                 pack.display(),
-                src.config().model_name,
+                model_name,
                 rep.chunks_checked,
                 clen,
                 rep.tokens_checked,
@@ -1917,6 +1989,100 @@ fn main() -> Result<()> {
             );
             if let Some(jpath) = json_out {
                 std::fs::write(&jpath, serde_json::to_string_pretty(&rep)?)?;
+            }
+        }
+
+        Command::CheckGemma4Golden {
+            model_dir,
+            golden_json,
+        } => {
+            let src = Gemma4SafetensorsDir::open(&model_dir)?;
+            let raw = std::fs::read_to_string(&golden_json)
+                .with_context(|| format!("reading {}", golden_json.display()))?;
+            let g: serde_json::Value = serde_json::from_str(&raw)?;
+            let ids: Vec<usize> = g["input_ids"]
+                .as_array()
+                .context("missing input_ids")?
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect();
+            let watch: Vec<usize> = g["layers_last_first16"]
+                .as_object()
+                .map(|m| m.keys().filter_map(|k| k.parse::<usize>().ok()).collect())
+                .unwrap_or_default();
+            let out = forward_gemma4_fp32_with_hooks(&src, &ids, &watch)?;
+            println!(
+                "=== Gemma4 FP32 Golden Check: {} ===",
+                src.config().model_name
+            );
+            if let Some(obj) = g["layers_last_first16"].as_object() {
+                for (k, val) in obj {
+                    let l: usize = k.parse()?;
+                    let ref_v: Vec<f32> = val
+                        .as_array()
+                        .context("layer array")?
+                        .iter()
+                        .filter_map(|x| x.as_f64().map(|f| f as f32))
+                        .collect();
+                    let got = &out.watched_last_hidden[&l][..ref_v.len()];
+                    let max_d = got
+                        .iter()
+                        .zip(ref_v.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    println!(
+                        "  layer {l:02}: max_abs_diff={max_d:.6e}  got[0..3]={:?}  ref[0..3]={:?}",
+                        &got[..3],
+                        &ref_v[..3]
+                    );
+                }
+            }
+            let ref_l64: Vec<f32> = g["logits_last_first64"]
+                .as_array()
+                .context("logits_last_first64")?
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect();
+            let got_l64 = &out.last_logits[..ref_l64.len()];
+            let max_l = got_l64
+                .iter()
+                .zip(ref_l64.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&a, &b) in got_l64.iter().zip(ref_l64.iter()) {
+                dot += f64::from(a) * f64::from(b);
+                na += f64::from(a) * f64::from(a);
+                nb += f64::from(b) * f64::from(b);
+            }
+            let cos64 = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            let mut ranked: Vec<(usize, f32)> =
+                out.last_logits.iter().copied().enumerate().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top5: Vec<(usize, f32)> = ranked.into_iter().take(5).collect();
+            println!("  logits[0..64]: max_abs_diff={max_l:.6e}  cos={cos64:.8}");
+            println!("  top5 got: {top5:?}");
+            if let Some(tref) = g["top16"].as_array() {
+                let r5: Vec<(u64, f64)> = tref
+                    .iter()
+                    .take(5)
+                    .map(|x| (x[0].as_u64().unwrap_or(0), x[1].as_f64().unwrap_or(0.0)))
+                    .collect();
+                println!("  top5 ref: {r5:?}");
+            }
+            if let Some(chat_arr) = g.get("chat_ids").and_then(|v| v.as_array()) {
+                let cids: Vec<usize> = chat_arr
+                    .iter()
+                    .filter_map(|v| v.as_u64().map(|x| x as usize))
+                    .collect();
+                let cout = forward_gemma4_fp32_with_hooks(&src, &cids, &[])?;
+                let mut cranked: Vec<(usize, f32)> =
+                    cout.last_logits.iter().copied().enumerate().collect();
+                cranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let ctop5: Vec<(usize, f32)> = cranked.into_iter().take(5).collect();
+                println!("  chat top5 got: {ctop5:?}");
             }
         }
     }
