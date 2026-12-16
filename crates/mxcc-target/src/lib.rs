@@ -1031,6 +1031,7 @@ impl Target for AriesMla100 {
                 "modelInputList": [ipt.name],
                 "modelOutputList": output_names,
                 "opset": graph.opset,
+                "recurrentStates": {},
                 "source": "onnx",
                 "srcShapeMap": shape_map,
             },

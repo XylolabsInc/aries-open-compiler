@@ -108,7 +108,7 @@ section_sent: u32                   // 0x78563412
 
 ### 5.2 Per-channel post-MAC parameters (`0xFF44`)
 
-512 bytes per 64 output channels in 8 channel-planar 64-byte stripes:
+512 bytes per 64 output channels in 8 channel-planar 64-byte stripes (Single-mode `0xFF44` blobs are zero-padded to 4 KiB page multiples so cold and single-tile `u=1` Param SRAM DMA loads transfer `4096 B` lines):
 
 - Stripes `0..2` (`+0x000..+0x0BF`): 24-bit signed two's-complement accumulator bias (`i24`, planar `b0[64], b1[64], b2[64]`)
 - Stripes `3..4` (`+0x0C0..+0x13F`): 16-bit unsigned normalized Q0.16 positive multiplier (`[32768..65535]`)
@@ -149,7 +149,8 @@ Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi
 | `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch setup (`0x0090_0000` region; sub-opcode maps not established) |
 | `0x68`, `0x6A`, `0x6B` | `BRANCH` / `NOP_STALL`, `BEQ`, `BLT` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x6800_0040_0000_0000` is stall/NOP; `0x6A`/`0x6B` drive `BR_6b` hardware loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`) and `0x77` = `CTRL_77` control register op |
+| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`) |
+| `0x77` | `CTRL_77` | Silicon-confirmed | Scalar control register op `hi = 0x7700_0000 | (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
 
 The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DEP u=1`, `DMA_LOAD`, `FENCE`, `BRANCH`) to DMA-load `0xFF40` from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.

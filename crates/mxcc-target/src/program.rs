@@ -121,6 +121,7 @@ pub(super) fn emit(
         .extend([Instruction::branch(0, 0x40), Instruction::fence()]);
     if core.core_id > 0 {
         p.words.extend([
+            Instruction::movi(54, 0x0060_0040),
             Instruction::movi(22, 0x0090_0000),
             Instruction::movi(23, 0x00a0_0000),
             Instruction::movi(43, 0x00b2_0000),

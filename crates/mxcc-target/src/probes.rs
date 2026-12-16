@@ -169,14 +169,14 @@ fn emit_probe_prologue(
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     if let Some((p_addr, p_len)) = params_ref {
-        let p_tiles = align_up(p_len, 512) / 512;
+        let p_pages = align_up(p_len.max(4096), 4096) / 4096;
         let movi_idx = insts.len();
         insts.push(Instruction::movi(
             26,
             (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
         ));
-        // 2D u=1 DMA (512B/line <= AXI4 4 KiB ceiling, matching AlexNet/MobileNetV2/Qwen2.5)
-        insts.push(Instruction::movi_pair(7, 6, p_tiles as u16, 512));
+        // 2D u=1 DMA (4096B/line page transfer matching MXQv7 Single streams)
+        insts.push(Instruction::movi_pair(7, 6, p_pages as u16, 4096));
         insts.push(Instruction::dep_first(
             0x0,
             0,
@@ -214,6 +214,9 @@ fn emit_probe_prologue(
 
     if with_engine_init {
         insts.extend(Instruction::single_core_engine_init());
+        insts.push(Instruction::ctrl_77(45, 0));
+        insts.push(Instruction::ctrl_77(44, 1));
+        insts.push(Instruction::movi(5, 0));
     }
 }
 
@@ -255,13 +258,7 @@ fn emit_single_tile_gemm_body(
         w_bank_off << 10
     };
 
-    // 1. Declare output ActSRAM region (0x0000_0000, ch=0xd, slot=0, umask=0x4)
-    insts.push(Instruction::movi(36, SRAM_ACT_0A));
-    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(29, act_bytes));
-    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
-
-    // 2. Load input activations DDR -> ActSRAM 0x0010_0000 via u=0 (ch=0x9)
+    // 1. Load input activations DDR -> ActSRAM 0x0010_0000 via u=0 (ch=0x9 first: 9, a, d, e)
     insts.push(Instruction::movi(43, SRAM_ACT_1A));
     insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
     insts.push(Instruction::movi(38, act_bytes));
@@ -285,7 +282,7 @@ fn emit_single_tile_gemm_body(
     patches.movi(in_addr, in_movi);
     patches.dma_load(in_addr, in_dma);
 
-    // 3. Hand off ActSRAM input region to u=3 (ch=0xa, umask=r0=0; exact Qwen2.5 [0x029d..0x02a0])
+    // 2. Hand off ActSRAM input region to u=3 (ch=0xa, umask=r0=0)
     insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
     insts.push(Instruction::dep_first(
         0x0,
@@ -295,7 +292,8 @@ fn emit_single_tile_gemm_body(
     ));
     insts.push(Instruction::dma_sync(3));
 
-    // 4. Load 64x64 weight tile DDR -> Weight SRAM (B1=0x00b2_0000 or B0=0x00b0_0000) via 2D u=1 DMA
+    // 3. Load 64x64 weight tile DDR -> Weight SRAM (B1=0x00b2_0000 or B0=0x00b0_0000) via 2D u=1 DMA
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     let w_movi = insts.len();
     insts.push(Instruction::movi(
         46,
@@ -314,7 +312,7 @@ fn emit_single_tile_gemm_body(
     patches.movi(w_addr, w_movi);
     patches.dma_load(w_addr, w_dma);
 
-    // 5. Release ActSRAM input to MAC via u=3 (sig=0x0105)
+    // 4. Release ActSRAM input to MAC via u=3 (sig=0x0105)
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -322,6 +320,12 @@ fn emit_single_tile_gemm_body(
         DEP_SYNC_ACT_MAC,
     ));
     insts.push(Instruction::dma_sync(3));
+
+    // 5. Declare output ActSRAM region (0x0000_0000, ch=0xd, slot=0, umask=0x4) after ch=0x9/0xa
+    insts.push(Instruction::movi(36, SRAM_ACT_0A));
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(29, act_bytes));
+    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
 
     // 6. Configure MAC special registers & scoreboard DEPs, then execute single-pass MAC_EXEC
     insts.push(Instruction::movi(51, 1));
@@ -821,13 +825,20 @@ fn build_probe_mxq(
     opt.recompute_checksums();
 
     let mma_json = serde_json::json!({
+        // Populate non-null recurrentStates and srcShapeMap for MXQv7 metadata readers while
+        // preserving the native mxcc-probe source tag (not claiming ONNX origin).
         "info": {
             "infTypeMap": { "sg1": "Deeplearning" },
             "layerOrder": ["sg1"],
             "modelInputList": ["input"],
             "modelOutputList": ["output"],
             "opset": 17,
+            "recurrentStates": {},
             "source": "mxcc-probe",
+            "srcShapeMap": {
+                "input": [1, in_hwc[0], in_hwc[1], in_hwc[2]],
+                "output": [1, out_hwc[0], out_hwc[1], out_hwc[2]],
+            },
             "probeName": name,
         },
         "provenance": {
@@ -1176,7 +1187,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         let out_addr = arena.alloc(64, 4096, 2);
         let w_packed = vec![0x5Au8; 4096];
         let w_addr = arena.alloc(w_packed.len(), 4096, 5);
-        let p_bytes = vec![0u8; 512];
+        let p_bytes = vec![0u8; 4096];
         let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
         let blobs = vec![
             BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
@@ -1185,7 +1196,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
 
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
-        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 4096)), true);
 
         // Load 4 KiB weights via u=1 (wait=0x0042, 2D dma_load_1d) WITHOUT MAC_EXEC
         let w_movi = insts.len();
@@ -1283,7 +1294,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         let out_addr = arena.alloc(64, 4096, 2);
         let w_packed = vec![0x5Au8; 4096];
         let w_addr = arena.alloc(w_packed.len(), 4096, 5);
-        let p_bytes = vec![0u8; 512];
+        let p_bytes = vec![0u8; 4096];
         let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
         let blobs = vec![
             BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
@@ -1292,7 +1303,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
 
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
-        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 4096)), true);
 
         // u=0 loads 64B -> ActSRAM 0x0010_0000 signaling u=5 | u=3 | u=0
         insts.push(Instruction::movi(43, SRAM_ACT_1A));
@@ -1441,14 +1452,16 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         let mult_pos = vec![32768u16; 64];
         let shift_nibs = vec![0u8; 64];
         let base_shift_hw = 22u8; // 32768 * 2^-(22 + 0 - 7) = 1.0 exact!
-        let p_bytes = encode_post_mac_params_direct(
+        let mut p_bytes = encode_post_mac_params_direct(
             &bias_i24,
             &mult_pos,
             &mult_pos,
             &shift_nibs,
             base_shift_hw,
         );
-        let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+        p_bytes.resize(align_up(p_bytes.len().max(4096), 4096), 0);
+        let p_len = p_bytes.len();
+        let p_addr = arena.alloc(p_len, 4096, 6);
 
         let blobs = vec![
             BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
@@ -1457,7 +1470,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
 
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
-        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, p_len)), true);
         emit_single_tile_gemm_body(
             &mut insts,
             &mut patches,
@@ -1532,14 +1545,16 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         let mult_pos: Vec<u16> = (0..n).map(|o| 36000u16 + (o as u16) * 320).collect();
         let shift_nibs: Vec<u8> = (0..n).map(|o| (o % 3) as u8).collect();
         let base_shift_hw = 27u8; // total shift = 27 + nib - 7 = 20..22 (divides ~1024..4096 -> clean INT8 range)
-        let p_bytes = encode_post_mac_params_direct(
+        let mut p_bytes = encode_post_mac_params_direct(
             &bias_i24,
             &mult_pos,
             &mult_pos,
             &shift_nibs,
             base_shift_hw,
         );
-        let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+        p_bytes.resize(align_up(p_bytes.len().max(4096), 4096), 0);
+        let p_len = p_bytes.len();
+        let p_addr = arena.alloc(p_len, 4096, 6);
 
         let blobs = vec![
             BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
@@ -1548,7 +1563,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
 
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
-        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, p_len)), true);
         emit_single_tile_gemm_body(
             &mut insts,
             &mut patches,
@@ -1630,14 +1645,16 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         let mult_pos: Vec<u16> = (0..n).map(|o| 40000u16 + (o as u16) * 256).collect();
         let shift_nibs: Vec<u8> = (0..n).map(|o| (o % 2) as u8).collect();
         let base_shift_hw = 26u8;
-        let p_bytes = encode_post_mac_params_direct(
+        let mut p_bytes = encode_post_mac_params_direct(
             &bias_i24,
             &mult_pos,
             &mult_pos,
             &shift_nibs,
             base_shift_hw,
         );
-        let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+        p_bytes.resize(align_up(p_bytes.len().max(4096), 4096), 0);
+        let p_len = p_bytes.len();
+        let p_addr = arena.alloc(p_len, 4096, 6);
 
         let blobs = vec![
             BinBlob::new(BlobKind::Weights, vec![single_loc(w_addr)], w_packed),
@@ -1646,7 +1663,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
 
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
-        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, 512)), true);
+        emit_probe_prologue(&mut insts, &mut patches, Some((p_addr, p_len)), true);
         emit_single_tile_gemm_body(
             &mut insts,
             &mut patches,
@@ -1743,13 +1760,14 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
         let mult_pos: Vec<u16> = (0..n).map(|o| 36000u16 + ((o % 64) as u16) * 320).collect();
         let shift_nibs: Vec<u8> = (0..n).map(|o| (o % 2) as u8).collect();
         let base_shift_hw = 28u8;
-        let p_bytes = encode_post_mac_params_direct(
+        let mut p_bytes = encode_post_mac_params_direct(
             &bias_i24,
             &mult_pos,
             &mult_pos,
             &shift_nibs,
             base_shift_hw,
         );
+        p_bytes.resize(align_up(p_bytes.len().max(4096), 4096), 0);
         let p_len = p_bytes.len();
         let p_addr = arena.alloc(p_len, 4096, 6);
 
@@ -1961,4 +1979,70 @@ pub fn emit_ax31_shape_probes() -> Vec<GeneratedProbe> {
             4,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mxcc_isa::validate_container;
+
+    #[test]
+    fn silicon_probe_suite_passes_single_mxqv7_compliance_validation() {
+        let probes = generate_silicon_probe_suite();
+        assert!(!probes.is_empty());
+        for p in &probes {
+            let rep = validate_container(&p.mxq);
+            assert!(
+                rep.is_ok() && rep.warnings().next().is_none(),
+                "probe {} failed validation: {:?}",
+                p.name,
+                rep.findings
+            );
+            let mma = p.mxq.mma[0].decode_json().expect("decode @MMA");
+            assert!(
+                mma["info"]["recurrentStates"].is_object(),
+                "probe {} missing info.recurrentStates",
+                p.name
+            );
+            assert!(
+                mma["info"]["srcShapeMap"].is_object(),
+                "probe {} missing info.srcShapeMap",
+                p.name
+            );
+            // Every Single stream that primes engines must emit CTRL_77 r45=0, r44=1 and
+            // movi(r5, 0) immediately adjacent after single_core_engine_init().
+            for blob in &p.mxq.bundles[0].blobs {
+                if blob.kind == BlobKind::Instructions {
+                    let insts = mxcc_isa::decode_stream(&blob.data).expect("decode_stream");
+                    if let Some(ei_idx) = insts
+                        .iter()
+                        .position(|w| w.hi == 0x0400_0000 && w.lo == 0x0020_0278)
+                    {
+                        let ei_end = ei_idx + 2;
+                        assert_eq!(
+                            insts.get(ei_end + 1),
+                            Some(&Instruction::ctrl_77(45, 0)),
+                            "probe {} missing adjacent CTRL_77 r45=0 at word {}",
+                            p.name,
+                            ei_end + 1
+                        );
+                        assert_eq!(
+                            insts.get(ei_end + 2),
+                            Some(&Instruction::ctrl_77(44, 1)),
+                            "probe {} missing adjacent CTRL_77 r44=1 at word {}",
+                            p.name,
+                            ei_end + 2
+                        );
+                        assert_eq!(
+                            insts.get(ei_end + 3),
+                            Some(&Instruction::movi(5, 0)),
+                            "probe {} missing adjacent movi(r5, 0) at word {}",
+                            p.name,
+                            ei_end + 3
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

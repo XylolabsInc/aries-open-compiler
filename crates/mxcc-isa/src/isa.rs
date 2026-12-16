@@ -163,7 +163,7 @@ impl Instruction {
                 flags: self.hi & 0x00ff_ffff,
                 mask: self.lo,
             },
-            0x70 => DecodedOp::Ctrl {
+            0x70 | 0x77 => DecodedOp::Ctrl {
                 raw_hi: self.hi & 0x00ff_ffff,
                 raw_lo: self.lo,
             },
@@ -436,6 +436,11 @@ impl Instruction {
             0x6a00_0000 | ((((ra as u32) & 0x3f) << 6) | ((rb as u32) & 0x3f)),
             target_byte_pc,
         )
+    }
+
+    /// Encode scalar control op `0x77` (`hi = 0x7700_0000 | reg`, `lo = mode`).
+    pub const fn ctrl_77(reg: u8, mode: u32) -> Self {
+        Self::new(0x7700_0000 | ((reg as u32) & 0x3f), mode)
     }
 
     /// Exact 48-word single-core engine priming sequence observed verbatim across public ARIES

@@ -69,7 +69,8 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Unconditional jump to byte-PC `lo`; `0x6800_0040_0000_0000` is `NOP_STALL` |
 | `0x6A`, `0x6B` | `BEQ`, `BLT` | Silicon-confirmed | Conditional branch (`r[hi[11:6]] == / < r[hi[5:0]]` -> `target_byte_pc = lo`); drives `BR_6b` hardware GEMM loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`), `0x77` = `CTRL_77` control register op, `0x00`/`0x02` = `DYN_DEP`, and `MAC_EXEC` W2 (`0x8000`) |
+| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`), `0x00`/`0x02` = `DYN_DEP`, and `MAC_EXEC` W2 (`0x8000`) |
+| `0x77` | `CTRL_77` | Silicon-confirmed | Scalar control op `hi = 0x7700_0000 | (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive `0x7C00_0000_0000_0000` words at end of stream) |
 
 ## `MAC_EXEC` 10-Register Format (`0x10..0x13`)
@@ -125,8 +126,19 @@ Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 
 
 - Modern 128-byte `0xFF14` bootstrap (`emit_imem_bootstrap`): 9 active words (`BRANCH 0x40`, `MOVI r8 = ddr_prog`, `NOP_STALL`, `MOVI_PAIR r6=0x1000, r7=chunks`, `MOVI r9 = 0x0080_0000 / 0x0880_0000`, `DEP u=1`, `DMA_LOAD u=1 DDR[r8]->IMEM[r9]`, `FENCE`, `BRANCH 0x08`) load `0xFF40` into IMEM and jump to word 1, preserving a re-entry branch.
 - Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older models overwrite `0x0880_0000` without restoring a re-entry trampoline on `HALT`, requiring IMEM reload before every call.
-- 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus `VEC` (`0x14`) and `SFU` (`0x18`) init cycles, drains scoreboard tokens (`0x0278`), and primes `ch=0x9`.
+- 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus `VEC` (`0x14`) and `SFU` (`0x18`) init cycles, drains scoreboard tokens (`0x0278`), and primes `ch=0x9`. Single streams immediately follow it with `CTRL_77` (`7700002d_00000000`, `7700002c_00000001`) and `MOVI r5, 0`.
 - 6-word `single_core_done_epilogue()`: drains DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words so firmware toggles `NPU_DONE_TOGGLE`.
+
+### Single-Mode MXQv7 Compliance and `Global4`/`Global8` Transition
+
+A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` cluster job stalls in `wait_done` (`core_st = 0x001B_0000`, `toggle = 0`) if it skips standard Single-mode cold-start and container invariants, even though the same stream succeeds from a fresh device reset. Observed root-cause defects in an earlier probe (`@RLC` kinds `3`/`4` instead of `5`/`6`, sub-4 KiB I/O offsets, `SRAM_08` output `ch=0xd` declared before input `ch=0x9`, `512 B` cold Param SRAM load, and omitted post-init `CTRL_77` + early `r5=0`) were fixed without driver or runtime changes and confirmed on MLA100 silicon (`5/5` consecutive `Global4 -> Single`, `Single -> Global4 -> Single`, `MobileNetV2 Global4 -> Single`, and `Global8 -> Single`, all bit-exact with zero timeouts).
+
+`mxcc validate` (`crates/mxcc-isa/src/validate.rs`) rejects regressions across four checks:
+
+1. Mode-matched `@RLC`/`@INB` region kinds map `Weights` to kind `5`/`6`, `Params`/`Lut`/`Instructions` to kind `6` (never `3`/`4`), and 4 KiB-align I/O regions (kinds `1`/`2`).
+2. `SRAM_08` descriptors in Single streams declare input `ch=0x9` before output `ch=0xd` (order `9, a, d, e`).
+3. Cold `u=1` Param SRAM (`0x0090_0000`) DMA transfers (and post-init single-line Param SRAM loads in streams without a prior cold Param load) set `r54 = 0x0060_0040` and load `4096 B` pages (`>= 4096 B` total).
+4. Streams using `single_core_engine_init()` emit adjacent `CTRL_77 r45=0` (`7700002d_00000000`) and `CTRL_77 r44=1` (`7700002c_00000001`) immediately after `engine_init`, followed immediately by `r5=0` whenever standalone `MOVI r5, 0` appears before the first `MAC_EXEC`.
 
 ### `0x8003` Tensor Boundary Format
 
@@ -146,7 +158,7 @@ Parts of the ARIES ISA not yet decoded to bit-exact compiler emission:
 
 1. `0x14` `VEC_EXEC` and `0x18` `SFU` lowering on `main`: probes on unmerged branch `feat/isa-truth-global4-mixed-v2` confirm core `VEC`/`SFU` modes (`copy`, `MaxPool`, `AvgPool`, 3x3 depthwise, `SFU` table/norm), `W2` (`0x8000`), and `DYN_DEP` (`0x00`/`0x02`), while `main` does not yet lower `Add`, SE broadcast multiply, `Softmax`, `RMSNorm`, or `RoPE`, so `skt/A.X-3.1-Light` runs non-linear layers on host while linear GEMMs run on NPU.
 2. Non-1x1 `MAC_EXEC` conv and depthwise fields on `main`: `regs[7]`/`regs[8]` 3x3 stride-1 conv and `0xFF48` depthwise launch are probed on `feat/isa-truth-global4-mixed-v2` (not yet merged to `main`); 128 bytes before SiLU depthwise weights in `EfficientNet-B0` and full 16-bit activation mode (`regs[9]`) remain open.
-3. `0x54` / `0x56` `PARAM_CFG`: full sub-opcode and register maps remain open (`0x70` = `GLOBAL_70` cluster barrier and `0x77` = `CTRL_77` control op are confirmed on unmerged branch `feat/isa-truth-global4-mixed-v2`).
+3. `0x54` / `0x56` `PARAM_CFG`: full sub-opcode and register maps remain open (`0x77` `CTRL_77` is on `main`; `0x70` `GLOBAL_70` cluster barrier is confirmed on unmerged branch `feat/isa-truth-global4-mixed-v2`).
 4. Multi-core `Global4` / `Global8` coordinator sync emission on `main`: `aries-open-runtime` runs precompiled `Global4`/`Global8` graphs bit-exact, and unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `Global4` gang-dispatch via `0x70` `GLOBAL_70` barriers, while compiler emission targeting Cluster 0 global IMEM `0x1_0880_0000` and Cluster 1 global IMEM `0x1_1880_0000` (core-relative `0x0880_0000`) is still open on `main`.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends is not decoded for `mxcc` emission.
 6. Hardware accumulator rounding edge cases: saturation and halfway-tie rounding match host sim bit-exact across all 17 micro-probes and 14 Layer-0 projections, without exhaustive sweeps across negative multipliers and extreme 24-bit accumulator overflows.
