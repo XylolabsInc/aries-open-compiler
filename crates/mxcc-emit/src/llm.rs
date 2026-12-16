@@ -1783,15 +1783,20 @@ fn compute_per_channel_out_scales(
         }
     }
     // Keep all 64 channels in each OC tile within the hardware 0xFF44 4-bit shift nibble range
-    // (<= 256x within any tile). Tighter headroom (1.25x) when calibrated on >=128 diverse tokens
-    // recovers ~0.57 extra bits of INT8 output precision without clipping unseen activations.
-    let headroom = if xs.len() >= 128 { 1.25f32 } else { 1.85f32 };
+    // (<= 256x within any tile) while protecting rarely-fired neurons from hard-clipping at INT8 127
+    // on unseen tokens (floor at 0.35x tile median gain, 1.60x headroom on >=128 calibration tokens).
+    let headroom = if xs.len() >= 128 { 1.60f32 } else { 1.85f32 };
     let mut out_scales = vec![0.0f32; oc];
+    let mut tile_vals = [0.0f32; 64];
     for blk in 0..oc.div_ceil(64) {
         let s0 = blk * 64;
         let s1 = (s0 + 64).min(oc);
+        let len = s1 - s0;
         let tmax = gmax[s0..s1].iter().copied().fold(1e-6f32, f32::max);
-        let floor = tmax / 256.0;
+        tile_vals[..len].copy_from_slice(&gmax[s0..s1]);
+        tile_vals[..len].sort_by(f32::total_cmp);
+        let tmed = tile_vals[len / 2];
+        let floor = (tmax / 256.0).max(tmed * 0.35);
         for o in s0..s1 {
             out_scales[o] = (gmax[o].max(floor) * headroom / 127.0).max(1e-7);
         }
@@ -2243,7 +2248,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             }
         }
     }
-    let lm_headroom = if total_tok >= 128 { 1.18f32 } else { 1.25f32 };
+    let lm_headroom = 1.35f32;
     let lm_uniform = (lm_gmax * lm_headroom / 127.0).max(1e-7);
     calib
         .out_scales
