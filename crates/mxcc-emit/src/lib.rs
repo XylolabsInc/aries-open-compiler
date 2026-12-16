@@ -1124,4 +1124,165 @@ mod tests {
             eval_h.mean_kl_div
         );
     }
+
+    #[test]
+    fn compile_llm_synthetic_qwen35_gdn_qgate_hadamard_gptq_global8_matches_fp32() {
+        use mxcc_container::MxqFile;
+        use mxcc_ext::{ArchFamily, MxqPackReader};
+        use mxcc_quant::WeightQuantMethod;
+        use mxcc_target::{CoreMode, verify_global_cluster_contract};
+
+        let cfg = LlamaConfig::synthetic_qwen35_tiny();
+        let model = SyntheticLlamaModel::generate(cfg, 0x35_35_35_08);
+        let c0 = [3usize, 19, 41, 7, 113, 211];
+        let c1 = [9usize, 55, 17, 102, 23, 88];
+        let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[&c0[..], &c1[..]],
+            None,
+            0.0,
+            8,
+            true,
+            2048,
+        )
+        .expect("qwen35 hadamard calib");
+
+        let opts = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 256,
+            },
+            core_mode: CoreMode::Global8,
+            fuse_qkv_mlp: true,
+            hadamard_max_block: 2048,
+            mixed_w8_layers: parse_layer_spec("0,3", 4).unwrap(),
+            mixed_w8_projs: parse_proj_spec("down_proj,o_proj,lm_head").unwrap(),
+            ..Default::default()
+        };
+        let (pack, sum) = compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib))
+            .expect("compile qwen35");
+        // 4 layers * 4 fused projections (3 GDN + 1 full_attn) + lm_head = 17 subgraphs
+        assert_eq!(sum.subgraphs_emitted, 17);
+
+        let reader = MxqPackReader::parse(&pack).expect("parse qwen35 pack");
+        let arch = reader
+            .manifest
+            .xylo_ext
+            .xylo_arch
+            .as_ref()
+            .expect("xylo_arch");
+        assert_eq!(arch.family, ArchFamily::Qwen3_5);
+        assert!(arch.tie_word_embeddings);
+        for name in [
+            "layer_00_gdn_in_proj.mxq",
+            "layer_00_gdn_out_proj.mxq",
+            "layer_00_gdn_in_proj_a",
+            "layer_00_gdn_in_proj_b",
+            "layer_00_gdn_conv1d",
+            "layer_00_gdn_a_log",
+            "layer_00_gdn_dt_bias",
+            "layer_00_gdn_norm",
+            "layer_03_qkv_proj.mxq",
+            "layer_03_q_norm",
+            "layer_03_k_norm",
+            "hadamard_max_block",
+        ] {
+            assert!(
+                reader.manifest.entries.iter().any(|e| e.name == name),
+                "missing Qwen3.5 entry '{name}'"
+            );
+        }
+        for ent in &reader.manifest.entries {
+            if ent.name.ends_with(".mxq") {
+                let raw = reader.read_entry(&ent.name).expect("read subgraph");
+                let mxq = MxqFile::parse(&raw).expect("parse subgraph");
+                verify_global_cluster_contract(&mxq)
+                    .unwrap_or_else(|e| panic!("{} failed global contract: {e}", ent.name));
+            }
+        }
+
+        // Verify bit-exact parity between fast batched eval_llm_mxqpack_chunks and verify_llama_mxqpack
+        let ver_slow = verify_llama_mxqpack(&model, &pack, &c0).expect("verify qwen35 slow");
+        let eval_fast =
+            eval_llm_mxqpack_chunks(&model, &pack, &[&c0[..]]).expect("eval qwen35 fast");
+        assert!(
+            (eval_fast.mean_kl_div - ver_slow.mean_kl_div).abs() < 1e-12,
+            "Qwen3.5 CachedAriesLinear KL drift vs simulate_mxq: fast={} slow={}",
+            eval_fast.mean_kl_div,
+            ver_slow.mean_kl_div
+        );
+        assert!(
+            (eval_fast.rmse - ver_slow.rmse).abs() < 1e-12,
+            "Qwen3.5 CachedAriesLinear RMSE drift vs simulate_mxq: fast={} slow={}",
+            eval_fast.rmse,
+            ver_slow.rmse
+        );
+        assert_eq!(eval_fast.top1_matches, ver_slow.top1_matches);
+        assert!(
+            eval_fast.mean_logit_cosine >= 0.99 && eval_fast.mean_kl_div < 0.03,
+            "Qwen3.5 Hadamard+GPTQ Global8 accuracy regression: cos={:.6} kl={:.6}",
+            eval_fast.mean_logit_cosine,
+            eval_fast.mean_kl_div
+        );
+
+        // Also exercise Qwen2.5 optional Q/K/V biases + ArchFamily::Qwen2_5 roundtrip
+        let mut q25_cfg = LlamaConfig::synthetic_tiny();
+        q25_cfg.model_name = "synthetic-qwen25-2L-256".to_string();
+        q25_cfg.model_type = "qwen2".to_string();
+        q25_cfg.num_key_value_heads = 2;
+        q25_cfg.tie_word_embeddings = true;
+        let q25_model = SyntheticLlamaModel::generate(q25_cfg, 0x25_25_25_05);
+        let (_, q25_calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &q25_model,
+            &[&c0[..]],
+            None,
+            0.0,
+            8,
+            true,
+            2048,
+        )
+        .expect("qwen25 calib");
+        let q25_opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::MseClip,
+            core_mode: CoreMode::Global8,
+            fuse_qkv_mlp: true,
+            hadamard_max_block: 2048,
+            ..Default::default()
+        };
+        let (q25_pack, _) =
+            compile_llama_to_mxqpack_calibrated(&q25_model, &q25_opts, Some(&q25_calib))
+                .expect("compile qwen25");
+        let q25_reader = MxqPackReader::parse(&q25_pack).expect("parse qwen25");
+        assert_eq!(
+            q25_reader
+                .manifest
+                .xylo_ext
+                .xylo_arch
+                .as_ref()
+                .unwrap()
+                .family,
+            ArchFamily::Qwen2_5
+        );
+        for bn in ["layer_00_q_bias", "layer_00_k_bias", "layer_00_v_bias"] {
+            assert!(
+                q25_reader.manifest.entries.iter().any(|e| e.name == bn),
+                "missing Qwen2.5 bias '{bn}'"
+            );
+        }
+        let q25_eval =
+            eval_llm_mxqpack_chunks(&q25_model, &q25_pack, &[&c0[..]]).expect("eval q25");
+        let q25_ver = verify_llama_mxqpack(&q25_model, &q25_pack, &c0).expect("ver q25");
+        assert!((q25_eval.mean_kl_div - q25_ver.mean_kl_div).abs() < 1e-12);
+        assert!(
+            q25_eval.mean_logit_cosine >= 0.999 && q25_eval.mean_kl_div < 0.005,
+            "Qwen2.5 QKV-bias regression: cos={:.6} kl={:.6}",
+            q25_eval.mean_logit_cosine,
+            q25_eval.mean_kl_div
+        );
+    }
 }

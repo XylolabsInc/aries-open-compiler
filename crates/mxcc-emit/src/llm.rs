@@ -41,12 +41,26 @@ fn default_model_type() -> String {
     "llama".to_string()
 }
 
-/// Parsed Llama/Qwen3 architecture configuration (compatible with Hugging Face `config.json`).
+fn default_tensor_prefix() -> String {
+    "model".to_string()
+}
+
+fn default_partial_rotary() -> f64 {
+    1.0
+}
+
+fn default_conv_k() -> usize {
+    4
+}
+
+/// Parsed Llama/Qwen3/Qwen3.5/Qwen2.5 architecture configuration (compatible with HF `config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaConfig {
     pub model_name: String,
     #[serde(default = "default_model_type")]
     pub model_type: String,
+    #[serde(default = "default_tensor_prefix")]
+    pub tensor_prefix: String,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
@@ -56,7 +70,25 @@ pub struct LlamaConfig {
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     pub rope_theta: f64,
+    #[serde(default = "default_partial_rotary")]
+    pub partial_rotary_factor: f64,
     pub rms_norm_eps: f32,
+    #[serde(default)]
+    pub zero_centered_norm: bool,
+    #[serde(default)]
+    pub attn_output_gate: bool,
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    #[serde(default)]
+    pub linear_num_key_heads: usize,
+    #[serde(default)]
+    pub linear_num_value_heads: usize,
+    #[serde(default)]
+    pub linear_key_head_dim: usize,
+    #[serde(default)]
+    pub linear_value_head_dim: usize,
+    #[serde(default = "default_conv_k")]
+    pub linear_conv_kernel_dim: usize,
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
     pub tie_word_embeddings: bool,
@@ -68,11 +100,57 @@ impl LlamaConfig {
         self.model_type.eq_ignore_ascii_case("qwen3")
     }
 
+    /// Returns `true` for Qwen3.5 hybrid Gated DeltaNet + gated full-attention models.
+    pub fn is_qwen3_5(&self) -> bool {
+        let low = self.model_type.to_ascii_lowercase();
+        low == "qwen3_5" || low == "qwen3_5_text"
+    }
+
+    /// Returns `true` when layer `l` is a Gated DeltaNet (`linear_attention`) layer.
+    pub fn is_linear_attn_layer(&self, l: usize) -> bool {
+        self.layer_types
+            .get(l)
+            .is_some_and(|t| t == "linear_attention")
+    }
+
+    /// Rotary head dimension (`head_dim * partial_rotary_factor`, e.g. `64` for Qwen3.5 `head_dim=256`).
+    pub fn rotary_dim(&self) -> usize {
+        let r = ((self.head_dim as f64) * self.partial_rotary_factor).round() as usize;
+        r.clamp(2, self.head_dim) & !1
+    }
+
+    /// Output dimension of `self_attn.q_proj` (`2 * num_heads * head_dim` when `attn_output_gate` is set).
+    pub fn q_proj_out_dim(&self) -> usize {
+        let q = self.num_attention_heads * self.head_dim;
+        if self.attn_output_gate { q * 2 } else { q }
+    }
+
+    /// Key dimension (`hk * dk`) of Gated DeltaNet `linear_attention` layers.
+    pub fn gdn_key_dim(&self) -> usize {
+        self.linear_num_key_heads * self.linear_key_head_dim
+    }
+
+    /// Value dimension (`hv * dv`) of Gated DeltaNet `linear_attention` layers.
+    pub fn gdn_val_dim(&self) -> usize {
+        self.linear_num_value_heads * self.linear_value_head_dim
+    }
+
+    /// Combined QKV dimension (`2 * key_dim + val_dim`) of `linear_attn.in_proj_qkv`.
+    pub fn gdn_qkv_dim(&self) -> usize {
+        2 * self.gdn_key_dim() + self.gdn_val_dim()
+    }
+
+    /// Build a safetensors tensor key under `self.tensor_prefix` (e.g., `model.` or `model.language_model.`).
+    pub fn tkey(&self, suffix: &str) -> String {
+        format!("{}.{suffix}", self.tensor_prefix)
+    }
+
     /// Exact configuration of `skt/A.X-3.1-Light` (7.26B, Apache-2.0).
     pub fn ax31_light() -> Self {
         Self {
             model_name: "skt/A.X-3.1-Light".to_string(),
             model_type: "llama".to_string(),
+            tensor_prefix: "model".to_string(),
             hidden_size: 4096,
             intermediate_size: 10880,
             num_hidden_layers: 32,
@@ -82,7 +160,16 @@ impl LlamaConfig {
             vocab_size: 102400,
             max_position_embeddings: 32768,
             rope_theta: 500_000.0,
+            partial_rotary_factor: 1.0,
             rms_norm_eps: 1e-5,
+            zero_centered_norm: false,
+            attn_output_gate: false,
+            layer_types: Vec::new(),
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
+            linear_conv_kernel_dim: 4,
             bos_token_id: Some(0),
             eos_token_ids: vec![0],
             tie_word_embeddings: false,
@@ -94,6 +181,7 @@ impl LlamaConfig {
         Self {
             model_name: "synthetic-llama-2L-256".to_string(),
             model_type: "llama".to_string(),
+            tensor_prefix: "model".to_string(),
             hidden_size: 256,
             intermediate_size: 512,
             num_hidden_layers: 2,
@@ -103,7 +191,16 @@ impl LlamaConfig {
             vocab_size: 512,
             max_position_embeddings: 2048,
             rope_theta: 500_000.0,
+            partial_rotary_factor: 1.0,
             rms_norm_eps: 1e-5,
+            zero_centered_norm: false,
+            attn_output_gate: false,
+            layer_types: Vec::new(),
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
+            linear_conv_kernel_dim: 4,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: false,
@@ -116,6 +213,7 @@ impl LlamaConfig {
         Self {
             model_name: "synthetic-qwen3-2L-256".to_string(),
             model_type: "qwen3".to_string(),
+            tensor_prefix: "model".to_string(),
             hidden_size: 256,
             intermediate_size: 512,
             num_hidden_layers: 2,
@@ -125,19 +223,71 @@ impl LlamaConfig {
             vocab_size: 512,
             max_position_embeddings: 4096,
             rope_theta: 1_000_000.0,
+            partial_rotary_factor: 1.0,
             rms_norm_eps: 1e-6,
+            zero_centered_norm: false,
+            attn_output_gate: false,
+            layer_types: Vec::new(),
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
+            linear_conv_kernel_dim: 4,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
         }
     }
 
-    /// Parse a Hugging Face `config.json` file for a Llama/Qwen3-family model.
-    pub fn from_hf_config_json(path: &Path, model_name_fallback: &str) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| EmitError::Other(format!("reading {}: {e}", path.display())))?;
-        let v: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| EmitError::Other(format!("parsing {}: {e}", path.display())))?;
+    /// Tiny deterministic 4-layer Qwen3.5 exercising 3:1 hybrid Gated DeltaNet (`hk=4, hv=8` repeat)
+    /// + gated full attention (`q_gate`, partial RoPE `0.25`, zero-centered RMSNorm, tied embeddings).
+    pub fn synthetic_qwen35_tiny() -> Self {
+        Self {
+            model_name: "synthetic-qwen35-4L-256".to_string(),
+            model_type: "qwen3_5_text".to_string(),
+            tensor_prefix: "model.language_model".to_string(),
+            hidden_size: 256,
+            intermediate_size: 512,
+            num_hidden_layers: 4,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            vocab_size: 512,
+            max_position_embeddings: 4096,
+            rope_theta: 10_000_000.0,
+            partial_rotary_factor: 0.25,
+            rms_norm_eps: 1e-6,
+            zero_centered_norm: true,
+            attn_output_gate: true,
+            layer_types: vec![
+                "linear_attention".to_string(),
+                "linear_attention".to_string(),
+                "linear_attention".to_string(),
+                "full_attention".to_string(),
+            ],
+            linear_num_key_heads: 4,
+            linear_num_value_heads: 8,
+            linear_key_head_dim: 64,
+            linear_value_head_dim: 64,
+            linear_conv_kernel_dim: 4,
+            bos_token_id: Some(1),
+            eos_token_ids: vec![2],
+            tie_word_embeddings: true,
+        }
+    }
+
+    /// Parse a Hugging Face `config.json` text (or embedded `.mxqpack` `config.json`) for
+    /// Llama, Qwen2.5, Qwen3, or Qwen3.5 (`text_config` nested or flat).
+    pub fn from_hf_config_str(text: &str, model_name_fallback: &str) -> Result<Self> {
+        let top: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| EmitError::Other(format!("parsing config: {e}")))?;
+        let has_text_cfg = top
+            .get("text_config")
+            .is_some_and(serde_json::Value::is_object);
+        let v = top
+            .get("text_config")
+            .filter(|x| x.is_object())
+            .unwrap_or(&top);
 
         let req_usize = |k: &str| -> Result<usize> {
             v.get(k)
@@ -166,10 +316,20 @@ impl LlamaConfig {
             .and_then(serde_json::Value::as_u64)
             .map(|x| x as usize)
             .unwrap_or(32768);
-        let rope_theta = v
-            .get("rope_theta")
+        let rope_params = v.get("rope_parameters").filter(|x| x.is_object());
+        let rope_theta = rope_params
+            .and_then(|rp| rp.get("rope_theta"))
             .and_then(serde_json::Value::as_f64)
+            .or_else(|| v.get("rope_theta").and_then(serde_json::Value::as_f64))
             .unwrap_or(500_000.0);
+        let partial_rotary_factor = rope_params
+            .and_then(|rp| rp.get("partial_rotary_factor"))
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                v.get("partial_rotary_factor")
+                    .and_then(serde_json::Value::as_f64)
+            })
+            .unwrap_or(1.0);
         let rms_norm_eps = v
             .get("rms_norm_eps")
             .and_then(serde_json::Value::as_f64)
@@ -177,9 +337,11 @@ impl LlamaConfig {
             .unwrap_or(1e-5);
         let bos_token_id = v
             .get("bos_token_id")
+            .or_else(|| top.get("bos_token_id"))
             .and_then(serde_json::Value::as_u64)
             .map(|x| x as u32);
-        let eos_token_ids = match v.get("eos_token_id") {
+        let eos_val = v.get("eos_token_id").or_else(|| top.get("eos_token_id"));
+        let eos_token_ids = match eos_val {
             Some(serde_json::Value::Number(n)) => {
                 n.as_u64().map(|x| x as u32).into_iter().collect()
             }
@@ -192,29 +354,97 @@ impl LlamaConfig {
         let tie_word_embeddings = v
             .get("tie_word_embeddings")
             .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                top.get("tie_word_embeddings")
+                    .and_then(serde_json::Value::as_bool)
+            })
             .unwrap_or(false);
         let model_type = v
             .get("model_type")
+            .or_else(|| top.get("model_type"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                let is_q3 = v
+                let archs = top
                     .get("architectures")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|a| {
-                        a.iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .any(|s| s.contains("Qwen3"))
-                    });
-                if is_q3 {
+                    .and_then(serde_json::Value::as_array);
+                if archs.is_some_and(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|s| s.contains("Qwen3_5"))
+                }) {
+                    "qwen3_5_text".to_string()
+                } else if archs.is_some_and(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .any(|s| s.contains("Qwen3"))
+                }) {
                     "qwen3".to_string()
                 } else {
                     "llama".to_string()
                 }
             });
-        let model_name = v
+        let is_q35 = {
+            let low = model_type.to_ascii_lowercase();
+            low == "qwen3_5" || low == "qwen3_5_text"
+        };
+        let zero_centered_norm = v
+            .get("zero_centered_norm")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(is_q35);
+        let attn_output_gate = v
+            .get("attn_output_gate")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(is_q35);
+        let layer_types: Vec<String> = v
+            .get("layer_types")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let linear_num_key_heads = v
+            .get("linear_num_key_heads")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(0);
+        let linear_num_value_heads = v
+            .get("linear_num_value_heads")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(0);
+        let linear_key_head_dim = v
+            .get("linear_key_head_dim")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(0);
+        let linear_value_head_dim = v
+            .get("linear_value_head_dim")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(0);
+        let linear_conv_kernel_dim = v
+            .get("linear_conv_kernel_dim")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as usize)
+            .unwrap_or(4);
+        let tensor_prefix = v
+            .get("tensor_prefix")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if has_text_cfg {
+                    "model.language_model".to_string()
+                } else {
+                    "model".to_string()
+                }
+            });
+        let model_name = top
             .get("_name_or_path")
+            .or_else(|| top.get("model_name"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or(model_name_fallback)
@@ -223,6 +453,7 @@ impl LlamaConfig {
         Ok(Self {
             model_name,
             model_type,
+            tensor_prefix,
             hidden_size,
             intermediate_size,
             num_hidden_layers,
@@ -232,11 +463,27 @@ impl LlamaConfig {
             vocab_size,
             max_position_embeddings,
             rope_theta,
+            partial_rotary_factor,
             rms_norm_eps,
+            zero_centered_norm,
+            attn_output_gate,
+            layer_types,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_conv_kernel_dim,
             bos_token_id,
             eos_token_ids,
             tie_word_embeddings,
         })
+    }
+
+    /// Parse a Hugging Face `config.json` file for a Llama/Qwen3/Qwen3.5-family model.
+    pub fn from_hf_config_json(path: &Path, model_name_fallback: &str) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| EmitError::Other(format!("reading {}: {e}", path.display())))?;
+        Self::from_hf_config_str(&text, model_name_fallback)
     }
 }
 
@@ -330,10 +577,14 @@ pub fn parse_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
             "up" | "up_proj" => "up_proj",
             "gate_up" | "gate_up_proj" => "gate_up_proj",
             "down" | "down_proj" => "down_proj",
+            "gdn_in" | "gdn_in_proj" => "gdn_in_proj",
+            "gdn_qkv" | "gdn_qkv_proj" | "in_proj_qkv" => "gdn_qkv_proj",
+            "gdn_z" | "gdn_z_proj" | "in_proj_z" => "gdn_z_proj",
+            "gdn_out" | "gdn_out_proj" | "out_proj" => "gdn_out_proj",
             "lm" | "lm_head" => "lm_head",
             other => {
                 return Err(EmitError::Other(format!(
-                    "unknown projection '{other}' in --mixed-w8-projs (expected q_proj, k_proj, v_proj, o_proj, qkv_proj, gate_proj, up_proj, gate_up_proj, down_proj, lm_head)"
+                    "unknown projection '{other}' in --mixed-w8-projs (expected q_proj, k_proj, v_proj, o_proj, qkv_proj, gate_proj, up_proj, gate_up_proj, down_proj, gdn_in_proj, gdn_qkv_proj, gdn_z_proj, gdn_out_proj, lm_head)"
                 )));
             }
         };
@@ -447,6 +698,15 @@ impl CompileLlmOptions {
             && (self.mixed_w8_projs.contains("gate_proj")
                 || self.mixed_w8_projs.contains("up_proj"))
         {
+            return 8;
+        }
+        if role == "gdn_in_proj"
+            && (self.mixed_w8_projs.contains("gdn_qkv_proj")
+                || self.mixed_w8_projs.contains("gdn_z_proj"))
+        {
+            return 8;
+        }
+        if role == "gdn_out_proj" && self.mixed_w8_projs.contains("o_proj") {
             return 8;
         }
         self.bits
@@ -606,11 +866,26 @@ fn index_safetensors_file(path: &Path, out: &mut HashMap<String, SafetensorEntry
 impl SafetensorsDir {
     /// Open a local Hugging Face checkpoint directory containing `config.json` and `*.safetensors`.
     pub fn open(dir: &Path) -> Result<Self> {
-        let fallback_name = dir
-            .file_name()
+        let fallback_name = if dir
+            .parent()
+            .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
-            .unwrap_or("llama-model");
-        let config = LlamaConfig::from_hf_config_json(&dir.join("config.json"), fallback_name)?;
+            == Some("snapshots")
+        {
+            dir.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|s| s.strip_prefix("models--").unwrap_or(s).replace("--", "/"))
+                .unwrap_or_else(|| "llama-model".to_string())
+        } else {
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("llama-model")
+                .to_string()
+        };
+        let mut config =
+            LlamaConfig::from_hf_config_json(&dir.join("config.json"), &fallback_name)?;
         let mut index = HashMap::new();
 
         let idx_path = dir.join("model.safetensors.index.json");
@@ -642,6 +917,12 @@ impl SafetensorsDir {
                 )));
             }
             index_safetensors_file(&single, &mut index)?;
+        }
+
+        if index.contains_key("model.language_model.embed_tokens.weight") {
+            config.tensor_prefix = "model.language_model".to_string();
+        } else if index.contains_key("model.embed_tokens.weight") {
+            config.tensor_prefix = "model".to_string();
         }
 
         Ok(Self {
@@ -768,10 +1049,11 @@ impl SyntheticLlamaModel {
             }
             (vec![rows, cols], v)
         }
-        fn make_norm(st: &mut u64, dim: usize) -> (Vec<usize>, Vec<f32>) {
+        fn make_norm(st: &mut u64, dim: usize, zero_centered: bool) -> (Vec<usize>, Vec<f32>) {
+            let base = if zero_centered { 0.0 } else { 1.0 };
             let mut v = Vec::with_capacity(dim);
             for _ in 0..dim {
-                v.push(1.0 + next_norm(st) * 0.08);
+                v.push(base + next_norm(st) * 0.08);
             }
             (vec![dim], v)
         }
@@ -780,63 +1062,140 @@ impl SyntheticLlamaModel {
         let inter = config.intermediate_size;
         let kv_dim = config.num_key_value_heads * config.head_dim;
         let q_dim = config.num_attention_heads * config.head_dim;
+        let q_proj_out = config.q_proj_out_dim();
         let inv_h = (1.0 / (h as f32)).sqrt();
         let inv_i = (1.0 / (inter as f32)).sqrt();
+        let zc = config.zero_centered_norm;
 
         let mut tensors = BTreeMap::new();
         tensors.insert(
-            "model.embed_tokens.weight".to_string(),
+            config.tkey("embed_tokens.weight"),
             make_mat(&mut st, config.vocab_size, h, 0.35),
         );
         for l in 0..config.num_hidden_layers {
             tensors.insert(
-                format!("model.layers.{l}.input_layernorm.weight"),
-                make_norm(&mut st, h),
+                config.tkey(&format!("layers.{l}.input_layernorm.weight")),
+                make_norm(&mut st, h, zc),
             );
-            tensors.insert(
-                format!("model.layers.{l}.self_attn.q_proj.weight"),
-                make_mat(&mut st, q_dim, h, inv_h),
-            );
-            tensors.insert(
-                format!("model.layers.{l}.self_attn.k_proj.weight"),
-                make_mat(&mut st, kv_dim, h, inv_h),
-            );
-            tensors.insert(
-                format!("model.layers.{l}.self_attn.v_proj.weight"),
-                make_mat(&mut st, kv_dim, h, inv_h),
-            );
-            if config.is_qwen3() {
+            if config.is_linear_attn_layer(l) {
+                let gdn_qkv = config.gdn_qkv_dim();
+                let gdn_val = config.gdn_val_dim();
+                let hv = config.linear_num_value_heads;
+                let dv = config.linear_value_head_dim;
+                let ck = config.linear_conv_kernel_dim;
+                let inv_v = (1.0 / (gdn_val as f32)).sqrt();
                 tensors.insert(
-                    format!("model.layers.{l}.self_attn.q_norm.weight"),
-                    make_norm(&mut st, config.head_dim),
+                    config.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+                    make_mat(&mut st, gdn_qkv, h, inv_h),
                 );
                 tensors.insert(
-                    format!("model.layers.{l}.self_attn.k_norm.weight"),
-                    make_norm(&mut st, config.head_dim),
+                    config.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")),
+                    make_mat(&mut st, gdn_val, h, inv_h),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")),
+                    make_mat(&mut st, hv, h, inv_h * 0.5),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")),
+                    make_mat(&mut st, hv, h, inv_h * 0.5),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")),
+                    (vec![gdn_qkv, 1, ck], make_mat(&mut st, gdn_qkv, ck, 0.25).1),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.A_log")),
+                    (
+                        vec![hv],
+                        (0..hv).map(|_| -1.5 + next_norm(&mut st) * 0.2).collect(),
+                    ),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.dt_bias")),
+                    (
+                        vec![hv],
+                        (0..hv).map(|_| -0.5 + next_norm(&mut st) * 0.2).collect(),
+                    ),
+                );
+                // linear_attn.norm.weight is one-centered even on Qwen3.5
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.norm.weight")),
+                    make_norm(&mut st, dv, false),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")),
+                    make_mat(&mut st, h, gdn_val, inv_v * 0.7),
+                );
+            } else {
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.self_attn.q_proj.weight")),
+                    make_mat(&mut st, q_proj_out, h, inv_h),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.self_attn.k_proj.weight")),
+                    make_mat(&mut st, kv_dim, h, inv_h),
+                );
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.self_attn.v_proj.weight")),
+                    make_mat(&mut st, kv_dim, h, inv_h),
+                );
+                if config.model_type.eq_ignore_ascii_case("qwen2") {
+                    tensors.insert(
+                        config.tkey(&format!("layers.{l}.self_attn.q_proj.bias")),
+                        (
+                            vec![q_proj_out],
+                            (0..q_proj_out).map(|_| next_norm(&mut st) * 0.25).collect(),
+                        ),
+                    );
+                    tensors.insert(
+                        config.tkey(&format!("layers.{l}.self_attn.k_proj.bias")),
+                        (
+                            vec![kv_dim],
+                            (0..kv_dim).map(|_| next_norm(&mut st) * 0.25).collect(),
+                        ),
+                    );
+                    tensors.insert(
+                        config.tkey(&format!("layers.{l}.self_attn.v_proj.bias")),
+                        (
+                            vec![kv_dim],
+                            (0..kv_dim).map(|_| next_norm(&mut st) * 0.25).collect(),
+                        ),
+                    );
+                }
+                if config.is_qwen3() || config.is_qwen3_5() {
+                    tensors.insert(
+                        config.tkey(&format!("layers.{l}.self_attn.q_norm.weight")),
+                        make_norm(&mut st, config.head_dim, zc),
+                    );
+                    tensors.insert(
+                        config.tkey(&format!("layers.{l}.self_attn.k_norm.weight")),
+                        make_norm(&mut st, config.head_dim, zc),
+                    );
+                }
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.self_attn.o_proj.weight")),
+                    make_mat(&mut st, h, q_dim, inv_h * 0.7),
                 );
             }
             tensors.insert(
-                format!("model.layers.{l}.self_attn.o_proj.weight"),
-                make_mat(&mut st, h, q_dim, inv_h * 0.7),
+                config.tkey(&format!("layers.{l}.post_attention_layernorm.weight")),
+                make_norm(&mut st, h, zc),
             );
             tensors.insert(
-                format!("model.layers.{l}.post_attention_layernorm.weight"),
-                make_norm(&mut st, h),
-            );
-            tensors.insert(
-                format!("model.layers.{l}.mlp.gate_proj.weight"),
+                config.tkey(&format!("layers.{l}.mlp.gate_proj.weight")),
                 make_mat(&mut st, inter, h, inv_h),
             );
             tensors.insert(
-                format!("model.layers.{l}.mlp.up_proj.weight"),
+                config.tkey(&format!("layers.{l}.mlp.up_proj.weight")),
                 make_mat(&mut st, inter, h, inv_h),
             );
             tensors.insert(
-                format!("model.layers.{l}.mlp.down_proj.weight"),
+                config.tkey(&format!("layers.{l}.mlp.down_proj.weight")),
                 make_mat(&mut st, h, inter, inv_i * 0.7),
             );
         }
-        tensors.insert("model.norm.weight".to_string(), make_norm(&mut st, h));
+        tensors.insert(config.tkey("norm.weight"), make_norm(&mut st, h, zc));
         if !config.tie_word_embeddings {
             tensors.insert(
                 "lm_head.weight".to_string(),
@@ -951,12 +1310,22 @@ fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
     }
 }
 
-fn rope_inplace(x: &mut [f32], head_dim: usize, pos: usize, rope_theta: f64) {
-    let half = head_dim / 2;
+fn rope_inplace_partial(
+    x: &mut [f32],
+    head_dim: usize,
+    rotary_dim: usize,
+    pos: usize,
+    rope_theta: f64,
+) {
+    let rdim = rotary_dim.min(head_dim) & !1;
+    let half = rdim / 2;
+    if half == 0 {
+        return;
+    }
     let mut cos = Vec::with_capacity(half);
     let mut sin = Vec::with_capacity(half);
     for i in 0..half {
-        let inv_freq = rope_theta.powf(-(2.0 * i as f64) / (head_dim as f64));
+        let inv_freq = rope_theta.powf(-(2.0 * i as f64) / (rdim as f64));
         let angle = (pos as f64) * inv_freq;
         cos.push(angle.cos() as f32);
         sin.push(angle.sin() as f32);
@@ -969,6 +1338,203 @@ fn rope_inplace(x: &mut [f32], head_dim: usize, pos: usize, rope_theta: f64) {
             head[i + half] = x2 * cos[i] + x1 * sin[i];
         }
     }
+}
+
+fn rope_inplace(x: &mut [f32], head_dim: usize, pos: usize, rope_theta: f64) {
+    rope_inplace_partial(x, head_dim, head_dim, pos, rope_theta);
+}
+
+#[inline]
+fn add_bias_inplace(x: &mut [f32], bias: Option<&[f32]>) {
+    if let Some(b) = bias {
+        for (xi, &bi) in x.iter_mut().zip(b.iter()) {
+            *xi += bi;
+        }
+    }
+}
+
+#[inline]
+fn adjust_zero_centered(mut w: Vec<f32>, zero_centered: bool) -> Vec<f32> {
+    if zero_centered {
+        for v in &mut w {
+            *v += 1.0;
+        }
+    }
+    w
+}
+
+/// Split interleaved `[num_heads, 2 * head_dim]` `q_proj` output into `(q[num_heads*head_dim], gate[num_heads*head_dim])`.
+fn split_q_gate_f32(qg: &[f32], n_heads: usize, head_dim: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut q = Vec::with_capacity(n_heads * head_dim);
+    let mut g = Vec::with_capacity(n_heads * head_dim);
+    for h in 0..n_heads {
+        let base = h * 2 * head_dim;
+        q.extend_from_slice(&qg[base..base + head_dim]);
+        g.extend_from_slice(&qg[base + head_dim..base + 2 * head_dim]);
+    }
+    (q, g)
+}
+
+#[inline]
+fn apply_sigmoid_gate_inplace(x: &mut [f32], gate: &[f32]) {
+    for (xi, &gi) in x.iter_mut().zip(gate.iter()) {
+        let sig = 1.0 / (1.0 + (-gi).exp());
+        *xi *= sig;
+    }
+}
+
+#[inline]
+fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+#[inline]
+fn silu_f32(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// Exact float32 causal Gated DeltaNet chunk evaluation matching Hugging Face `Qwen3_5GatedDeltaNet`.
+///
+/// Takes per-token `[T][conv_dim]` `raw_qkv`, `[T][val_dim]` `zs`, `[T][hv]` `a_vals` and `b_vals`,
+/// plus `conv1d_w [conv_dim * conv_k]`, `a_log [hv]`, `dt_bias [hv]`, and one-centered `norm_w [dv]`.
+/// Returns `[T][val_dim]` `core` outputs ready for `out_proj`.
+#[allow(clippy::too_many_arguments)]
+fn gdn_chunk_f32(
+    raw_qkv: &[Vec<f32>],
+    zs: &[Vec<f32>],
+    a_vals: &[Vec<f32>],
+    b_vals: &[Vec<f32>],
+    conv1d_w: &[f32],
+    a_log: &[f32],
+    dt_bias: &[f32],
+    norm_w: &[f32],
+    hk: usize,
+    hv: usize,
+    dk: usize,
+    dv: usize,
+    conv_k: usize,
+    eps: f32,
+) -> Vec<Vec<f32>> {
+    let seq_len = raw_qkv.len();
+    let key_dim = hk * dk;
+    let val_dim = hv * dv;
+    let conv_dim = 2 * key_dim + val_dim;
+    let rep = (hv / hk.max(1)).max(1);
+    let q_scale = (dk as f32).sqrt().recip();
+
+    // 1. Causal depthwise conv1d (left-padded with conv_k - 1 zeros) + SiLU
+    let mixed: Vec<Vec<f32>> = (0..seq_len)
+        .into_par_iter()
+        .map(|t| {
+            let mut dst = vec![0.0f32; conv_dim];
+            for c in 0..conv_dim {
+                let cw = &conv1d_w[c * conv_k..(c + 1) * conv_k];
+                let mut acc = 0.0f32;
+                for (j, &w_j) in cw.iter().enumerate() {
+                    let src_t = (t as isize) - ((conv_k - 1 - j) as isize);
+                    if src_t >= 0 {
+                        acc += raw_qkv[src_t as usize][c] * w_j;
+                    }
+                }
+                dst[c] = silu_f32(acc);
+            }
+            dst
+        })
+        .collect();
+
+    // 2. Recurrent Gated Delta Rule in float32 + one-centered gated RMSNorm (parallel over value heads)
+    let per_head: Vec<Vec<Vec<f32>>> = (0..hv)
+        .into_par_iter()
+        .map(|h| {
+            let kh = h / rep;
+            let mut state = vec![0.0f32; dk * dv];
+            let mut q_normed = vec![0.0f32; dk];
+            let mut k_normed = vec![0.0f32; dk];
+            let mut kv_mem = vec![0.0f32; dv];
+            let mut y_head = vec![0.0f32; dv];
+            let mut head_outs = Vec::with_capacity(seq_len);
+
+            for t in 0..seq_len {
+                let m = &mixed[t];
+                let z_h = &zs[t][h * dv..(h + 1) * dv];
+                let q_raw = &m[kh * dk..(kh + 1) * dk];
+                let k_raw = &m[key_dim + kh * dk..key_dim + (kh + 1) * dk];
+                let v_raw = &m[2 * key_dim + h * dv..2 * key_dim + (h + 1) * dv];
+
+                // L2 norm with eps = 1e-6 (exact torch_recurrent_gated_delta_rule)
+                let q_ss: f64 = q_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let q_inv = ((q_ss + 1e-6).sqrt().recip() as f32) * q_scale;
+                for i in 0..dk {
+                    q_normed[i] = q_raw[i] * q_inv;
+                }
+                let k_ss: f64 = k_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let k_inv = (k_ss + 1e-6).sqrt().recip() as f32;
+                for i in 0..dk {
+                    k_normed[i] = k_raw[i] * k_inv;
+                }
+
+                let beta = 1.0 / (1.0 + (-b_vals[t][h]).exp());
+                let g = -a_log[h].exp() * softplus_f32(a_vals[t][h] + dt_bias[h]);
+                let decay = g.exp();
+
+                for s in &mut state {
+                    *s *= decay;
+                }
+                kv_mem.fill(0.0);
+                for i in 0..dk {
+                    let ki = k_normed[i];
+                    let row = &state[i * dv..(i + 1) * dv];
+                    for j in 0..dv {
+                        kv_mem[j] += row[j] * ki;
+                    }
+                }
+                for i in 0..dk {
+                    let ki = k_normed[i];
+                    let row = &mut state[i * dv..(i + 1) * dv];
+                    for j in 0..dv {
+                        let delta_j = (v_raw[j] - kv_mem[j]) * beta;
+                        row[j] += ki * delta_j;
+                    }
+                }
+                y_head.fill(0.0);
+                for i in 0..dk {
+                    let qi = q_normed[i];
+                    let row = &state[i * dv..(i + 1) * dv];
+                    for j in 0..dv {
+                        y_head[j] += row[j] * qi;
+                    }
+                }
+
+                // One-centered RMSNorm(y_head, norm_w, eps) * SiLU(z_head)
+                let y_ms: f64 = y_head
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    / (dv as f64);
+                let y_inv = (y_ms + f64::from(eps)).sqrt().recip() as f32;
+                let mut dst_h = vec![0.0f32; dv];
+                for j in 0..dv {
+                    dst_h[j] = (y_head[j] * y_inv * norm_w[j]) * silu_f32(z_h[j]);
+                }
+                head_outs.push(dst_h);
+            }
+            head_outs
+        })
+        .collect();
+
+    let mut out = vec![vec![0.0f32; val_dim]; seq_len];
+    for (h, head_outs) in per_head.into_iter().enumerate() {
+        for (t, dst_h) in head_outs.into_iter().enumerate() {
+            out[t][h * dv..(h + 1) * dv].copy_from_slice(&dst_h);
+        }
+    }
+    out
 }
 
 fn swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
@@ -1273,7 +1839,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
     let n_layers = max_layers
         .unwrap_or(cfg.num_hidden_layers)
         .min(cfg.num_hidden_layers);
-    let (_, embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let (_, embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
 
     let mut chunk_lens = Vec::with_capacity(chunks.len());
     let mut total_tok = 0usize;
@@ -1290,79 +1856,258 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
 
     let mut calib = LlamaCalibData::default();
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let q_proj_dim = cfg.q_proj_out_dim();
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let rdim = cfg.rotary_dim();
     let verbose = cfg.hidden_size >= 1024;
 
     for l in 0..n_layers {
+        let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [calib-smooth] layer {l:02}/{n_layers:02} ({total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
+                "  [calib-smooth] layer {l:02}/{n_layers:02} ({}, {total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
+                if is_gdn { "gdn" } else { "attn" },
                 chunks.len()
             );
         }
-        let (_, in_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
-        let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
-        let (_, kw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
-        let (_, vw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
-        let q_norm = src
-            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
-            .map(|(_, v)| v);
-        let k_norm = src
-            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
-            .map(|(_, v)| v);
-        let (_, ow) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
-        let (_, post_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
-        let (_, gw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.gate_proj.weight"))?;
-        let (_, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
-        let (_, dw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.down_proj.weight"))?;
+        let in_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.input_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
+        let post_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_attention_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
+        let (_, gw) =
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.gate_proj.weight")))?;
+        let (_, uw) = src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.up_proj.weight")))?;
+        let (_, dw) =
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.down_proj.weight")))?;
 
         let xns: Vec<Vec<f32>> = h_states
             .iter()
             .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
             .collect();
-        let qs = matmul_batch_f32(&xns, &qw, q_dim, cfg.hidden_size);
-        let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
-        let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
 
-        let mut attns = Vec::with_capacity(total_tok);
-        let mut cursor = 0usize;
-        for &clen in &chunk_lens {
-            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-            for pos in 0..clen {
-                let idx = cursor + pos;
-                let mut q = qs[idx].clone();
-                let mut k = ks[idx].clone();
-                if let Some(ref qn) = q_norm {
-                    rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
-                }
-                if let Some(ref kn) = k_norm {
-                    rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
-                }
-                rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-                rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
-                k_cache.push(k);
-                v_cache.push(vs[idx].clone());
-                attns.push(attention_step_f32(
-                    &q,
-                    &k_cache,
-                    &v_cache,
-                    cfg.num_attention_heads,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                ));
-            }
-            cursor += clen;
-        }
+        let (xns_cal, attns_cal, s_qkv, s_o) = if is_gdn {
+            let conv_dim = cfg.gdn_qkv_dim();
+            let val_dim = cfg.gdn_val_dim();
+            let hv = cfg.linear_num_value_heads;
+            let (_, qkv_w) = src.read_tensor_f32(
+                &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+            )?;
+            let (_, z_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")))?;
+            let (_, a_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
+            let (_, b_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
+            let (_, conv_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+            let (_, a_log) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+            let (_, dt_bias) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+            let (_, gdn_norm) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+            let (_, out_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")))?;
 
-        let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
-        for (hv, ov) in h_states.iter_mut().zip(os.iter()) {
-            for (h_el, &o_el) in hv.iter_mut().zip(ov.iter()) {
-                *h_el += o_el;
+            let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
+            let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
+            let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
+            let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
+
+            let mut attns = Vec::with_capacity(total_tok);
+            let mut cursor = 0usize;
+            for &clen in &chunk_lens {
+                let c_out = gdn_chunk_f32(
+                    &qkv_raw[cursor..cursor + clen],
+                    &zs[cursor..cursor + clen],
+                    &as_[cursor..cursor + clen],
+                    &bs_[cursor..cursor + clen],
+                    &conv_w,
+                    &a_log,
+                    &dt_bias,
+                    &gdn_norm,
+                    cfg.linear_num_key_heads,
+                    hv,
+                    cfg.linear_key_head_dim,
+                    cfg.linear_value_head_dim,
+                    cfg.linear_conv_kernel_dim,
+                    cfg.rms_norm_eps,
+                );
+                attns.extend(c_out);
+                cursor += clen;
             }
-        }
+            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
+            for (hv_state, ov) in h_states.iter_mut().zip(os.iter()) {
+                for (h_el, &o_el) in hv_state.iter_mut().zip(ov.iter()) {
+                    *h_el += o_el;
+                }
+            }
+            let xns_cal = if hadamard_max_block > 1 {
+                fwht_vecs(&xns, hadamard_max_block)
+            } else {
+                xns
+            };
+            let attns_cal = if hadamard_max_block > 1 {
+                fwht_vecs(&attns, hadamard_max_block)
+            } else {
+                attns
+            };
+            let s_qkv = compute_smooth_group(
+                &xns_cal,
+                &[
+                    (&qkv_w, conv_dim, cfg.hidden_size),
+                    (&z_w, val_dim, cfg.hidden_size),
+                ],
+                smooth_alpha,
+            );
+            let s_o = compute_smooth_group(
+                &attns_cal,
+                &[(&out_w, cfg.hidden_size, val_dim)],
+                smooth_alpha,
+            );
+            calib.out_scales.insert(
+                format!("layer_{l:02}_gdn_qkv_proj"),
+                compute_per_channel_out_scales(&xns_cal, &qkv_raw, &s_qkv, conv_dim),
+            );
+            calib.out_scales.insert(
+                format!("layer_{l:02}_gdn_z_proj"),
+                compute_per_channel_out_scales(&xns_cal, &zs, &s_qkv, val_dim),
+            );
+            calib.out_scales.insert(
+                format!("layer_{l:02}_gdn_out_proj"),
+                compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
+            );
+            (xns_cal, attns_cal, s_qkv, s_o)
+        } else {
+            let (_, qw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+            let (_, kw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+            let (_, vw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+            let q_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")))?
+                .map(|(_, v)| v);
+            let k_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")))?
+                .map(|(_, v)| v);
+            let v_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")))?
+                .map(|(_, v)| v);
+            let q_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.self_attn.q_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let k_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.self_attn.k_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let (_, ow) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.o_proj.weight")))?;
+
+            let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
+            let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
+            let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+
+            let mut attns = Vec::with_capacity(total_tok);
+            let mut cursor = 0usize;
+            for &clen in &chunk_lens {
+                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                for pos in 0..clen {
+                    let idx = cursor + pos;
+                    let mut q_raw = qs[idx].clone();
+                    let mut k = ks[idx].clone();
+                    let mut v = vs[idx].clone();
+                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                    add_bias_inplace(&mut k, k_bias.as_deref());
+                    add_bias_inplace(&mut v, v_bias.as_deref());
+                    let (mut q, gate_opt) = if cfg.attn_output_gate {
+                        let (qq, gg) =
+                            split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
+                        (qq, Some(gg))
+                    } else {
+                        (q_raw, None)
+                    };
+                    if let Some(ref qn) = q_norm {
+                        rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                    }
+                    if let Some(ref kn) = k_norm {
+                        rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                    }
+                    rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                    rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                    k_cache.push(k);
+                    v_cache.push(v);
+                    let mut attn = attention_step_f32(
+                        &q,
+                        &k_cache,
+                        &v_cache,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                    );
+                    if let Some(ref gate) = gate_opt {
+                        apply_sigmoid_gate_inplace(&mut attn, gate);
+                    }
+                    attns.push(attn);
+                }
+                cursor += clen;
+            }
+
+            let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+            for (hv_state, ov) in h_states.iter_mut().zip(os.iter()) {
+                for (h_el, &o_el) in hv_state.iter_mut().zip(ov.iter()) {
+                    *h_el += o_el;
+                }
+            }
+            let xns_cal = if hadamard_max_block > 1 {
+                fwht_vecs(&xns, hadamard_max_block)
+            } else {
+                xns
+            };
+            let attns_cal = if hadamard_max_block > 1 {
+                fwht_vecs(&attns, hadamard_max_block)
+            } else {
+                attns
+            };
+            let s_qkv = compute_smooth_group(
+                &xns_cal,
+                &[
+                    (&qw, q_proj_dim, cfg.hidden_size),
+                    (&kw, kv_dim, cfg.hidden_size),
+                    (&vw, kv_dim, cfg.hidden_size),
+                ],
+                smooth_alpha,
+            );
+            let s_o =
+                compute_smooth_group(&attns_cal, &[(&ow, cfg.hidden_size, q_dim)], smooth_alpha);
+            calib.out_scales.insert(
+                format!("layer_{l:02}_q_proj"),
+                compute_per_channel_out_scales(&xns_cal, &qs, &s_qkv, q_proj_dim),
+            );
+            calib.out_scales.insert(
+                format!("layer_{l:02}_k_proj"),
+                compute_per_channel_out_scales(&xns_cal, &ks, &s_qkv, kv_dim),
+            );
+            calib.out_scales.insert(
+                format!("layer_{l:02}_v_proj"),
+                compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
+            );
+            calib.out_scales.insert(
+                format!("layer_{l:02}_o_proj"),
+                compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
+            );
+            (xns_cal, attns_cal, s_qkv, s_o)
+        };
 
         let xn2s: Vec<Vec<f32>> = h_states
             .iter()
@@ -1382,16 +2127,6 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             }
         }
 
-        let xns_cal = if hadamard_max_block > 1 {
-            fwht_vecs(&xns, hadamard_max_block)
-        } else {
-            xns
-        };
-        let attns_cal = if hadamard_max_block > 1 {
-            fwht_vecs(&attns, hadamard_max_block)
-        } else {
-            attns
-        };
         let xn2s_cal = if hadamard_max_block > 1 {
             fwht_vecs(&xn2s, hadamard_max_block)
         } else {
@@ -1403,16 +2138,6 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             sws
         };
 
-        let s_qkv = compute_smooth_group(
-            &xns_cal,
-            &[
-                (&qw, q_dim, cfg.hidden_size),
-                (&kw, kv_dim, cfg.hidden_size),
-                (&vw, kv_dim, cfg.hidden_size),
-            ],
-            smooth_alpha,
-        );
-        let s_o = compute_smooth_group(&attns_cal, &[(&ow, cfg.hidden_size, q_dim)], smooth_alpha);
         let s_gu = compute_smooth_group(
             &xn2s_cal,
             &[
@@ -1427,22 +2152,6 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             smooth_alpha,
         );
 
-        calib.out_scales.insert(
-            format!("layer_{l:02}_q_proj"),
-            compute_per_channel_out_scales(&xns_cal, &qs, &s_qkv, q_dim),
-        );
-        calib.out_scales.insert(
-            format!("layer_{l:02}_k_proj"),
-            compute_per_channel_out_scales(&xns_cal, &ks, &s_qkv, kv_dim),
-        );
-        calib.out_scales.insert(
-            format!("layer_{l:02}_v_proj"),
-            compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
-        );
-        calib.out_scales.insert(
-            format!("layer_{l:02}_o_proj"),
-            compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
-        );
         calib.out_scales.insert(
             format!("layer_{l:02}_gate_proj"),
             compute_per_channel_out_scales(&xn2s_cal, &gs, &s_gu, cfg.intermediate_size),
@@ -1480,9 +2189,12 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
         }
     }
 
-    let (_, final_norm) = src.read_tensor_f32("model.norm.weight")?;
+    let final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
     let (_, lm_head_w) = if cfg.tie_word_embeddings {
-        src.read_tensor_f32("model.embed_tokens.weight")?
+        src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
     } else {
         src.read_tensor_f32("lm_head.weight")?
     };
@@ -1618,7 +2330,7 @@ pub fn forward_llama_fp32_with_calib(
     let n_layers = max_layers
         .unwrap_or(cfg.num_hidden_layers)
         .min(cfg.num_hidden_layers);
-    let (_, embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let (_, embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
 
     let mut h_states: Vec<Vec<f32>> = token_ids
         .iter()
@@ -1629,9 +2341,6 @@ pub fn forward_llama_fp32_with_calib(
         .collect();
 
     // Track per-projection homogeneous peak gain: max_t(max(|y_t|) / max(|x_t|)).
-    // Because Llama linear projections have zero bias, compiling with in_scale = 1/127 and
-    // out_scale = (gain_max * 1.10) / 127 lets runtime per-token dynamic scaling normalize every
-    // token to full [-127, +127] range without clipping on start-token outliers or crushing normal tokens.
     let mut gain_max: BTreeMap<String, f32> = BTreeMap::new();
     let mut track = |name: &str, inp: &[f32], out: &[f32]| {
         let mi = inp.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
@@ -1643,73 +2352,176 @@ pub fn forward_llama_fp32_with_calib(
         }
     };
 
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let q_proj_dim = cfg.q_proj_out_dim();
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let rdim = cfg.rotary_dim();
     let verbose = cfg.hidden_size >= 1024;
     for l in 0..n_layers {
+        let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [calib] layer {l:02}/{n_layers:02} ({} tokens)...",
+                "  [calib] layer {l:02}/{n_layers:02} ({}, {} tokens)...",
+                if is_gdn { "gdn" } else { "attn" },
                 token_ids.len()
             );
         }
-        let (_, in_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
-        let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
-        let (_, kw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
-        let (_, vw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
-        let q_norm = src
-            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
-            .map(|(_, v)| v);
-        let k_norm = src
-            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
-            .map(|(_, v)| v);
-        let (_, ow) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
-        let (_, post_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
-        let (_, gw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.gate_proj.weight"))?;
-        let (_, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
-        let (_, dw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.down_proj.weight"))?;
+        let in_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.input_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
+        let post_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_attention_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
+        let (_, gw) =
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.gate_proj.weight")))?;
+        let (_, uw) = src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.up_proj.weight")))?;
+        let (_, dw) =
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.down_proj.weight")))?;
 
-        let q_dim = cfg.num_attention_heads * cfg.head_dim;
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let xns: Vec<Vec<f32>> = h_states
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
+            .collect();
 
-        let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-        let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+        if is_gdn {
+            let conv_dim = cfg.gdn_qkv_dim();
+            let val_dim = cfg.gdn_val_dim();
+            let hv = cfg.linear_num_value_heads;
+            let (_, qkv_w) = src.read_tensor_f32(
+                &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+            )?;
+            let (_, z_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")))?;
+            let (_, a_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
+            let (_, b_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
+            let (_, conv_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+            let (_, a_log) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+            let (_, dt_bias) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+            let (_, gdn_norm) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+            let (_, out_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")))?;
 
-        for (pos, h_vec) in h_states.iter_mut().enumerate() {
-            let xn = rms_norm_f32(h_vec, &in_ln, cfg.rms_norm_eps);
-
-            let mut q = matvec_f32(&xn, &qw, q_dim, cfg.hidden_size);
-            let mut k = matvec_f32(&xn, &kw, kv_dim, cfg.hidden_size);
-            let v = matvec_f32(&xn, &vw, kv_dim, cfg.hidden_size);
-            track(&format!("layer_{l:02}_q_proj"), &xn, &q);
-            track(&format!("layer_{l:02}_k_proj"), &xn, &k);
-            track(&format!("layer_{l:02}_v_proj"), &xn, &v);
-
-            if let Some(ref qn) = q_norm {
-                rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+            let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
+            let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
+            let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
+            let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
+            for t in 0..xns.len() {
+                track(&format!("layer_{l:02}_gdn_qkv_proj"), &xns[t], &qkv_raw[t]);
+                track(&format!("layer_{l:02}_gdn_z_proj"), &xns[t], &zs[t]);
             }
-            if let Some(ref kn) = k_norm {
-                rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
-            }
-            rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-            rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
-            k_cache.push(k);
-            v_cache.push(v);
-
-            let attn = attention_step_f32(
-                &q,
-                &k_cache,
-                &v_cache,
-                cfg.num_attention_heads,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
+            let attns = gdn_chunk_f32(
+                &qkv_raw,
+                &zs,
+                &as_,
+                &bs_,
+                &conv_w,
+                &a_log,
+                &dt_bias,
+                &gdn_norm,
+                cfg.linear_num_key_heads,
+                hv,
+                cfg.linear_key_head_dim,
+                cfg.linear_value_head_dim,
+                cfg.linear_conv_kernel_dim,
+                cfg.rms_norm_eps,
             );
-            let o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
-            track(&format!("layer_{l:02}_o_proj"), &attn, &o_out);
-            for i in 0..cfg.hidden_size {
-                h_vec[i] += o_out[i];
+            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
+            for t in 0..h_states.len() {
+                track(&format!("layer_{l:02}_gdn_out_proj"), &attns[t], &os[t]);
+                for i in 0..cfg.hidden_size {
+                    h_states[t][i] += os[t][i];
+                }
             }
+        } else {
+            let (_, qw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+            let (_, kw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+            let (_, vw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+            let q_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")))?
+                .map(|(_, v)| v);
+            let k_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")))?
+                .map(|(_, v)| v);
+            let v_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")))?
+                .map(|(_, v)| v);
+            let q_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.self_attn.q_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let k_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.self_attn.k_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let (_, ow) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.o_proj.weight")))?;
 
+            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+
+            for (pos, (h_vec, xn)) in h_states.iter_mut().zip(xns.iter()).enumerate() {
+                let mut q_raw = matvec_f32(xn, &qw, q_proj_dim, cfg.hidden_size);
+                let mut k = matvec_f32(xn, &kw, kv_dim, cfg.hidden_size);
+                let mut v = matvec_f32(xn, &vw, kv_dim, cfg.hidden_size);
+                track(&format!("layer_{l:02}_q_proj"), xn, &q_raw);
+                track(&format!("layer_{l:02}_k_proj"), xn, &k);
+                track(&format!("layer_{l:02}_v_proj"), xn, &v);
+                add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                add_bias_inplace(&mut k, k_bias.as_deref());
+                add_bias_inplace(&mut v, v_bias.as_deref());
+
+                let (mut q, gate_opt) = if cfg.attn_output_gate {
+                    let (qq, gg) = split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
+                    (qq, Some(gg))
+                } else {
+                    (q_raw, None)
+                };
+                if let Some(ref qn) = q_norm {
+                    rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                }
+                if let Some(ref kn) = k_norm {
+                    rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                }
+                rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                k_cache.push(k);
+                v_cache.push(v);
+
+                let mut attn = attention_step_f32(
+                    &q,
+                    &k_cache,
+                    &v_cache,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                );
+                if let Some(ref gate) = gate_opt {
+                    apply_sigmoid_gate_inplace(&mut attn, gate);
+                }
+                let o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
+                track(&format!("layer_{l:02}_o_proj"), &attn, &o_out);
+                for i in 0..cfg.hidden_size {
+                    h_vec[i] += o_out[i];
+                }
+            }
+        }
+
+        for h_vec in &mut h_states {
             let xn2 = rms_norm_f32(h_vec, &post_ln, cfg.rms_norm_eps);
             let gate = matvec_f32(&xn2, &gw, cfg.intermediate_size, cfg.hidden_size);
             let up = matvec_f32(&xn2, &uw, cfg.intermediate_size, cfg.hidden_size);
@@ -1725,9 +2537,12 @@ pub fn forward_llama_fp32_with_calib(
         }
     }
 
-    let (_, final_norm) = src.read_tensor_f32("model.norm.weight")?;
+    let final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
     let (_, lm_head_w) = if cfg.tie_word_embeddings {
-        src.read_tensor_f32("model.embed_tokens.weight")?
+        src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
     } else {
         src.read_tensor_f32("lm_head.weight")?
     };
@@ -1772,7 +2587,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         .with_compression(opts.compression);
 
     // 1. Add host-resident token embedding table (BF16 when large to save 50% disk, FP32 when small)
-    let (_, embed_w) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let (_, embed_w) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
     let use_bf16_embed = embed_w.len() > 4 * 1024 * 1024;
     let (embed_dtype, embed_bytes) = if use_bf16_embed {
         (HostTensorDtype::Bf16, f32_slice_to_bf16_bytes(&embed_w))
@@ -2004,13 +2819,16 @@ pub fn compile_llama_to_mxqpack_calibrated(
     };
 
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let q_proj_dim = cfg.q_proj_out_dim();
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
     let verbose = cfg.hidden_size >= 1024;
     for l in 0..n_layers {
+        let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [compile] layer {l:02}/{n_layers:02} (shards={oc_shards}, fused={})...",
+                "  [compile] layer {l:02}/{n_layers:02} ({}, shards={oc_shards}, fused={})...",
+                if is_gdn { "gdn" } else { "attn" },
                 opts.fuse_qkv_mlp
             );
         }
@@ -2040,8 +2858,11 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map(Vec::as_slice);
 
         // Zero-cost SmoothQuant fold into input_layernorm: gamma_eff[c] = gamma[c] / s_qkv[c]
-        let (_, mut in_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
+        let mut in_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.input_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
         if let Some(sv) = s_qkv {
             for (g, &s) in in_ln.iter_mut().zip(sv.iter()) {
                 *g /= s;
@@ -2059,148 +2880,346 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map_err(|e| EmitError::Other(e.to_string()))?;
         host_tensors_emitted += 1;
 
-        let v_rms = if opts.fuse_qkv_mlp {
-            let (qs, qw) =
-                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
-            let (ks, kw) =
-                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
-            let (vs, vw) =
-                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
-            if qs != [q_dim, cfg.hidden_size]
-                || ks != [kv_dim, cfg.hidden_size]
-                || vs != [kv_dim, cfg.hidden_size]
-            {
-                return Err(EmitError::Other(format!(
-                    "layer {l} QKV weight shape mismatch: q={qs:?} k={ks:?} v={vs:?}"
-                )));
-            }
-            let mut w_qkv = Vec::with_capacity((q_dim + 2 * kv_dim) * cfg.hidden_size);
-            w_qkv.extend_from_slice(&qw);
-            w_qkv.extend_from_slice(&kw);
-            w_qkv.extend_from_slice(&vw);
-            drop((qw, kw, vw));
-            let fused_out: Option<Vec<f32>> = calib.and_then(|c| {
-                let q_o = c.out_scales.get(&format!("layer_{l:02}_q_proj"))?;
-                let k_o = c.out_scales.get(&format!("layer_{l:02}_k_proj"))?;
-                let v_o = c.out_scales.get(&format!("layer_{l:02}_v_proj"))?;
-                if q_o.len() == q_dim && k_o.len() == kv_dim && v_o.len() == kv_dim {
-                    let mut all = Vec::with_capacity(q_dim + 2 * kv_dim);
-                    all.extend_from_slice(q_o);
-                    all.extend_from_slice(k_o);
-                    all.extend_from_slice(v_o);
-                    Some(all)
-                } else {
-                    None
-                }
-            });
-            compile_proj(
-                &mut builder,
-                &format!("layer_{l:02}_qkv_proj"),
-                "qkv_proj",
-                ProjWeights::Fused(w_qkv, fused_out.as_deref()),
-                q_dim + 2 * kv_dim,
-                cfg.hidden_size,
-                opts.effective_bits_for(Some(l), "qkv_proj"),
-                in_ln_rms,
-                s_qkv,
-                acts_qkv,
-            )?
-        } else {
-            let _q_rms = compile_proj(
-                &mut builder,
-                &format!("layer_{l:02}_q_proj"),
-                "q_proj",
-                ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.q_proj.weight")),
-                q_dim,
-                cfg.hidden_size,
-                opts.effective_bits_for(Some(l), "q_proj"),
-                in_ln_rms,
-                s_qkv,
-                acts_qkv,
-            )?;
-            let _k_rms = compile_proj(
-                &mut builder,
-                &format!("layer_{l:02}_k_proj"),
-                "k_proj",
-                ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.k_proj.weight")),
-                kv_dim,
-                cfg.hidden_size,
-                opts.effective_bits_for(Some(l), "k_proj"),
-                in_ln_rms,
-                s_qkv,
-                acts_qkv,
-            )?;
-            compile_proj(
-                &mut builder,
-                &format!("layer_{l:02}_v_proj"),
-                "v_proj",
-                ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.v_proj.weight")),
-                kv_dim,
-                cfg.hidden_size,
-                opts.effective_bits_for(Some(l), "v_proj"),
-                in_ln_rms,
-                s_qkv,
-                acts_qkv,
-            )?
-        };
-        // Optional Qwen3 per-head Q/K RMSNorm weights (applied before RoPE on host)
-        if let Some((_, qn)) =
-            src.read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
-        {
-            builder
-                .add_host_tensor(
-                    format!("layer_{l:02}_q_norm"),
-                    HostTensorDtype::Fp32,
-                    vec![qn.len() as u64],
-                    &f32_slice_to_le_bytes(&qn),
-                )
-                .map_err(|e| EmitError::Other(e.to_string()))?;
-            host_tensors_emitted += 1;
-        }
-        if let Some((_, kn)) =
-            src.read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
-        {
-            builder
-                .add_host_tensor(
-                    format!("layer_{l:02}_k_norm"),
-                    HostTensorDtype::Fp32,
-                    vec![kn.len() as u64],
-                    &f32_slice_to_le_bytes(&kn),
-                )
-                .map_err(|e| EmitError::Other(e.to_string()))?;
-            host_tensors_emitted += 1;
-        }
+        if is_gdn {
+            let conv_dim = cfg.gdn_qkv_dim();
+            let val_dim = cfg.gdn_val_dim();
+            let hv = cfg.linear_num_value_heads;
+            let dv = cfg.linear_value_head_dim;
+            let conv_k = cfg.linear_conv_kernel_dim;
 
-        if let Some(sv) = s_o
-            && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
-        {
-            let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
-            builder
-                .add_host_tensor(
-                    format!("layer_{l:02}_o_in_smooth_inv"),
-                    HostTensorDtype::Fp32,
-                    vec![q_dim as u64],
-                    &f32_slice_to_le_bytes(&inv),
-                )
-                .map_err(|e| EmitError::Other(e.to_string()))?;
-            host_tensors_emitted += 1;
+            // Tiny GDN recurrent control projections (in_proj_a/b) and conv/decay/norm stay FP32 on host
+            let (_, mut a_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
+            let (_, mut b_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
+            if let Some(sv) = s_qkv
+                && sv.len() == cfg.hidden_size
+                && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
+            {
+                for row in a_w.chunks_exact_mut(cfg.hidden_size) {
+                    for (w, &s) in row.iter_mut().zip(sv.iter()) {
+                        *w *= s;
+                    }
+                }
+                for row in b_w.chunks_exact_mut(cfg.hidden_size) {
+                    for (w, &s) in row.iter_mut().zip(sv.iter()) {
+                        *w *= s;
+                    }
+                }
+            }
+            let (_, conv_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+            let (_, a_log) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+            let (_, dt_bias) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+            let (_, gdn_norm) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+
+            for (name, shape, data) in [
+                (
+                    format!("layer_{l:02}_gdn_in_proj_a"),
+                    vec![hv as u64, cfg.hidden_size as u64],
+                    &a_w,
+                ),
+                (
+                    format!("layer_{l:02}_gdn_in_proj_b"),
+                    vec![hv as u64, cfg.hidden_size as u64],
+                    &b_w,
+                ),
+                (
+                    format!("layer_{l:02}_gdn_conv1d"),
+                    vec![conv_dim as u64, conv_k as u64],
+                    &conv_w,
+                ),
+                (format!("layer_{l:02}_gdn_a_log"), vec![hv as u64], &a_log),
+                (
+                    format!("layer_{l:02}_gdn_dt_bias"),
+                    vec![hv as u64],
+                    &dt_bias,
+                ),
+                (format!("layer_{l:02}_gdn_norm"), vec![dv as u64], &gdn_norm),
+            ] {
+                builder
+                    .add_host_tensor(
+                        name,
+                        HostTensorDtype::Fp32,
+                        shape,
+                        &f32_slice_to_le_bytes(data),
+                    )
+                    .map_err(|e| EmitError::Other(e.to_string()))?;
+                host_tensors_emitted += 1;
+            }
+
+            let gdn_in_rms = if opts.fuse_qkv_mlp {
+                let (qs, qkv_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+                )?;
+                let (zs, z_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")),
+                )?;
+                if qs != [conv_dim, cfg.hidden_size] || zs != [val_dim, cfg.hidden_size] {
+                    return Err(EmitError::Other(format!(
+                        "layer {l} GDN input shape mismatch: qkv={qs:?} z={zs:?}"
+                    )));
+                }
+                let mut w_all = Vec::with_capacity((conv_dim + val_dim) * cfg.hidden_size);
+                w_all.extend_from_slice(&qkv_w);
+                w_all.extend_from_slice(&z_w);
+                drop((qkv_w, z_w));
+                let fused_out: Option<Vec<f32>> = calib.and_then(|c| {
+                    let q_o = c.out_scales.get(&format!("layer_{l:02}_gdn_qkv_proj"))?;
+                    let z_o = c.out_scales.get(&format!("layer_{l:02}_gdn_z_proj"))?;
+                    if q_o.len() == conv_dim && z_o.len() == val_dim {
+                        let mut all = Vec::with_capacity(conv_dim + val_dim);
+                        all.extend_from_slice(q_o);
+                        all.extend_from_slice(z_o);
+                        Some(all)
+                    } else {
+                        None
+                    }
+                });
+                compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_gdn_in_proj"),
+                    "gdn_in_proj",
+                    ProjWeights::Fused(w_all, fused_out.as_deref()),
+                    conv_dim + val_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "gdn_in_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?
+            } else {
+                let qkv_key = cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight"));
+                let z_key = cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight"));
+                let _qkv_rms = compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_gdn_qkv_proj"),
+                    "gdn_qkv_proj",
+                    ProjWeights::Tensor(&qkv_key),
+                    conv_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "gdn_qkv_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?;
+                compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_gdn_z_proj"),
+                    "gdn_z_proj",
+                    ProjWeights::Tensor(&z_key),
+                    val_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "gdn_z_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?
+            };
+
+            if let Some(sv) = s_o
+                && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
+            {
+                let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
+                builder
+                    .add_host_tensor(
+                        format!("layer_{l:02}_o_in_smooth_inv"),
+                        HostTensorDtype::Fp32,
+                        vec![val_dim as u64],
+                        &f32_slice_to_le_bytes(&inv),
+                    )
+                    .map_err(|e| EmitError::Other(e.to_string()))?;
+                host_tensors_emitted += 1;
+            }
+            let out_key = cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight"));
+            let _o_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_gdn_out_proj"),
+                "gdn_out_proj",
+                ProjWeights::Tensor(&out_key),
+                cfg.hidden_size,
+                val_dim,
+                opts.effective_bits_for(Some(l), "gdn_out_proj"),
+                gdn_in_rms,
+                s_o,
+                acts_o,
+            )?;
+        } else {
+            let v_rms = if opts.fuse_qkv_mlp {
+                let (qs, qw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+                let (ks, kw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+                let (vs, vw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+                if qs != [q_proj_dim, cfg.hidden_size]
+                    || ks != [kv_dim, cfg.hidden_size]
+                    || vs != [kv_dim, cfg.hidden_size]
+                {
+                    return Err(EmitError::Other(format!(
+                        "layer {l} QKV weight shape mismatch: q={qs:?} k={ks:?} v={vs:?}"
+                    )));
+                }
+                let mut w_qkv = Vec::with_capacity((q_proj_dim + 2 * kv_dim) * cfg.hidden_size);
+                w_qkv.extend_from_slice(&qw);
+                w_qkv.extend_from_slice(&kw);
+                w_qkv.extend_from_slice(&vw);
+                drop((qw, kw, vw));
+                let fused_out: Option<Vec<f32>> = calib.and_then(|c| {
+                    let q_o = c.out_scales.get(&format!("layer_{l:02}_q_proj"))?;
+                    let k_o = c.out_scales.get(&format!("layer_{l:02}_k_proj"))?;
+                    let v_o = c.out_scales.get(&format!("layer_{l:02}_v_proj"))?;
+                    if q_o.len() == q_proj_dim && k_o.len() == kv_dim && v_o.len() == kv_dim {
+                        let mut all = Vec::with_capacity(q_proj_dim + 2 * kv_dim);
+                        all.extend_from_slice(q_o);
+                        all.extend_from_slice(k_o);
+                        all.extend_from_slice(v_o);
+                        Some(all)
+                    } else {
+                        None
+                    }
+                });
+                compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_qkv_proj"),
+                    "qkv_proj",
+                    ProjWeights::Fused(w_qkv, fused_out.as_deref()),
+                    q_proj_dim + 2 * kv_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "qkv_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?
+            } else {
+                let q_key = cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight"));
+                let k_key = cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight"));
+                let v_key = cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight"));
+                let _q_rms = compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_q_proj"),
+                    "q_proj",
+                    ProjWeights::Tensor(&q_key),
+                    q_proj_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "q_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?;
+                let _k_rms = compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_k_proj"),
+                    "k_proj",
+                    ProjWeights::Tensor(&k_key),
+                    kv_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "k_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?;
+                compile_proj(
+                    &mut builder,
+                    &format!("layer_{l:02}_v_proj"),
+                    "v_proj",
+                    ProjWeights::Tensor(&v_key),
+                    kv_dim,
+                    cfg.hidden_size,
+                    opts.effective_bits_for(Some(l), "v_proj"),
+                    in_ln_rms,
+                    s_qkv,
+                    acts_qkv,
+                )?
+            };
+            // Optional Qwen2.5 Q/K/V projection biases (added on host after NPU dequantization)
+            for (proj, hname) in [
+                ("q_proj.bias", format!("layer_{l:02}_q_bias")),
+                ("k_proj.bias", format!("layer_{l:02}_k_bias")),
+                ("v_proj.bias", format!("layer_{l:02}_v_bias")),
+            ] {
+                if let Some((_, b)) = src
+                    .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.{proj}")))?
+                {
+                    builder
+                        .add_host_tensor(
+                            hname,
+                            HostTensorDtype::Fp32,
+                            vec![b.len() as u64],
+                            &f32_slice_to_le_bytes(&b),
+                        )
+                        .map_err(|e| EmitError::Other(e.to_string()))?;
+                    host_tensors_emitted += 1;
+                }
+            }
+            // Optional Qwen3/Qwen3.5 per-head Q/K RMSNorm weights (applied before RoPE on host)
+            if let Some((_, qn_raw)) = src.read_optional_tensor_f32(
+                &cfg.tkey(&format!("layers.{l}.self_attn.q_norm.weight")),
+            )? {
+                let qn = adjust_zero_centered(qn_raw, cfg.zero_centered_norm);
+                builder
+                    .add_host_tensor(
+                        format!("layer_{l:02}_q_norm"),
+                        HostTensorDtype::Fp32,
+                        vec![qn.len() as u64],
+                        &f32_slice_to_le_bytes(&qn),
+                    )
+                    .map_err(|e| EmitError::Other(e.to_string()))?;
+                host_tensors_emitted += 1;
+            }
+            if let Some((_, kn_raw)) = src.read_optional_tensor_f32(
+                &cfg.tkey(&format!("layers.{l}.self_attn.k_norm.weight")),
+            )? {
+                let kn = adjust_zero_centered(kn_raw, cfg.zero_centered_norm);
+                builder
+                    .add_host_tensor(
+                        format!("layer_{l:02}_k_norm"),
+                        HostTensorDtype::Fp32,
+                        vec![kn.len() as u64],
+                        &f32_slice_to_le_bytes(&kn),
+                    )
+                    .map_err(|e| EmitError::Other(e.to_string()))?;
+                host_tensors_emitted += 1;
+            }
+
+            if let Some(sv) = s_o
+                && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
+            {
+                let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
+                builder
+                    .add_host_tensor(
+                        format!("layer_{l:02}_o_in_smooth_inv"),
+                        HostTensorDtype::Fp32,
+                        vec![q_dim as u64],
+                        &f32_slice_to_le_bytes(&inv),
+                    )
+                    .map_err(|e| EmitError::Other(e.to_string()))?;
+                host_tensors_emitted += 1;
+            }
+            let o_key = cfg.tkey(&format!("layers.{l}.self_attn.o_proj.weight"));
+            let _o_rms = compile_proj(
+                &mut builder,
+                &format!("layer_{l:02}_o_proj"),
+                "o_proj",
+                ProjWeights::Tensor(&o_key),
+                cfg.hidden_size,
+                q_dim,
+                opts.effective_bits_for(Some(l), "o_proj"),
+                v_rms,
+                s_o,
+                acts_o,
+            )?;
         }
-        let _o_rms = compile_proj(
-            &mut builder,
-            &format!("layer_{l:02}_o_proj"),
-            "o_proj",
-            ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.o_proj.weight")),
-            cfg.hidden_size,
-            q_dim,
-            opts.effective_bits_for(Some(l), "o_proj"),
-            v_rms,
-            s_o,
-            acts_o,
-        )?;
 
         // Zero-cost SmoothQuant fold into post_attention_layernorm: gamma_eff[c] = gamma[c] / s_gu[c]
-        let (_, mut post_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
+        let mut post_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_attention_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
         if let Some(sv) = s_gu {
             for (g, &s) in post_ln.iter_mut().zip(sv.iter()) {
                 *g /= s;
@@ -2220,8 +3239,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
 
         let swiglu_rms = if opts.fuse_qkv_mlp {
             let (gs, gw) =
-                src.read_tensor_f32(&format!("model.layers.{l}.mlp.gate_proj.weight"))?;
-            let (us, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.gate_proj.weight")))?;
+            let (us, uw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.up_proj.weight")))?;
             if gs != [cfg.intermediate_size, cfg.hidden_size]
                 || us != [cfg.intermediate_size, cfg.hidden_size]
             {
@@ -2259,11 +3279,13 @@ pub fn compile_llama_to_mxqpack_calibrated(
             )?;
             (0.5 * gu_rms * gu_rms).max(1e-3)
         } else {
+            let gate_key = cfg.tkey(&format!("layers.{l}.mlp.gate_proj.weight"));
+            let up_key = cfg.tkey(&format!("layers.{l}.mlp.up_proj.weight"));
             let gate_rms = compile_proj(
                 &mut builder,
                 &format!("layer_{l:02}_gate_proj"),
                 "gate_proj",
-                ProjWeights::Tensor(&format!("model.layers.{l}.mlp.gate_proj.weight")),
+                ProjWeights::Tensor(&gate_key),
                 cfg.intermediate_size,
                 cfg.hidden_size,
                 opts.effective_bits_for(Some(l), "gate_proj"),
@@ -2275,7 +3297,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 &mut builder,
                 &format!("layer_{l:02}_up_proj"),
                 "up_proj",
-                ProjWeights::Tensor(&format!("model.layers.{l}.mlp.up_proj.weight")),
+                ProjWeights::Tensor(&up_key),
                 cfg.intermediate_size,
                 cfg.hidden_size,
                 opts.effective_bits_for(Some(l), "up_proj"),
@@ -2299,11 +3321,12 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 .map_err(|e| EmitError::Other(e.to_string()))?;
             host_tensors_emitted += 1;
         }
+        let down_key = cfg.tkey(&format!("layers.{l}.mlp.down_proj.weight"));
         let _down_rms = compile_proj(
             &mut builder,
             &format!("layer_{l:02}_down_proj"),
             "down_proj",
-            ProjWeights::Tensor(&format!("model.layers.{l}.mlp.down_proj.weight")),
+            ProjWeights::Tensor(&down_key),
             cfg.hidden_size,
             cfg.intermediate_size,
             opts.effective_bits_for(Some(l), "down_proj"),
@@ -2329,49 +3352,81 @@ pub fn compile_llama_to_mxqpack_calibrated(
             inputs: vec![prev_h, in_ln_name],
             outputs: vec![format!("l{l:02}_xn1")],
         });
-        for proj in ["q_proj", "k_proj", "v_proj"] {
+        if is_gdn {
+            let gdn_in_comp = if opts.fuse_qkv_mlp {
+                format!("layer_{l:02}_gdn_in_proj.mxq")
+            } else {
+                format!("layer_{l:02}_gdn_qkv_proj.mxq")
+            };
             hybrid_nodes.push(HybridNode {
-                id: format!("l{l:02}_{proj}"),
+                id: format!("l{l:02}_gdn_in_proj"),
                 node: HybridNodeKind::NpuSubgraph {
-                    component: format!("layer_{l:02}_{proj}.mxq"),
+                    component: gdn_in_comp,
                     entry_point: None,
                     core_mode: Some(core_mode_tag.to_string()),
                 },
                 inputs: vec![format!("l{l:02}_xn1")],
-                outputs: vec![format!("l{l:02}_{proj}_out")],
+                outputs: vec![format!("l{l:02}_gdn_in_out")],
+            });
+            hybrid_nodes.push(HybridNode {
+                id: format!("l{l:02}_gdn_out_proj"),
+                node: HybridNodeKind::NpuSubgraph {
+                    component: format!("layer_{l:02}_gdn_out_proj.mxq"),
+                    entry_point: None,
+                    core_mode: Some(core_mode_tag.to_string()),
+                },
+                inputs: vec![format!("l{l:02}_gdn_in_out")],
+                outputs: vec![format!("l{l:02}_o_out")],
+            });
+        } else {
+            for proj in ["q_proj", "k_proj", "v_proj"] {
+                hybrid_nodes.push(HybridNode {
+                    id: format!("l{l:02}_{proj}"),
+                    node: HybridNodeKind::NpuSubgraph {
+                        component: format!("layer_{l:02}_{proj}.mxq"),
+                        entry_point: None,
+                        core_mode: Some(core_mode_tag.to_string()),
+                    },
+                    inputs: vec![format!("l{l:02}_xn1")],
+                    outputs: vec![format!("l{l:02}_{proj}_out")],
+                });
+            }
+            let mut rope_attrs = BTreeMap::new();
+            rope_attrs.insert("head_dim".to_string(), serde_json::json!(cfg.head_dim));
+            rope_attrs.insert("rope_theta".to_string(), serde_json::json!(cfg.rope_theta));
+            rope_attrs.insert(
+                "rotary_dim".to_string(),
+                serde_json::json!(cfg.rotary_dim()),
+            );
+            hybrid_nodes.push(HybridNode {
+                id: format!("l{l:02}_q_rope"),
+                node: HybridNodeKind::HostOp {
+                    op: HostOpKind::RoPE,
+                    attrs: rope_attrs.clone(),
+                },
+                inputs: vec![format!("l{l:02}_q_proj_out")],
+                outputs: vec![format!("l{l:02}_q_rope_out")],
+            });
+            hybrid_nodes.push(HybridNode {
+                id: format!("l{l:02}_k_rope"),
+                node: HybridNodeKind::HostOp {
+                    op: HostOpKind::RoPE,
+                    attrs: rope_attrs,
+                },
+                inputs: vec![format!("l{l:02}_k_proj_out")],
+                outputs: vec![format!("l{l:02}_k_rope_out")],
+            });
+            hybrid_nodes.push(HybridNode {
+                id: format!("l{l:02}_o_proj"),
+                node: HybridNodeKind::NpuSubgraph {
+                    component: format!("layer_{l:02}_o_proj.mxq"),
+                    entry_point: None,
+                    core_mode: Some(core_mode_tag.to_string()),
+                },
+                inputs: vec![format!("l{l:02}_q_rope_out")],
+                outputs: vec![format!("l{l:02}_o_out")],
             });
         }
-        let mut rope_attrs = BTreeMap::new();
-        rope_attrs.insert("head_dim".to_string(), serde_json::json!(cfg.head_dim));
-        rope_attrs.insert("rope_theta".to_string(), serde_json::json!(cfg.rope_theta));
-        hybrid_nodes.push(HybridNode {
-            id: format!("l{l:02}_q_rope"),
-            node: HybridNodeKind::HostOp {
-                op: HostOpKind::RoPE,
-                attrs: rope_attrs.clone(),
-            },
-            inputs: vec![format!("l{l:02}_q_proj_out")],
-            outputs: vec![format!("l{l:02}_q_rope_out")],
-        });
-        hybrid_nodes.push(HybridNode {
-            id: format!("l{l:02}_k_rope"),
-            node: HybridNodeKind::HostOp {
-                op: HostOpKind::RoPE,
-                attrs: rope_attrs,
-            },
-            inputs: vec![format!("l{l:02}_k_proj_out")],
-            outputs: vec![format!("l{l:02}_k_rope_out")],
-        });
-        hybrid_nodes.push(HybridNode {
-            id: format!("l{l:02}_o_proj"),
-            node: HybridNodeKind::NpuSubgraph {
-                component: format!("layer_{l:02}_o_proj.mxq"),
-                entry_point: None,
-                core_mode: Some(core_mode_tag.to_string()),
-            },
-            inputs: vec![format!("l{l:02}_q_rope_out")],
-            outputs: vec![format!("l{l:02}_o_out")],
-        });
         hybrid_nodes.push(HybridNode {
             id: format!("l{l:02}_post_rmsnorm"),
             node: HybridNodeKind::HostOp {
@@ -2429,7 +3484,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
     let acts_lm = calib
         .and_then(|c| c.calib_inputs.get("lm_head"))
         .map(Vec::as_slice);
-    let (_, mut final_norm) = src.read_tensor_f32("model.norm.weight")?;
+    let mut final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
     if let Some(sv) = s_lm {
         for (g, &s) in final_norm.iter_mut().zip(sv.iter()) {
             *g /= s;
@@ -2447,16 +3505,16 @@ pub fn compile_llama_to_mxqpack_calibrated(
     host_tensors_emitted += 1;
 
     let lm_tensor = if cfg.tie_word_embeddings {
-        "model.embed_tokens.weight"
+        cfg.tkey("embed_tokens.weight")
     } else {
-        "lm_head.weight"
+        "lm_head.weight".to_string()
     };
     let lm_eff_bits = opts.effective_bits_for(None, "lm_head");
     let _lm_rms = compile_proj(
         &mut builder,
         "lm_head",
         "lm_head",
-        ProjWeights::Tensor(lm_tensor),
+        ProjWeights::Tensor(&lm_tensor),
         cfg.vocab_size,
         cfg.hidden_size,
         lm_eff_bits,
@@ -2510,8 +3568,12 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map_err(|e| EmitError::Other(e.to_string()))?;
     }
 
-    let family = if cfg.is_qwen3() {
+    let family = if cfg.is_qwen3_5() {
+        ArchFamily::Qwen3_5
+    } else if cfg.is_qwen3() {
         ArchFamily::Qwen3
+    } else if cfg.model_type.eq_ignore_ascii_case("qwen2") {
+        ArchFamily::Qwen2_5
     } else {
         ArchFamily::Llama3
     };
@@ -2731,13 +3793,23 @@ pub fn eval_llm_mxqpack_chunks(
     let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
     let cfg = src.config();
+    let pack_cfg: LlamaConfig = reader
+        .read_entry("config.json")
+        .ok()
+        .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
+        .and_then(|txt| LlamaConfig::from_hf_config_str(&txt, &cfg.model_name).ok())
+        .unwrap_or_else(|| cfg.clone());
+    let q_proj_dim = cfg.q_proj_out_dim();
+    let rdim = cfg.rotary_dim();
+    let pack_q_proj_dim = pack_cfg.q_proj_out_dim();
+    let pack_rdim = pack_cfg.rotary_dim();
     let verbose = h >= 1024;
 
     let chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
     let total_tok: usize = chunk_lens.iter().sum();
 
     // Pass 1: Exact FP32 reference hidden states (layer-by-layer streaming, batched matmuls)
-    let (_, fp32_embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let (_, fp32_embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
     let mut h_fp32: Vec<Vec<f32>> = Vec::with_capacity(total_tok);
     for ch in chunks {
         for &tid in *ch {
@@ -2748,69 +3820,174 @@ pub fn eval_llm_mxqpack_chunks(
     drop(fp32_embed);
 
     for l in 0..n_layers {
+        let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
-            eprintln!("  [eval-fp32] layer {l:02}/{n_layers:02} ({total_tok} tokens)...");
+            eprintln!(
+                "  [eval-fp32] layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
+                if is_gdn { "gdn" } else { "attn" }
+            );
         }
-        let (_, in_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
-        let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
-        let (_, kw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
-        let (_, vw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
-        let q_norm = src
-            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
-            .map(|(_, v)| v);
-        let k_norm = src
-            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
-            .map(|(_, v)| v);
-        let (_, ow) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
-        let (_, post_ln) =
-            src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
-        let (_, gw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.gate_proj.weight"))?;
-        let (_, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
-        let (_, dw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.down_proj.weight"))?;
+        let in_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.input_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
+        let post_ln = adjust_zero_centered(
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_attention_layernorm.weight")))?
+                .1,
+            cfg.zero_centered_norm,
+        );
+        let (_, gw) =
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.gate_proj.weight")))?;
+        let (_, uw) = src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.up_proj.weight")))?;
+        let (_, dw) =
+            src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.mlp.down_proj.weight")))?;
 
         let xns: Vec<Vec<f32>> = h_fp32
             .iter()
             .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
             .collect();
-        let qs = matmul_batch_f32(&xns, &qw, q_dim, cfg.hidden_size);
-        let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
-        let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
 
-        let mut attns = Vec::with_capacity(total_tok);
-        let mut cursor = 0usize;
-        for &clen in &chunk_lens {
-            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-            for pos in 0..clen {
-                let idx = cursor + pos;
-                let mut q = qs[idx].clone();
-                let mut k = ks[idx].clone();
-                if let Some(ref qn) = q_norm {
-                    rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
-                }
-                if let Some(ref kn) = k_norm {
-                    rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
-                }
-                rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-                rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
-                k_cache.push(k);
-                v_cache.push(vs[idx].clone());
-                attns.push(attention_step_f32(
-                    &q,
-                    &k_cache,
-                    &v_cache,
-                    cfg.num_attention_heads,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                ));
+        if is_gdn {
+            let conv_dim = cfg.gdn_qkv_dim();
+            let val_dim = cfg.gdn_val_dim();
+            let hv = cfg.linear_num_value_heads;
+            let (_, qkv_w) = src.read_tensor_f32(
+                &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+            )?;
+            let (_, z_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")))?;
+            let (_, a_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
+            let (_, b_w) = src
+                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
+            let (_, conv_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+            let (_, a_log) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+            let (_, dt_bias) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+            let (_, gdn_norm) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+            let (_, out_w) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")))?;
+
+            let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
+            let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
+            let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
+            let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
+
+            let mut attns = Vec::with_capacity(total_tok);
+            let mut cursor = 0usize;
+            for &clen in &chunk_lens {
+                let c_out = gdn_chunk_f32(
+                    &qkv_raw[cursor..cursor + clen],
+                    &zs[cursor..cursor + clen],
+                    &as_[cursor..cursor + clen],
+                    &bs_[cursor..cursor + clen],
+                    &conv_w,
+                    &a_log,
+                    &dt_bias,
+                    &gdn_norm,
+                    cfg.linear_num_key_heads,
+                    hv,
+                    cfg.linear_key_head_dim,
+                    cfg.linear_value_head_dim,
+                    cfg.linear_conv_kernel_dim,
+                    cfg.rms_norm_eps,
+                );
+                attns.extend(c_out);
+                cursor += clen;
             }
-            cursor += clen;
-        }
-        let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
-        for (hv, ov) in h_fp32.iter_mut().zip(os.iter()) {
-            for (a, &b) in hv.iter_mut().zip(ov.iter()) {
-                *a += b;
+            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
+            for (hv_state, ov) in h_fp32.iter_mut().zip(os.iter()) {
+                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
+                    *a += b;
+                }
+            }
+        } else {
+            let (_, qw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+            let (_, kw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+            let (_, vw) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+            let q_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")))?
+                .map(|(_, v)| v);
+            let k_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")))?
+                .map(|(_, v)| v);
+            let v_bias = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")))?
+                .map(|(_, v)| v);
+            let q_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.self_attn.q_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let k_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.self_attn.k_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let (_, ow) =
+                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.o_proj.weight")))?;
+
+            let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
+            let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
+            let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+
+            let mut attns = Vec::with_capacity(total_tok);
+            let mut cursor = 0usize;
+            for &clen in &chunk_lens {
+                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                for pos in 0..clen {
+                    let idx = cursor + pos;
+                    let mut q_raw = qs[idx].clone();
+                    let mut k = ks[idx].clone();
+                    let mut v = vs[idx].clone();
+                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                    add_bias_inplace(&mut k, k_bias.as_deref());
+                    add_bias_inplace(&mut v, v_bias.as_deref());
+                    let (mut q, gate_opt) = if cfg.attn_output_gate {
+                        let (qq, gg) =
+                            split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
+                        (qq, Some(gg))
+                    } else {
+                        (q_raw, None)
+                    };
+                    if let Some(ref qn) = q_norm {
+                        rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                    }
+                    if let Some(ref kn) = k_norm {
+                        rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                    }
+                    rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                    rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                    k_cache.push(k);
+                    v_cache.push(v);
+                    let mut attn = attention_step_f32(
+                        &q,
+                        &k_cache,
+                        &v_cache,
+                        cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                    );
+                    if let Some(ref gate) = gate_opt {
+                        apply_sigmoid_gate_inplace(&mut attn, gate);
+                    }
+                    attns.push(attn);
+                }
+                cursor += clen;
+            }
+            let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+            for (hv_state, ov) in h_fp32.iter_mut().zip(os.iter()) {
+                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
+                    *a += b;
+                }
             }
         }
         let xn2s: Vec<Vec<f32>> = h_fp32
@@ -2949,85 +4126,182 @@ pub fn eval_llm_mxqpack_chunks(
     drop(pack_embed);
 
     for l in 0..n_layers {
+        let is_gdn = pack_cfg.is_linear_attn_layer(l);
         if verbose {
-            eprintln!("  [eval-sim ] layer {l:02}/{n_layers:02} ({total_tok} tokens)...");
+            eprintln!(
+                "  [eval-sim ] layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
+                if is_gdn { "gdn" } else { "attn" }
+            );
         }
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
         let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
-        let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
-        let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
         let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
         let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
 
-        let mut xns: Vec<Vec<f32>> = h_sim
+        let xns_raw: Vec<Vec<f32>> = h_sim
             .iter()
             .map(|hv| rms_norm_f32(hv, &in_ln, eps))
             .collect();
+        let mut xns = xns_raw.clone();
         if hadamard_blk > 1 {
             for x in &mut xns {
                 fwht_blocks_inplace(x, hadamard_blk);
             }
         }
-        let (qs, ks, vs) = if let Ok(qkv_s) = load_proj_shards(&format!("layer_{l:02}_qkv_proj")) {
-            let qkvs = run_shards_batch(&qkv_s, &xns)?;
-            let mut qs = Vec::with_capacity(total_tok);
-            let mut ks = Vec::with_capacity(total_tok);
-            let mut vs = Vec::with_capacity(total_tok);
-            for qkv in qkvs {
-                qs.push(qkv[..q_dim].to_vec());
-                ks.push(qkv[q_dim..q_dim + kv_dim].to_vec());
-                vs.push(qkv[q_dim + kv_dim..q_dim + 2 * kv_dim].to_vec());
-            }
-            (qs, ks, vs)
-        } else {
-            let q_s = load_proj_shards(&format!("layer_{l:02}_q_proj"))?;
-            let k_s = load_proj_shards(&format!("layer_{l:02}_k_proj"))?;
-            let v_s = load_proj_shards(&format!("layer_{l:02}_v_proj"))?;
-            (
-                run_shards_batch(&q_s, &xns)?,
-                run_shards_batch(&k_s, &xns)?,
-                run_shards_batch(&v_s, &xns)?,
-            )
-        };
 
-        let mut attns = Vec::with_capacity(total_tok);
-        let mut cursor = 0usize;
-        for &clen in &chunk_lens {
-            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-            for pos in 0..clen {
-                let idx = cursor + pos;
-                let mut q = qs[idx].clone();
-                let mut k = ks[idx].clone();
-                if let Some(ref qn) = q_norm {
-                    rms_norm_heads_inplace(&mut q, qn, eps);
-                }
-                if let Some(ref kn) = k_norm {
-                    rms_norm_heads_inplace(&mut k, kn, eps);
-                }
-                rope_inplace(&mut q, head_dim, pos, rope_theta);
-                rope_inplace(&mut k, head_dim, pos, rope_theta);
-                k_cache.push(k);
-                v_cache.push(vs[idx].clone());
-                let mut attn =
-                    attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
-                if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut attn, hadamard_blk);
-                }
-                if let Some(ref inv) = o_smooth_inv {
-                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                        *a *= s;
+        if is_gdn {
+            let conv_dim = pack_cfg.gdn_qkv_dim();
+            let val_dim = pack_cfg.gdn_val_dim();
+            let hv = pack_cfg.linear_num_value_heads;
+            let a_w = load_host(&format!("layer_{l:02}_gdn_in_proj_a"))?;
+            let b_w = load_host(&format!("layer_{l:02}_gdn_in_proj_b"))?;
+            let conv_w = load_host(&format!("layer_{l:02}_gdn_conv1d"))?;
+            let a_log = load_host(&format!("layer_{l:02}_gdn_a_log"))?;
+            let dt_bias = load_host(&format!("layer_{l:02}_gdn_dt_bias"))?;
+            let gdn_norm = load_host(&format!("layer_{l:02}_gdn_norm"))?;
+
+            let as_ = matmul_batch_f32(&xns_raw, &a_w, hv, h);
+            let bs_ = matmul_batch_f32(&xns_raw, &b_w, hv, h);
+            let (qkv_raw, zs) =
+                if let Ok(in_s) = load_proj_shards(&format!("layer_{l:02}_gdn_in_proj")) {
+                    let all = run_shards_batch(&in_s, &xns)?;
+                    let mut qkvs = Vec::with_capacity(total_tok);
+                    let mut zs = Vec::with_capacity(total_tok);
+                    for row in all {
+                        qkvs.push(row[..conv_dim].to_vec());
+                        zs.push(row[conv_dim..conv_dim + val_dim].to_vec());
+                    }
+                    (qkvs, zs)
+                } else {
+                    let qkv_s = load_proj_shards(&format!("layer_{l:02}_gdn_qkv_proj"))?;
+                    let z_s = load_proj_shards(&format!("layer_{l:02}_gdn_z_proj"))?;
+                    (
+                        run_shards_batch(&qkv_s, &xns)?,
+                        run_shards_batch(&z_s, &xns)?,
+                    )
+                };
+
+            let mut attns = Vec::with_capacity(total_tok);
+            let mut cursor = 0usize;
+            for &clen in &chunk_lens {
+                let mut c_out = gdn_chunk_f32(
+                    &qkv_raw[cursor..cursor + clen],
+                    &zs[cursor..cursor + clen],
+                    &as_[cursor..cursor + clen],
+                    &bs_[cursor..cursor + clen],
+                    &conv_w,
+                    &a_log,
+                    &dt_bias,
+                    &gdn_norm,
+                    pack_cfg.linear_num_key_heads,
+                    hv,
+                    pack_cfg.linear_key_head_dim,
+                    pack_cfg.linear_value_head_dim,
+                    pack_cfg.linear_conv_kernel_dim,
+                    eps,
+                );
+                for attn in &mut c_out {
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(attn, hadamard_blk);
+                    }
+                    if let Some(ref inv) = o_smooth_inv {
+                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                            *a *= s;
+                        }
                     }
                 }
-                attns.push(attn);
+                attns.extend(c_out);
+                cursor += clen;
             }
-            cursor += clen;
-        }
-        let o_s = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
-        let os = run_shards_batch(&o_s, &attns)?;
-        for (hv, ov) in h_sim.iter_mut().zip(os.iter()) {
-            for (a, &b) in hv.iter_mut().zip(ov.iter()) {
-                *a += b;
+            let o_s = load_proj_shards(&format!("layer_{l:02}_gdn_out_proj"))?;
+            let os = run_shards_batch(&o_s, &attns)?;
+            for (hv_state, ov) in h_sim.iter_mut().zip(os.iter()) {
+                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
+                    *a += b;
+                }
+            }
+        } else {
+            let q_bias = load_host_opt(&format!("layer_{l:02}_q_bias"))?;
+            let k_bias = load_host_opt(&format!("layer_{l:02}_k_bias"))?;
+            let v_bias = load_host_opt(&format!("layer_{l:02}_v_bias"))?;
+            let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
+            let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
+            let (qs, ks, vs) = if let Ok(qkv_s) =
+                load_proj_shards(&format!("layer_{l:02}_qkv_proj"))
+            {
+                let qkvs = run_shards_batch(&qkv_s, &xns)?;
+                let mut qs = Vec::with_capacity(total_tok);
+                let mut ks = Vec::with_capacity(total_tok);
+                let mut vs = Vec::with_capacity(total_tok);
+                for qkv in qkvs {
+                    qs.push(qkv[..pack_q_proj_dim].to_vec());
+                    ks.push(qkv[pack_q_proj_dim..pack_q_proj_dim + kv_dim].to_vec());
+                    vs.push(qkv[pack_q_proj_dim + kv_dim..pack_q_proj_dim + 2 * kv_dim].to_vec());
+                }
+                (qs, ks, vs)
+            } else {
+                let q_s = load_proj_shards(&format!("layer_{l:02}_q_proj"))?;
+                let k_s = load_proj_shards(&format!("layer_{l:02}_k_proj"))?;
+                let v_s = load_proj_shards(&format!("layer_{l:02}_v_proj"))?;
+                (
+                    run_shards_batch(&q_s, &xns)?,
+                    run_shards_batch(&k_s, &xns)?,
+                    run_shards_batch(&v_s, &xns)?,
+                )
+            };
+
+            let mut attns = Vec::with_capacity(total_tok);
+            let mut cursor = 0usize;
+            for &clen in &chunk_lens {
+                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                for pos in 0..clen {
+                    let idx = cursor + pos;
+                    let mut q_raw = qs[idx].clone();
+                    let mut k = ks[idx].clone();
+                    let mut v = vs[idx].clone();
+                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                    add_bias_inplace(&mut k, k_bias.as_deref());
+                    add_bias_inplace(&mut v, v_bias.as_deref());
+                    let (mut q, gate_opt) = if pack_cfg.attn_output_gate {
+                        let (qq, gg) = split_q_gate_f32(&q_raw, n_heads, head_dim);
+                        (qq, Some(gg))
+                    } else {
+                        (q_raw, None)
+                    };
+                    if let Some(ref qn) = q_norm {
+                        rms_norm_heads_inplace(&mut q, qn, eps);
+                    }
+                    if let Some(ref kn) = k_norm {
+                        rms_norm_heads_inplace(&mut k, kn, eps);
+                    }
+                    rope_inplace_partial(&mut q, head_dim, pack_rdim, pos, rope_theta);
+                    rope_inplace_partial(&mut k, head_dim, pack_rdim, pos, rope_theta);
+                    k_cache.push(k);
+                    v_cache.push(v);
+                    let mut attn =
+                        attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+                    if let Some(ref gate) = gate_opt {
+                        apply_sigmoid_gate_inplace(&mut attn, gate);
+                    }
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut attn, hadamard_blk);
+                    }
+                    if let Some(ref inv) = o_smooth_inv {
+                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                            *a *= s;
+                        }
+                    }
+                    attns.push(attn);
+                }
+                cursor += clen;
+            }
+            let o_s = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
+            let os = run_shards_batch(&o_s, &attns)?;
+            for (hv_state, ov) in h_sim.iter_mut().zip(os.iter()) {
+                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
+                    *a += b;
+                }
             }
         }
 
@@ -3085,9 +4359,12 @@ pub fn eval_llm_mxqpack_chunks(
     }
 
     // Final norm + streamed <=64-token lm_head scoring (FP32 vs packed ARIES hardware-sim)
-    let (_, fp32_final_norm) = src.read_tensor_f32("model.norm.weight")?;
+    let fp32_final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
     let (_, fp32_lm_w) = if cfg.tie_word_embeddings {
-        src.read_tensor_f32("model.embed_tokens.weight")?
+        src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
     } else {
         src.read_tensor_f32("lm_head.weight")?
     };
@@ -3306,26 +4583,174 @@ pub fn verify_llama_mxqpack(
         })
         .collect();
 
-    let q_dim = n_heads * head_dim;
+    let pack_cfg: LlamaConfig = reader
+        .read_entry("config.json")
+        .ok()
+        .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
+        .and_then(|txt| LlamaConfig::from_hf_config_str(&txt, &src.config().model_name).ok())
+        .unwrap_or_else(|| src.config().clone());
+    let q_proj_dim = pack_cfg.q_proj_out_dim();
     let kv_dim = n_kv_heads * head_dim;
+    let rdim = pack_cfg.rotary_dim();
     for l in 0..n_layers {
+        let is_gdn = pack_cfg.is_linear_attn_layer(l);
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
         let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
-        let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
-        let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
         let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
         let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
-        let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
-        let (q_mxq, k_mxq, v_mxq) = if qkv_mxq.is_some() {
-            (Vec::new(), Vec::new(), Vec::new())
+
+        if is_gdn {
+            let conv_dim = pack_cfg.gdn_qkv_dim();
+            let val_dim = pack_cfg.gdn_val_dim();
+            let hv = pack_cfg.linear_num_value_heads;
+            let a_w = load_host(&format!("layer_{l:02}_gdn_in_proj_a"))?;
+            let b_w = load_host(&format!("layer_{l:02}_gdn_in_proj_b"))?;
+            let conv_w = load_host(&format!("layer_{l:02}_gdn_conv1d"))?;
+            let a_log = load_host(&format!("layer_{l:02}_gdn_a_log"))?;
+            let dt_bias = load_host(&format!("layer_{l:02}_gdn_dt_bias"))?;
+            let gdn_norm = load_host(&format!("layer_{l:02}_gdn_norm"))?;
+            let gdn_in_mxq = load_proj_shards(&format!("layer_{l:02}_gdn_in_proj")).ok();
+            let (gdn_qkv_mxq, gdn_z_mxq) = if gdn_in_mxq.is_some() {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    load_proj_shards(&format!("layer_{l:02}_gdn_qkv_proj"))?,
+                    load_proj_shards(&format!("layer_{l:02}_gdn_z_proj"))?,
+                )
+            };
+            let gdn_o_mxq = load_proj_shards(&format!("layer_{l:02}_gdn_out_proj"))?;
+
+            let mut qkv_raw = Vec::with_capacity(h_states.len());
+            let mut zs = Vec::with_capacity(h_states.len());
+            let mut as_ = Vec::with_capacity(h_states.len());
+            let mut bs_ = Vec::with_capacity(h_states.len());
+            for h_vec in &h_states {
+                let xn_raw = rms_norm_f32(h_vec, &in_ln, eps);
+                as_.push(matvec_f32(&xn_raw, &a_w, hv, h));
+                bs_.push(matvec_f32(&xn_raw, &b_w, hv, h));
+                let mut xn = xn_raw;
+                if hadamard_blk > 1 {
+                    fwht_blocks_inplace(&mut xn, hadamard_blk);
+                }
+                if let Some(ref in_s) = gdn_in_mxq {
+                    let row = run_proj_dynamic(in_s, &xn)?;
+                    qkv_raw.push(row[..conv_dim].to_vec());
+                    zs.push(row[conv_dim..conv_dim + val_dim].to_vec());
+                } else {
+                    qkv_raw.push(run_proj_dynamic(&gdn_qkv_mxq, &xn)?);
+                    zs.push(run_proj_dynamic(&gdn_z_mxq, &xn)?);
+                }
+            }
+            let attns = gdn_chunk_f32(
+                &qkv_raw,
+                &zs,
+                &as_,
+                &bs_,
+                &conv_w,
+                &a_log,
+                &dt_bias,
+                &gdn_norm,
+                pack_cfg.linear_num_key_heads,
+                hv,
+                pack_cfg.linear_key_head_dim,
+                pack_cfg.linear_value_head_dim,
+                pack_cfg.linear_conv_kernel_dim,
+                eps,
+            );
+            for (h_vec, mut attn) in h_states.iter_mut().zip(attns) {
+                if hadamard_blk > 1 {
+                    fwht_blocks_inplace(&mut attn, hadamard_blk);
+                }
+                if let Some(ref inv) = o_smooth_inv {
+                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                        *a *= s;
+                    }
+                }
+                let o_out = run_proj_dynamic(&gdn_o_mxq, &attn)?;
+                for i in 0..h {
+                    h_vec[i] += o_out[i];
+                }
+            }
         } else {
-            (
-                load_proj_shards(&format!("layer_{l:02}_q_proj"))?,
-                load_proj_shards(&format!("layer_{l:02}_k_proj"))?,
-                load_proj_shards(&format!("layer_{l:02}_v_proj"))?,
-            )
-        };
-        let o_mxq = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
+            let q_bias = load_host_opt(&format!("layer_{l:02}_q_bias"))?;
+            let k_bias = load_host_opt(&format!("layer_{l:02}_k_bias"))?;
+            let v_bias = load_host_opt(&format!("layer_{l:02}_v_bias"))?;
+            let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
+            let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
+            let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
+            let (q_mxq, k_mxq, v_mxq) = if qkv_mxq.is_some() {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                (
+                    load_proj_shards(&format!("layer_{l:02}_q_proj"))?,
+                    load_proj_shards(&format!("layer_{l:02}_k_proj"))?,
+                    load_proj_shards(&format!("layer_{l:02}_v_proj"))?,
+                )
+            };
+            let o_mxq = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
+
+            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+
+            for (pos, h_vec) in h_states.iter_mut().enumerate() {
+                let mut xn = rms_norm_f32(h_vec, &in_ln, eps);
+                if hadamard_blk > 1 {
+                    fwht_blocks_inplace(&mut xn, hadamard_blk);
+                }
+                let (mut q_raw, mut k, mut v) = if let Some(ref qkv_s) = qkv_mxq {
+                    let qkv = run_proj_dynamic(qkv_s, &xn)?;
+                    (
+                        qkv[..q_proj_dim].to_vec(),
+                        qkv[q_proj_dim..q_proj_dim + kv_dim].to_vec(),
+                        qkv[q_proj_dim + kv_dim..q_proj_dim + 2 * kv_dim].to_vec(),
+                    )
+                } else {
+                    (
+                        run_proj_dynamic(&q_mxq, &xn)?,
+                        run_proj_dynamic(&k_mxq, &xn)?,
+                        run_proj_dynamic(&v_mxq, &xn)?,
+                    )
+                };
+                add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                add_bias_inplace(&mut k, k_bias.as_deref());
+                add_bias_inplace(&mut v, v_bias.as_deref());
+                let (mut q, gate_opt) = if pack_cfg.attn_output_gate {
+                    let (qq, gg) = split_q_gate_f32(&q_raw, n_heads, head_dim);
+                    (qq, Some(gg))
+                } else {
+                    (q_raw, None)
+                };
+                if let Some(ref qn) = q_norm {
+                    rms_norm_heads_inplace(&mut q, qn, eps);
+                }
+                if let Some(ref kn) = k_norm {
+                    rms_norm_heads_inplace(&mut k, kn, eps);
+                }
+                rope_inplace_partial(&mut q, head_dim, rdim, pos, rope_theta);
+                rope_inplace_partial(&mut k, head_dim, rdim, pos, rope_theta);
+                k_cache.push(k);
+                v_cache.push(v);
+
+                let mut attn =
+                    attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+                if let Some(ref gate) = gate_opt {
+                    apply_sigmoid_gate_inplace(&mut attn, gate);
+                }
+                if hadamard_blk > 1 {
+                    fwht_blocks_inplace(&mut attn, hadamard_blk);
+                }
+                if let Some(ref inv) = o_smooth_inv {
+                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                        *a *= s;
+                    }
+                }
+                let o_out = run_proj_dynamic(&o_mxq, &attn)?;
+                for i in 0..h {
+                    h_vec[i] += o_out[i];
+                }
+            }
+        }
+
         let gu_mxq = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")).ok();
         let (g_mxq, u_mxq) = if gu_mxq.is_some() {
             (Vec::new(), Vec::new())
@@ -3336,55 +4761,7 @@ pub fn verify_llama_mxqpack(
             )
         };
         let d_mxq = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
-
-        let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-        let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-
-        for (pos, h_vec) in h_states.iter_mut().enumerate() {
-            let mut xn = rms_norm_f32(h_vec, &in_ln, eps);
-            if hadamard_blk > 1 {
-                fwht_blocks_inplace(&mut xn, hadamard_blk);
-            }
-            let (mut q, mut k, v) = if let Some(ref qkv_s) = qkv_mxq {
-                let qkv = run_proj_dynamic(qkv_s, &xn)?;
-                (
-                    qkv[..q_dim].to_vec(),
-                    qkv[q_dim..q_dim + kv_dim].to_vec(),
-                    qkv[q_dim + kv_dim..q_dim + 2 * kv_dim].to_vec(),
-                )
-            } else {
-                (
-                    run_proj_dynamic(&q_mxq, &xn)?,
-                    run_proj_dynamic(&k_mxq, &xn)?,
-                    run_proj_dynamic(&v_mxq, &xn)?,
-                )
-            };
-            if let Some(ref qn) = q_norm {
-                rms_norm_heads_inplace(&mut q, qn, eps);
-            }
-            if let Some(ref kn) = k_norm {
-                rms_norm_heads_inplace(&mut k, kn, eps);
-            }
-            rope_inplace(&mut q, head_dim, pos, rope_theta);
-            rope_inplace(&mut k, head_dim, pos, rope_theta);
-            k_cache.push(k);
-            v_cache.push(v);
-
-            let mut attn =
-                attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
-            if hadamard_blk > 1 {
-                fwht_blocks_inplace(&mut attn, hadamard_blk);
-            }
-            if let Some(ref inv) = o_smooth_inv {
-                for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                    *a *= s;
-                }
-            }
-            let o_out = run_proj_dynamic(&o_mxq, &attn)?;
-            for i in 0..h {
-                h_vec[i] += o_out[i];
-            }
-
+        for h_vec in &mut h_states {
             let mut xn2 = rms_norm_f32(h_vec, &post_ln, eps);
             if hadamard_blk > 1 {
                 fwht_blocks_inplace(&mut xn2, hadamard_blk);
@@ -3470,7 +4847,7 @@ pub fn export_layer0_silicon_probes(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| EmitError::Other(format!("creating {}: {e}", out_dir.display())))?;
     let cfg = src.config();
-    let (_, embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let (_, embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
     let mut h_states: Vec<Vec<f32>> = token_ids
         .iter()
         .map(|&tid| {
@@ -3480,21 +4857,29 @@ pub fn export_layer0_silicon_probes(
         .collect();
     drop(embed);
 
-    let (_, in_ln) = src.read_tensor_f32("model.layers.0.input_layernorm.weight")?;
-    let (_, qw) = src.read_tensor_f32("model.layers.0.self_attn.q_proj.weight")?;
-    let (_, kw) = src.read_tensor_f32("model.layers.0.self_attn.k_proj.weight")?;
-    let (_, vw) = src.read_tensor_f32("model.layers.0.self_attn.v_proj.weight")?;
+    let in_ln = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("layers.0.input_layernorm.weight"))?
+            .1,
+        cfg.zero_centered_norm,
+    );
+    let (_, qw) = src.read_tensor_f32(&cfg.tkey("layers.0.self_attn.q_proj.weight"))?;
+    let (_, kw) = src.read_tensor_f32(&cfg.tkey("layers.0.self_attn.k_proj.weight"))?;
+    let (_, vw) = src.read_tensor_f32(&cfg.tkey("layers.0.self_attn.v_proj.weight"))?;
     let q_norm0 = src
-        .read_optional_tensor_f32("model.layers.0.self_attn.q_norm.weight")?
-        .map(|(_, v)| v);
+        .read_optional_tensor_f32(&cfg.tkey("layers.0.self_attn.q_norm.weight"))?
+        .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
     let k_norm0 = src
-        .read_optional_tensor_f32("model.layers.0.self_attn.k_norm.weight")?
-        .map(|(_, v)| v);
-    let (_, ow) = src.read_tensor_f32("model.layers.0.self_attn.o_proj.weight")?;
-    let (_, post_ln) = src.read_tensor_f32("model.layers.0.post_attention_layernorm.weight")?;
-    let (_, gw) = src.read_tensor_f32("model.layers.0.mlp.gate_proj.weight")?;
-    let (_, uw) = src.read_tensor_f32("model.layers.0.mlp.up_proj.weight")?;
-    let (_, dw) = src.read_tensor_f32("model.layers.0.mlp.down_proj.weight")?;
+        .read_optional_tensor_f32(&cfg.tkey("layers.0.self_attn.k_norm.weight"))?
+        .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+    let (_, ow) = src.read_tensor_f32(&cfg.tkey("layers.0.self_attn.o_proj.weight"))?;
+    let post_ln = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("layers.0.post_attention_layernorm.weight"))?
+            .1,
+        cfg.zero_centered_norm,
+    );
+    let (_, gw) = src.read_tensor_f32(&cfg.tkey("layers.0.mlp.gate_proj.weight"))?;
+    let (_, uw) = src.read_tensor_f32(&cfg.tkey("layers.0.mlp.up_proj.weight"))?;
+    let (_, dw) = src.read_tensor_f32(&cfg.tkey("layers.0.mlp.down_proj.weight"))?;
 
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
