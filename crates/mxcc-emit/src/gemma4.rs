@@ -1383,10 +1383,11 @@ pub fn calibrate_gemma4_fp32_chunks_rot(
     let h = cfg.hidden_size;
     let verbose = std::env::var("MXCC_LLM_PROGRESS").is_ok();
 
-    let chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+    let mut chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+    let mut chunk_bidir: Vec<Option<(usize, usize)>> = vec![None; chunk_lens.len()];
     let flat_ids: Vec<usize> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
-    let total_tok = flat_ids.len();
-    if total_tok == 0 {
+    let text_tok = flat_ids.len();
+    if text_tok == 0 {
         return Err(EmitError::Other("empty calibration chunks".into()));
     }
 
@@ -1397,6 +1398,18 @@ pub fn calibrate_gemma4_fp32_chunks_rot(
             *v *= emb_scale;
         }
     }
+
+    // For encoder-free unified Gemma 4 (12B), append diverse vision+audio calibration chunks so
+    // early decoder MLP/attention channels acting directly on pixel/waveform tokens do not clip.
+    if text_tok >= 64 && !cfg.has_ple() {
+        let mm_chunks = crate::gemma4_mm::build_unified_mm_calib_chunks(src, cfg)?;
+        for (embs, bidir) in mm_chunks {
+            chunk_lens.push(embs.len());
+            chunk_bidir.push(bidir);
+            h_states.extend(embs);
+        }
+    }
+    let total_tok = h_states.len();
 
     let mut calib = LlamaCalibData::default();
 
@@ -1614,7 +1627,8 @@ pub fn calibrate_gemma4_fp32_chunks_rot(
                 Vec::new()
             };
             let mut cursor = 0usize;
-            for &clen in &chunk_lens {
+            for (&clen, &bidir) in chunk_lens.iter().zip(chunk_bidir.iter()) {
+                let mut qs_c = Vec::with_capacity(clen);
                 let mut kc = Vec::with_capacity(clen);
                 let mut vc = Vec::with_capacity(clen);
                 for pos in 0..clen {
@@ -1627,12 +1641,19 @@ pub fn calibrate_gemma4_fp32_chunks_rot(
                     gemma4_rope_inplace(&mut q, hd, pos, rope_theta, partial_rot);
                     gemma4_rope_inplace(&mut k, hd, pos, rope_theta, partial_rot);
                     gemma4_v_norm_heads_inplace(&mut v, hd, cfg.rms_norm_eps);
+                    qs_c.push(q);
                     kc.push(k);
                     vc.push(v);
+                }
+                for (pos, q) in qs_c.iter().enumerate() {
+                    let attend_end = match bidir {
+                        Some((bs, be)) if pos >= bs && pos < be => be,
+                        _ => pos + 1,
+                    };
                     attns.push(gemma4_attention_step_f32(
-                        &q,
-                        &kc,
-                        &vc,
+                        q,
+                        &kc[..attend_end],
+                        &vc[..attend_end],
                         cfg.num_attention_heads,
                         n_kv,
                         hd,
@@ -1828,16 +1849,18 @@ pub fn calibrate_gemma4_fp32_chunks_rot(
     } else {
         smooth_alpha
     };
-    let s_lm = compute_smooth_group(&lm_xns_cal, &[(&lm_head_w, cfg.vocab_size, h)], lm_alpha);
+    let lm_xns_txt = &lm_xns[..text_tok];
+    let lm_xns_cal_txt = &lm_xns_cal[..text_tok];
+    let s_lm = compute_smooth_group(lm_xns_cal_txt, &[(&lm_head_w, cfg.vocab_size, h)], lm_alpha);
 
-    let retain_logits = total_tok <= 64;
+    let retain_logits = text_tok <= 64;
     let mut all_logits = if retain_logits {
-        Vec::with_capacity(total_tok)
+        Vec::with_capacity(text_tok)
     } else {
         Vec::new()
     };
-    let mut lm_ratios = Vec::with_capacity(total_tok);
-    for (batch_raw, batch_cal) in lm_xns.chunks(64).zip(lm_xns_cal.chunks(64)) {
+    let mut lm_ratios = Vec::with_capacity(text_tok);
+    for (batch_raw, batch_cal) in lm_xns_txt.chunks(64).zip(lm_xns_cal_txt.chunks(64)) {
         let ys = matmul_batch_f32(batch_raw, &lm_head_w, cfg.vocab_size, h);
         for (x, mut y) in batch_cal.iter().zip(ys) {
             let sm_peak = x
@@ -1867,14 +1890,16 @@ pub fn calibrate_gemma4_fp32_chunks_rot(
         lm_ratios.len().saturating_sub(1)
     };
     let lm_gmax = lm_ratios.get(p_idx).copied().unwrap_or(1e-6).max(1e-6);
-    let lm_headroom = if total_tok >= 128 { 1.10f32 } else { 1.25f32 };
+    let lm_headroom = if text_tok >= 128 { 1.10f32 } else { 1.25f32 };
     let lm_uniform = (lm_gmax * lm_headroom / 127.0).max(1e-7);
     calib
         .out_scales
         .insert("lm_head".to_string(), vec![lm_uniform]);
     calib.smooth_scales.insert("lm_head".to_string(), s_lm);
     if collect_inputs {
-        calib.calib_inputs.insert("lm_head".to_string(), lm_xns_cal);
+        calib
+            .calib_inputs
+            .insert("lm_head".to_string(), lm_xns_cal_txt.to_vec());
     }
 
     Ok((all_logits, calib))
