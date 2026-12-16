@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `mxcc`: Clean-room Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
+//! `mxcc`: Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
 
 mod coco;
 
@@ -232,7 +232,7 @@ enum Command {
         verify: bool,
     },
 
-    /// Generate the clean-room ARIES MLA100 silicon micro-probe suite (.mxq + reference vectors).
+    /// Generate the ARIES MLA100 silicon micro-probe suite (.mxq + reference vectors).
     ProbeSuite {
         /// Output directory for generated .mxq probes, .i8/.f32 vectors, and manifest.json.
         #[arg(short, long)]

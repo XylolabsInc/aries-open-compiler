@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room ARIES MLA100 silicon micro-probe suite generator (`< 64 KiB` self-verifying `.mxq`
+//! ARIES MLA100 silicon micro-probe suite generator (`< 64 KiB` self-verifying `.mxq`
 //! test containers covering pure halt, DMA loopback, single-tile INT8/W4 GEMM, and multi-tile
 //! K-accumulated GEMM).
 
@@ -997,7 +997,7 @@ fn linear_sim_plan(
     }
 }
 
-/// Generate the full clean-room silicon micro-probe suite (all single-core MXQv7, tiny `< 80 KiB`).
+/// Generate the full silicon micro-probe suite (all single-core MXQv7, tiny `< 80 KiB`).
 pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
     let mut probes = Vec::new();
 

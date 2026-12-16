@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room Llama-family LLM compiler (`mxcc compile-llm`) emitting native ARIES MLA100
+//! Llama-family LLM compiler (`mxcc compile-llm`) emitting native ARIES MLA100
 //! W2xA8 (`0x8000`) / W4xA8 (`OC_pair_B32`) / W8xA8 GEMM `.mxq` subgraphs (including `Global4`
 //! 1-doorbell 4-core and `Global8` 2-doorbell 8-core gang-dispatch, mixed-precision per-layer /
 //! per-projection W8+W4+W2, and chunked activation-aware Hessian GPTQ) packaged into a `.mxqpack`

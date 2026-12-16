@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room ARIES MLA100 native GEMM `.mxq` compiler (`Y = X @ W^T + b`).
+//! ARIES MLA100 native GEMM `.mxq` compiler (`Y = X @ W^T + b`).
 //!
 //! Supports arbitrary `(M, K, N)` in **W2xA8** (`0x8000`), **W4xA8** (`OC_pair_B32`), and
 //! **W8xA8** (INT8) across `Single` (1 core), `Global4` (1-doorbell 4-core Cluster-0 gang-dispatch),

@@ -4,7 +4,7 @@ Current state of the decoded 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA, ha
 
 ## Word Format and Register File
 
-Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` with the major opcode byte in `hi[31:24]` (`source: public HF .mxq inspection; black-box silicon probing via mxcc micro-probes`).
+Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` with the major opcode byte in `hi[31:24]`.
 
 - Scalar register file: 64 32-bit registers `r0..r63`. `r0` is hardwired zero and `r1` is used as constant `1` in single-line 1-D DMA (`dma_load_1d_contig` / `dma_store_1d_contig`). `MAC_EXEC`, `VEC_EXEC`, and `SFU_EXEC` address `r0..r31` via ten 5-bit register fields.
 - Hardware-reserved implicit registers (`r48..r63`):
@@ -18,7 +18,7 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 
 ## Local and Global Core SRAM Map
 
-Confirmed on MLA100 silicon across Phase-1 (17/17) and Phase-2.5 (28/29 zero-hang) micro-probes (`source: public HF .mxq inspection; black-box silicon probing via mxcc micro-probes`):
+Confirmed on MLA100 silicon across Phase-1 (17/17) and Phase-2.5 (28/29 zero-hang) micro-probes:
 
 | Core address | Constant | Role |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ Confirmed on MLA100 silicon across Phase-1 (17/17) and Phase-2.5 (28/29 zero-han
 
 ## Hardware Scoreboard (`0x00`, `0x02`, `0x04`, `0x05`, `0x06`)
 
-Asynchronous execution units (DMA load/store, MAC engines, VEC, SFU, internal sync units, and `0x70` cluster barrier) synchronize through immediate dependency words `DEP_FIRST` (`0x04`), `DEP_MID` (`0x05`), `DEP_LAST` (`0x06`), and dynamic register-sourced dependency words `DYN_DEP` (`0x00`/`0x02`) (`source: public HF .mxq inspection; black-box silicon probing via mxcc micro-probes`):
+Asynchronous execution units (DMA load/store, MAC engines, VEC, SFU, internal sync units, and `0x70` cluster barrier) synchronize through immediate dependency words `DEP_FIRST` (`0x04`), `DEP_MID` (`0x05`), `DEP_LAST` (`0x06`), and dynamic register-sourced dependency words `DYN_DEP` (`0x00`/`0x02`):
 
 ```text
 Immediate DEP (0x04/0x05/0x06):
@@ -63,7 +63,7 @@ Dynamic DEP (0x00/0x02, silicon-confirmed by p2_06_dyn_dep_00_02_cmov 128/128 ex
 | `0x0800` | `none` | Local-core `0x70` cluster barrier channel (`Global4` / `Global8`) |
 | `0xC000` | `DEP_SRAM_REGION` | `SRAM_08` region hazard/coherency tracker bits |
 
-On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) selects final INT8 commit to Activation SRAM on the last K-accumulation pass (`source: black-box silicon probing probes 02a..02c, 05..06`).
+On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) selects final INT8 commit to Activation SRAM on the last K-accumulation pass (probes `02a..02c`, `05..06`).
 
 ## Opcode Table
 
@@ -92,7 +92,7 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 
 ## Unified 3-Engine 10-Register Format (`MAC`, `VEC`, `SFU`)
 
-All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SFU_EXEC = 0x18..0x1B`) share one 64-bit encoding: `bits[63:58] = op6` (`0b000100` MAC, `0b000101` VEC, `0b000110` SFU), ten 5-bit register indices `regs[0..9]` packed at `shift = 53 - i * 5` (`r0..r31`), and an 8-bit mode `flags` byte in `lo[7:0]` (`source: public HF .mxq census across 7.1M words; black-box silicon probing Phase-1 & Phase-2.5`).
+All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SFU_EXEC = 0x18..0x1B`) share one 64-bit encoding: `bits[63:58] = op6` (`0b000100` MAC, `0b000101` VEC, `0b000110` SFU), ten 5-bit register indices `regs[0..9]` packed at `shift = 53 - i * 5` (`r0..r31`), and an 8-bit mode `flags` byte in `lo[7:0]`.
 
 ### `MAC_EXEC` (`0x10..0x13`)
 
@@ -113,7 +113,7 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 
 ### `VEC_EXEC` (`0x14..0x17`)
 
-Silicon-confirmed across `p2_08a` (1x1 copy 64/64), `p2_08b` (3x1 s=2 MaxPool 256/256), `p2_09` (3x3 DWConv 256/256), `p2_10` (4x1->1x1 AvgPool 64/64), `p2_12` (2-D strided copy 256/256 active pixels), and `p2_11` (`fl=0x30`, zero-hang) (`source: public HF MobileNetV2/Whisper/Qwen2.5 inspection; black-box silicon probing Phase-2.5`):
+Silicon-confirmed across `p2_08a` (1x1 copy 64/64), `p2_08b` (3x1 s=2 MaxPool 256/256), `p2_09` (3x3 DWConv 256/256), `p2_10` (4x1->1x1 AvgPool 64/64), `p2_12` (2-D strided copy 256/256 active pixels), and `p2_11` (`fl=0x30`, zero-hang):
 
 - Critical hardware bounds contract: `regs[1] = W_in` and `regs[2] = H_in` MUST satisfy `W_in >= KW` and `H_in >= KH` (where `KW = ((regs[8] >> 24) & 0xFF) + 1`, `KH = ((regs[8] >> 16) & 0xFF) + 1`). Passing `H_out < KH` causes an unsigned hardware loop underflow and hangs `core_st=0x001b0000` (statically guarded in `verify_probe_scoreboard`).
 - Register slots: `regs[0]` = `0xFF48` line / mode (`(mode << 12) | lut_line`, e.g., `0x2000` MaxPool, `0x0000` DWConv/copy, `0x3000` `fl=0x30`); `regs[1] = W_in`; `regs[2] = H_in`; `regs[3] = src_sram`; `regs[4] = dst_sram`; `regs[5] = in_row_stride_tiles`; `regs[6] = out_row_stride_tiles`; `regs[7]` = padding / shift (`0x0000_0009` for AvgPool div-4); `regs[8] = ((KW-1)<<24) | ((KH-1)<<16) | ((SW-1)<<8) | (SH-1)`; `regs[9]` = aux mode / multiplier (`0x1` AvgPool mult=1; `0x0a00_0001` `fl=0x30`).
@@ -121,7 +121,7 @@ Silicon-confirmed across `p2_08a` (1x1 copy 64/64), `p2_08b` (3x1 s=2 MaxPool 25
 
 ### `SFU_EXEC` (`0x18..0x1B`)
 
-Silicon-confirmed zero-hang across all 6 modes (`p2_13`, `p2_14`, `p2_15`, `p2_16a/b/c`) (`source: public HF Qwen2.5 inspection; black-box silicon probing Phase-2.5`):
+Silicon-confirmed zero-hang across all 6 modes (`p2_13`, `p2_14`, `p2_15`, `p2_16a/b/c`):
 
 - Register slots: `regs[0]` = `0xFF48` 64 B-line index (or `0x0000_FFFF` for zero-fill); `regs[1]` = width / byte count; `regs[2]` = height (`1` for 1-D); `regs[3]` = src ActSRAM; `regs[4]` = dst ActSRAM; `regs[5]` = in stride; `regs[6]` = out stride; `regs[7..9]` = mode/aux (`0` for standard 1-D).
 - Observed `flags` bytes: `0x12` = zero-fill / clear ActSRAM (`p2_13` 64/64 exact); `0xF3` = standalone 17-line `0xFF48` nonlinear/LUT eval (`p2_14`); `0xE0` + `VEC 0x30` + `0xE8` = 3-stage Norm/Softmax reduction pipeline (`p2_15`); `0x08`, `0x48`, `0x68` = Qwen2.5-family elementwise/requant ops (`p2_16a/b/c`; `0x68` writes signed saturated output `-128` on identity test).
@@ -130,7 +130,7 @@ Silicon-confirmed zero-hang across all 6 modes (`p2_13`, `p2_14`, `p2_15`, `p2_1
 
 ### `0xFF4C` Weight Packing (INT8, W4 Adjacent OC Pairs, and Native W2)
 
-Native systolic tile size is `64` output channels x `64` input channels (`source: public HF .mxq inspection; black-box silicon probing probes 03..11, p2_03b/f/g; crates/mxcc-quant/src/pack.rs`):
+Native systolic tile size is `64` output channels x `64` input channels (`crates/mxcc-quant/src/pack.rs`, silicon-confirmed by probes `03..11`, `p2_03b/f/g`):
 
 - INT8 (`W8xA8`, `regs[6] = byte_off << 10`): `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (`4,096` bytes per `64 x 64` tile; innermost 64 bytes hold 64 output channels for one input channel). Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving (`[0, 2, 4, ..., 1, 3, 5, ...]`) within each up-to-32-block (`2,048` IC) super-tile so Pass 1 reads Bank A (even K-tiles) and Pass 2 reads Bank B (odd K-tiles).
 - INT4 (`W4xA8`, `OC_pair_B32`, `regs[6] = (byte_off << 11) | 0x4000`): `32` bytes per input-channel lane (`2,048` bytes per `64 x 64` tile). Byte `ii * 32 + c` (`c in 0..32`) packs adjacent output-channel pair `(2*c, 2*c + 1)` as two's-complement signed 4-bit integers in `[-8, 7]`:
@@ -140,7 +140,7 @@ Native systolic tile size is `64` output channels x `64` input channels (`source
 
 ### `0xFF44` Post-MAC Parameters (512 B Standard & 640 B Inline PWL LUT)
 
-Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte stripes (or `640` bytes / 10 lines when inline PWL LUT is enabled) (`source: public HF .mxq inspection; black-box silicon probing probes 03..11, p2_02; crates/mxcc-quant/src/pack.rs`):
+Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte stripes (or `640` bytes / 10 lines when inline PWL LUT is enabled; `crates/mxcc-quant/src/pack.rs`, probes `03..11`, `p2_02`):
 
 | Byte offset | Stripe | Content |
 | --- | --- | --- |
@@ -163,7 +163,7 @@ Exact identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[4
 
 ### `0xFF48` VEC/SFU Coefficient and Depthwise Records
 
-Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`) (`source: public HF MobileNetV2/Qwen2.5 inspection; black-box silicon probing p2_09`):
+Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 
 - Depthwise Conv2D (`VEC fl=0x80`, silicon-confirmed by `p2_09` 256/256 exact): `512 B` post-MAC parameter stripes (or `640 B` with 128 B inline PWL LUT for SiLU DWConv) followed immediately by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights.
 - 17-line nonlinear records (`VEC fl=0x30`, `SFU fl=0xF3`): `1,088 B` (`17 x 64 B`) observed in `Qwen2.5-0.5B`: lines `+0..+15` store 64-lane-replicated scalar polynomial/piecewise fixed-point coefficients (`+14/+15` hold 16-bit multiplier), and line `+16` holds Stripe-7 (`b[0..31]` shift nibbles, `b[48] = base_shift_hw`).
@@ -187,7 +187,7 @@ Boundary tensors marked `dtype_code = 0x8003` in `@IPT`/`@OPT` encode IEEE-754 b
 
 ## Relocations (`@RLC` / `@INB`)
 
-Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 8` (`source: public HF .mxq inspection; mxcc-isa/src/validate.rs`):
+Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 8` (`mxcc-isa/src/validate.rs`):
 
 - `L0`: updates `MOVI` (`0x20`) `lo` 32-bit DDR offset by `delta_lo`.
 - `L1`: updates `DMA_LOAD` (`0x0C`) `bank_src` 4-bit bank selector (`lo[11:8]`) by `bank_delta`.
@@ -195,13 +195,13 @@ Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 
 
 ## What Is Still Open
 
-Parts of the ARIES ISA that have **not** yet been reduced to bit-exact compiler formulas (`source: this repository's source code; Phase-2.5 live silicon logs`):
+Parts of the ARIES ISA that have **not** yet been reduced to bit-exact compiler formulas:
 
 1. Exact `0xFF48` polynomial coefficient scaling for `VEC fl=0x30` and `SFU fl=0x08/0x48/0x68/0xE0/0xE8/0xF3`: all 6 SFU modes and `VEC fl=0x30` execute cleanly without hanging on live silicon, and their 17-line / 8-line / 9-line `0xFF48` record structures are mapped, while exact polynomial/piecewise coefficient formulas for on-NPU `RMSNorm`, `Softmax`, `SiLU`, and `GELU` remain open.
 2. Stride-2 `MAC_EXEC` (`p2_05a`), `fl=0x08` upsample (`p2_05b`), and `regs[6] = 0xC000` (`p2_03e`): `p2_05a` (`regs[1] = W_in, regs[2] = H_out`) is updated for next-window silicon confirmation; exact tap mapping of `fl=0x08` and weight unpacking of `bits[15:14] = 11` (`0xC000`) are still under investigation.
 3. Dual-bank 16-bit activations on `MAC_EXEC`: `r63 = 0x0001_0001` + `regs[9] = 0x0001_0080` requires paired dual-bank activation loads (`SRAM_ACT_2A` + `SRAM_ACT_2B`) rather than single-bank loads.
 4. `0x54` / `0x56` `PARAM_CFG` and `0x30` / `0x32` `LOOP_AGEN`: full sub-opcode and register maps are not yet established.
-5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for clean-room `mxcc` emission.
+5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for `mxcc` emission.
 6. Hardware accumulator rounding corner cases: standard post-MAC scaling matches bit-exact across all GEMM probes and 14 real Layer-0 projections, and inline PWL LUT rounds halves toward +infinity (`p2_02`), while exhaustive 24-bit saturation and negative-multiplier corner sweeps remain open.
 
 ## Trademarks

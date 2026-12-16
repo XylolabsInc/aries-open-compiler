@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase-2.5 clean-room ARIES MLA100 ISA truth micro-probe suite (`P2-01..P2-18`, 29 probes).
+//! Phase-2.5 ARIES MLA100 ISA micro-probe suite (`P2-01..P2-20`, 30 probes).
 //!
 //! Every probe is `< 32 KiB`, statically scoreboard- and VEC-bounds-checked for cold-start and
 //! re-entry deadlock freedom, and ordered from lowest to highest hang risk (`Batch A -> D -> B -> C -> E`,
@@ -677,7 +677,7 @@ fn quarter_params_64() -> Vec<u8> {
     )
 }
 
-/// Generate the Phase-2 Wave-1 black-box ISA micro-probe suite (`P2-01..P2-08`, `P2-13`, `P2-17`).
+/// Generate the Phase-2 ISA micro-probe suite (`P2-01..P2-20`, 30 probes).
 ///
 /// Ordered strictly by ascending hang risk (`Batch A -> D -> B -> C -> E`), every `.mxq` `< 32 KiB`.
 pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
@@ -720,7 +720,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
     // P2-02: MAC_EXEC fl=0x03 inline 640B 0xFF44 piecewise-linear activation LUT
     // Verified on live MLA100 silicon (64/64 exact with round-half-up): Stripe-7 b[48]=0x80|base_shift,
     // b[32..48]=2-bit table selector per channel, lines +8..+9 = 4 x 16 entries (y0_q2 << 6) | (slope & 0x3f).
-    // Clean-room piecewise test: y = (x >= 0) ? x : floor((-x + 1) / 2) across [-32..31].
+    // Piecewise linear test: y = (x >= 0) ? x : floor((-x + 1) / 2) across [-32..31].
     {
         let mut tables = [[(0i16, 0i8); 16]; 4];
         for tbl in &mut tables {
