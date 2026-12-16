@@ -4,7 +4,7 @@ Weight quantization, activation calibration, homogeneous dynamic A8 scaling, and
 
 ## Supported Weight Quantization (INT8 / INT4 Per-Channel)
 
-All weight quantizers emit symmetric per-output-channel scales (`zero_point = 0`) over `[OC, K]` (`qmax = 127` for INT8 `[-127, 127]`, `qmax = 7` for INT4 `[-8, 7]`):
+All weight quantizers emit symmetric per-output-channel scales (`zero_point = 0`) over `[OC, K]` (`qmax = 127` for INT8 `[-127, 127]`, `qmax = 7` for INT4 clamped to `[-7, 7]`; `-8` is representable in signed 4-bit two's complement `[-8, 7]` but never emitted by `mxcc-quant`):
 
 | CLI `--weights` | Method | Mechanism | Best fit |
 | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ Analytical bias correction (`bias_correction = true` by default) shifts quantize
 | Scheme | Weights (`0xFF4C`) | Activations (`@IPT` / SRAM) | Post-MAC (`0xFF44`) | Silicon status |
 | --- | --- | --- | --- | --- |
 | `W8A8` | INT8 (`[-127, 127]`, `4,096 B` per `64 x 64` tile) | Signed INT8 (`0x0007`) | Per-channel `i24` bias + Q0.16 mult + 4-bit shift nibble + `byte[496]` base shift | Bit-exact on MLA100 (`mxcc` probes & `skt/A.X-3.1-Light` W8A8) |
-| `W4A8` (`W4xA8`) | INT4 (`[-8, 7]`, `2,048 B` per `64 x 64` tile, OC-pair `(2*c, 2*c+1)`, `MAC_EXEC` bit 14 `0x4000`) | Signed INT8 (`0x0007`) | Per-channel `i24` bias + Q0.16 mult + 4-bit shift nibble + `byte[496]` base shift | Bit-exact on MLA100 (`mxcc` probes & `skt/A.X-3.1-Light` W4A8) |
+| `W4A8` (`W4xA8`) | INT4 (emitted `[-7, 7]` in signed 4-bit `[-8, 7]`, `2,048 B` per `64 x 64` tile, OC-pair `(2*c, 2*c+1)`, `MAC_EXEC` bit 14 `0x4000`) | Signed INT8 (`0x0007`) | Per-channel `i24` bias + Q0.16 mult + 4-bit shift nibble + `byte[496]` base shift | Bit-exact on MLA100 (`mxcc` probes & `skt/A.X-3.1-Light` W4A8) |
 | Mixed LLM (`W4A8 + W8 head`) | INT4 transformer layers (`--bits 4`) + INT8 `lm_head` (`--lm-head-bits 8`) | Signed INT8 with homogeneous dynamic A8 scaling | Per-channel output scales on hidden projections, uniform `out_scale` on `lm_head` | Bit-exact Layer-0 7/7 + full 32-layer `skt/A.X-3.1-Light` on MLA100 |
 
 ## Activation Calibration and Homogeneous Dynamic A8 Scaling

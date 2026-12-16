@@ -31,7 +31,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 | `@GCX` | v8 | Graph Context Extension: 20-byte header + sentinel before `@BDY` |
 | `@MTA` | v7, v8 | Bundle metadata: two `u32` tags + sentinel |
 | `@CRE` | v7, v8 | Core-slot list: `(core_id: i16, cluster_id: u16, mode_mask: u32)`. `core_id` is `1..=4` (local) or `-2` (`0xFFFE`, global); `cluster_id` is `1` (cl0) or `2` (cl1); `mode_mask & 0xF` is `0=Single, 1=Multi, 3=Global4, 4=Global8` |
-| `@IPT`, `@OPT` | v7, v8 | Input/output tensor descriptors: name, `TargetLoc` array (24 B each, 40-bit `npu_addr`), 68-byte geometry (`tensor_flags`, `dtype_code`, `layout_ver`, `orig_shape`, `logical_shape`, `padded_shape`, `dynamic_axes`, `quant_mode`), `scales: [f32]`, `zero_points: [i8]`, optional scatter-gather map (`tensor_flags & 0x0002`) |
+| `@IPT`, `@OPT` | v7, v8 | Input/output tensor descriptors: name, `TargetLoc` array (24 B each, 36-bit `npu_addr` `<= 0xF_FFFF_FFFF`), 68-byte geometry (`tensor_flags`, `dtype_code`, `layout_ver`, `orig_shape`, `logical_shape`, `padded_shape`, `dynamic_axes`, `quant_mode`), `scales: [f32]`, `zero_points: [i8]`, optional scatter-gather map (`tensor_flags & 0x0002`) |
 | `@SQL` | v7, v8 | Dynamic sequence layout (`id`, `prefill_chunk`, `max_seq_len`, `max_cache_len`, input/output dynamic dim lists) |
 | `@BIN` | v7, v8 | Static/program blobs (`blob_id`, `TargetLoc`s, `byte_len: u64`, bytes, checksum): `0xFF4C` weights, `0xFF44` post-MAC params, `0xFF48` LUTs/depthwise, `0xFF40` instructions (v7), `0xFF14` IMEM bootstrap (v7) |
 | `@RMI` | v7, v8 | Runtime memory/param regs: `(id: u32, index: u32, scale: f32, zero_point: u32)` mapped to BAR4 RMI SRAM (`0x1_00C0_0000` / `0x1_08C0_0000` / `0x1_18C0_0000`) |

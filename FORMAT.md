@@ -75,22 +75,22 @@ section_sent: u32                   // 0x78563412
 5. `@BIN`: `"@BIN"` + `count: u32`. Each blob holds `blob_id: u32`, `loc_count: u32`, `locs: [TargetLoc; loc_count]`, `byte_len: u64`, `data: [u8; byte_len]`, `checksum: u32`, `sentinel`, followed by `section_sentinel`.
    - `0xFF4C`: Quantized weights (DDR)
    - `0xFF44`: Per-channel post-MAC parameters (DDR)
-   - `0xFF48`: 256-entry activation / SFU lookup tables (DDR)
+   - `0xFF48`: activation / SFU lookup tables, depthwise conv records, and VEC/SFU coefficient records (DDR)
    - `0xFF40`: 64-bit ARIES instruction stream (DDR in MXQv7; moved to `@INB` in MXQv8)
-   - `0xFF14`: 128-byte (or 4 KiB) IMEM bootstrap loader
+   - `0xFF14`: 128-byte IMEM bootstrap loader (older public models emit `> 128 B`, e.g., `320 B`, self-overwriting bootstraps)
 6. `@RMI`: `"@RMI"` + `count: u32`, entries `(id: u32, index: u32, scale: f32, zero_point: u32, sentinel)`, `section_sentinel`.
 7. `@CAD`: `"@CAD"` + `count: u32` (KV cache buffer descriptors on LLMs), entries `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64, sentinel)`, `section_sentinel`.
 8. Tail section:
    - MXQv7 (`@RLC`): `"@RLC"` + `group_count: u32`. Each group holds `regions` (`npu_addr: u64, size: u64, kind: u32, sentinel`), `patches` (`base_addr: u64`, 3 `u32` lists `L0`/`L1`/`L2`, `sentinel`), and `target_blobs` (`blob_addr: u64, blob_slot: u32`). Ends with `section_sentinel` + `bundle_sentinel`.
    - MXQv8 (`@INB` + `@IVG`): `"@INB"` + `count: u32`, each entry containing a `@BIN`-shaped blob followed immediately by inline `regions`, `patches`, and `variant_id: u32`. `"@IVG"` maps core modes (`0x80=Single`, `0x83=Global4`, `0x84=Global8`) to named prefill/decode/cache variants and predicate conditions. Ends with `section_sentinel` + `bundle_sentinel`.
 
-## 4. NPU 40-bit physical address map
+## 4. NPU physical address map
 
-`TargetLoc.npu_addr` and `@RLC` region addresses encode 40-bit NPU physical addresses:
+`TargetLoc.npu_addr` and `@RLC` region addresses encode NPU physical addresses (all observed ranges fit in 36 bits, `<= 0xF_FFFF_FFFF`; DMA bank nibbles carry bits `35:32`):
 
 | Range | Purpose |
 | --- | --- |
-| `0x8_0000_0000 .. 0xF_FFFF_FFFF` | On-card DDR (up to 8 x 4 GiB banks = 32 GiB) |
+| `0x8_0000_0000 .. 0xF_FFFF_FFFF` | On-card DDR (address space and driver allow up to 8 x 4 GiB banks = 32 GiB; 16 GiB MLA100 has 4 banks and `aries-open-runtime` caps at 4 banks) |
 | `0x1_0080_0000 + core * 0x0100_0000` | Cluster 0 local core `0..3` IMEM |
 | `0x1_0880_0000` | Cluster 0 global core IMEM |
 | `0x1_1080_0000 + core * 0x0100_0000` | Cluster 1 local core `0..3` IMEM |
@@ -115,9 +115,9 @@ section_sent: u32                   // 0x78563412
 - Stripes `5..6` (`+0x140..+0x1BF`): 16-bit unsigned normalized Q0.16 negative multiplier
 - Stripe `7` (`+0x1C0..+0x1FF`): packed paired 4-bit relative shift nibbles at `bytes[448 + lane/2]` (even `2k` in `[3:0]`, odd `2k+1` in `[7:4]`, range `0..=15`), zeros at `480..496` and `497..512`, and per-tile `base_shift_hw = blk_min_sh + 23` at `byte[496]` (`eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)`; bit-exact on MLA100 silicon for uniform and per-channel `@OPT` output scales).
 
-### 5.3 Activation lookup tables (`0xFF48`)
+### 5.3 Activation lookup tables, depthwise, and coefficient records (`0xFF48`)
 
-256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GELU, SiLU, Softmax). Absent on ReLU-only CNNs.
+Stores 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GELU, SiLU, Softmax; absent on ReLU-only CNNs) as well as depthwise conv records (`1,088` / `1,216` / `2,240` B, detailed below). Unmerged development branch `feat/isa-truth-global4-mixed-v2` also documents 17-line (`1,088 B`) VEC/SFU coefficient records and 8/9-line (`512 B` / `576 B`) SFU records.
 
 | Vision field | Observations and compiler convention |
 | --- | --- |
@@ -139,27 +139,31 @@ Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi
 | --- | --- | --- | --- |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target; 371K+ exact matches) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
-| `0x04`, `0x06` | `DMA_CFG` / `CONV_CFG` | Silicon-confirmed | DMA transfer width and MAC/conv geometry config |
-| `0x0C` | `DMA_XFER` | Silicon-confirmed | DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`) with scoreboard sig/wait |
-| `0x08` | `CORE_SYNC` | Silicon-confirmed | Inter-unit hardware scoreboard sync (`DMA_SYNC` / `ch=0x3` handoff) |
-| `0x10`, `0x14` | `MAC_EXEC`, `VEC_EXEC` | `0x10` silicon-confirmed | 10-register systolic MAC (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong) and vector/pool execute |
-| `0x2C`, `0x2E`, `0x30`, `0x32` | `LOOP_AGEN` | Silicon-confirmed | Hardware tile loop counter and address increment (`OC` and `K` super-chunk tiling) |
-| `0x48`, `0x4C`, `0x4D` | `ALU_IMM`, `ALU_REG` | Major op confirmed | Scalar register arithmetic (`r0..r63`) |
-| `0x54`, `0x56` | `PARAM_CFG` | Silicon-confirmed | Post-MAC parameter SRAM fetch setup (`0x0090_0000` region) |
-| `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x68000040_00000000` is stall/NOP |
+| `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Hardware scoreboard dependency descriptor (`lo = (SIGNAL << 16) | WAIT`; channel `hi[23:20]`, flags `hi[19:0]`) |
+| `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`), plus `DMA_SYNC` (`lo = 0x0001_0000`) |
+| `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x9..0xe`) | Activation SRAM region hazard/coherency tracker (channels `0x9` ActLoad, `0xa/0xb` Act->MAC, `0xd` MAC out, `0xe` Store) |
+| `0x10..0x13`, `0x14`, `0x18` | `MAC_EXEC`, `VEC_EXEC`, `SFU` | `0x10..0x13` silicon-confirmed on `main` | 10-register `MAC_EXEC` (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong); `VEC_EXEC` and `SFU` major op confirmed on `main` (sub-modes probed on unmerged `feat/isa-truth-global4-mixed-v2`) |
+| `0x2C`, `0x2E` | `MOV_PAIR`, `MOV_REG` | Silicon-confirmed | Register-to-register move (`0x2E`: single; `0x2C`: dual move) |
+| `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Address generation / loop update family |
+| `0x48`, `0x4C`, `0x4D`, `0x50` | `ALU_IMM`, `ALU_REG` | `0x48` (`+`, `<<`, `>>`) silicon-confirmed | Scalar register arithmetic (`r0..r63`) |
+| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch setup (`0x0090_0000` region; sub-opcode maps not established) |
+| `0x68`, `0x6A`, `0x6B` | `BRANCH` / `NOP_STALL`, `BEQ`, `BLT` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x6800_0040_0000_0000` is stall/NOP; `0x6A`/`0x6B` drive `BR_6b` hardware loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `CTRL` | Silicon-confirmed | Control / engine init register op |
+| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`) and `0x77` = `CTRL_77` control register op |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
 
-The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DMA_CFG`, `DMA_XFER`, `FENCE`, `BRANCH`) to DMA-load `0xFF40` from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.
+The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DEP u=1`, `DMA_LOAD`, `FENCE`, `BRANCH`) to DMA-load `0xFF40` from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.
 
 ## 7. MLA100 silicon bringup status
 
-Bringup milestones on physical MLA100 silicon (`fw 1.2.8`, via `aries-open-driver` + `aries-open-runtime`):
+Completed milestones on physical MLA100 silicon (`fw 1.2.8`, via `aries-open-driver` + `aries-open-runtime`):
 
 1. Container and bootstrap smoke: `00_pure_halt` completes cleanly with hardware completion IRQ.
 2. DDR <-> ActSRAM <-> DDR DMA loopback: `01a..01d` pass bit-exact (`max_err = 0`, cosine `1.000000`) across units `0`, `1`, `3`, and `5`.
-3. Systolic MAC (`INT8` and `W4xA8`): `02a..11` pass bit-exact (`max_err = 0`, cosine `1.000000`) from `64 x 64` through `4096 x 4096`, `10880 x 4096`, and `4096 x 10880` with hardware loop tiling, Param SRAM reload barriers, and Weight SRAM `B0`/`B1` ping-pong.
-4. Real LLM projections and 32-layer execution: 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections run bit-exact against host sim (`262..635 us` W4, `372..977 us` W8), and full 32-layer `skt/A.X-3.1-Light` runs end-to-end across 4 LPDDR4X banks.
-5. Multi-core (`Global4` / `Global8`) sync (`0x08`): confirm cluster barrier tokens across clusters 0 and 1.
-6. MXQv8 LLM `@CAD` + `@IVG` dispatch: run `mobilint/Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq` through the open runtime and extend `mxcc` MXQv8 lowering for multi-variant KV-cache prefill/decode graphs.
+3. MAC (`INT8` and `W4xA8`): `02a..11` pass bit-exact (`max_err = 0`, cosine `1.000000`) from `64 x 64` through `4096 x 4096`, `10880 x 4096`, and `4096 x 10880` with hardware loop tiling, Param SRAM reload barriers, and Weight SRAM `B0`/`B1` ping-pong.
+4. Real LLM projections and 32-layer execution: 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections run bit-exact against host sim (`262..635 us` W4, `372..977 us` W8 per-projection NPU compute), and full 32-layer `skt/A.X-3.1-Light` runs end-to-end across 4 LPDDR4X banks.
+
+Open milestones (not yet lowered on `main`):
+
+5. Multi-core (`Global4` / `Global8`) coordinator sync emission (`0x70` `GLOBAL_70` cluster barriers): open on `main` (gang-dispatch probes confirmed on unmerged branch `feat/isa-truth-global4-mixed-v2`).
+6. MXQv8 LLM `@CAD` + `@IVG` multi-variant KV-cache lowering: open in `mxcc` (precompiled `mobilint/*` MXQv8 bundles already run through `aries-open-runtime`).

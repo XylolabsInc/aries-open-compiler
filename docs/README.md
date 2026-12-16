@@ -9,7 +9,7 @@ Reference for `aries-open-compiler` (`mxcc`), the pure-Rust (`Apache-2.0`) `.mxq
 | [container-format.md](container-format.md) | `.mxq` v7/v8 header and section grammar (`@MMA`, `@GCX`, `@BDY`, `@CRE`, `@IPT`/`@OPT`, `@SQL`, `@BIN`, `@RMI`, `@CAD`, `@RLC`/`@INB`/`@IVG`), `xylo_ext`, `.mxqpack` (`MXQP` v1), and checksums |
 | [isa.md](isa.md) | 64-bit ISA word encoding, local SRAM map, scoreboard `(SIGNAL << 16) | WAIT`, opcodes, 10-reg `MAC_EXEC` + W4 bit 14, `0xFF44` Stripe-7 `byte[496] = blk_min_sh + 23`, `0xFF4C` W4 `(2*c, 2*c+1)`, `0xFF14` bootstraps, `0x8003` FP16, relocations, and open unknowns |
 | [quantization.md](quantization.md) | INT8/INT4 per-channel quantization, MinMax/MSE/SmoothQuant/GPTQ, W4A8/W8A8, homogeneous dynamic A8 scaling, and unsupported list (16-bit activations, W4V8 mixes, weightGrid, rotations) |
-| [llm-and-validation.md](llm-and-validation.md) | `mxcc compile-llm` (`skt/A.X-3.1-Light`, 225 subgraphs across 4 DDR banks), `BR_6b` loop emission, 17-probe micro-suite, and vision lowering status |
+| [llm-and-validation.md](llm-and-validation.md) | `mxcc compile-llm` (`skt/A.X-3.1-Light`, `225` 1-core or `258`/`516`/`1,032` fused subgraphs across 4 DDR banks), `BR_6b` loop emission, 17-probe micro-suite, and vision lowering status |
 | [../FORMAT.md](../FORMAT.md) | Wire-level `.MXQ` specification |
 | [../FORMAT_EXT.md](../FORMAT_EXT.md) | Wire-level `@MMA xylo_ext` and `.mxqpack` (`MXQP` v1) specification |
 

@@ -111,7 +111,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 | YOLOv8n detection | `--yolo-heads` lowers the six pre-DFL box/class heads with static channel `Split`/`Concat` and nearest `Resize`; `decode-yolo` runs host DFL/grid/sigmoid and `score-yolo` computes class-aware NMS and COCO AP |
 | Vision calibration and host dump | `--calib images.npy --weights mse --act p99.99` accepts finite C-order float32 `[S,C,H,W]` inputs; `mxcc sim --runtime-input x.f32 --raw-output y.i8` emits logical HWC inputs and raw signed `@OPT` bytes |
 | LLM native GEMM bundles | `mxcc compile-llm` compiles streaming HF `LlamaForCausalLM` checkpoints into SmoothQuant W8A8/W4A8 `.mxqpack` bundles with per-channel `0xFF44` scales, uniform `lm_head` scaling, vertical QKV/MLP fusion, and 8-core `--oc-shards` |
-| Physical MLA100 silicon execution | Bit-exact on live MLA100 silicon: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) W4A8 8-core fused generation; general ONNX vision streams stay `host-reference-only` until vector/pool/depthwise lowering lands; see [docs/llm-and-validation.md](docs/llm-and-validation.md) |
+| Physical MLA100 silicon execution | Bit-exact on live MLA100 silicon: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) generation across 1-core per-projection (`225` subgraphs) and vertically fused 2/4/8-core (`258` / `516` / `1,032` subgraphs) builds; general ONNX vision streams stay `host-reference-only` until vector/pool/depthwise lowering lands; see [docs/llm-and-validation.md](docs/llm-and-validation.md) |
 
 ## Documentation
 

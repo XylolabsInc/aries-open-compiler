@@ -1,6 +1,6 @@
 # 64-Bit ARIES Instruction Set Architecture (Decoded Reference)
 
-Decoded 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA, hardware scoreboard, native payloads (`0xFF4C`, `0xFF44`, `0xFF14`, `0x8003`), relocations, and open fields (`crates/mxcc-isa/src/isa.rs`, `crates/mxcc-quant/src/pack.rs`, `crates/mxcc-target/src/{gemm,probes}.rs`).
+Decoded 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA on `main` (`d900098`): hardware scoreboard, GEMM/probe emission, native payloads (`0xFF4C`, `0xFF44`, `0xFF14`, `0x8003`), relocations, and open fields (`crates/mxcc-isa/src/isa.rs`, `crates/mxcc-quant/src/pack.rs`, `crates/mxcc-target/src/{gemm,probes}.rs`).
 
 ## Word Format and Register File
 
@@ -35,8 +35,8 @@ lo = ((SIGNAL as u32) << 16) | (WAIT as u32)
 
 | Bitmask | Constant | Hardware Unit / Barrier |
 | --- | --- | --- |
-| `0x0001` | `DEP_MAC0` | Systolic MAC engine 0 |
-| `0x0002` | `DEP_MAC1` | Systolic MAC engine 1 (`DEP_MAC_ENG = 0x0003`) |
+| `0x0001` | `DEP_MAC0` | MAC engine 0 |
+| `0x0002` | `DEP_MAC1` | MAC engine 1 (`DEP_MAC_ENG = 0x0003`) |
 | `0x0004` | `DEP_MAC_OUT` | MAC post-processor output stage |
 | `0x0008` | `DEP_VEC` | Vector / pool unit (`0x14`) |
 | `0x0010` | `DEP_SFU` | Special function unit (`0x18`) |
@@ -56,20 +56,20 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Scoreboard dependency descriptor `lo = (SIGNAL << 16) | WAIT`; channel `hi[23:20]`, flags `hi[19:0]` |
 | `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x9..0xe`) | Region coherency tracker: `hi = 0x0800_0000 | (ch<<20) | (r_slot<<14) | (r_um<<8) | (r_z<<2) | (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) | (r_len<<22) | 0x0801`. Channels: `0x9` `u=0` ActLoad (`umask=0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 | (u<<21) | (r_src<<15) | (r_sstr<<9) | (r_len<<3) | (r_lines>>3)`, `lo = ((r_lines&7)<<29) | (r_dst<<23) | (r_dstr<<17) | (bank_src<<8) | bank_dst`. Banks: `8` = DDR, `0` = SRAM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 | (u<<21)`, `lo = 0x0001_0000` |
-| `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 INT8 & W4) | 10-register systolic MAC (`bits[63:58] = 0b000100`); details below |
-| `0x14` | `VEC_EXEC` | Major op confirmed | Vector / pooling execution (sub-bitfields partially open; init word observed in public streams) |
-| `0x18` | `SFU` | Major op confirmed | Special function unit execution (init word `0x1801_080E_009C_2010` observed in public streams) |
+| `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 INT8 & W4) | 10-register MAC (`bits[63:58] = 0b000100`); details below |
+| `0x14` | `VEC_EXEC` | Major op confirmed on `main` | Vector / pooling / depthwise execution (not yet lowered on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x00`/`0x10`/`0x18`/`0x80` modes bit-exact and `0x30` zero-hang) |
+| `0x18` | `SFU` | Major op confirmed on `main` | Special function unit execution (init word `0x1801_080E_009C_2010` on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x12` bit-exact and `0x08`/`0x48`/`0x68`/`0xe0`/`0xe8`/`0xf3` zero-hang) |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` |
 | `0x2C`, `0x2E` | `MOV_PAIR`, `MOV_REG` | Silicon-confirmed | Register-to-register move (`0x2E`: `rd = hi[5:0], rs = lo[31:26]`; `0x2C`: dual move) |
 | `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Address generation / loop update family |
 | `0x48` | `ALU_IMM` | Silicon-confirmed (`+`, `<<`, `>>`) | `hi[23:16]` subop (`0x00` add, `0x20` shl, `0x40` shr), `rs = hi[11:6]`, `rd = hi[5:0]`, `imm = lo` |
 | `0x4C`, `0x4D`, `0x50` | `ALU_REG` | Major op confirmed | Register-register scalar arithmetic |
-| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch configuration |
+| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch configuration (maps not established) |
 | `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Unconditional jump to byte-PC `lo`; `0x6800_0040_0000_0000` is `NOP_STALL` |
 | `0x6A`, `0x6B` | `BEQ`, `BLT` | Silicon-confirmed | Conditional branch (`r[hi[11:6]] == / < r[hi[5:0]]` -> `target_byte_pc = lo`); drives `BR_6b` hardware GEMM loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `CTRL` | Major op confirmed | Control / status register op |
+| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`), `0x77` = `CTRL_77` control register op, `0x00`/`0x02` = `DYN_DEP`, and `MAC_EXEC` W2 (`0x8000`) |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive `0x7C00_0000_0000_0000` words at end of stream) |
 
 ## `MAC_EXEC` 10-Register Format (`0x10..0x13`)
@@ -93,10 +93,10 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 
 ### `0xFF4C` Weight Packing (INT8 and W4 Adjacent OC Pairs)
 
-Native systolic tile is `64` OCs x `64` ICs (probes `03..11`, `crates/mxcc-quant/src/pack.rs`):
+Native MAC tile is `64` OCs x `64` ICs (probes `03..11`, `crates/mxcc-quant/src/pack.rs`):
 
 - INT8 (`W8xA8`): `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (`4,096` B per `64 x 64` tile; innermost 64 bytes hold 64 OCs for one IC). Multi-tile linear layers (`IC >= 128`, e.g., FC layers) use 2-way even/odd `ic_blk` bank interleaving (`[0, 2, 4, ..., 1, 3, 5, ...]`) per up-to-32-block (`2,048` IC) super-tile so Pass 1 reads Bank A (even K-tiles) and Pass 2 reads Bank B (odd K-tiles).
-- INT4 (`W4xA8`, `OC_pair_B32`): `32` B per IC lane (`2,048` B per `64 x 64` tile). Byte `ii * 32 + c` (`c in 0..32`) packs adjacent OC pair `(2*c, 2*c + 1)` as signed 4-bit two's complement in `[-8, 7]`:
+- INT4 (`W4xA8`, `OC_pair_B32`): `32` B per IC lane (`2,048` B per `64 x 64` tile). Byte `ii * 32 + c` (`c in 0..32`) packs adjacent OC pair `(2*c, 2*c + 1)` as signed 4-bit two's complement (`[-8, 7]` wire format; `mxcc-quant` clamps emitted weights to `[-7, 7]`):
   - Low nibble `byte & 0x0F`: even OC `2 * c`
   - High nibble `(byte >> 4) & 0x0F`: odd OC `2 * c + 1`
 
@@ -144,10 +144,10 @@ Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 
 
 Parts of the ARIES ISA not yet decoded to bit-exact compiler emission:
 
-1. `0x14` `VEC_EXEC` and `0x18` `SFU` sub-bitfields: encodings for elementwise `Add`, broadcast multiply (SE), `MaxPool`/`AveragePool`, `ReLU6`/`SiLU`/`GELU` LUT (`0xFF48`) dispatch, `Softmax`, `RMSNorm`, and `RoPE` remain open, so `skt/A.X-3.1-Light` runs non-linear layers on host while all linear GEMMs run on NPU.
-2. Non-1x1 `MAC_EXEC` conv and depthwise fields: `regs[7]` kernel/stride/pad/dilation bitfields, depthwise `0xFF48` launch (including 128 unresolved bytes before SiLU depthwise weights in `EfficientNet-B0`), and `regs[9]` 16-bit activation mode remain undecoded.
-3. `0x54` / `0x56` `PARAM_CFG` and `0x70` `CTRL`: full sub-opcode and register maps are still open.
-4. Multi-core `Global4` / `Global8` coordinator sync emission: `aries-open-runtime` runs precompiled `Global4`/`Global8` graphs bit-exact, but compiler emission of global-core (`0x0880_0000` / `0x1880_0000`) cross-core and cross-cluster barriers (`0x08`) is still open.
+1. `0x14` `VEC_EXEC` and `0x18` `SFU` lowering on `main`: probes on unmerged branch `feat/isa-truth-global4-mixed-v2` confirm core `VEC`/`SFU` modes (`copy`, `MaxPool`, `AvgPool`, 3x3 depthwise, `SFU` table/norm), `W2` (`0x8000`), and `DYN_DEP` (`0x00`/`0x02`), while `main` does not yet lower `Add`, SE broadcast multiply, `Softmax`, `RMSNorm`, or `RoPE`, so `skt/A.X-3.1-Light` runs non-linear layers on host while linear GEMMs run on NPU.
+2. Non-1x1 `MAC_EXEC` conv and depthwise fields on `main`: `regs[7]`/`regs[8]` 3x3 stride-1 conv and `0xFF48` depthwise launch are probed on `feat/isa-truth-global4-mixed-v2` (not yet merged to `main`); 128 bytes before SiLU depthwise weights in `EfficientNet-B0` and full 16-bit activation mode (`regs[9]`) remain open.
+3. `0x54` / `0x56` `PARAM_CFG`: full sub-opcode and register maps remain open (`0x70` = `GLOBAL_70` cluster barrier and `0x77` = `CTRL_77` control op are confirmed on unmerged branch `feat/isa-truth-global4-mixed-v2`).
+4. Multi-core `Global4` / `Global8` coordinator sync emission on `main`: `aries-open-runtime` runs precompiled `Global4`/`Global8` graphs bit-exact, and unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `Global4` gang-dispatch via `0x70` `GLOBAL_70` barriers, while compiler emission targeting Cluster 0 global IMEM `0x1_0880_0000` and Cluster 1 global IMEM `0x1_1880_0000` (core-relative `0x0880_0000`) is still open on `main`.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends is not decoded for `mxcc` emission.
 6. Hardware accumulator rounding edge cases: saturation and halfway-tie rounding match host sim bit-exact across all 17 micro-probes and 14 Layer-0 projections, without exhaustive sweeps across negative multipliers and extreme 24-bit accumulator overflows.
 

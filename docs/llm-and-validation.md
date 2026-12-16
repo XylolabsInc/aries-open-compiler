@@ -1,6 +1,6 @@
 # LLM Compilation (`skt/A.X-3.1-Light`) and Silicon Micro-Probe Validation
 
-LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`mxcc probe-suite`), and vision lowering status in `aries-open-compiler`.
+LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`mxcc probe-suite`), and vision lowering status on `main` (`d900098`) in `aries-open-compiler`.
 
 ## `mxcc compile-llm` Path
 
@@ -16,7 +16,7 @@ LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`
 | Attention heads / KV heads / `head_dim` | `32` / `32` (MHA) / `128` |
 | `vocab_size` / `max_position_embeddings` | `102,400` / `32,768` |
 | `rope_theta` / `rms_norm_eps` | `500,000.0` / `1e-5` |
-| Compiled NPU subgraphs | `225` resident `.mxq` subgraphs (`32 x 7` projections + `lm_head`) spanning all 4 LPDDR4X banks |
+| Compiled NPU subgraphs | `225` resident `.mxq` subgraphs in 1-core per-projection builds (`32 x 7 = 224` projections + `1` `lm_head`), or `258` / `516` / `1,032` sharded subgraphs in vertically fused 2/4/8-core builds (`--fuse-qkv-mlp --oc-shards N`), spanning all 4 LPDDR4X banks |
 
 ### Compact Hardware Loop Emission (`compile_aries_gemm`)
 
@@ -25,20 +25,22 @@ To compile projections up to `102,400 x 4,096` (`lm_head`) without overflowing p
 - Param SRAM chunking: loads up to `128` OC-tiles (`128 x 512 B = 64 KiB`) into `SRAM_PARAM_BASE` (`0x0090_0000`) per outer pass, with mid-stream Param SRAM reload barriers for wide outputs (`gate_proj`/`up_proj` `10,880` = `170` OC-tiles, `lm_head` `102,400` = `1,600` OC-tiles).
 - Weight SRAM super-chunks: tiles `K` into up to `32` K-tiles (`2,048` ICs = `64 KiB` W4 or `128 KiB` INT8) ping-ponged across `SRAM_WEIGHT_B0` (`0x00B0_0000`) and `SRAM_WEIGHT_B1` (`0x00B2_0000`), with Act Bank A/B double buffering (`0x0010_0000` / `0x0040_0000`).
 - IMEM stays under `6 KiB` even for the `102,400 x 4,096` `lm_head`.
-- Optional `--oc-shards N` (`2`/`4`/`8`) partitions output channels into 64-aligned shards for parallel core dispatch.
+- Optional `--fuse-qkv-mlp --oc-shards N` (`2`/`4`/`8`) vertically fuses QKV/MLP projections and partitions output channels into 64-aligned shards (`258` / `516` / `1,032` subgraphs; `129` waves x `8` cores at 8-core) for parallel core dispatch.
 
 ### NPU vs Host Operator Split and Live MLA100 Results
 
 All 7 linear projections per layer (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) and `lm_head` run on ARIES; RMSNorm, RoPE, SwiGLU, and cached attention run on host (SmoothQuant + homogeneous dynamic A8).
 
-Batch-1 greedy measurements on MLA100 (`aries-open-driver@a1bfa28`, `mxcc@b92a448`, `fw 1.2.8`, IOMMU `DMA`, MTP off):
+Batch-1 greedy measurements on MLA100 (`aries-open-driver@a1bfa28`, `mxcc` v4 and `b92a448` for 1-core W8A8, AVX-512 host ops on fused builds, `fw 1.2.8`, IOMMU `DMA`, MTP off; from `XylolabsInc/npu-benchmarks`):
 
 | Quantization arm | Prompt | Resident DDR (MiB) | Load (s) | Decode (tokens/s) | Total / NPU / Host (ms/tok) | Bit-exact / Output check |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| W4A8 + W8 LM head (`ax31_light_w4a8_lm8.mxqpack`) | EN (7 in / 16 out) | 3,482.94 | 4.53 | 9.01 | 111.03 / 108.14 / 2.88 | Layer-0 7/7 projections bit-exact (`max_err = 0`, `cos = 1.000000`) |
-| W4A8 + W8 LM head (`ax31_light_w4a8_lm8.mxqpack`) | KO chat (11 in / 16 out) | 3,482.94 | 3.92 | 8.80 | 113.65 / 110.06 / 3.59 | Layer-0 7/7 projections bit-exact (`max_err = 0`, `cos = 1.000000`) |
-| W8A8 (`ax31_light_w8a8.mxqpack`) | EN (7 in / 16 out) | 6,546.94 | 9.30 | 6.56 | 152.37 / 149.42 / 2.95 | Answers `Seoul.` on capital prompt; Layer-0 7/7 bit-exact (`max_err = 0`) |
-| W8A8 (`ax31_light_w8a8.mxqpack`) | KO chat (11 in / 16 out) | 6,546.94 | 8.57 | 6.54 | 152.97 / 149.46 / 3.51 | Layer-0 7/7 projections bit-exact (`max_err = 0`, `cos = 1.000000`) |
+| W4A8 + W8 head, 4-core fused + `--mmap-imem` (`516` subgraphs) | KO / EN chat (16 out) | 3,497.31 | 3.51 | 14.70 / 14.69 | 68.05 / 66.93 / 1.12 (68.08 / 66.90 / 1.18) | Coherent KO/EN; bit-identical vs 2-core and 8-core fused |
+| W4A8 + W8 head, 8-core fused + `--mmap-imem` (`1,032` subgraphs) | KO / EN chat (16 out) | 3,521.31 | 3.44 | 14.51 / 14.46 | 68.93 / 67.30 / 1.63 (69.18 / 67.44 / 1.74) | Coherent KO/EN; bit-identical vs 2-core and 4-core fused |
+| W4A8 + W8 head, 2-core fused + `--mmap-imem` (`258` subgraphs) | KO / EN chat (16 out) | 3,489.31 | 4.05 | 14.08 / 14.07 | 71.00 / 69.86 / 1.14 (71.05 / 69.87 / 1.18) | Coherent KO/EN; bit-identical vs 4-core and 8-core fused |
+| W4A8 + W8 head, 1-core `--parallel-qkv` (`225` subgraphs) | EN / KO chat (16 out) | 3,483.25 | 4.28 | 11.87 / 11.84 | 84.27 / 81.66 / 2.61 (84.47 / 81.73 / 2.74) | Layer-0 7/7 projections bit-exact (`max_err = 0`, `cos = 1.000000`) |
+| W8A8, 8-core fused + `--mmap-imem` (`1,032` subgraphs) | EN / KO chat (9 / 16 out) | 6,593.31 | 6.51 | 8.37 / 8.36 | 119.48 / 117.87 / 1.60 (119.60 / 117.94 / 1.67) | Clean EOS on EN chat (`Seoul.`); Layer-0 7/7 bit-exact |
+| W8A8, 1-core (`225` subgraphs, `b92a448`) | EN / KO (16 out) | 6,546.94 | 9.30 (`8.57` KO) | 6.56 / 6.54 | 152.37 / 149.42 / 2.95 (152.97 / 149.46 / 3.51) | Answers `Seoul.` on capital prompt; Layer-0 7/7 bit-exact |
 
 Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip attention/norms and `@IVG` prefill/decode splitting (executed by `aries-open-runtime`; see [aries-open-runtime LLM docs](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md)). Moving `mxcc` to fused on-chip MXQv8 graphs requires decoding `VEC_EXEC` (`0x14`), `SFU` (`0x18`), and multi-core coordinator barriers ([isa.md](isa.md#what-is-still-unknown)).
 
@@ -66,7 +68,7 @@ Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip atten
 | 16 | `10_gemm_10880x4096_w4_ax31` | `skt/A.X-3.1-Light` `gate/up` shape 1x4096x10880 W4xA8 (170 OC-tiles -> Param SRAM reload) |
 | 17 | `11_gemm_4096x10880_w4_ax31` | `skt/A.X-3.1-Light` `down` shape 1x10880x4096 W4xA8 (170 K-tiles = 6 super-chunks) |
 
-All 17 micro-probes passed bit-exact against host simulation on MLA100 (`fw 1.2.8`, `max_err = 0`, `cos = 1.000000`, `77.01 ms` total), alongside all 14 real Layer-0 `skt/A.X-3.1-Light` weight projections (`40.03 ms` W4A8, `73.17 ms` W8A8).
+All 17 micro-probes passed bit-exact against host simulation on MLA100 (`fw 1.2.8`, `max_err = 0`, `cos = 1.000000`, `77.01 ms` total suite wall time including model setup, DMA upload, and dispatch), alongside all 14 real Layer-0 `skt/A.X-3.1-Light` weight projections (`40.03 ms` W4A8 and `73.17 ms` W8A8 end-to-end suite wall times including setup and DMA upload; per-projection NPU compute times are `262..635 us` for W4 and `372..977 us` for W8, as listed in [FORMAT.md](../FORMAT.md)).
 
 ## Vision Lowering Status
 
