@@ -17,6 +17,7 @@ mxcc-ir.workspace = true
 mxcc-quant.workspace = true
 mxcc-calib.workspace = true
 mxcc-target.workspace = true
+mxcc-sim.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
