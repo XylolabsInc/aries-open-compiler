@@ -344,6 +344,7 @@ fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, drain_u4_to_u1: bool
 fn emit_global_controller_stream(
     local_addrs: &[u64; 4],
     local_padded_len: usize,
+    param_bcast: Option<(u64, usize)>,
     is_global8: bool,
     cluster_idx: usize,
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
@@ -360,11 +361,25 @@ fn emit_global_controller_stream(
     ginsts.push(Instruction::branch(0, 0x40));
     ginsts.push(Instruction::fence());
 
-    // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs in 4 KiB pages (r5 = 0x1000)
+    // Word 8 (0x40): cold-start broadcast of Param SRAM (0x0b90_0000) and load of all 4 Local
+    // Core IMEMs in 4 KiB pages (r5 = 0x1000).
     debug_assert!(local_padded_len.is_multiple_of(4096) && local_padded_len >= 4096);
     let n_pages = (local_padded_len / 4096) as u32;
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
     ginsts.push(Instruction::movi(5, 0x1000));
+    if let Some((p_addr, p_padded_len)) = param_bcast {
+        debug_assert!(p_padded_len.is_multiple_of(4096) && p_padded_len >= 4096);
+        let p_pages = (p_padded_len / 4096).clamp(1, 32) as u32;
+        let pm_idx = ginsts.len();
+        ginsts.push(Instruction::movi(2, (p_addr - ARIES_DRAM_BASE_ADDR) as u32));
+        ginsts.push(Instruction::movi(3, 0x0b90_0000));
+        ginsts.push(Instruction::movi(4, p_pages));
+        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+        let pd_idx = ginsts.len();
+        ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
+        gpatches.movi(p_addr, pm_idx);
+        gpatches.dma_load(p_addr, pd_idx);
+    }
     ginsts.push(Instruction::movi(4, n_pages));
     for (c, &laddr) in local_addrs.iter().enumerate() {
         let m_idx = ginsts.len();
@@ -933,11 +948,10 @@ fn emit_general_gemm_m1_body(
         let chunk_oc = (oc_tiles - global_done).min(p_chunk_max);
         let chunk_p_bytes = (chunk_oc * 512) as u32;
 
-        // Mid-stream Param SRAM reload barrier (exact match to DeiT-Tiny [0x1ecc..0x1ed2]):
-        // wait for u=4 (all prior MAC_OUT reads of 0x0090_0000 complete!) before overwriting params.
-        if global_done > 0 {
-            insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-            insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+        // Drain u=4 (MAC_OUT -> ActSRAM sync) into u=1 before every body 0x0090_0000 Param SRAM
+        // load whenever engine_init or prior OC tiles left a live 0x0200 token on u=4.
+        let drain_u4 = global_done > 0 || knobs.use_engine_init;
+        if drain_u4 {
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -947,23 +961,24 @@ fn emit_general_gemm_m1_body(
             insts.push(Instruction::dma_sync(4));
         }
 
-        // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB),
-        // then drain u=1 into u=3 via DMA_SYNC(u=1) (04000000_01400040 -> 0c200000_00010000).
-        let p_wait = if global_done > 0 {
+        // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB).
+        // Set r54/r55 = 0x0060_0040 immediately prior to DMA_2D u=1 -> 0x0090_0000, then drain u=1
+        // into u=3 via DMA_SYNC(u=1) (04000000_01400040 -> 0c200000_00010000).
+        let p_wait = if drain_u4 {
             DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD
         } else {
             DEP_DMA_SYS_LOAD
         };
         insts.push(Instruction::movi_pair(41, 42, chunk_oc as u16, 512));
         insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, p_wait));
+        insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+        insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
         let p_dma = insts.len();
         insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
         patches.dma_load(p_addr, p_dma);
         insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
         insts.push(Instruction::movi(31, 0)); // reset param 64B-line ptr to 0 for this chunk
 
-        insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-        insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
         insts.push(Instruction::dep_first(
             0x0,
             0,
@@ -1372,6 +1387,13 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         }
     }
 
+    // Pad Global4/Global8 0xFF44 params to a 4 KiB page multiple so GCTRL cold broadcast
+    // (`DMA_2D u=0 -> 0x0b90_0000` in 4 KiB pages) stays strictly within `@BIN[1]`.
+    if matches!(effective_mode, CoreMode::Global4 | CoreMode::Global8) {
+        let padded_p = align_up(p_bytes.len().max(4096), 4096);
+        p_bytes.resize(padded_p, 0);
+    }
+
     let mut arena = GemmArena::new();
     let in_addr = arena.alloc(spec.m * k_pad, 4096, 1);
     let out_addr = arena.alloc(spec.m * n_pad, 4096, 2);
@@ -1517,8 +1539,13 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         });
                     }
 
-                    let (ginsts, gpatches) =
-                        emit_global_controller_stream(&local_addrs, common_len, is_global8, cl);
+                    let (ginsts, gpatches) = emit_global_controller_stream(
+                        &local_addrs,
+                        common_len,
+                        Some((p_addr, p_bytes.len())),
+                        is_global8,
+                        cl,
+                    );
                     let gbytes = encode_stream(&ginsts);
                     let glen = gbytes.len();
                     let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6);
