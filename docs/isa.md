@@ -18,7 +18,9 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 
 ## Local and Global Core SRAM Map
 
-Confirmed on MLA100 silicon across Phase-1 (17/17, plus 85/85 cold/Global4/Global8 gate passes) and Phase-2.5 (28/29 zero-hang, `p2_02` 64/64 exact inline LUT, `p2_19` `Global4` 4-core W4xA8 GEMM 256/256 exact, `p2_20` `Global8` 8-core W2xA8 GEMM 512/512 exact) micro-probes:
+Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/Global8 gate passes) and the 30-probe Phase-2 gate (`20` pass, `10` diagnostic, `0` fail across cold, after-`Global4`, and after-`Global8` passes):
+
+- Diagnostic-only Phase-2 probes (`10` probes marked `diag=true` that complete without hanging but do not enforce a full-buffer cosine gate): `p2_03e_mac_r6_c000` (exploratory `regs[6] = 0xC000` weight mode), `p2_05b_mac_upsample_fl08` (`MAC_EXEC fl=0x08` upsample tap mapping open), `p2_11_vec_elem_fl30` (`VEC fl=0x30` scaling open), `p2_12_vec_strided_copy_fl00` (`256` active strided bytes match exact while `256` untouched gap bytes retain prior SRAM values), `p2_13_sfu_fill_fl12` (`64/64` exact all-zero fill where cosine similarity is `0.0`), `p2_14_sfu_lut_flf3`, `p2_15_sfu_norm_fle0_vec30_fle8`, and `p2_16a/b/c_sfu_llm_fl{08,48,68}` (exploratory `0xFF48` `SFU` scaling modes without golden output formulas).
 
 | Core address | Constant | Role |
 | --- | --- | --- |
