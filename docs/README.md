@@ -11,6 +11,7 @@ Reference for `aries-open-compiler` (`mxcc`), the pure-Rust (`Apache-2.0`) `.mxq
 | [simulator.md](simulator.md) | Standalone bit-exact ARIES functional simulator (`crates/mxcc-sim`), sparse multi-bank DDR/SRAM/DMA model, opcode coverage table, approximate calibrated latency model, and `mxcc sim` CLI reference |
 | [quantization.md](quantization.md) | INT8/INT4 per-channel quantization, MinMax/MSE/SmoothQuant/GPTQ, W4A8/W8A8, homogeneous dynamic A8 scaling, and unsupported list (16-bit activations, W4V8 mixes, weightGrid, rotations) |
 | [llm-and-validation.md](llm-and-validation.md) | `mxcc compile-llm` (`skt/A.X-3.1-Light`, `225` 1-core or `258`/`516`/`1,032` fused subgraphs across 4 DDR banks), `BR_6b` loop emission, 17-probe micro-suite, and vision lowering status |
+| [gemma4.md](gemma4.md) | Gemma 4 (`E2B`, `E4B`, `12B`) decoder `.mxqpack` layout (`PLE`, KV sharing, Q8 embeddings, `MXQP v2` `--hadamard` guard), vision/audio/unified sidecars, CLI, and validation scope |
 | [../FORMAT.md](../FORMAT.md) | Wire-level `.MXQ` specification |
 | [../FORMAT_EXT.md](../FORMAT_EXT.md) | Wire-level `@MMA xylo_ext` and `.mxqpack` (`MXQP` v1) specification |
 

@@ -124,6 +124,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 - [docs/simulator.md](docs/simulator.md): `mxcc-sim` ISA VM architecture, opcode coverage table (bit-exact for the supported opcodes; unsupported sub-ops fail with `UnsupportedSubOp`), approximate latency model, and `mxcc sim` CLI usage.
 - [docs/quantization.md](docs/quantization.md): INT8/INT4 per-channel quantization, MinMax/MSE/SmoothQuant/GPTQ, homogeneous dynamic A8 scaling, and unsupported formats.
 - [docs/llm-and-validation.md](docs/llm-and-validation.md): `skt/A.X-3.1-Light` `compile-llm`, 17-probe micro-suite, and vision lowering status.
+- [docs/gemma4.md](docs/gemma4.md): Gemma 4 (`E2B`, `E4B`, `12B`) text decoder and vision/audio/unified multimodal sidecar compilation, `MXQP v2` `--hadamard` guard, and validation scope.
 - [FORMAT.md](FORMAT.md) and [FORMAT_EXT.md](FORMAT_EXT.md): wire-level `.MXQ` and `.mxqpack` format specs.
 
 ## License
