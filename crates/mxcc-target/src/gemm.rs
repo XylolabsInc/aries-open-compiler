@@ -3,10 +3,12 @@
 
 //! Clean-room ARIES MLA100 native GEMM `.mxq` compiler (`Y = X @ W^T + b`).
 //!
-//! Supports arbitrary `(M, K, N)` in both **W4xA8** (`OC_pair_B32`) and **W8xA8** (INT8) while
-//! keeping IMEM compact (`< 6 KiB` even for `102400 x 4096` `lm_head`) via hardware `BR_6b`
-//! ping-pong loops over `<= 128`-OC-tile `0xFF44` Param SRAM chunks (`<= 64 KiB`) and
-//! `<= 32`-K-tile Weight SRAM super-chunks (`<= 64 KiB` W4 / `<= 128 KiB` INT8).
+//! Supports arbitrary `(M, K, N)` in **W2xA8** (`0x8000`), **W4xA8** (`OC_pair_B32`), and
+//! **W8xA8** (INT8) across `Single` (1 core), `Global4` (1-doorbell 4-core Cluster-0 gang-dispatch),
+//! and `Global8` (2-doorbell 8-core dual-cluster gang-dispatch) while keeping IMEM compact
+//! (`< 6 KiB` even for `102400 x 4096` `lm_head`) via hardware `BR_6b` ping-pong loops over
+//! `<= 128`-OC-tile `0xFF44` Param SRAM chunks (`<= 64 KiB`) and `<= 32`-K-tile Weight SRAM
+//! super-chunks (`<= 32 KiB` W2 / `<= 64 KiB` W4 / `<= 128 KiB` INT8).
 
 use std::collections::HashMap;
 
@@ -15,13 +17,14 @@ use mxcc_ir::FusedAct;
 use mxcc_isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
-    MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_DUMMY_SCRATCH,
+    MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
+    SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE, SRAM_GLOBAL_SCRATCH,
     SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_SHIFT_OFFSET, align_up, encode_post_mac_params,
-    encode_post_mac_params_per_channel, pack_weights_aries_int4_with_interleave,
-    pack_weights_aries_int8,
+    encode_post_mac_params_per_channel, pack_weights_aries_int2_with_interleave,
+    pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
 };
 
 use crate::{CoreMode, SimOp, SimOpKind, SimPlan, TargetError};
@@ -40,6 +43,8 @@ pub struct AriesGemmIsaKnobs {
     pub ch3_flag_all_passes: bool,
     /// `MAC_EXEC reg6` precision flag selecting W4xA8 (`0x4000`).
     pub w4_reg6_flag: u32,
+    /// `MAC_EXEC reg6` precision flag selecting W2xA8 (`0x8000`).
+    pub w2_reg6_flag: u32,
     /// `0xFF44` Stripe-7 `byte[496]` right-shift bias relative to Q0.16 (`23` -> `eff = m*2^-(b+nib-7)`).
     pub param_shift_offset: i32,
     /// Maximum OC-tiles (`x 512B`) loaded into `0x0090_0000` Param SRAM per chunk (`128` = `64 KiB`).
@@ -55,10 +60,21 @@ impl Default for AriesGemmIsaKnobs {
             ch3_commit_flag: DEP_CH3_COMMIT_FLAG,
             ch3_flag_all_passes: false,
             w4_reg6_flag: MAC_WEIGHT_W4_FLAG,
+            w2_reg6_flag: MAC_WEIGHT_W2_FLAG,
             param_shift_offset: ARIES_POST_MAC_SHIFT_OFFSET,
             max_param_oc_tiles_per_chunk: 128,
             max_k_tiles_per_super_chunk: 32,
         }
+    }
+}
+
+/// Resolve `(tile_bytes, reg6_shift, reg6_flag)` for a supported ARIES GEMM weight bitwidth.
+#[inline]
+fn gemm_weight_mode(bits: u8, knobs: AriesGemmIsaKnobs) -> (u32, u32, u32) {
+    match bits {
+        2 => (1024, 12, knobs.w2_reg6_flag),
+        4 => (2048, 11, knobs.w4_reg6_flag),
+        _ => (4096, 10, 0),
     }
 }
 
@@ -72,9 +88,9 @@ pub struct AriesGemmSpec<'a> {
     pub k: usize,
     /// Output feature dimension `N`.
     pub n: usize,
-    /// Weight bitwidth: `4` (W4xA8 `OC_pair_B32`) or `8` (W8xA8 INT8).
+    /// Weight bitwidth: `2` (W2xA8), `4` (W4xA8 `OC_pair_B32`), or `8` (W8xA8 INT8).
     pub bits: u8,
-    /// Quantized weights `[N, K]` row-major (`[-8, 7]` for W4, `[-127, 127]` for W8).
+    /// Quantized weights `[N, K]` row-major (`[-2, 1]` for W2, `[-8, 7]` for W4, `[-127, 127]` for W8).
     pub w_q: &'a [i8],
     /// Per-output-channel weight scales `[N]`.
     pub w_scales: &'a [f32],
@@ -190,6 +206,185 @@ fn single_core_loc(npu_addr: u64) -> TargetLoc {
     }
 }
 
+fn global_core_cfg(cluster_id: u16, mode_mask: u32) -> CoreConfig {
+    CoreConfig {
+        core_id: -2,
+        cluster_id,
+        mode_mask,
+    }
+}
+
+fn global_core_loc(cluster_id: u16, mode_mask: u32, npu_addr: u64) -> TargetLoc {
+    TargetLoc {
+        core_id: -2,
+        cluster_id,
+        mode_mask,
+        mem_flags: 0x3f,
+        reserved: 0,
+        npu_addr,
+    }
+}
+
+/// Partition `oc_tiles` across `n_slices` evenly (all `>= 1` when `oc_tiles >= n_slices`).
+fn partition_oc_tiles(oc_tiles: usize, n_slices: usize) -> Vec<(usize, usize)> {
+    let base = oc_tiles / n_slices;
+    let rem = oc_tiles % n_slices;
+    let mut out = Vec::with_capacity(n_slices);
+    let mut start = 0usize;
+    for i in 0..n_slices {
+        let len = base + usize::from(i < rem);
+        out.push((start, len));
+        start += len;
+    }
+    out
+}
+
+/// Local core prologue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
+fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
+    for _ in 0..6 {
+        insts.push(Instruction::nop_stall());
+    }
+    insts.push(Instruction::branch(0, 0x40));
+    insts.push(Instruction::fence());
+
+    // Word 8 (0x40): prime u=1, u=5, u=0 (Global Core loaded Local IMEM directly)
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
+    insts.push(Instruction::dma_sync(1));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
+    insts.push(Instruction::dma_sync(5));
+    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
+    insts.push(Instruction::dma_sync(0));
+
+    // Cluster start barrier (0x70) synchronized with Global Core before first ActLoad
+    insts.push(Instruction::global_barrier(0, 0x1800, 0x0000));
+    insts.push(Instruction::global_barrier(0, 0x0820, 0x1800));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_ACT_LOAD,
+        0x0800 | DEP_DMA_ACT_LOAD,
+    ));
+    insts.push(Instruction::dma_sync(0));
+
+    if use_engine_init {
+        insts.extend(Instruction::single_core_engine_init());
+    }
+}
+
+/// Local core epilogue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
+fn emit_global_local_epilogue(insts: &mut Vec<Instruction>) {
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::dep_first(0x0, 0, 0x0440, 0x0400));
+    insts.push(Instruction::dma_sync(5));
+    insts.push(Instruction::dep_first(0x0, 0, 0x0840, 0x0440));
+    insts.push(Instruction::movi(7, 0x0081_ffc0));
+    insts.push(Instruction::dma_xfer(0x20_0000, 0x0381_0800));
+    insts.push(Instruction::fence());
+    insts.push(Instruction::global_barrier(0, 0x1840, 0x0840));
+    insts.push(Instruction::dep_first(0x0, 0, 0x0040, 0x0840));
+    insts.push(Instruction::movi(47, 0x0081_ffc0));
+    insts.push(Instruction::dma_xfer(0x20_0000, 0x1781_0800));
+    insts.push(Instruction::fence());
+    for _ in 0..7 {
+        insts.push(Instruction::halt());
+    }
+}
+
+/// Emit a Cluster Global Core controller stream (`0x0880_0000`) that cold-loads all 4 Local Core
+/// IMEMs (`0x0080_0000..0x0380_0000`), kicks all 4 Local Cores via per-core MMIO registers, runs
+/// start/end `0x70` cluster barriers, and rings a single completion doorbell.
+fn emit_global_controller_stream(
+    local_addrs: &[u64; 4],
+    local_padded_len: usize,
+) -> (Vec<Instruction>, Vec<RlcPatch>) {
+    let mut ginsts = Vec::new();
+    let mut gpatches = GemmPatches::default();
+
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
+    ginsts.push(Instruction::nop_stall());
+    ginsts.push(Instruction::dma_sync(0));
+    ginsts.push(Instruction::nop_stall());
+    ginsts.push(Instruction::nop_stall());
+    ginsts.push(Instruction::nop_stall());
+    let warm_branch_idx = ginsts.len();
+    ginsts.push(Instruction::branch(0, 0x40));
+    ginsts.push(Instruction::fence());
+
+    // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs in <= 4 KiB AXI lines
+    let (line_bytes, n_lines) = if local_padded_len <= 4096 {
+        (local_padded_len as u32, 1u32)
+    } else {
+        debug_assert!(local_padded_len.is_multiple_of(4096));
+        (4096u32, (local_padded_len / 4096) as u32)
+    };
+    ginsts.push(Instruction::movi(5, line_bytes));
+    ginsts.push(Instruction::movi(4, n_lines));
+    for (c, &laddr) in local_addrs.iter().enumerate() {
+        let m_idx = ginsts.len();
+        ginsts.push(Instruction::movi(2, (laddr - ARIES_DRAM_BASE_ADDR) as u32));
+        ginsts.push(Instruction::movi(3, 0x0080_0000 + ((c as u32) << 24)));
+        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+        let d_idx = ginsts.len();
+        ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
+        gpatches.movi(laddr, m_idx);
+        gpatches.dma_load(laddr, d_idx);
+    }
+
+    // Warm re-entry target: Global->Bcast scratch, u=2/u=0/u=3 sync, kick Local Cores 0..3
+    let warm_pc = (ginsts.len() * 8) as u32;
+    ginsts[warm_branch_idx] = Instruction::branch(0, warm_pc);
+    ginsts.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
+    ginsts.push(Instruction::movi(3, SRAM_BCAST_SCRATCH));
+    ginsts.push(Instruction::movi(4, 64));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+    ginsts.push(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
+
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0004, 0x0000));
+    ginsts.push(Instruction::dma_sync(2));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0009, 0x0001));
+    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0008, 0x0001));
+    ginsts.push(Instruction::dma_sync(3));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0008, 0x0008));
+    ginsts.push(Instruction::movi(10, 0x0000_0008));
+    const LOCAL_CORE_KICK_MMIO_BASE: u32 = (0x10u32 << 24) | (0x30u32 << 16) | 0x08;
+    for c in 0u32..4 {
+        ginsts.push(Instruction::movi(11, LOCAL_CORE_KICK_MMIO_BASE + (c << 8)));
+        ginsts.push(Instruction::dma_xfer(0x60_0050, 0x0580_0000));
+        ginsts.push(Instruction::dma_xfer(0x60_0008, 0x0580_0000));
+        ginsts.push(Instruction::dma_xfer(0x60_0000, 0x0580_0000));
+    }
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0018, 0x0008));
+    ginsts.push(Instruction::dma_sync(3));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
+
+    // Intra-cluster start & completion 0x70 barriers + single cluster doorbell
+    ginsts.push(Instruction::global_barrier(2, 0x0021, 0x0000));
+    ginsts.push(Instruction::global_barrier(0, 0x0010, 0x03c8));
+    ginsts.push(Instruction::global_barrier(0, 0x0011, 0x0010));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0011, 0x0031));
+    ginsts.push(Instruction::dma_xfer(0x00_0410, 0x2005_0001));
+    ginsts.push(Instruction::global_barrier(0, 0x03d0, 0x0011));
+    ginsts.push(Instruction::global_barrier(0, 0x0011, 0x03d0));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0011));
+    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
+    ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
+    ginsts.push(Instruction::fence());
+    for _ in 0..9 {
+        ginsts.push(Instruction::halt());
+    }
+    while !(ginsts.len() * 8).is_multiple_of(64) {
+        ginsts.push(Instruction::zero_pad());
+    }
+
+    (ginsts, gpatches.finish())
+}
+
 fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
@@ -250,14 +445,14 @@ fn emit_one_oc_tile_step(
     out_addr: u64,
     k_tiles: u32,
     k_chunks: &[u32],
-    tile_bytes: u32,
-    is_w4: bool,
+    bits: u8,
     knobs: AriesGemmIsaKnobs,
     bank_parity: u8, // 0 -> Bank 0A; 1 -> Bank 0B
     is_first_global: bool,
     wait_param_reload: bool,
     is_last_global: bool,
 ) {
+    let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(bits, knobs);
     let out_sram = if bank_parity == 0 {
         SRAM_ACT_0A
     } else {
@@ -390,11 +585,7 @@ fn emit_one_oc_tile_step(
         ));
         insts.push(Instruction::dep_last(0x3, ch3_fl_a, ch3_sig_a, DEP_MAC_OUT));
 
-        let w_reg6_a = if is_w4 {
-            (w_bank_off << 11) | knobs.w4_reg6_flag
-        } else {
-            w_bank_off << 10
-        };
+        let w_reg6_a = (w_bank_off << reg6_shift) | reg6_flag;
         insts.push(Instruction::movi(23, even_tiles));
         insts.push(Instruction::movi(25, (even_tiles - 1) << 16));
         insts.push(Instruction::movi(
@@ -474,11 +665,7 @@ fn emit_one_oc_tile_step(
         insts.push(Instruction::dep_first(0x3, ch3_fl, DEP_MAC_OUT, ch3_wait_b));
         insts.push(Instruction::dep_last(0x3, ch3_fl, ch3_sig, DEP_MAC_OUT));
 
-        let w_reg6_b = if is_w4 {
-            ((w_bank_off + even_w_bytes) << 11) | knobs.w4_reg6_flag
-        } else {
-            (w_bank_off + even_w_bytes) << 10
-        };
+        let w_reg6_b = ((w_bank_off + even_w_bytes) << reg6_shift) | reg6_flag;
         // Exact match to AlexNet FC2 [0x0542]: chunk end index - 1 (= k_tiles - 1 on last chunk)
         let k_acc_b = k_acc_start + chunk_tiles - 1;
         if odd_tiles != even_tiles {
@@ -524,29 +711,30 @@ fn emit_one_oc_tile_step(
     insts.push(Instruction::alu_add_imm(5, 5, 1));
 }
 
-/// Emit compact single-core ARIES instruction stream for `M = 1, K >= 128, N >= 64` GEMM using
+/// Emit compact local-core GEMM body for `M = 1, K >= 64, slice_oc_tiles >= 1` using
 /// `<= 64 KiB` Param SRAM chunk reloads and a `BR_6b` ping-pong loop over pairs of OC-tiles.
+///
+/// Supports arbitrary OC-slice offsets (`out_byte_off`, `w_byte_off`, `p_byte_off`) so both
+/// `Single` and `Global4`/`Global8` local cores share the exact same silicon-proven micro-kernel.
 #[allow(clippy::too_many_arguments)]
-fn emit_general_gemm_m1_stream(
+fn emit_general_gemm_m1_body(
+    insts: &mut Vec<Instruction>,
+    patches: &mut GemmPatches,
     in_addr: u64,
     out_addr: u64,
     w_addr: u64,
     p_addr: u64,
+    out_byte_off: u32,
+    w_byte_off: u32,
+    p_byte_off: u32,
     k_pad: usize,
-    n_pad: usize,
-    is_w4: bool,
+    oc_tiles: usize,
+    bits: u8,
     knobs: AriesGemmIsaKnobs,
-) -> (Vec<Instruction>, Vec<RlcPatch>) {
-    let mut insts = Vec::new();
-    let mut patches = GemmPatches::default();
-
-    emit_prologue(&mut insts, knobs.use_engine_init);
-
+) {
     let k_tiles = (k_pad / 64) as u32;
     let total_even_k = k_tiles.div_ceil(2);
     let total_odd_k = k_tiles - total_even_k;
-    let oc_tiles = n_pad / 64;
-    let tile_bytes: u32 = if is_w4 { 2048 } else { 4096 };
 
     // Partition K-tiles into <= 32-tile super-chunks (exact match to pack.rs 2048-IC super-tiles)
     let super_lim = knobs.max_k_tiles_per_super_chunk.max(2) as u32;
@@ -619,12 +807,18 @@ fn emit_general_gemm_m1_stream(
         (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
     patches.movi(w_addr, w_base_movi);
+    if w_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(34, 34, w_byte_off));
+    }
     let out_base_movi = insts.len();
     insts.push(Instruction::movi(
         33,
         (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
     patches.movi(out_addr, out_base_movi);
+    if out_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(33, 33, out_byte_off));
+    }
 
     insts.push(Instruction::movi(24, k_pad as u32)); // reg5 = K
     insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
@@ -633,11 +827,9 @@ fn emit_general_gemm_m1_stream(
     insts.push(Instruction::movi(60, 0x40));
     insts.push(Instruction::movi(61, 0x40));
     insts.push(Instruction::movi(63, 0));
-    insts.push(Instruction::movi(5, 0)); // global OC-tile index
+    insts.push(Instruction::movi(5, 0)); // local OC-tile index
 
     // Partition OC-tiles into <= 128-tile (<= 64 KiB) Param SRAM chunks.
-    // To keep IMEM tiny even for lm_head (1600 OC-tiles = 13 chunks), each param chunk reloads
-    // 0xFF44 via u=1 (keeping u=1's 0x0002 MAC token intact!) and executes a compact BR_6b loop.
     let p_chunk_max = knobs.max_param_oc_tiles_per_chunk.max(2);
     let p_base_movi = insts.len();
     insts.push(Instruction::movi(
@@ -645,6 +837,9 @@ fn emit_general_gemm_m1_stream(
         (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
     patches.movi(p_addr, p_base_movi);
+    if p_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(44, 44, p_byte_off));
+    }
 
     let mut global_done = 0usize;
     while global_done < oc_tiles {
@@ -666,8 +861,6 @@ fn emit_general_gemm_m1_stream(
         }
 
         // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB).
-        // Signal u=3 (DEP_SYNC_ACT_MAC) in addition to self so a u=3 barrier guarantees the new
-        // Param SRAM contents land BEFORE MAC_OUT (ch=0x3) prefetches 0x0090_0000 for this chunk.
         let p_wait = if global_done > 0 {
             DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD
         } else {
@@ -686,9 +879,6 @@ fn emit_general_gemm_m1_stream(
         insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
         insts.push(Instruction::movi(31, 0)); // reset param 64B-line ptr to 0 for this chunk
 
-        // Synchronize Param SRAM DMA completion via u=3:
-        // - chunk 0: join p_dma into u=3 before oct=0's wait_u3_a DMA_SYNC(3).
-        // - chunk > 0: emit u=3 -> MAC_OUT (DEP_MAC_OUT) token consumed by the peeled first tile.
         insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
         insts.push(Instruction::movi(62, 0));
         let p_sync_sig = if global_done > 0 {
@@ -708,38 +898,23 @@ fn emit_general_gemm_m1_stream(
         let chunk_end = global_done + chunk_oc;
         let mut cur = chunk_start;
 
-        // Peel first tile of chunk:
-        // - oct == 0 consumes u=3 Bank A/B handoffs (which now also follow chunk 0 p_dma)
-        // - oct == chunk_start > 0 consumes the u=3 -> ch=0x3 Param SRAM reload barrier
         if cur == 0 {
             let is_last = oc_tiles == 1;
             emit_one_oc_tile_step(
-                &mut insts,
-                &mut patches,
-                w_addr,
-                out_addr,
-                k_tiles,
-                &k_chunks,
-                tile_bytes,
-                is_w4,
-                knobs,
-                0,
-                true,
-                false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 0, true, false,
                 is_last,
             );
             cur += 1;
         } else {
             let is_last = cur + 1 == oc_tiles;
             emit_one_oc_tile_step(
-                &mut insts,
-                &mut patches,
+                insts,
+                patches,
                 w_addr,
                 out_addr,
                 k_tiles,
                 &k_chunks,
-                tile_bytes,
-                is_w4,
+                bits,
                 knobs,
                 (cur % 2) as u8,
                 false,
@@ -749,80 +924,43 @@ fn emit_general_gemm_m1_stream(
             cur += 1;
         }
 
-        // Peel odd tile if needed so main BR_6b loop runs on aligned even/odd ping-pong pairs
         let reserve_last = usize::from(chunk_end == oc_tiles && cur < chunk_end);
         let loop_end_raw = chunk_end - reserve_last;
         if cur < loop_end_raw && (cur % 2 == 1) {
             emit_one_oc_tile_step(
-                &mut insts,
-                &mut patches,
-                w_addr,
-                out_addr,
-                k_tiles,
-                &k_chunks,
-                tile_bytes,
-                is_w4,
-                knobs,
-                1,
-                false,
-                false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 1, false, false,
                 false,
             );
             cur += 1;
         }
 
-        // Compact hardware BR_6b ping-pong loop processing 2 OC tiles (Bank 0A + Bank 0B) per iter
         let pairs = (loop_end_raw.saturating_sub(cur)) / 2;
         if pairs > 0 {
             let pair_target = (cur + pairs * 2) as u32;
             insts.push(Instruction::movi(45, pair_target));
             let loop_pc = (insts.len() * 8) as u32;
             emit_one_oc_tile_step(
-                &mut insts,
-                &mut patches,
-                w_addr,
-                out_addr,
-                k_tiles,
-                &k_chunks,
-                tile_bytes,
-                is_w4,
-                knobs,
-                0,
-                false,
-                false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 0, false, false,
                 false,
             );
             emit_one_oc_tile_step(
-                &mut insts,
-                &mut patches,
-                w_addr,
-                out_addr,
-                k_tiles,
-                &k_chunks,
-                tile_bytes,
-                is_w4,
-                knobs,
-                1,
-                false,
-                false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 1, false, false,
                 false,
             );
             insts.push(Instruction::branch_lt(5, 45, loop_pc));
             cur += pairs * 2;
         }
 
-        // Handle any trailing 1-2 peeled tiles in this chunk (including global last tile releasing Bank A/B)
         while cur < chunk_end {
             let is_last = cur + 1 == oc_tiles;
             emit_one_oc_tile_step(
-                &mut insts,
-                &mut patches,
+                insts,
+                patches,
                 w_addr,
                 out_addr,
                 k_tiles,
                 &k_chunks,
-                tile_bytes,
-                is_w4,
+                bits,
                 knobs,
                 (cur % 2) as u8,
                 false,
@@ -834,7 +972,38 @@ fn emit_general_gemm_m1_stream(
 
         global_done = chunk_end;
     }
+}
 
+/// Emit compact single-core ARIES instruction stream for `M = 1, K >= 64, N >= 64` GEMM.
+#[allow(clippy::too_many_arguments)]
+fn emit_general_gemm_m1_stream(
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    p_addr: u64,
+    k_pad: usize,
+    n_pad: usize,
+    bits: u8,
+    knobs: AriesGemmIsaKnobs,
+) -> (Vec<Instruction>, Vec<RlcPatch>) {
+    let mut insts = Vec::new();
+    let mut patches = GemmPatches::default();
+    emit_prologue(&mut insts, knobs.use_engine_init);
+    emit_general_gemm_m1_body(
+        &mut insts,
+        &mut patches,
+        in_addr,
+        out_addr,
+        w_addr,
+        p_addr,
+        0,
+        0,
+        0,
+        k_pad,
+        n_pad / 64,
+        bits,
+        knobs,
+    );
     emit_epilogue(&mut insts);
     (insts, patches.finish())
 }
@@ -847,7 +1016,7 @@ fn emit_single_tile_stream(
     w_addr: u64,
     p_addr: u64,
     m_rows: u32,
-    is_w4: bool,
+    bits: u8,
     knobs: AriesGemmIsaKnobs,
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
     let mut insts = Vec::new();
@@ -855,8 +1024,7 @@ fn emit_single_tile_stream(
     emit_prologue(&mut insts, knobs.use_engine_init);
 
     let act_bytes = m_rows * 64;
-    let w_bytes: u32 = if is_w4 { 2048 } else { 4096 };
-    let w_reg6: u32 = if is_w4 { knobs.w4_reg6_flag } else { 0 };
+    let (w_bytes, _reg6_shift, w_reg6) = gemm_weight_mode(bits, knobs);
 
     // Load 512B 0xFF44 into Param SRAM 0x0090_0000 via u=1 (consumes & restores 0x40 only)
     insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
@@ -1029,11 +1197,15 @@ fn emit_single_tile_stream(
 }
 
 /// Compile one quantized Linear/GEMM projection into a validated, self-contained ARIES `.mxq`.
+///
+/// Supports `bits = 2` (`W2xA8`), `4` (`W4xA8`), and `8` (`W8xA8`), and `CoreMode::Single`,
+/// `CoreMode::Global4` (1-doorbell 4-core Cluster-0 gang-dispatch when `M == 1 && n_pad >= 256`),
+/// and `CoreMode::Global8` (2-doorbell 8-core dual-cluster gang-dispatch when `M == 1 && n_pad >= 512`).
 pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
-    if spec.bits != 4 && spec.bits != 8 {
+    if !matches!(spec.bits, 2 | 4 | 8) {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
-            message: format!("unsupported bits {} (expected 4 or 8)", spec.bits),
+            message: format!("unsupported bits {} (expected 2, 4, or 8)", spec.bits),
         });
     }
     if spec.m == 0 || spec.k == 0 || spec.n == 0 {
@@ -1049,16 +1221,37 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         });
     }
 
-    let is_w4 = spec.bits == 4;
-    let is_single_tile = spec.k <= 64 && spec.n <= 64;
     let k_pad = align_up(spec.k, 64);
     let n_pad = align_up(spec.n, 64);
+    let oc_tiles = n_pad / 64;
+    let k_tiles = k_pad / 64;
     let bank_interleaved = k_pad >= 128;
 
-    let w_packed = if is_w4 {
-        pack_weights_aries_int4_with_interleave(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved)
-    } else {
-        pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved)
+    let effective_mode = match spec.core_mode {
+        CoreMode::Global8 if spec.m == 1 && oc_tiles >= 8 => CoreMode::Global8,
+        CoreMode::Global8 | CoreMode::Global4 if spec.m == 1 && oc_tiles >= 4 => CoreMode::Global4,
+        _ => CoreMode::Single,
+    };
+    let is_single_tile = effective_mode == CoreMode::Single && spec.k <= 64 && spec.n <= 64;
+
+    let w_packed = match spec.bits {
+        2 => pack_weights_aries_int2_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        4 => pack_weights_aries_int4_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
     };
 
     let bias_vec: Vec<f32> = match spec.bias {
@@ -1090,67 +1283,217 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     let w_addr = arena.alloc(w_packed.len(), 4096, 5);
     let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
 
-    let (insts, patches) = if is_single_tile {
-        emit_single_tile_stream(
-            in_addr,
-            out_addr,
-            w_addr,
-            p_addr,
-            spec.m as u32,
-            is_w4,
-            spec.knobs,
-        )
-    } else {
-        emit_general_gemm_m1_stream(
-            in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, is_w4, spec.knobs,
-        )
-    };
+    let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
 
-    let isa_bytes = encode_stream(&insts);
-    let isa_len = isa_bytes.len();
-    let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6);
+    type LocFn = fn(u64) -> TargetLoc;
+    struct ExecEntry {
+        blob: BinBlob,
+        patches: Vec<RlcPatch>,
+        blob_addr: u64,
+        blob_slot: u32,
+    }
+    let (cores, data_loc, exec_entries): (Vec<CoreConfig>, LocFn, Vec<ExecEntry>) =
+        match effective_mode {
+            CoreMode::Single => {
+                let (insts, patches) = if is_single_tile {
+                    emit_single_tile_stream(
+                        in_addr,
+                        out_addr,
+                        w_addr,
+                        p_addr,
+                        spec.m as u32,
+                        spec.bits,
+                        spec.knobs,
+                    )
+                } else {
+                    emit_general_gemm_m1_stream(
+                        in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, spec.bits, spec.knobs,
+                    )
+                };
+                let isa_bytes = encode_stream(&insts);
+                let isa_len = isa_bytes.len();
+                let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6);
+                let boot_bytes =
+                    emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
+                        .to_vec();
+                let boot_patch = RlcPatch {
+                    base_addr: isa_addr,
+                    movi_sites: vec![1],
+                    dma_load_sites: vec![6],
+                    dma_store_sites: vec![],
+                };
+                let entries = vec![
+                    ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Instructions,
+                            vec![single_core_loc(isa_addr)],
+                            isa_bytes,
+                        ),
+                        patches,
+                        blob_addr: isa_addr,
+                        blob_slot: 0,
+                    },
+                    ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Bootstrap,
+                            vec![single_core_loc(ARIES_IMEM_C0_LOCAL0)],
+                            boot_bytes,
+                        ),
+                        patches: vec![boot_patch],
+                        blob_addr: ARIES_IMEM_C0_LOCAL0,
+                        blob_slot: 0x14,
+                    },
+                ];
+                (vec![single_core_cfg()], single_core_loc, entries)
+            }
+            CoreMode::Global4 | CoreMode::Global8 => {
+                let n_clusters = if effective_mode == CoreMode::Global8 {
+                    2usize
+                } else {
+                    1usize
+                };
+                let mode_mask: u32 = if effective_mode == CoreMode::Global8 {
+                    0x04
+                } else {
+                    0x03
+                };
+                let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+                let mut entries = Vec::with_capacity(n_clusters * 6);
+                let mut core_cfgs = Vec::with_capacity(n_clusters);
+
+                for cl in 0..n_clusters {
+                    let cluster_id = (cl + 1) as u16;
+                    core_cfgs.push(global_core_cfg(cluster_id, mode_mask));
+                    let boot_imem = if cl == 0 {
+                        ARIES_IMEM_C0_GLOBAL
+                    } else {
+                        ARIES_IMEM_C1_GLOBAL
+                    };
+
+                    let mut raw_locals: Vec<(Vec<Instruction>, Vec<RlcPatch>)> =
+                        Vec::with_capacity(4);
+                    for c in 0..4 {
+                        let (tile_start, tile_count) = slices[cl * 4 + c];
+                        let out_byte_off = (tile_start * 64) as u32;
+                        let w_byte_off = (tile_start * k_tiles * tile_bytes as usize) as u32;
+                        let p_byte_off = (tile_start * 512) as u32;
+                        let mut linsts = Vec::new();
+                        let mut lpatches = GemmPatches::default();
+                        emit_global_local_prologue(&mut linsts, spec.knobs.use_engine_init);
+                        emit_general_gemm_m1_body(
+                            &mut linsts,
+                            &mut lpatches,
+                            in_addr,
+                            out_addr,
+                            w_addr,
+                            p_addr,
+                            out_byte_off,
+                            w_byte_off,
+                            p_byte_off,
+                            k_pad,
+                            tile_count,
+                            spec.bits,
+                            spec.knobs,
+                        );
+                        emit_global_local_epilogue(&mut linsts);
+                        raw_locals.push((linsts, lpatches.finish()));
+                    }
+
+                    let raw_max_bytes = raw_locals
+                        .iter()
+                        .map(|(ins, _)| ins.len() * 8)
+                        .max()
+                        .unwrap_or(512);
+                    let common_len = if raw_max_bytes <= 4096 {
+                        align_up(raw_max_bytes, 512)
+                    } else {
+                        align_up(raw_max_bytes, 4096)
+                    };
+                    let mut local_addrs = [0u64; 4];
+                    for (c, (mut linsts, lp)) in raw_locals.into_iter().enumerate() {
+                        while linsts.len() * 8 < common_len {
+                            linsts.push(Instruction::zero_pad());
+                        }
+                        let lbytes = encode_stream(&linsts);
+                        debug_assert_eq!(lbytes.len(), common_len);
+                        let laddr = arena.alloc(align_up(common_len, 4096), 4096, 6);
+                        local_addrs[c] = laddr;
+                        entries.push(ExecEntry {
+                            blob: BinBlob::new(
+                                BlobKind::Instructions,
+                                vec![global_core_loc(cluster_id, mode_mask, laddr)],
+                                lbytes,
+                            ),
+                            patches: lp,
+                            blob_addr: laddr,
+                            blob_slot: 0,
+                        });
+                    }
+
+                    let (ginsts, gpatches) =
+                        emit_global_controller_stream(&local_addrs, common_len);
+                    let gbytes = encode_stream(&ginsts);
+                    let glen = gbytes.len();
+                    let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6);
+                    entries.push(ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Instructions,
+                            vec![global_core_loc(cluster_id, mode_mask, gaddr)],
+                            gbytes,
+                        ),
+                        patches: gpatches,
+                        blob_addr: gaddr,
+                        blob_slot: 0,
+                    });
+
+                    let boot_bytes =
+                        emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true)
+                            .to_vec();
+                    let boot_patch = RlcPatch {
+                        base_addr: gaddr,
+                        movi_sites: vec![1],
+                        dma_load_sites: vec![6],
+                        dma_store_sites: vec![],
+                    };
+                    entries.push(ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Bootstrap,
+                            vec![global_core_loc(cluster_id, mode_mask, boot_imem)],
+                            boot_bytes,
+                        ),
+                        patches: vec![boot_patch],
+                        blob_addr: boot_imem,
+                        blob_slot: 0x14,
+                    });
+                }
+
+                let mk_data_loc: LocFn = if effective_mode == CoreMode::Global8 {
+                    |addr| global_core_loc(1, 0x04, addr)
+                } else {
+                    |addr| global_core_loc(1, 0x03, addr)
+                };
+                (core_cfgs, mk_data_loc, entries)
+            }
+            _ => unreachable!(),
+        };
 
     let mut blobs = vec![
-        BinBlob::new(BlobKind::Weights, vec![single_core_loc(w_addr)], w_packed),
-        BinBlob::new(BlobKind::Params, vec![single_core_loc(p_addr)], p_bytes),
+        BinBlob::new(BlobKind::Weights, vec![data_loc(w_addr)], w_packed),
+        BinBlob::new(BlobKind::Params, vec![data_loc(p_addr)], p_bytes),
     ];
 
-    let boot_bytes =
-        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
-    let boot_patch = RlcPatch {
-        base_addr: isa_addr,
-        movi_sites: vec![1],
-        dma_load_sites: vec![6],
-        dma_store_sites: vec![],
-    };
-
-    let isa_blob = BinBlob::new(
-        BlobKind::Instructions,
-        vec![single_core_loc(isa_addr)],
-        isa_bytes,
-    );
-    let boot_blob = BinBlob::new(
-        BlobKind::Bootstrap,
-        vec![single_core_loc(ARIES_IMEM_C0_LOCAL0)],
-        boot_bytes,
-    );
-
     let tail = if spec.mxq_version >= 8 {
+        let mut inb = Vec::with_capacity(exec_entries.len());
+        for entry in exec_entries {
+            inb.push(InbEntry {
+                blob: entry.blob,
+                regions: arena.regions.clone(),
+                patches: entry.patches,
+                variant_id: 0,
+            });
+        }
         TailSection::V8InbIvg {
-            inb: vec![
-                InbEntry {
-                    blob: isa_blob,
-                    regions: arena.regions.clone(),
-                    patches,
-                    variant_id: 0,
-                },
-                InbEntry {
-                    blob: boot_blob,
-                    regions: arena.regions.clone(),
-                    patches: vec![boot_patch],
-                    variant_id: 0,
-                },
-            ],
+            inb,
             ivg: vec![IvgMode {
                 mode_id: 0x80,
                 variants: vec![IvgVariant {
@@ -1162,26 +1505,19 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             }],
         }
     } else {
-        blobs.push(isa_blob);
-        blobs.push(boot_blob);
-        TailSection::V7Rlc(vec![
-            RlcGroup {
+        let mut rlc_groups = Vec::with_capacity(exec_entries.len());
+        for entry in exec_entries {
+            blobs.push(entry.blob);
+            rlc_groups.push(RlcGroup {
                 regions: arena.regions.clone(),
-                patches,
+                patches: entry.patches,
                 target_blobs: vec![RlcTargetBlob {
-                    blob_addr: isa_addr,
-                    blob_slot: 0,
+                    blob_addr: entry.blob_addr,
+                    blob_slot: entry.blob_slot,
                 }],
-            },
-            RlcGroup {
-                regions: arena.regions.clone(),
-                patches: vec![boot_patch],
-                target_blobs: vec![RlcTargetBlob {
-                    blob_addr: ARIES_IMEM_C0_LOCAL0,
-                    blob_slot: 0x14,
-                }],
-            },
-        ])
+            });
+        }
+        TailSection::V7Rlc(rlc_groups)
     };
 
     let in_hwc = [spec.m as u32, 1, spec.k as u32];
@@ -1191,7 +1527,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
 
     let mut ipt = TensorDesc {
         name: "input".to_string(),
-        locs: vec![single_core_loc(in_addr)],
+        locs: vec![data_loc(in_addr)],
         u0: 0,
         u1: 0,
         tensor_flags: 0x0002,
@@ -1217,7 +1553,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
 
     let mut opt = TensorDesc {
         name: "output".to_string(),
-        locs: vec![single_core_loc(out_addr)],
+        locs: vec![data_loc(out_addr)],
         u0: 0,
         u1: 0,
         tensor_flags: if spec.out_scales.is_some() {
@@ -1298,7 +1634,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             "version": "0.1.0",
             "targetDevice": "aries-rb",
             "bits": spec.bits,
-            "mode": format!("{:?}", spec.core_mode),
+            "mode": format!("{effective_mode:?}"),
         },
         "sg1": {
             "bundleIndex": 0,
@@ -1325,11 +1661,11 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             components: vec![
                 ComponentRev {
                     name: "aries-open-compiler".to_string(),
-                    git_rev: *b"00000003",
+                    git_rev: *b"00000004",
                 },
                 ComponentRev {
                     name: "mxcc-container".to_string(),
-                    git_rev: *b"00000003",
+                    git_rev: *b"00000004",
                 },
             ],
         },
@@ -1341,7 +1677,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         },
         bundles: vec![Bundle {
             mta: [0, 0],
-            cores: vec![single_core_cfg()],
+            cores,
             inputs: vec![ipt],
             outputs: vec![opt],
             sql: vec![],
@@ -1398,7 +1734,7 @@ mod tests {
         w_off: u32,
         p_off: u32,
         k_pad: u32,
-        is_w4: bool,
+        bits: u8,
     ) -> SimStats {
         let mut r = [0u32; 64];
         r[0] = 0;
@@ -1647,10 +1983,14 @@ mod tests {
                         }
                         assert_eq!(r[mregs[5]], k_pad, "MAC reg5 != k_pad");
                         let w_r6 = r[mregs[6]];
-                        if is_w4 {
-                            assert_ne!(w_r6 & MAC_WEIGHT_W4_FLAG, 0, "W4 flag missing in reg6");
-                        } else {
-                            assert_eq!(w_r6 & MAC_WEIGHT_W4_FLAG, 0, "W4 flag set in INT8 reg6");
+                        match bits {
+                            2 => assert_ne!(w_r6 & MAC_WEIGHT_W2_FLAG, 0, "W2 flag missing"),
+                            4 => assert_ne!(w_r6 & MAC_WEIGHT_W4_FLAG, 0, "W4 flag missing"),
+                            _ => assert_eq!(
+                                w_r6 & (MAC_WEIGHT_W4_FLAG | MAC_WEIGHT_W2_FLAG),
+                                0,
+                                "W2/W4 flag set in INT8 reg6"
+                            ),
                         }
                         let k_acc = r[mregs[3]];
                         let oc_t = r[mregs[4]];
@@ -1727,42 +2067,49 @@ mod tests {
 
     #[test]
     fn gemm_streams_pass_async_hardware_scoreboard_all_ax31_and_edge_shapes() {
-        let cases: &[(&str, usize, usize, bool)] = &[
-            // Edge shapes
-            ("edge_64x64_w4", 64, 64, true),
-            ("edge_64x64_i8", 64, 64, false),
-            ("edge_64x128_w4", 64, 128, true),
-            ("edge_128x64_w4", 128, 64, true),
-            ("edge_192x192_w4", 192, 192, true),
-            ("edge_128x2112_k33_w4", 128, 2112, true),
-            ("edge_8320x64_2pchunks_w4", 8320, 64, true),
-            ("edge_8320x2112_2pchunks_k33_w4", 8320, 2112, true),
-            // Exact skt/A.X-3.1-Light LlamaForCausalLM shapes (W4 + W8)
-            ("ax31_qkv_4096x4096_w4", 4096, 4096, true),
-            ("ax31_qkv_4096x4096_i8", 4096, 4096, false),
-            ("ax31_gate_10880x4096_w4", 10880, 4096, true),
-            ("ax31_down_4096x10880_w4", 4096, 10880, true),
-            ("ax31_lm_head_102400x4096_w4", 102400, 4096, true),
-            ("ax31_lm_head_102400x4096_i8", 102400, 4096, false),
+        let cases: &[(&str, usize, usize, u8)] = &[
+            // Edge shapes (W2, W4, W8)
+            ("edge_64x64_w2", 64, 64, 2),
+            ("edge_64x64_w4", 64, 64, 4),
+            ("edge_64x64_i8", 64, 64, 8),
+            ("edge_64x128_w2", 64, 128, 2),
+            ("edge_64x128_w4", 64, 128, 4),
+            ("edge_128x64_w4", 128, 64, 4),
+            ("edge_192x192_w2", 192, 192, 2),
+            ("edge_192x192_w4", 192, 192, 4),
+            ("edge_128x2112_k33_w2", 128, 2112, 2),
+            ("edge_128x2112_k33_w4", 128, 2112, 4),
+            ("edge_8320x64_2pchunks_w4", 8320, 64, 4),
+            ("edge_8320x2112_2pchunks_k33_w4", 8320, 2112, 4),
+            // Exact skt/A.X-3.1-Light LlamaForCausalLM shapes (W2, W4, W8)
+            ("ax31_qkv_4096x4096_w2", 4096, 4096, 2),
+            ("ax31_qkv_4096x4096_w4", 4096, 4096, 4),
+            ("ax31_qkv_4096x4096_i8", 4096, 4096, 8),
+            ("ax31_gate_10880x4096_w2", 10880, 4096, 2),
+            ("ax31_gate_10880x4096_w4", 10880, 4096, 4),
+            ("ax31_down_4096x10880_w4", 4096, 10880, 4),
+            ("ax31_lm_head_102400x4096_w4", 102400, 4096, 4),
+            ("ax31_lm_head_102400x4096_i8", 102400, 4096, 8),
         ];
 
         let knobs = AriesGemmIsaKnobs::default();
-        for &(label, n, k, is_w4) in cases {
+        for &(label, n, k, bits) in cases {
             let k_pad = align_up(k, 64);
             let n_pad = align_up(n, 64);
             let oc_tiles = n_pad / 64;
             let k_tiles = k_pad / 64;
-            let tile_bytes: u64 = if is_w4 { 2048 } else { 4096 };
+            let (tile_bytes_u32, _, _) = gemm_weight_mode(bits, knobs);
+            let tile_bytes = u64::from(tile_bytes_u32);
             let in_addr = ARIES_DRAM_BASE_ADDR;
             let out_addr = ARIES_DRAM_BASE_ADDR + 0x0010_0000;
             let w_addr = ARIES_DRAM_BASE_ADDR + 0x0100_0000;
             let p_addr = ARIES_DRAM_BASE_ADDR + 0x2000_0000;
 
             let (insts, _patches) = if k_pad == 64 && n_pad == 64 {
-                emit_single_tile_stream(in_addr, out_addr, w_addr, p_addr, 1, is_w4, knobs)
+                emit_single_tile_stream(in_addr, out_addr, w_addr, p_addr, 1, bits, knobs)
             } else {
                 emit_general_gemm_m1_stream(
-                    in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, is_w4, knobs,
+                    in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, bits, knobs,
                 )
             };
 
@@ -1782,7 +2129,7 @@ mod tests {
                     (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
                     (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
                     k_pad as u32,
-                    is_w4,
+                    bits,
                 );
                 assert!(
                     st.halted && st.deadlocks.is_empty(),
@@ -1821,6 +2168,72 @@ mod tests {
                     st.out_stores, expected_stores,
                     "{label} ({mode}): DDR output store coverage mismatch"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn global4_and_global8_gemm_pass_validation_and_scoreboard_cold_and_warm() {
+        use crate::probes_p2::verify_probe_scoreboard;
+        use mxcc_isa::{decode_stream, validate_container};
+
+        let cases: &[(&str, usize, usize, u8, CoreMode, usize, usize)] = &[
+            ("g4_128x256_w4", 128, 256, 4, CoreMode::Global4, 1, 5),
+            ("g4_256x256_w2", 256, 256, 2, CoreMode::Global4, 1, 5),
+            ("g4_256x512_w8", 256, 512, 8, CoreMode::Global4, 1, 5),
+            ("g4_256x10880_w4", 256, 10880, 4, CoreMode::Global4, 1, 5),
+            ("g8_64x512_w2", 64, 512, 2, CoreMode::Global8, 2, 10),
+            ("g8_256x512_w4", 256, 512, 4, CoreMode::Global8, 2, 10),
+            ("g8_256x10880_w4", 256, 10880, 4, CoreMode::Global8, 2, 10),
+        ];
+
+        for &(label, k, n, bits, mode, exp_cores, exp_isa_blobs) in cases {
+            let w_q = vec![1i8; n * k];
+            let w_scales = vec![0.05f32; n];
+            let spec = AriesGemmSpec {
+                name: label,
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0 / 127.0,
+                out_scale: 0.1,
+                out_scales: None,
+                mxq_version: 7,
+                core_mode: mode,
+                knobs: AriesGemmIsaKnobs::default(),
+            };
+            let mxq = compile_aries_gemm(&spec).expect("compile global gemm");
+            let bytes = mxq.to_bytes();
+            let reparsed = MxqFile::parse(&bytes).expect("reparse global gemm");
+            assert_eq!(reparsed.to_bytes(), bytes, "{label} roundtrip");
+            assert_eq!(reparsed.bundles[0].cores.len(), exp_cores, "{label} cores");
+
+            let vrep = validate_container(&reparsed);
+            assert!(
+                vrep.is_ok(),
+                "{label} validate_container errors: {:?}",
+                vrep.findings
+            );
+
+            let isa_blobs: Vec<&BinBlob> = reparsed.bundles[0]
+                .blobs
+                .iter()
+                .filter(|b| b.kind == BlobKind::Instructions)
+                .collect();
+            assert_eq!(isa_blobs.len(), exp_isa_blobs, "{label} isa blob count");
+            for (bi, blob) in isa_blobs.iter().enumerate() {
+                let insts = decode_stream(&blob.data).expect("decode_stream");
+                let is_global = insts
+                    .iter()
+                    .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
+                verify_probe_scoreboard(&insts, 8, false, is_global)
+                    .unwrap_or_else(|e| panic!("{label} blob#{bi} cold scoreboard: {e}"));
+                verify_probe_scoreboard(&insts, 0, true, is_global)
+                    .unwrap_or_else(|e| panic!("{label} blob#{bi} warm scoreboard: {e}"));
             }
         }
     }

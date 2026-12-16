@@ -3360,6 +3360,171 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
+    // P2-19: Production Global4 4-core gang-dispatch W4xA8 GEMM (K=64, N=256, 4 OC slices, 1 doorbell)
+    {
+        use crate::CoreMode;
+        use crate::gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
+        use mxcc_quant::decode_post_mac_params;
+
+        let (k_dim, n_dim) = (64usize, 256usize);
+        let mut w_q = vec![0i8; n_dim * k_dim];
+        for oc in 0..n_dim {
+            for ic in 0..k_dim {
+                let v = (((oc * 7 + ic * 11 + (oc ^ ic)) % 15) as i32) - 7; // [-7..=7]
+                w_q[oc * k_dim + ic] = v as i8;
+            }
+        }
+        let x_i8: Vec<i8> = (0..k_dim)
+            .map(|ic| (((ic as i32 * 13 + 5) % 41) - 20) as i8)
+            .collect();
+        let w_scales = vec![1.0f32; n_dim];
+        let out_scale = 128.0f32; // exact power-of-2 scale -> mult=32768, nib=0, base_shift_hw=29
+        let mut bias = vec![0.0f32; n_dim];
+        for (oc, bslot) in bias.iter_mut().enumerate() {
+            let mut dot = 0i64;
+            for ic in 0..k_dim {
+                dot += i64::from(x_i8[ic]) * i64::from(w_q[oc * k_dim + ic]);
+            }
+            // Shift off exact .5 ties on /128
+            if (dot.abs() & 127) == 64 {
+                *bslot = 8.0;
+            }
+        }
+        let spec = AriesGemmSpec {
+            name: "p2_19_global4_4core_gemm_w4",
+            m: 1,
+            k: k_dim,
+            n: n_dim,
+            bits: 4,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: Some(&bias),
+            in_scale: 1.0,
+            out_scale,
+            out_scales: None,
+            mxq_version: 7,
+            core_mode: CoreMode::Global4,
+            knobs: AriesGemmIsaKnobs::default(),
+        };
+        let mxq = compile_aries_gemm(&spec).expect("compile p2_19 Global4 W4 GEMM");
+        let decoded = decode_post_mac_params(&mxq.bundles[0].blobs[1].data, n_dim);
+        let bias_i24: Vec<i32> = decoded.iter().map(|p| p.bias_i24).collect();
+        let mult_u16: Vec<u16> = decoded.iter().map(|p| p.mult_pos).collect();
+        let nibs: Vec<u8> = decoded.iter().map(|p| p.shift_lo).collect();
+        let base_shift_hw = decoded[0].base_shift_hw;
+        let expected = cpu_ref_gemm_i8(
+            &x_i8,
+            &w_q,
+            &bias_i24,
+            &mult_u16,
+            &nibs,
+            base_shift_hw,
+            1,
+            k_dim,
+            n_dim,
+        );
+        probes.push(Phase2Probe {
+            batch: "E",
+            core_mode: "global4",
+            diagnostic: false,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_19_global4_4core_gemm_w4".to_string(),
+                description:
+                    "Global4 1-doorbell 4-core gang-dispatch 64x256 W4xA8 GEMM (compile_aries_gemm)"
+                        .to_string(),
+                mxq,
+                input_i8: x_i8,
+                expected_i8: expected,
+                input_shape: vec![1, 1, k_dim],
+                output_shape: vec![1, 1, n_dim],
+                check_output: true,
+            },
+        });
+    }
+
+    // P2-20: Production Global8 8-core dual-cluster gang-dispatch W2xA8 GEMM (K=64, N=512, 2 doorbells)
+    {
+        use crate::CoreMode;
+        use crate::gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
+        use mxcc_quant::decode_post_mac_params;
+
+        let (k_dim, n_dim) = (64usize, 512usize);
+        let codes = [-2i8, -1, 0, 1];
+        let mut w_q = vec![0i8; n_dim * k_dim];
+        for oc in 0..n_dim {
+            for ic in 0..k_dim {
+                w_q[oc * k_dim + ic] = codes[(oc * 5 + ic * 13 + (oc ^ ic)) % 4];
+            }
+        }
+        let x_i8: Vec<i8> = (0..k_dim)
+            .map(|ic| (((ic as i32 * 11 + 3) % 41) - 20) as i8)
+            .collect();
+        let w_scales = vec![1.0f32; n_dim];
+        let out_scale = 32.0f32; // exact power-of-2 scale -> mult=32768, nib=0, base_shift_hw=27
+        let mut bias = vec![0.0f32; n_dim];
+        for (oc, bslot) in bias.iter_mut().enumerate() {
+            let mut dot = 0i64;
+            for ic in 0..k_dim {
+                dot += i64::from(x_i8[ic]) * i64::from(w_q[oc * k_dim + ic]);
+            }
+            if (dot.abs() & 31) == 16 {
+                *bslot = 4.0;
+            }
+        }
+        let spec = AriesGemmSpec {
+            name: "p2_20_global8_8core_gemm_w2",
+            m: 1,
+            k: k_dim,
+            n: n_dim,
+            bits: 2,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: Some(&bias),
+            in_scale: 1.0,
+            out_scale,
+            out_scales: None,
+            mxq_version: 7,
+            core_mode: CoreMode::Global8,
+            knobs: AriesGemmIsaKnobs::default(),
+        };
+        let mxq = compile_aries_gemm(&spec).expect("compile p2_20 Global8 W2 GEMM");
+        let decoded = decode_post_mac_params(&mxq.bundles[0].blobs[1].data, n_dim);
+        let bias_i24: Vec<i32> = decoded.iter().map(|p| p.bias_i24).collect();
+        let mult_u16: Vec<u16> = decoded.iter().map(|p| p.mult_pos).collect();
+        let nibs: Vec<u8> = decoded.iter().map(|p| p.shift_lo).collect();
+        let base_shift_hw = decoded[0].base_shift_hw;
+        let expected = cpu_ref_gemm_i8(
+            &x_i8,
+            &w_q,
+            &bias_i24,
+            &mult_u16,
+            &nibs,
+            base_shift_hw,
+            1,
+            k_dim,
+            n_dim,
+        );
+        probes.push(Phase2Probe {
+            batch: "E",
+            core_mode: "global8",
+            diagnostic: true,
+            timeout_ms: 1500,
+            probe: GeneratedProbe {
+                name: "p2_20_global8_8core_gemm_w2".to_string(),
+                description:
+                    "Global8 2-doorbell 8-core dual-cluster 64x512 W2xA8 GEMM (compile_aries_gemm)"
+                        .to_string(),
+                mxq,
+                input_i8: x_i8,
+                expected_i8: expected,
+                input_shape: vec![1, 1, k_dim],
+                output_shape: vec![1, 1, n_dim],
+                check_output: true,
+            },
+        });
+    }
+
     probes
 }
 
@@ -3454,9 +3619,18 @@ pub fn verify_probe_scoreboard(
         match op {
             0x7c => {
                 drain_ready(&mut fifos, &mut tokens, &mut sram08);
-                let stuck: usize = fifos.iter().map(VecDeque::len).sum();
-                if stuck != 0 {
-                    return Err(format!("HALT with {stuck} deadlocked FIFO ops"));
+                let mut stuck = Vec::new();
+                for &ub in &units {
+                    for &(wi, sig, wait, _) in &fifos[ub] {
+                        stuck.push(format!("w{wi}(u{ub}:sig=0x{sig:04x},wait=0x{wait:04x})"));
+                    }
+                }
+                if !stuck.is_empty() {
+                    let preview = stuck.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+                    return Err(format!(
+                        "HALT with {} deadlocked FIFO ops: {preview}",
+                        stuck.len()
+                    ));
                 }
                 return Ok(steps);
             }
@@ -3552,6 +3726,9 @@ pub fn verify_probe_scoreboard(
             }
             0x04..=0x06 => {
                 let ch = ((hi >> 20) & 0xf) as usize;
+                if op == 0x04 {
+                    pending[ch].clear();
+                }
                 pending[ch].push(((lo >> 16) as u16, (lo & 0xffff) as u16));
                 pc += 1;
             }
@@ -3668,28 +3845,28 @@ mod tests {
     #[test]
     fn phase2_wave1_probes_fit_under_32kib_roundtrip_and_pass_scoreboard() {
         let probes = generate_phase2_wave1_probes();
-        assert_eq!(probes.len(), 28);
-        // Verify strict ascending hang-risk ordering: Batch A -> D -> B -> C -> E (Global4 last!)
-        assert_eq!(probes[probes.len() - 2].batch, "E");
-        assert_eq!(probes[probes.len() - 2].core_mode, "global4");
-        assert_eq!(
-            probes[probes.len() - 2].probe.name,
-            "p2_17_global4_l2_dma_70"
-        );
-        assert_eq!(probes.last().unwrap().batch, "E");
-        assert_eq!(probes.last().unwrap().core_mode, "global4");
-        assert_eq!(
-            probes.last().unwrap().probe.name,
-            "p2_18_global4_4core_gang"
-        );
+        assert_eq!(probes.len(), 30);
+        // Verify strict ascending hang-risk ordering: Batch A -> D -> B -> C -> E (Global4/8 last!)
+        let batch_e: Vec<&Phase2Probe> = probes.iter().skip(probes.len() - 4).collect();
+        assert_eq!(batch_e[0].probe.name, "p2_17_global4_l2_dma_70");
+        assert_eq!(batch_e[1].probe.name, "p2_18_global4_4core_gang");
+        assert_eq!(batch_e[2].probe.name, "p2_19_global4_4core_gemm_w4");
+        assert_eq!(batch_e[3].probe.name, "p2_20_global8_8core_gemm_w2");
+        assert!(batch_e.iter().all(|p| p.batch == "E"));
 
         for p in &probes {
             let bytes = p.probe.mxq.to_bytes();
+            let size_limit = if p.core_mode == "global8" {
+                48 * 1024
+            } else {
+                32 * 1024
+            };
             assert!(
-                bytes.len() < 32 * 1024,
-                "{} is {} bytes (>= 32 KiB limit)",
+                bytes.len() < size_limit,
+                "{} is {} bytes (>= {} B limit)",
                 p.probe.name,
-                bytes.len()
+                bytes.len(),
+                size_limit
             );
             let reparsed = MxqFile::parse(&bytes)
                 .unwrap_or_else(|e| panic!("reparse {} failed: {e}", p.probe.name));
@@ -3713,7 +3890,7 @@ mod tests {
                 let insts = decode_stream(&isa_blob.data).expect("decode_stream");
                 let is_global = insts
                     .iter()
-                    .any(|w| w.major_opcode() == 0x20 && w.lo == SRAM_GLOBAL_IMEM_BASE);
+                    .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
                 let cold_steps = verify_probe_scoreboard(&insts, 8, false, is_global)
                     .unwrap_or_else(|e| {
                         panic!("{} blob#{bi} cold-start scoreboard: {e}", p.probe.name)

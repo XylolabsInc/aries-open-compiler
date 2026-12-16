@@ -22,9 +22,7 @@ use mxcc_ext::{
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
     extract_xylo_ext_from_mxq, pack_hf_bundle_dir,
 };
-use mxcc_isa::{
-    SRAM_GLOBAL_IMEM_BASE, Severity, decode_stream, diff_containers, validate_container,
-};
+use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
 use mxcc_target::{
@@ -1116,7 +1114,7 @@ fn main() -> Result<()> {
                     let insts = decode_stream(&isa_blob.data).map_err(anyhow::Error::msg)?;
                     let is_global = insts
                         .iter()
-                        .any(|w| w.major_opcode() == 0x20 && w.lo == SRAM_GLOBAL_IMEM_BASE);
+                        .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
                     verify_probe_scoreboard(&insts, 8, false, is_global).map_err(|e| {
                         anyhow::anyhow!("{} blob#{bi} cold-start scoreboard: {e}", p.name)
                     })?;
