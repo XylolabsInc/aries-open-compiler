@@ -4015,6 +4015,7 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
     }
 
     // 5. Inspect every Global controller stream.
+    let has_params = bundle.blobs.iter().any(|b| b.kind == BlobKind::Params);
     let mut peer_ops: Vec<Vec<(u16, u16)>> = Vec::new();
     for (ci, (addr, ginsts)) in gctrl_streams.iter().enumerate() {
         if ginsts.len() <= 8 || ginsts[8] != Instruction::dep_first(0x0, 0, 0x0001, 0x0001) {
@@ -4027,6 +4028,15 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
             if !has_page_r5 {
                 return Err(format!(
                     "GCTRL[{ci}] (0x{addr:x}) does not load local IMEMs in 4 KiB pages (r5=0x1000)"
+                ));
+            }
+            if has_params
+                && !ginsts
+                    .iter()
+                    .any(|w| w.major_opcode() == 0x20 && w.lo == 0x0b90_0000)
+            {
+                return Err(format!(
+                    "GCTRL[{ci}] (0x{addr:x}) missing cold Param SRAM broadcast to 0x0b90_0000"
                 ));
             }
             let has_bcast_4k = ginsts.iter().any(|&w| w == Instruction::movi(4, 0x1000));
@@ -4129,16 +4139,62 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
                 ));
             }
         }
-        // Reject u=1 param DEP sig=0x0140 attached directly to a DMA_2D transfer.
+        // Reject u=1 param DEP sig=0x0140 attached directly to DMA_2D, and verify r54==0x0060_0040
+        // plus u=4+u=1 (0x0240) wait on every body 0x0090_0000 Param SRAM DMA_2D.
         let mut active_dep: Option<u32> = None;
+        let mut regs: [Option<u32>; 64] = [None; 64];
+        let mut seen_engine_init = false;
         for (wi, &w) in linsts.iter().enumerate() {
             let op = w.major_opcode();
+            match op {
+                0x20 => {
+                    regs[(w.hi & 0x3f) as usize] = Some(w.lo);
+                }
+                0x24 => {
+                    regs[((w.hi >> 6) & 0x3f) as usize] = Some(w.lo >> 16);
+                    regs[(w.hi & 0x3f) as usize] = Some(w.lo & 0xffff);
+                }
+                0x2c => {
+                    regs[(w.hi & 0x3f) as usize] = None;
+                    regs[((w.hi >> 6) & 0x3f) as usize] = None;
+                }
+                0x2e | 0x30 | 0x32 | 0x48 | 0x49 | 0x4c | 0x4d | 0x50 | 0x54 | 0x56 => {
+                    regs[(w.hi & 0x3f) as usize] = None;
+                }
+                _ => {}
+            }
             if op == 0x04 && ((w.hi >> 20) & 0xf) == 0 {
                 active_dep = Some(w.lo);
+                if w.hi == 0x0400_0000 && matches!(w.lo, 0x0020_0278 | 0x0020_0a78) {
+                    seen_engine_init = true;
+                }
             } else if op == 0x0c {
                 let u = ((w.hi >> 21) & 0x7) as u8;
                 let is_sync = (w.hi & 0x001f_ffff) == 0 && w.lo == 0x0001_0000;
-                if let Some(dlo) = active_dep.take()
+                let dep_taken = active_dep.take();
+                if !is_sync && u == 1 {
+                    let dst_reg = ((w.lo >> 23) & 0x3f) as usize;
+                    if let Some(dst_addr) = regs[dst_reg]
+                        && (0x0090_0000..0x0092_0000).contains(&dst_addr)
+                    {
+                        if regs[54] != Some(0x0060_0040) {
+                            return Err(format!(
+                                "LOCAL[{li}] (0x{addr:x}) word {wi} Param SRAM DMA_2D has r54={:?} instead of 0x0060_0040",
+                                regs[54]
+                            ));
+                        }
+                        if seen_engine_init && dst_addr == 0x0090_0000 {
+                            let dlo = dep_taken.unwrap_or(0);
+                            if (dlo & 0x0240) != 0x0240 {
+                                return Err(format!(
+                                    "LOCAL[{li}] (0x{addr:x}) word {wi} body Param SRAM DMA_2D waits 0x{:04x} without 0x0240",
+                                    dlo & 0xffff
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(dlo) = dep_taken
                     && !is_sync
                     && u == 1
                     && (dlo >> 16) == 0x0140
@@ -4396,21 +4452,27 @@ mod tests {
         assert!(verify_global_cluster_contract(&bad_w_dep).is_err());
         assert!(!validate_container(&bad_w_dep).is_ok());
 
-        // Defect 8: u=1 param DEP 04000000_01400040 attached directly to DMA_2D instead of DMA_SYNC(1).
+        // Defect 8: u=1 param DEP sig=0x0140 attached directly to DMA_2D instead of DMA_SYNC(1).
         let mut bad_p_dep = p19.clone();
         let mut ws8 = decode_stream(&bad_p_dep.bundles[0].blobs[2].data).unwrap();
         let mut replaced_p = false;
-        for i in 0..ws8.len().saturating_sub(1) {
-            if ws8[i] == Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD)
-                && ws8[i + 1].major_opcode() == 0x0c
-                && ((ws8[i + 1].hi >> 21) & 0x7) == 1
-                && ws8[i + 1].lo != 0x0001_0000
+        for i in 0..ws8.len().saturating_sub(3) {
+            if ws8[i]
+                == Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_DMA_SYS_LOAD,
+                    DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
+                )
+                && ws8[i + 3].major_opcode() == 0x0c
+                && ((ws8[i + 3].hi >> 21) & 0x7) == 1
+                && ws8[i + 3].lo != 0x0001_0000
             {
                 ws8[i] = Instruction::dep_first(
                     0x0,
                     0,
                     DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
-                    DEP_DMA_SYS_LOAD,
+                    DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
                 );
                 replaced_p = true;
                 break;
@@ -4433,5 +4495,81 @@ mod tests {
         bad_fence.bundles[0].blobs[2].data = encode_stream(&ws9);
         assert!(verify_global_cluster_contract(&bad_fence).is_err());
         assert!(!validate_container(&bad_fence).is_ok());
+
+        // Defect 10: Body Param SRAM DMA_2D with stale ActSRAM r54 != 0x0060_0040.
+        let mut bad_r54 = p19.clone();
+        let mut ws10 = decode_stream(&bad_r54.bundles[0].blobs[2].data).unwrap();
+        let mut replaced_r54 = false;
+        for i in 0..ws10.len().saturating_sub(2) {
+            if ws10[i] == Instruction::movi(54, 0x0060_0040)
+                && ws10[i + 1] == Instruction::movi(55, 0x0060_0040)
+                && ws10[i + 2].major_opcode() == 0x0c
+                && ((ws10[i + 2].hi >> 21) & 0x7) == 1
+            {
+                ws10[i] = Instruction::movi(54, 0x0010_0000);
+                replaced_r54 = true;
+                break;
+            }
+        }
+        assert!(replaced_r54, "expected r54=0x0060_0040 before Param DMA_2D");
+        bad_r54.bundles[0].blobs[2].data = encode_stream(&ws10);
+        assert!(verify_global_cluster_contract(&bad_r54).is_err());
+        assert!(!validate_container(&bad_r54).is_ok());
+
+        // Defect 11: GLOCAL body Param SRAM DMA_2D waiting only 0x0040 without u=4 drain (0x0240).
+        let mut bad_p_wait = p19.clone();
+        let mut ws11 = decode_stream(&bad_p_wait.bundles[0].blobs[2].data).unwrap();
+        let mut replaced_pw = false;
+        for i in 0..ws11.len().saturating_sub(3) {
+            if ws11[i]
+                == Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_DMA_SYS_LOAD,
+                    DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
+                )
+                && ws11[i + 3].major_opcode() == 0x0c
+                && ((ws11[i + 3].hi >> 21) & 0x7) == 1
+            {
+                ws11[i] = Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD);
+                replaced_pw = true;
+                break;
+            }
+        }
+        assert!(
+            replaced_pw,
+            "expected DEP(0x0040, 0x0240) before Param DMA_2D"
+        );
+        bad_p_wait.bundles[0].blobs[2].data = encode_stream(&ws11);
+        assert!(verify_global_cluster_contract(&bad_p_wait).is_err());
+        assert!(!validate_container(&bad_p_wait).is_ok());
+
+        // Defect 12: GCTRL missing cold Param SRAM broadcast to 0x0b90_0000.
+        let mut bad_bcast = p19.clone();
+        let mut replaced_bcast = false;
+        for blob in &mut bad_bcast.bundles[0].blobs {
+            if blob.kind != BlobKind::Instructions {
+                continue;
+            }
+            let mut ws12 = decode_stream(&blob.data).unwrap();
+            if ws12
+                .iter()
+                .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801)
+            {
+                for w in &mut ws12 {
+                    if *w == Instruction::movi(3, 0x0b90_0000) {
+                        *w = Instruction::movi(3, 0x0080_0000);
+                        replaced_bcast = true;
+                    }
+                }
+                blob.data = encode_stream(&ws12);
+            }
+        }
+        assert!(
+            replaced_bcast,
+            "expected GCTRL 0x0b90_0000 broadcast in p2_19"
+        );
+        assert!(verify_global_cluster_contract(&bad_bcast).is_err());
+        assert!(!validate_container(&bad_bcast).is_ok());
     }
 }

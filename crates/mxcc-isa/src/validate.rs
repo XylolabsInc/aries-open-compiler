@@ -98,6 +98,7 @@ fn check_npu_addr(addr: u64, size: u64, loc: &str, report: &mut ValidationReport
 fn validate_isa_blob(
     blob: &BinBlob,
     patches: Option<&[RlcPatch]>,
+    has_params_blob: bool,
     loc_label: &str,
     report: &mut ValidationReport,
 ) {
@@ -184,16 +185,81 @@ fn validate_isa_blob(
             }
         }
 
+        if is_gctrl && has_params_blob {
+            let has_param_bcast = insts
+                .iter()
+                .any(|w| w.major_opcode() == 0x20 && w.lo == 0x0b90_0000);
+            if !has_param_bcast {
+                report.err(
+                    loc_label,
+                    "GCTRL stream in container with 0xFF44 Params blob is missing cold Param SRAM broadcast to 0x0b90_0000",
+                );
+            }
+        }
+
         if !is_gctrl {
             let mut active_ch0_dep: Option<(usize, u32)> = None;
+            let mut regs: [Option<u32>; 64] = [None; 64];
+            let mut seen_engine_init = false;
             for (idx, inst) in insts.iter().enumerate() {
                 let op = inst.major_opcode();
+                match op {
+                    0x20 => {
+                        regs[(inst.hi & 0x3f) as usize] = Some(inst.lo);
+                    }
+                    0x24 => {
+                        let r_hi = ((inst.hi >> 6) & 0x3f) as usize;
+                        let r_lo = (inst.hi & 0x3f) as usize;
+                        regs[r_hi] = Some(inst.lo >> 16);
+                        regs[r_lo] = Some(inst.lo & 0xffff);
+                    }
+                    0x2c => {
+                        regs[(inst.hi & 0x3f) as usize] = None;
+                        regs[((inst.hi >> 6) & 0x3f) as usize] = None;
+                    }
+                    0x2e | 0x30 | 0x32 | 0x48 | 0x49 | 0x4c | 0x4d | 0x50 | 0x54 | 0x56 => {
+                        regs[(inst.hi & 0x3f) as usize] = None;
+                    }
+                    _ => {}
+                }
                 if op == 0x04 && ((inst.hi >> 20) & 0xf) == 0 {
                     active_ch0_dep = Some((idx, inst.lo));
+                    if inst.hi == 0x0400_0000 && matches!(inst.lo, 0x0020_0278 | 0x0020_0a78) {
+                        seen_engine_init = true;
+                    }
                 } else if op == 0x0c {
                     let u = ((inst.hi >> 21) & 0x7) as u8;
                     let is_sync = (inst.hi & 0x001f_ffff) == 0 && inst.lo == 0x0001_0000;
-                    if let Some((dep_idx, dep_lo)) = active_ch0_dep.take() {
+                    let dep_taken = active_ch0_dep.take();
+                    if !is_sync && u == 1 {
+                        let dst_reg = ((inst.lo >> 23) & 0x3f) as usize;
+                        if let Some(dst_addr) = regs[dst_reg]
+                            && (0x0090_0000..0x0092_0000).contains(&dst_addr)
+                        {
+                            if regs[54] != Some(0x0060_0040) {
+                                report.err(
+                                    format!("{loc_label}[word {idx}]"),
+                                    format!(
+                                        "u=1 Param SRAM DMA_2D to 0x{dst_addr:08x} executes with r54={:?} instead of 0x00600040",
+                                        regs[54].map(|v| format!("0x{v:08x}"))
+                                    ),
+                                );
+                            }
+                            if is_glocal && seen_engine_init && dst_addr == 0x0090_0000 {
+                                let dep_lo = dep_taken.map(|(_, lo)| lo).unwrap_or(0);
+                                if (dep_lo & 0x0240) != 0x0240 {
+                                    report.err(
+                                        format!("{loc_label}[word {idx}]"),
+                                        format!(
+                                            "GLOCAL body Param SRAM DMA_2D to 0x00900000 uses wait=0x{:04x} without u=4+u=1 barrier (0x0240)",
+                                            dep_lo & 0xffff
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some((dep_idx, dep_lo)) = dep_taken {
                         if !is_sync && u == 1 && (dep_lo >> 16) == 0x0140 {
                             report.err(
                                 format!("{loc_label}[word {dep_idx}]"),
@@ -354,6 +420,7 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
 
         // Collect ISA/bootstrap blobs in order (MXQv7 @RLC groups correspond 1:1 to them even when
         // distinct core modes reuse the same DDR offset).
+        let has_params_blob = b.blobs.iter().any(|blob| blob.kind == BlobKind::Params);
         let mut isa_blob_indices: Vec<usize> = Vec::new();
         for (idx, blob) in b.blobs.iter().enumerate() {
             check_locs(
@@ -397,6 +464,7 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                             validate_isa_blob(
                                 &b.blobs[bidx],
                                 Some(&g.patches),
+                                has_params_blob,
                                 &format!("{btag}.@BIN[{bidx}]"),
                                 &mut report,
                             );
@@ -408,6 +476,7 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                         validate_isa_blob(
                             &b.blobs[idx],
                             None,
+                            has_params_blob,
                             &format!("{btag}.@BIN[{idx}]"),
                             &mut report,
                         );
@@ -430,6 +499,7 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                         validate_isa_blob(
                             &entry.blob,
                             Some(&entry.patches),
+                            has_params_blob,
                             &format!("{btag}.@INB[{ii}]"),
                             &mut report,
                         );
