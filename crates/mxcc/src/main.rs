@@ -1096,11 +1096,17 @@ fn main() -> Result<()> {
             for item in &probes {
                 let p = &item.probe;
                 let mxq_bytes = p.mxq.to_bytes();
-                if mxq_bytes.len() >= 32 * 1024 {
+                let size_cap = if item.core_mode == "global8" {
+                    48 * 1024
+                } else {
+                    32 * 1024
+                };
+                if mxq_bytes.len() >= size_cap {
                     bail!(
-                        "Phase-2 probe {} is {} bytes (>= 32 KiB cap)",
+                        "Phase-2 probe {} is {} bytes (>= {} B cap)",
                         p.name,
-                        mxq_bytes.len()
+                        mxq_bytes.len(),
+                        size_cap
                     );
                 }
                 let rep = validate_container(&p.mxq);
