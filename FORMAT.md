@@ -2,17 +2,17 @@
 
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-This specification documents the `.MXQ` v7 and v8 binary container format, native weight and quantization parameter layouts, and 64-bit instruction stream structure for Mobilint ARIES (MLA100 / `aries-rb`) NPUs. Every byte-confirmed fact comes from inspecting public Hugging Face `.mxq` and `.onnx` model pairs and public open-source repositories listed in [ORIGINS.md](ORIGINS.md).
+Binary format spec for `.MXQ` v7/v8 containers, native weight and quantization parameter layouts, and 64-bit instruction streams on Mobilint ARIES (MLA100 / `aries-rb`) NPUs.
 
 ## 1. Encryption, compression, and integrity
 
-Across all six public Hugging Face `.mxq` files inspected (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, `DeiT_Tiny_Patch16_224`, `bert-base-uncased`, and `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq`):
+Across all six inspected public `.mxq` files (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, `DeiT_Tiny_Patch16_224`, `bert-base-uncased`, `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq`):
 
 - Header `flags` (`0x10..0x14`) is `0x0000_0000`.
-- Payload blocks are unencrypted and uncompressed (observed Shannon entropy 4.7 to 7.3 bits per byte).
-- Although `cryptopp-cmake` appears in the compiler component revision table, public `.mxq` files carry no encryption and no cryptographic MAC.
-- Every integrity field uses a wrapping 32-bit unsigned byte sum (`sum(bytes) & 0xFFFF_FFFF`).
-- Records and sections end with the 32-bit sentinel `0x7856_3412` (wire bytes `12 34 56 78`). All container integers are little-endian except the big-endian MsgPack payload inside `@MMA`.
+- Payload blocks are unencrypted and uncompressed (observed Shannon entropy 4.7 to 7.3 bits/byte).
+- `cryptopp-cmake` appears in the compiler component table, but public `.mxq` files carry no encryption and no cryptographic MAC.
+- Every integrity field is a wrapping 32-bit unsigned byte sum (`sum(bytes) & 0xFFFF_FFFF`).
+- Records and sections end with sentinel `0x7856_3412` (wire bytes `12 34 56 78`). All container integers are little-endian except the big-endian MsgPack payload in `@MMA`.
 
 ## 2. File header and top-level layout
 
@@ -32,7 +32,7 @@ Offset  Size  Type     Field
 
 `component_count` entries follow immediately, each storing `name_len: u32`, `name: [u8; name_len]`, and an 8-byte ASCII git short revision.
 
-After the component table, top-level sections appear in fixed order:
+Top-level sections follow in fixed order:
 
 1. `@MMA` (Model Metadata Archive)
 2. `@GCX` (Graph Context Extension, 20 bytes + sentinel, MXQv8 only)
@@ -58,12 +58,12 @@ section_sent: u32                   // 0x78563412
 
 `@BDY` starts with `"@BDY"` + `bundle_count: u32`. Each bundle contains:
 
-1. **`@MTA`**: `"@MTA"` + `u32` + `u32` + `sentinel`.
-2. **`@CRE`**: `"@CRE"` + `count: u32`, then `count` core-slot records `(core_id: i16, cluster_id: u16, mode_mask: u32, sentinel)`, followed by `sentinel`.
+1. `@MTA`: `"@MTA"` + `u32` + `u32` + `sentinel`.
+2. `@CRE`: `"@CRE"` + `count: u32`, then `count` core-slot records `(core_id: i16, cluster_id: u16, mode_mask: u32, sentinel)`, followed by `sentinel`.
    - `core_id`: `1..=4` for local compute cores, `-2` (`0xFFFE`) for the cluster global coordinator.
    - `cluster_id`: `1` (cluster 0) or `2` (cluster 1).
    - `mode_mask` low nibble: `0 = Single`, `1 = Multi`, `3 = Global4`, `4 = Global8`; bits `0x20 / 0x40 / 0x80 / 0x100` select local cores `0..3`.
-3. **`@IPT` and `@OPT`**: `"@IPT"` / `"@OPT"` + `count: u32`. Each tensor stores:
+3. `@IPT` and `@OPT`: `"@IPT"` / `"@OPT"` + `count: u32`. Each tensor stores:
    - `name_len: u32`, `name: [u8; name_len]`
    - `loc_count: u32`, `locs: [TargetLoc; loc_count]` (24 bytes each: `core_id: i16, cluster_id: u16, mode_mask: u32, mem_flags: u32, reserved: u32, npu_addr: u64`)
    - 68-byte tensor geometry block: `u0: u32, u1: u32, tensor_flags: u32, dtype_code: u16, layout_ver: u16, orig_shape: [u32; 3], logical_shape: [u32; 3], padded_shape: [u32; 3], dynamic_axes: [i32; 3], quant_mode: u32`
@@ -71,22 +71,22 @@ section_sent: u32                   // 0x78563412
    - `zero_points: [i8; n_zp]` (`n_zp = 1` when `(tensor_flags & 0x2000) != 0`, else `0`) + `zp_checksum: u32`
    - Optional scatter-gather host copy map when `(tensor_flags & 0x0002) != 0`: `map_count: u32`, `seg_count: u32`, `src_offsets: [u32; seg_count]`, `lengths: [u32; seg_count]`, `dst_offsets: [u32; seg_count]`, `checksum: u32`, `sentinel`
    - `entry_sentinel`, followed by `section_sentinel` after the last tensor.
-4. **`@SQL`**: `"@SQL"` + `count: u32`. When `count > 0`, each entry holds 6 `u32` fields `(id, prefill_chunk, max_seq_len, max_cache_len, reserved0, reserved1)`, an input dynamic-dim list, an output dynamic-dim list, trailing flag `u32`s up to `entry_sentinel`, and `section_sentinel`.
-5. **`@BIN`**: `"@BIN"` + `count: u32`. Each blob holds `blob_id: u32`, `loc_count: u32`, `locs: [TargetLoc; loc_count]`, `byte_len: u64`, `data: [u8; byte_len]`, `checksum: u32`, `sentinel`, followed by `section_sentinel`.
+4. `@SQL`: `"@SQL"` + `count: u32`. When `count > 0`, each entry holds 6 `u32` fields `(id, prefill_chunk, max_seq_len, max_cache_len, reserved0, reserved1)`, an input dynamic-dim list, an output dynamic-dim list, trailing flag `u32`s up to `entry_sentinel`, and `section_sentinel`.
+5. `@BIN`: `"@BIN"` + `count: u32`. Each blob holds `blob_id: u32`, `loc_count: u32`, `locs: [TargetLoc; loc_count]`, `byte_len: u64`, `data: [u8; byte_len]`, `checksum: u32`, `sentinel`, followed by `section_sentinel`.
    - `0xFF4C`: Quantized weights (DDR)
    - `0xFF44`: Per-channel post-MAC parameters (DDR)
    - `0xFF48`: 256-entry activation / SFU lookup tables (DDR)
    - `0xFF40`: 64-bit ARIES instruction stream (DDR in MXQv7; moved to `@INB` in MXQv8)
    - `0xFF14`: 128-byte (or 4 KiB) IMEM bootstrap loader
-6. **`@RMI`**: `"@RMI"` + `count: u32`, entries `(id: u32, index: u32, scale: f32, zero_point: u32, sentinel)`, `section_sentinel`.
-7. **`@CAD`**: `"@CAD"` + `count: u32` (KV cache buffer descriptors on LLMs), entries `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64, sentinel)`, `section_sentinel`.
-8. **Tail section**:
+6. `@RMI`: `"@RMI"` + `count: u32`, entries `(id: u32, index: u32, scale: f32, zero_point: u32, sentinel)`, `section_sentinel`.
+7. `@CAD`: `"@CAD"` + `count: u32` (KV cache buffer descriptors on LLMs), entries `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64, sentinel)`, `section_sentinel`.
+8. Tail section:
    - MXQv7 (`@RLC`): `"@RLC"` + `group_count: u32`. Each group holds `regions` (`npu_addr: u64, size: u64, kind: u32, sentinel`), `patches` (`base_addr: u64`, 3 `u32` lists `L0`/`L1`/`L2`, `sentinel`), and `target_blobs` (`blob_addr: u64, blob_slot: u32`). Ends with `section_sentinel` + `bundle_sentinel`.
    - MXQv8 (`@INB` + `@IVG`): `"@INB"` + `count: u32`, each entry containing a `@BIN`-shaped blob followed immediately by inline `regions`, `patches`, and `variant_id: u32`. `"@IVG"` maps core modes (`0x80=Single`, `0x83=Global4`, `0x84=Global8`) to named prefill/decode/cache variants and predicate conditions. Ends with `section_sentinel` + `bundle_sentinel`.
 
 ## 4. NPU 40-bit physical address map
 
-`TargetLoc.npu_addr` and `@RLC` region addresses encode full 40-bit NPU physical addresses:
+`TargetLoc.npu_addr` and `@RLC` region addresses encode 40-bit NPU physical addresses:
 
 | Range | Purpose |
 | --- | --- |
@@ -102,44 +102,44 @@ section_sent: u32                   // 0x78563412
 ### 5.1 Weight tiling (`0xFF4C`)
 
 - Native MAC tile geometry: `64` output channels x `64` input channels.
-- Standard INT8 convolution and linear layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 output channels for one input channel; confirmed on `mobilint/AlexNet` Conv4 and bit-exact on live MLA100 silicon `03_gemm_64x64_i8_known`, `05_gemm_256x256_tiled`, and `08_gemm_4096x4096_i8_ax31`).
-- Native W4 (`0xFF4C`) layout (`2048` bytes per `64 x 64` tile, bit-exact on live MLA100 silicon `04`, `06`, `07`, `09`..`11`): within each `ic` row (`0..64`), adjacent output channel pairs pack into `byte[ic * 32 + c]` (`c = 0..32`) with `oc = 2*c` in the low nibble `[3:0]` and `oc = 2*c + 1` in the high nibble `[7:4]` (signed 4-bit two's complement `-8..=7`).
-- Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving within each 32-block (2048-IC) super-tile (confirmed on `mobilint/AlexNet` FC1, `MobileNetV2` FC, and live MLA100 silicon).
+- Standard INT8 conv/linear layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 OCs for one IC; confirmed on `mobilint/AlexNet` Conv4 and bit-exact on MLA100 silicon `03_gemm_64x64_i8_known`, `05_gemm_256x256_tiled`, `08_gemm_4096x4096_i8_ax31`).
+- Native W4 (`0xFF4C`) layout (`2048` bytes per `64 x 64` tile, bit-exact on MLA100 silicon `04`, `06`, `07`, `09`..`11`): within each `ic` row (`0..64`), adjacent OC pairs pack into `byte[ic * 32 + c]` (`c = 0..32`) with `oc = 2*c` in `[3:0]` and `oc = 2*c + 1` in `[7:4]` (signed 4-bit two's complement `-8..=7`).
+- Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving per 32-block (2048-IC) super-tile (confirmed on `mobilint/AlexNet` FC1, `MobileNetV2` FC, and MLA100 silicon).
 
 ### 5.2 Per-channel post-MAC parameters (`0xFF44`)
 
-Stored as 512 bytes per 64 output channels in 8 channel-planar 64-byte stripes:
+512 bytes per 64 output channels in 8 channel-planar 64-byte stripes:
 
-- Stripes `0..2` (`+0x000..+0x0BF`): 24-bit signed two's-complement accumulator bias (`i24`, byte-planar `b0[64], b1[64], b2[64]`)
+- Stripes `0..2` (`+0x000..+0x0BF`): 24-bit signed two's-complement accumulator bias (`i24`, planar `b0[64], b1[64], b2[64]`)
 - Stripes `3..4` (`+0x0C0..+0x13F`): 16-bit unsigned normalized Q0.16 positive multiplier (`[32768..65535]`)
 - Stripes `5..6` (`+0x140..+0x1BF`): 16-bit unsigned normalized Q0.16 negative multiplier
-- Stripe `7` (`+0x1C0..+0x1FF`): packed paired 4-bit relative shift nibbles at `bytes[448 + lane/2]` (even lane `2k` in `[3:0]`, odd lane `2k+1` in `[7:4]`, range `0..=15`), zeros at `480..496` and `497..512`, and per-tile `base_shift_hw = blk_min_sh + 23` at `byte[496]` (`eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)`; bit-exact on MLA100 silicon for both uniform and per-channel `@OPT` output scales).
+- Stripe `7` (`+0x1C0..+0x1FF`): packed paired 4-bit relative shift nibbles at `bytes[448 + lane/2]` (even `2k` in `[3:0]`, odd `2k+1` in `[7:4]`, range `0..=15`), zeros at `480..496` and `497..512`, and per-tile `base_shift_hw = blk_min_sh + 23` at `byte[496]` (`eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)`; bit-exact on MLA100 silicon for uniform and per-channel `@OPT` output scales).
 
 ### 5.3 Activation lookup tables (`0xFF48`)
 
 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GELU, SiLU, Softmax). Absent on ReLU-only CNNs.
 
-| Vision field | Observations and current compiler convention |
+| Vision field | Observations and compiler convention |
 | --- | --- |
-| Image I/O | NCHW at import. Logical HWC at `@IPT` and `@OPT`. Width-padded input rows scatter to multiples of 64 pixels. Classifier logits gather the first 1000 of 1024 bytes. |
-| YOLOv8n `@OPT` | In public `mobilint/YOLOv8n`, `[80,160,64]` physical storage yields `[80,80,80]` logical classes (stride 128, copy length 80). Flag bit 0 counts scales by **logical** channels. Each resolution stores 64-channel box logits followed by 80-channel class logits. |
-| Classifier `0xFF4C` | Public `mobilint/MobileNet_V2.tv2_in1k` and `mobilint/EfficientNet_B0` use 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`; `mobilint/ResNet50.tv2_in1k` uses the same order over 32 blocks (`IC >= 128` linear interleaving; ordinary Conv tiling stays sequential). |
-| Linear `0xFF44` stripe 7 | Even/odd lane shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`), matching public `ResNet50` and `MobileNetV2` weight/parameter pairs to sub-LSB precision. New plans set `paired_shifts=true`. |
-| Depthwise `0xFF48` | Each 64-channel group stores 512 parameter bytes followed by `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). EfficientNet-B0 SiLU includes 128 reserved bytes before weights (`1216` B for 3x3, `2240` B for 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
-| Weight and activation scales | Symmetric per-OC INT8 (or W4 `OC_pair_B32`) weights with MinMax, MSE clip, SmoothQuant, or GPTQ. Activations use scalar symmetric INT8 (`zp=0`, `[-128,127]`, `max(threshold/127, 1e-6)`) from full MinMax or sampled percentile/MSE. Unfused terminal convolutions in multi-output graphs use per-channel MinMax. |
-| Host arithmetic | Wide MAC accumulator with `i24` bias and sign-selected Q0.16 multipliers. Pool, residual, and SE products use fixed 32-fractional-bit scale ratios. The host simulator executes `@MMA.mxcc_sim` directly from packed DDR blobs and tracks live DDR slot lifetimes. |
+| Image I/O | NCHW at import; logical HWC at `@IPT`/`@OPT`. Width-padded input rows scatter to 64-pixel multiples. Classifier logits gather 1000 of 1024 bytes. |
+| YOLOv8n `@OPT` | In `mobilint/YOLOv8n`, `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by **logical** channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
+| Classifier `0xFF4C` | `mobilint/MobileNet_V2.tv2_in1k` and `mobilint/EfficientNet_B0` use 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`; `mobilint/ResNet50.tv2_in1k` uses the same order over 32 blocks (`IC >= 128` linear interleaving; Conv tiling stays sequential). |
+| Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`), matching `ResNet50` and `MobileNetV2` to sub-LSB precision. New plans set `paired_shifts=true`. |
+| Depthwise `0xFF48` | Each 64-ch group stores 512 parameter bytes then `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). EfficientNet-B0 SiLU adds 128 reserved bytes before weights (`1216` B 3x3, `2240` B 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
+| Weight and activation scales | Symmetric per-OC INT8 (or W4 `OC_pair_B32`) weights via MinMax, MSE clip, SmoothQuant, or GPTQ. Activations use scalar symmetric INT8 (`zp=0`, `[-128,127]`, `max(threshold/127, 1e-6)`) from MinMax or sampled percentile/MSE. Unfused terminal convs in multi-output graphs use per-channel MinMax. |
+| Host arithmetic | Wide MAC accumulator with `i24` bias and sign-selected Q0.16 multipliers. Pool, residual, and SE products use fixed 32-fractional-bit scale ratios. Host sim executes `@MMA.mxcc_sim` from packed DDR blobs and tracks live DDR slot lifetimes. |
 | Programs and modes | `--mode all` emits Single, Multi, Global4, and Global8 with shared DDR payload addresses and per-mode locations (`@RLC` in v7; `@INB` + `@IVG` IDs `0x80/0x81/0x83/0x84` in v8). |
-| Execution status | General ONNX vision streams set `@MMA.provenance.programStatus=host-reference-only` and `sg1.isUnsupported=true` until vector/pool/depthwise lowering is complete; test them under `--mock`. Native single-core DMA and dense GEMM programs (`mxcc probe-suite`, `mxcc compile-llm`) emit runnable single-core streams (`isUnsupported=false`). |
+| Execution status | General ONNX vision streams set `@MMA.provenance.programStatus=host-reference-only` and `sg1.isUnsupported=true` until vector/pool/depthwise lowering lands; run under `--mock`. Native single-core DMA and dense GEMM streams (`mxcc probe-suite`, `mxcc compile-llm`) emit runnable programs (`isUnsupported=false`). |
 
 ## 6. 64-bit ARIES instruction set (`0xFF40` / `0xFF14`)
 
-Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` with major opcode in `hi[31:24]`. `@RLC` patch sites index 64-bit words (`byte_offset = index * 8`).
+Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi[31:24]`. `@RLC` patch sites index 64-bit words (`byte_offset = index * 8`).
 
 | Opcode (`hi[31:24]`) | Mnemonic | Status | Semantics |
 | --- | --- | --- | --- |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target; 371K+ exact matches) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
-| `0x04`, `0x06` | `DMA_CFG` / `CONV_CFG` | Silicon-confirmed | DMA transfer width and MAC/convolution geometry config |
+| `0x04`, `0x06` | `DMA_CFG` / `CONV_CFG` | Silicon-confirmed | DMA transfer width and MAC/conv geometry config |
 | `0x0C` | `DMA_XFER` | Silicon-confirmed | DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`) with scoreboard sig/wait |
 | `0x08` | `CORE_SYNC` | Silicon-confirmed | Inter-unit hardware scoreboard sync (`DMA_SYNC` / `ch=0x3` handoff) |
 | `0x10`, `0x14` | `MAC_EXEC`, `VEC_EXEC` | `0x10` silicon-confirmed | 10-register systolic MAC (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong) and vector/pool execute |
@@ -151,15 +151,15 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 | `0x70` | `CTRL` | Silicon-confirmed | Control / engine init register op |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
 
-The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DMA_CFG`, `DMA_XFER`, `FENCE`, `BRANCH`) to DMA-load the `0xFF40` program from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.
+The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DMA_CFG`, `DMA_XFER`, `FENCE`, `BRANCH`) to DMA-load `0xFF40` from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.
 
 ## 7. MLA100 silicon bringup status
 
-Hardware bringup milestones completed on physical Mobilint MLA100 silicon (`fw 1.2.8`, via `aries-open-driver` + `aries-open-runtime`):
+Bringup milestones on physical MLA100 silicon (`fw 1.2.8`, via `aries-open-driver` + `aries-open-runtime`):
 
-1. Container and bootstrap smoke: `00_pure_halt` completes cleanly with hardware completion interrupt.
+1. Container and bootstrap smoke: `00_pure_halt` completes cleanly with hardware completion IRQ.
 2. DDR <-> ActSRAM <-> DDR DMA loopback: `01a..01d` pass bit-exact (`max_err = 0`, cosine `1.000000`) across units `0`, `1`, `3`, and `5`.
 3. Systolic MAC (`INT8` and `W4xA8`): `02a..11` pass bit-exact (`max_err = 0`, cosine `1.000000`) from `64 x 64` through `4096 x 4096`, `10880 x 4096`, and `4096 x 10880` with hardware loop tiling, Param SRAM reload barriers, and Weight SRAM `B0`/`B1` ping-pong.
-4. Real LLM projections and 32-layer execution: 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections execute bit-exact against host simulation (`262..635 us` W4, `372..977 us` W8), and full 32-layer `skt/A.X-3.1-Light` runs end-to-end across 4 LPDDR4X banks.
+4. Real LLM projections and 32-layer execution: 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections run bit-exact against host sim (`262..635 us` W4, `372..977 us` W8), and full 32-layer `skt/A.X-3.1-Light` runs end-to-end across 4 LPDDR4X banks.
 5. Multi-core (`Global4` / `Global8`) sync (`0x08`): confirm cluster barrier tokens across clusters 0 and 1.
 6. MXQv8 LLM `@CAD` + `@IVG` dispatch: run `mobilint/Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq` through the open runtime and extend `mxcc` MXQv8 lowering for multi-variant KV-cache prefill/decode graphs.

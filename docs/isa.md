@@ -1,32 +1,32 @@
 # 64-Bit ARIES Instruction Set Architecture (Decoded Reference)
 
-Current state of the decoded 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA, hardware scoreboard, native payload formats (`0xFF4C`, `0xFF44`, `0xFF14`, `0x8003`), relocation patching, and an explicit list of fields that remain unknown (`crates/mxcc-isa/src/isa.rs`, `crates/mxcc-quant/src/pack.rs`, `crates/mxcc-target/src/{gemm,probes}.rs` on `feat/compile-llm-ax31`).
+Decoded 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA, hardware scoreboard, native payloads (`0xFF4C`, `0xFF44`, `0xFF14`, `0x8003`), relocations, and open fields (`crates/mxcc-isa/src/isa.rs`, `crates/mxcc-quant/src/pack.rs`, `crates/mxcc-target/src/{gemm,probes}.rs`).
 
 ## Word Format and Register File
 
-Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` with the major opcode byte in `hi[31:24]` (`source: public HF .mxq inspection; black-box silicon probing via mxcc micro-probes`).
+Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi[31:24]`.
 
-- Scalar register file: 64 32-bit registers `r0..r63`. `r0` is hardwired zero and `r1` is used as constant `1` in single-line 1-D DMA (`dma_load_1d_contig` / `dma_store_1d_contig`). `MAC_EXEC` addresses `r0..r31` via 5-bit register fields.
-- Program counter: byte-addressed, 8-byte aligned (`BRANCH` / `BEQ` / `BLT` encode `target_byte_pc` directly in `lo`).
+- Scalar register file: 64 32-bit registers `r0..r63`. `r0` is hardwired zero; `r1` holds constant `1` in single-line 1-D DMA (`dma_load_1d_contig` / `dma_store_1d_contig`). `MAC_EXEC` addresses `r0..r31` via 5-bit fields.
+- Program counter: byte-addressed, 8-byte aligned (`BRANCH` / `BEQ` / `BLT` encode `target_byte_pc` in `lo`).
 
 ## Local Core SRAM Map
 
-Confirmed on MLA100 silicon across all 17 micro-probes (`source: public HF .mxq inspection; black-box silicon probing via mxcc micro-probes`):
+Confirmed on MLA100 silicon across all 17 micro-probes:
 
 | Local core address | Constant | Role |
 | --- | --- | --- |
 | `0x0000_0000`, `0x0010_0000`, `0x0020_0000` | `SRAM_ACT_0A`, `1A`, `2A` | Activation SRAM Bank A slots (inputs, intermediate activations, MAC outputs) |
 | `0x0030_0000`, `0x0040_0000`, `0x0050_0000` | `SRAM_ACT_0B`, `1B`, `2B` | Activation SRAM Bank B slots (double-buffered ping-pong) |
-| `0x0060_0040` | `SRAM_DUMMY_SCRATCH` | Scratch address used during cold-start drain, engine init, and completion epilogue |
+| `0x0060_0040` | `SRAM_DUMMY_SCRATCH` | Scratch address for cold-start drain, engine init, and completion epilogue |
 | `0x0080_0000` | `SRAM_IMEM_BASE` | Local core instruction memory (global coordinator uses `0x0880_0000`) |
-| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Completion doorbell written by the 6-word epilogue so firmware flips `NPU_DONE_TOGGLE` |
-| `0x0090_0000` | `SRAM_PARAM_BASE` | `0xFF44` post-MAC parameter SRAM (`64 KiB` / `128` OC-tiles per chunk) |
+| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Completion doorbell written by 6-word epilogue to flip `NPU_DONE_TOGGLE` |
+| `0x0090_0000` | `SRAM_PARAM_BASE` | `0xFF44` post-MAC param SRAM (`64 KiB` / `128` OC-tiles per chunk) |
 | `0x00A0_0000` | `SRAM_LUT_BASE` | `0xFF48` activation lookup-table SRAM |
 | `0x00B0_0000`, `0x00B2_0000` | `SRAM_WEIGHT_B0`, `SRAM_WEIGHT_B1` | Double-buffered Weight SRAM banks (`B0`/`B1` ping-pong, `128 KiB` stride) |
 
 ## Hardware Scoreboard (`0x04`, `0x05`, `0x06`)
 
-Asynchronous execution units (DMA load/store, MAC engines, VEC, SFU, internal sync units) synchronize through dependency descriptor words `DEP_FIRST` (`0x04`), `DEP_MID` (`0x05`), and `DEP_LAST` (`0x06`) (`source: public HF .mxq inspection; black-box silicon probing via mxcc micro-probes`):
+Async units (DMA load/store, MAC, VEC, SFU, sync units) synchronize via `DEP_FIRST` (`0x04`), `DEP_MID` (`0x05`), and `DEP_LAST` (`0x06`):
 
 ```text
 hi = (opcode << 24) | ((ch & 0xF) << 20) | (flags & 0x000F_FFFF)
@@ -47,7 +47,7 @@ lo = ((SIGNAL as u32) << 16) | (WAIT as u32)
 | `0x0400` | `DEP_DMA_STORE` | DMA unit 5 (Activation SRAM -> DDR) |
 | `0xC000` | `DEP_SRAM_REGION` | `SRAM_08` region hazard/coherency tracker bits |
 
-On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) selects final INT8 commit to Activation SRAM on the last K-accumulation pass (`source: black-box silicon probing probes 02a..02c, 05..06`).
+On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) commits final INT8 output to Activation SRAM on the last K-pass (probes `02a..02c`, `05..06`).
 
 ## Opcode Table
 
@@ -74,7 +74,7 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 
 ## `MAC_EXEC` 10-Register Format (`0x10..0x13`)
 
-`MAC_EXEC` packs 10 5-bit register indices (`r0..r31`) into bits `57:8` (`shift = 53 - i * 5` for `i = 0..9`), major opcode `0b000100` in bits `63:58`, and an 8-bit `flags` byte in `lo[7:0]` (`0x00` = linear, `0x01` = ReLU, `0x20` = engine-init dummy cycle) (`source: public HF .mxq inspection; black-box silicon probing probes 02a..11`):
+`MAC_EXEC` packs 10 5-bit register indices (`r0..r31`) into bits `57:8` (`shift = 53 - i * 5` for `i = 0..9`), major opcode `0b000100` in bits `63:58`, and 8-bit `flags` in `lo[7:0]` (`0x00` = linear, `0x01` = ReLU, `0x20` = engine-init dummy cycle; probes `02a..11`):
 
 | Slot | Bits | Register Contents |
 | --- | --- | --- |
@@ -93,16 +93,16 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 
 ### `0xFF4C` Weight Packing (INT8 and W4 Adjacent OC Pairs)
 
-Native systolic tile size is `64` output channels x `64` input channels (`source: public HF .mxq inspection; black-box silicon probing probes 03..11; crates/mxcc-quant/src/pack.rs`):
+Native systolic tile is `64` OCs x `64` ICs (probes `03..11`, `crates/mxcc-quant/src/pack.rs`):
 
-- INT8 (`W8xA8`): `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (`4,096` bytes per `64 x 64` tile; innermost 64 bytes hold 64 output channels for one input channel). Multi-tile linear layers (`IC >= 128`, e.g., FC layers) apply 2-way even/odd `ic_blk` bank interleaving (`[0, 2, 4, ..., 1, 3, 5, ...]`) within each up-to-32-block (`2,048` IC) super-tile so Pass 1 reads Bank A (even K-tiles) and Pass 2 reads Bank B (odd K-tiles).
-- INT4 (`W4xA8`, `OC_pair_B32`): `32` bytes per input-channel lane (`2,048` bytes per `64 x 64` tile). Byte `ii * 32 + c` (`c in 0..32`) packs adjacent output-channel pair `(2*c, 2*c + 1)` as two's-complement signed 4-bit integers in `[-8, 7]`:
-  - Low nibble `byte & 0x0F`: even output channel `2 * c`
-  - High nibble `(byte >> 4) & 0x0F`: odd output channel `2 * c + 1`
+- INT8 (`W8xA8`): `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (`4,096` B per `64 x 64` tile; innermost 64 bytes hold 64 OCs for one IC). Multi-tile linear layers (`IC >= 128`, e.g., FC layers) use 2-way even/odd `ic_blk` bank interleaving (`[0, 2, 4, ..., 1, 3, 5, ...]`) per up-to-32-block (`2,048` IC) super-tile so Pass 1 reads Bank A (even K-tiles) and Pass 2 reads Bank B (odd K-tiles).
+- INT4 (`W4xA8`, `OC_pair_B32`): `32` B per IC lane (`2,048` B per `64 x 64` tile). Byte `ii * 32 + c` (`c in 0..32`) packs adjacent OC pair `(2*c, 2*c + 1)` as signed 4-bit two's complement in `[-8, 7]`:
+  - Low nibble `byte & 0x0F`: even OC `2 * c`
+  - High nibble `(byte >> 4) & 0x0F`: odd OC `2 * c + 1`
 
 ### `0xFF44` Post-MAC Parameters (Stripe-7 `byte[496] = blk_min_sh + 23`)
 
-Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte stripes (`source: public HF .mxq inspection; black-box silicon probing probes 03..11; crates/mxcc-quant/src/pack.rs`):
+`512` B per 64 OCs across 8 channel-planar 64-byte stripes (probes `03..11`, `crates/mxcc-quant/src/pack.rs`):
 
 | Byte offset | Stripe | Content |
 | --- | --- | --- |
@@ -119,37 +119,37 @@ eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)
           = (mult_u16 / 65536) * 2^-(byte[496] + nib - 23)
 ```
 
-Exact identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 22` (`32768 * 2^-(22 + 0 - 7) = 32768 * 2^-15 = 1.0`). When per-channel shift exponents within a 64-OC tile span more than `15`, `encode_post_mac_params_per_channel()` clamps `nib` to `15` and rescales `mult_u16` downward by `2^(blk_min_sh + nib - raw_shift)` so extreme channels do not saturate shift encoding (`source: commit 23bd88e on feat/compile-llm-ax31`).
+Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 22` (`32768 * 2^-(22 + 0 - 7) = 32768 * 2^-15 = 1.0`). When per-channel shift exponents in a 64-OC tile span more than `15`, `encode_post_mac_params_per_channel()` clamps `nib` to `15` and rescales `mult_u16` down by `2^(blk_min_sh + nib - raw_shift)`.
 
 ### `0xFF14` IMEM Bootstrap, Engine Priming, and Completion Doorbell
 
-- Modern 128-byte `0xFF14` bootstrap (`emit_imem_bootstrap`): 9 active words (`BRANCH 0x40`, `MOVI r8 = ddr_prog`, `NOP_STALL`, `MOVI_PAIR r6=0x1000, r7=chunks`, `MOVI r9 = 0x0080_0000 / 0x0880_0000`, `DEP u=1`, `DMA_LOAD u=1 DDR[r8]->IMEM[r9]`, `FENCE`, `BRANCH 0x08`) load `0xFF40` into IMEM and jump to word 1 while preserving a re-entry branch for subsequent runs (`source: public HF .mxq inspection; mxcc-isa tests`).
-- Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older public models overwrite `0x0880_0000` with the main program without restoring an entry trampoline on `HALT`, requiring the runtime to re-upload the bootstrap before every invocation (`source: black-box silicon probing; aries-open-runtime commit a02fa81`).
-- 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus one `VEC` (`0x14`) and one `SFU` (`0x18`) init cycle, then drains scoreboard tokens (`0x0278`) and primes `ch=0x9` for deterministic first-run execution (`source: public HF .mxq inspection; mxcc-isa/src/isa.rs`).
-- 6-word `single_core_done_epilogue()`: drains pending DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words so on-card firmware toggles `NPU_DONE_TOGGLE` (`source: public HF .mxq inspection; black-box silicon probing`).
+- Modern 128-byte `0xFF14` bootstrap (`emit_imem_bootstrap`): 9 active words (`BRANCH 0x40`, `MOVI r8 = ddr_prog`, `NOP_STALL`, `MOVI_PAIR r6=0x1000, r7=chunks`, `MOVI r9 = 0x0080_0000 / 0x0880_0000`, `DEP u=1`, `DMA_LOAD u=1 DDR[r8]->IMEM[r9]`, `FENCE`, `BRANCH 0x08`) load `0xFF40` into IMEM and jump to word 1, preserving a re-entry branch.
+- Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older models overwrite `0x0880_0000` without restoring a re-entry trampoline on `HALT`, requiring IMEM reload before every call.
+- 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus `VEC` (`0x14`) and `SFU` (`0x18`) init cycles, drains scoreboard tokens (`0x0278`), and primes `ch=0x9`.
+- 6-word `single_core_done_epilogue()`: drains DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words so firmware toggles `NPU_DONE_TOGGLE`.
 
 ### `0x8003` Tensor Boundary Format
 
-Boundary tensors marked `dtype_code = 0x8003` in `@IPT`/`@OPT` encode IEEE-754 binary16 (`f16`, 2 bytes/element, little-endian) rather than scaled INT16, using contiguous `[seq_len, channels]` layout for 1-token/static tensors and 64-channel `tiled64` `[C / 64, seq_len, 64]` (128-byte slices) for multi-token dynamic multimodal tensors (`source: black-box silicon probing; aries-open-runtime commit 4f3a23d`).
+`@IPT`/`@OPT` tensors with `dtype_code = 0x8003` encode little-endian IEEE-754 binary16 (`f16`, 2 bytes/element) rather than scaled INT16: contiguous `[seq_len, channels]` for 1-token/static tensors and 64-channel `tiled64` `[C / 64, seq_len, 64]` (128-byte slices) for multi-token dynamic multimodal tensors.
 
 ## Relocations (`@RLC` / `@INB`)
 
-Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 8` (`source: public HF .mxq inspection; mxcc-isa/src/validate.rs`):
+Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 8`:
 
-- `L0`: updates `MOVI` (`0x20`) `lo` 32-bit DDR offset by `delta_lo`.
-- `L1`: updates `DMA_LOAD` (`0x0C`) `bank_src` 4-bit bank selector (`lo[11:8]`) by `bank_delta`.
-- `L2`: updates `DMA_STORE` (`0x0C`) `bank_dst` 4-bit bank selector (`lo[3:0]`) by `bank_delta`.
+- `L0`: adds `delta_lo` to `MOVI` (`0x20`) `lo` 32-bit DDR offset.
+- `L1`: adds `bank_delta` to `DMA_LOAD` (`0x0C`) 4-bit `bank_src` (`lo[11:8]`).
+- `L2`: adds `bank_delta` to `DMA_STORE` (`0x0C`) 4-bit `bank_dst` (`lo[3:0]`).
 
 ## What Is Still Unknown
 
-Parts of the ARIES ISA that have **not** been decoded to bit-exact compiler emission yet (`source: this repository's source code; mxcc-vision STATUS.md; feat/compile-llm-ax31`):
+Parts of the ARIES ISA not yet decoded to bit-exact compiler emission:
 
-1. **`0x14` `VEC_EXEC` and `0x18` `SFU` sub-bitfields**: Elementwise `Add`, broadcast multiply (Squeeze-and-Excitation), `MaxPool`/`AveragePool`, `ReLU6`/`SiLU`/`GELU` LUT (`0xFF48`) dispatch, `Softmax`, `RMSNorm`, and `RoPE` instruction encodings are not yet decoded. On `skt/A.X-3.1-Light`, non-linear layers therefore run on the host while all linear GEMMs run on the NPU.
-2. **Non-1x1 `MAC_EXEC` convolution and depthwise fields**: `regs[7]` kernel/stride/padding/dilation bitfields, depthwise `0xFF48` kernel launch (including 128 unresolved bytes preceding SiLU depthwise weights in `EfficientNet-B0`), and `regs[9]` 16-bit activation mode remain undecoded.
-3. **`0x54` / `0x56` `PARAM_CFG` and `0x70` `CTRL`**: Full sub-opcode and register maps are not yet established.
-4. **Multi-core `Global4` / `Global8` coordinator sync emission**: While `aries-open-runtime` executes precompiled `Global4`/`Global8` graphs bit-exact, compiler emission of global-core (`0x0880_0000` / `0x1880_0000`) cross-core and cross-cluster barrier protocols (`0x08` / coordinator streams) is still open.
-5. **On-chip dynamic KV-cache attention emission**: How precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for clean-room `mxcc` emission.
-6. **Hardware accumulator rounding edge cases**: Saturation and halfway-tie rounding inside the post-MAC pipeline match simulation bit-exact across all 17 GEMM micro-probes and 14 Layer-0 projections, but exhaustive corner-case sweeps across negative multipliers and extreme 24-bit accumulator overflows have not been run.
+1. `0x14` `VEC_EXEC` and `0x18` `SFU` sub-bitfields: encodings for elementwise `Add`, broadcast multiply (SE), `MaxPool`/`AveragePool`, `ReLU6`/`SiLU`/`GELU` LUT (`0xFF48`) dispatch, `Softmax`, `RMSNorm`, and `RoPE` remain open, so `skt/A.X-3.1-Light` runs non-linear layers on host while all linear GEMMs run on NPU.
+2. Non-1x1 `MAC_EXEC` conv and depthwise fields: `regs[7]` kernel/stride/pad/dilation bitfields, depthwise `0xFF48` launch (including 128 unresolved bytes before SiLU depthwise weights in `EfficientNet-B0`), and `regs[9]` 16-bit activation mode remain undecoded.
+3. `0x54` / `0x56` `PARAM_CFG` and `0x70` `CTRL`: full sub-opcode and register maps are still open.
+4. Multi-core `Global4` / `Global8` coordinator sync emission: `aries-open-runtime` runs precompiled `Global4`/`Global8` graphs bit-exact, but compiler emission of global-core (`0x0880_0000` / `0x1880_0000`) cross-core and cross-cluster barriers (`0x08`) is still open.
+5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends is not decoded for `mxcc` emission.
+6. Hardware accumulator rounding edge cases: saturation and halfway-tie rounding match host sim bit-exact across all 17 micro-probes and 14 Layer-0 projections, without exhaustive sweeps across negative multipliers and extreme 24-bit accumulator overflows.
 
 ## Trademarks
 

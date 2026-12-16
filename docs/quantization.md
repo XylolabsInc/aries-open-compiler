@@ -4,16 +4,16 @@ Weight quantization, activation calibration, homogeneous dynamic A8 scaling, and
 
 ## Supported Weight Quantization (INT8 / INT4 Per-Channel)
 
-All supported weight quantizers produce symmetric per-output-channel scales (`zero_point = 0`) over `[OC, K]` (`qmax = 127` for INT8 `[-127, 127]`, `qmax = 7` for INT4 `[-8, 7]`) (`source: this repository's source code crates/mxcc-quant/src/quantize.rs; public papers arXiv:2210.17323, arXiv:2211.10438`):
+All weight quantizers emit symmetric per-output-channel scales (`zero_point = 0`) over `[OC, K]` (`qmax = 127` for INT8 `[-127, 127]`, `qmax = 7` for INT4 `[-8, 7]`):
 
 | CLI `--weights` | Method | Mechanism | Best fit |
 | --- | --- | --- | --- |
 | `minmax` | Per-channel MinMax | `scale = max(absmax / qmax, 1e-8)` per output row | Fast baseline and smoke builds |
-| `mse` (default) | Per-channel MSE clip | 19-step grid search over `clip_ratio in [0.55 ..= 1.00]` minimizing squared weight reconstruction error per output channel | General INT8 CNNs and W4/W8 LLM projections |
-| `smoothquant` | SmoothQuant migration | Computes per-input-channel migration vector `s_j = max(|X_j|)^alpha / max(|W_j|)^(1 - alpha)`, scales `X' = X / s` and `W' = W * s` prior to quantization (`default alpha = 0.85` for W8, `0.50` for W4; `--smooth-alpha 0.0` disables) | Transformer projections with activation channel outliers |
-| `gptq` | Second-order GPTQ | Uses calibration Hessian `H = X^T X + damp * diag` with block Cholesky error compensation (`damp_percent`, `actorder`, `block_size`) | High-sensitivity Linear layers under 4-bit or 8-bit quantization |
+| `mse` (default) | Per-channel MSE clip | 19-step grid over `clip_ratio in [0.55 ..= 1.00]` minimizing squared weight error per OC | General INT8 CNNs and W4/W8 LLM projections |
+| `smoothquant` | SmoothQuant (`arXiv:2211.10438`, 2022) | Computes `s_j = max(|X_j|)^alpha / max(|W_j|)^(1 - alpha)`, scales `X' = X / s` and `W' = W * s` before quantization (`default alpha = 0.85` W8, `0.50` W4; `--smooth-alpha 0.0` disables) | Transformer projections with activation channel outliers |
+| `gptq` | Second-order GPTQ (`arXiv:2210.17323`, 2022) | Calibration Hessian `H = X^T X + damp * diag` with block Cholesky error compensation (`damp_percent`, `actorder`, `block_size`) | High-sensitivity 4-bit or 8-bit Linear layers |
 
-Optional analytical bias correction (`bias_correction = true` by default) shifts quantized biases using calibration channel means to cancel mean quantization drift.
+Analytical bias correction (`bias_correction = true` by default) shifts quantized biases using calibration channel means to cancel mean drift.
 
 ## Supported Precision Schemes (`W8A8` and `W4A8`)
 
@@ -27,31 +27,31 @@ Optional analytical bias correction (`bias_correction = true` by default) shifts
 
 ### Static Activation Calibration (Vision / ONNX Path)
 
-`crates/mxcc-calib/src/eval.rs` runs an FP32 reference forward pass over user-supplied `.npy` calibration tensors (`[S, C, H, W]` or `[1, C, H, W]`) and computes symmetric scalar activation scales `max(threshold / 127, 1e-6)` using one of three observers (`source: this repository's source code crates/mxcc-calib/src/eval.rs`):
+`crates/mxcc-calib/src/eval.rs` runs an FP32 reference forward pass over user `.npy` tensors (`[S, C, H, W]` or `[1, C, H, W]`) to compute symmetric scalar activation scales `max(threshold / 127, 1e-6)`:
 
-- `minmax`: observes all tensor elements.
+- `minmax`: observes all elements.
 - `p99.99` (default percentile): deterministic strided sampling (up to `16,384` values/image, target `65,536` per tensor).
 - `mse`: squared-error optimal threshold search on sampled activations.
 
 ### Homogeneous Dynamic A8 Scaling (LLM Path)
 
-Static activation scales fail on autoregressive LLMs because early tokens (such as BOS token sinks) exhibit orders-of-magnitude larger activation peaks than normal decode tokens: a static scale sized for outliers crushes normal tokens into a few INT8 levels, while a tight static scale clips outlier tokens (`source: aries-open-compiler commit b92a448, 5ded10d, 23bd88e on feat/compile-llm-ax31`).
+Static activation scales break on autoregressive LLMs because early tokens (BOS token sinks) have orders-of-magnitude larger peaks than decode tokens: a wide static scale crushes normal tokens into a few INT8 levels, while a tight scale clips outliers.
 
-Because Llama-family linear projections have zero bias (`Y = X @ W^T`), they are homogeneous of degree 1: `(c * X) @ W^T = c * (X @ W^T)`. `mxcc compile-llm` exploits this property directly on hardware without changing the fixed `0xFF44` multipliers:
+Llama linear projections have zero bias (`Y = X @ W^T`), so `(c * X) @ W^T = c * (X @ W^T)`. `mxcc compile-llm` uses this directly without changing fixed `0xFF44` multipliers:
 
-1. Calibration tracks the per-projection peak gain `gain_max = max_t (max(|y_t|) / max(|x_t|))` (and optional per-output-channel peak gains for hidden projections).
-2. Each subgraph is compiled with normalized input scale `in_scale = 1 / 127` and output scale `out_scale = (gain_max * 1.10) / 127` (10% headroom).
-3. At runtime, before each token projection, the host computes that token's exact dynamic peak `a_t = max(|x_t|)`, normalizes `x_norm = x_t / a_t` to span the full `[-127, +127]` INT8 range, executes the fixed `0xFF44` NPU GEMM, and multiplies the dequantized output by `a_t`.
-4. `lm_head` uses a uniform scalar `out_scale` across all `102,400` vocabulary logits (`commit 23bd88e`), avoiding inter-channel shift clipping while preserving logit ordering; hidden projections can use per-channel `0xFF44` `out_scales` (`encode_post_mac_params_per_channel`) with automatic shift-headroom rescaling when a 64-channel block's exponent span exceeds `15`.
+1. Calibration tracks per-projection peak gain `gain_max = max_t (max(|y_t|) / max(|x_t|))` (and optional per-OC peaks on hidden projections).
+2. Each subgraph compiles with `in_scale = 1 / 127` and `out_scale = (gain_max * 1.10) / 127` (10% headroom).
+3. At runtime, before each token projection, the host computes `a_t = max(|x_t|)`, normalizes `x_norm = x_t / a_t` across `[-127, +127]`, runs the fixed `0xFF44` NPU GEMM, and multiplies the output by `a_t`.
+4. `lm_head` uses one uniform scalar `out_scale` across all `102,400` logits to avoid inter-channel shift clipping while preserving logit order; hidden projections use per-channel `0xFF44` `out_scales` (`encode_post_mac_params_per_channel`) with automatic shift-headroom rescaling when a 64-channel block's exponent span exceeds `15`.
 
 ## What Is Not Supported Yet
 
-Quantization features that `aries-open-compiler` does **not** currently implement (`source: this repository's source code crates/mxcc-quant/, crates/mxcc-isa/`):
+Quantization features not yet implemented in `aries-open-compiler`:
 
-1. **16-bit activations (`W4A16`, `W8A16`, internal FP16 MAC activations)**: `MAC_EXEC regs[9]` (16-bit activation mode) has not been decoded for compiler emission. While `aries-open-runtime` handles `0x8003` IEEE-754 FP16 boundary tensors for precompiled vendor `.mxq` files, `mxcc` emits INT8 (`A8`) activations only.
-2. **`W4V8`-style mixed-precision vision/multimodal schedules**: Automated per-layer mixed precision across vision encoders, DeepStack projectors, and audio frontends (as seen in `Qwen3-VL` `*-W4V8.mxq` bundles) is not yet implemented in `mxcc`.
-3. **`weightGrid` / sub-channel group quantization (`group_size < K`)**: Hardware weight packing in `mxcc-quant` uses one scale per output channel across the full `K` dimension (per-channel scaling via `0xFF44`). Sub-channel group-wise weight scales (`g32`/`g64`/`g128`) are not supported yet.
-4. **Orthogonal rotations (Hadamard / QuaRot / SpinQuant-style transforms)**: Online or offline rotation matrices folded into attention/MLP weights and activations are not implemented in `mxcc`.
+1. 16-bit activations (`W4A16`, `W8A16`, internal FP16 MAC activations): `MAC_EXEC regs[9]` (16-bit activation mode) is undecoded for compiler emission. `aries-open-runtime` handles `0x8003` IEEE-754 FP16 boundary tensors on precompiled vendor `.mxq` files, while `mxcc` emits INT8 (`A8`) activations only.
+2. `W4V8`-style mixed-precision vision/multimodal schedules: automated per-layer mixed precision across vision encoders, DeepStack projectors, and audio frontends (as in `Qwen3-VL` `*-W4V8.mxq` bundles) is not implemented in `mxcc`.
+3. `weightGrid` / sub-channel group quantization (`group_size < K`): `mxcc-quant` uses one scale per output channel across full `K` via `0xFF44`; sub-channel scales (`g32`/`g64`/`g128`) are not supported yet.
+4. Orthogonal rotations (Hadamard / QuaRot / SpinQuant-style transforms): online or offline rotation matrices folded into weights and activations are not implemented.
 
 ## Trademarks
 
