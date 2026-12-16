@@ -1,0 +1,2183 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Program-level 64-bit ARIES ISA virtual machine.
+//!
+//! Parses `.MXQ` v7 (`@RLC`) and v8 (`@INB`/`@IVG`) containers, loads payload blobs into the
+//! sparse multi-bank DDR model (applying `@RLC`/`@INB` relocations when placed at non-default
+//! DDR offsets/banks), runs `0xFF14` IMEM bootstrap + `0xFF40` program streams across single-core,
+//! `Global4` (4 local + 1 global core), and `Global8` (8 local + 2 global cores) topologies,
+//! synchronizes `0x70` intra-cluster and `0x0410` inter-cluster barriers, and fails loudly on
+//! any unknown opcode, unimplemented sub-opcode, or malformed descriptor.
+
+use std::collections::HashMap;
+
+use mxcc_container::{
+    ARIES_DRAM_BASE_ADDR, ARIES_IMEM_C0_GLOBAL, ARIES_IMEM_C0_LOCAL0, ARIES_IMEM_C1_GLOBAL,
+    BinBlob, BlobKind, Bundle, MxqFile, RlcPatch, TailSection, TensorDesc,
+};
+use mxcc_isa::{SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0};
+use serde::{Deserialize, Serialize};
+
+use crate::SimError;
+use crate::ddr::{DEFAULT_DDR_BANKS, DdrMemory, apply_relocations};
+use crate::dma::{DmaDecoded, decode_dma_op, execute_global_dma_2d, execute_local_dma_2d};
+use crate::latency::{
+    ApproximateLatencyEstimate, CoreTimeline, LatencyCalibration, LatencyExecMode, TraceEvent,
+    finalize_latency_estimate,
+};
+use crate::numerics::{
+    MacWeightFormat, decode_param_tile_64, mac_accumulate_tile_64x64, mac_finalize_64,
+};
+use crate::sram::{ClusterSram, LOCAL_PARAM_END, LocalSram};
+
+/// Core execution mode preference for running an `.mxq` container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VmMode {
+    /// Automatically choose the native mode present in the `.mxq` (`Global8`, `Global4`, or `Single`).
+    #[default]
+    Auto,
+    Single,
+    Global4,
+    Global8,
+}
+
+/// Configuration for `AriesVm`.
+#[derive(Debug, Clone)]
+pub struct VmConfig {
+    /// Number of 4 GiB DDR banks (`4` = 16 GiB MLA100 default, up to `8` = 32 GiB).
+    pub ddr_banks: usize,
+    /// Optional base DDR address to relocate the container into (exercises `@RLC`/`@INB` patching).
+    pub relocate_ddr_base: Option<u64>,
+    /// Preferred execution mode when a container carries multiple core modes.
+    pub mode: VmMode,
+    /// Maximum instructions retired per core before failing loudly with `StepLimitExceeded`.
+    pub max_steps_per_core: u64,
+    /// Collect per-engine approximate timeline events (for `--trace`).
+    pub record_trace: bool,
+    /// Calibrated approximate latency parameters.
+    pub latency_calibration: LatencyCalibration,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            ddr_banks: DEFAULT_DDR_BANKS,
+            relocate_ddr_base: None,
+            mode: VmMode::Auto,
+            max_steps_per_core: 50_000_000,
+            record_trace: false,
+            latency_calibration: LatencyCalibration::default(),
+        }
+    }
+}
+
+/// Raw signed INT8 output tensor gathered from DDR according to `@OPT`.
+#[derive(Debug, Clone)]
+pub struct VmOutputTensor {
+    pub name: String,
+    pub logical_shape: [u32; 3],
+    pub padded_shape: [u32; 3],
+    pub scales: Vec<f32>,
+    pub data_i8: Vec<i8>,
+}
+
+impl VmOutputTensor {
+    /// Dequantize logical INT8 output bytes to FP32 using scalar or per-channel `@OPT` scales.
+    pub fn to_f32(&self) -> Vec<f32> {
+        let c = self.logical_shape[2].max(1) as usize;
+        if self.scales.len() > 1 && self.scales.len() == c {
+            self.data_i8
+                .iter()
+                .enumerate()
+                .map(|(i, &q)| f32::from(q) * self.scales[i % c])
+                .collect()
+        } else {
+            let s = self.scales.first().copied().unwrap_or(1.0);
+            self.data_i8.iter().map(|&q| f32::from(q) * s).collect()
+        }
+    }
+}
+
+/// Complete result of executing one `.mxq` bundle through `AriesVm`.
+#[derive(Debug, Clone)]
+pub struct VmRunResult {
+    pub mode: LatencyExecMode,
+    pub outputs: Vec<VmOutputTensor>,
+    pub latency: ApproximateLatencyEstimate,
+    pub timelines: Vec<CoreTimeline>,
+    pub trace_events: Vec<TraceEvent>,
+    pub ddr_allocated_pages: usize,
+    pub ddr_resident_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreRunState {
+    Idle,
+    Running,
+    BlockedOnBarrier(BarrierWait),
+    Halted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarrierWait {
+    /// Local core waiting for its cluster Global Core to release the start barrier.
+    LocalWaitGlobalStart,
+    /// Global core waiting for its 4 local cores to arrive at start barrier (`wait=0x03c8`).
+    GlobalWaitLocalsStart,
+    /// Global core waiting for its peer cluster's inter-cluster start signal (`wait=0x0410`).
+    GlobalWaitPeerStart { peer_cluster: usize },
+    /// Global core waiting for its 4 local cores to arrive at completion barrier (`wait=0x03d0`).
+    GlobalWaitLocalsDone { signal_peer_after: bool },
+    /// Global core waiting for its peer cluster's inter-cluster completion signal (`wait=0x0410`).
+    GlobalWaitPeerDone { peer_cluster: usize },
+}
+
+/// Per-core execution state (used for both local compute cores and cluster global cores).
+#[derive(Debug, Clone)]
+struct CoreExecState {
+    name: String,
+    regs: [u32; 64],
+    pc: u32,
+    state: CoreRunState,
+    steps: u64,
+    doorbell_rung: bool,
+    /// Wide `i64` MAC accumulator across multi-pass K-accumulation (`[pixel][64_oc]`).
+    mac_acc: Vec<[i64; 64]>,
+    timeline: CoreTimeline,
+}
+
+impl CoreExecState {
+    fn new(name: String, pid: u32) -> Self {
+        let mut regs = [0u32; 64];
+        regs[1] = 1;
+        Self {
+            timeline: CoreTimeline::new(pid, name.clone()),
+            name,
+            regs,
+            pc: 0,
+            state: CoreRunState::Idle,
+            steps: 0,
+            doorbell_rung: false,
+            mac_acc: Vec::new(),
+        }
+    }
+
+    fn reset_for_run(&mut self) {
+        self.regs = [0u32; 64];
+        self.regs[1] = 1;
+        self.pc = 0;
+        self.state = CoreRunState::Idle;
+        self.steps = 0;
+        self.doorbell_rung = false;
+        self.mac_acc.clear();
+        self.timeline = CoreTimeline::new(self.timeline.pid, self.name.clone());
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClusterBarrierState {
+    local_kicked_mask: u8,
+    local_start_arrived: u8,
+    global_start_released: bool,
+    local_done_arrived: u8,
+    start_barrier_max_us: f64,
+    done_barrier_max_us: f64,
+}
+
+/// One cluster (1 Global Core + 4 Local Cores + Cluster SRAM + 4 Local SRAMs).
+#[derive(Debug, Clone)]
+struct ClusterState {
+    global_core: CoreExecState,
+    global_sram: ClusterSram,
+    local_cores: [CoreExecState; 4],
+    local_srams: [LocalSram; 4],
+    barrier: ClusterBarrierState,
+}
+
+impl ClusterState {
+    fn new(cluster_idx: usize) -> Self {
+        let base_pid = (cluster_idx as u32) * 10 + 1;
+        let global_core = CoreExecState::new(format!("cl{cluster_idx}_global"), base_pid);
+        let local_cores = std::array::from_fn(|c| {
+            CoreExecState::new(format!("cl{cluster_idx}_hc{c}"), base_pid + 1 + (c as u32))
+        });
+        Self {
+            global_core,
+            global_sram: ClusterSram::default(),
+            local_cores,
+            local_srams: std::array::from_fn(|_| LocalSram::default()),
+            barrier: ClusterBarrierState::default(),
+        }
+    }
+
+    fn reset_for_run(&mut self) {
+        self.global_core.reset_for_run();
+        for c in &mut self.local_cores {
+            c.reset_for_run();
+        }
+        self.barrier = ClusterBarrierState::default();
+    }
+}
+
+/// A compiled `.mxq` bundle loaded and relocated inside an `AriesVm`'s DDR memory,
+/// ready for cold boot and repeated warm re-entry invocations.
+#[derive(Debug, Clone)]
+pub struct LoadedProgram {
+    pub mode: LatencyExecMode,
+    pub inputs: Vec<(TensorDesc, u64)>,
+    pub outputs: Vec<(TensorDesc, u64)>,
+    pub has_booted_cold: bool,
+}
+
+/// Stateful Mobilint ARIES (MLA100) program-level functional simulator.
+///
+/// Models 2 clusters (8 local compute cores + 2 cluster global cores), per-core local SRAM banks,
+/// cluster L2/scratch SRAM, sparse paged multi-bank DDR (default 4 banks / 16 GiB), DMA engines,
+/// and `0x70` / `0x0410` cluster barriers.
+pub struct AriesVm {
+    pub config: VmConfig,
+    pub ddr: DdrMemory,
+    clusters: [ClusterState; 2],
+    inter_cluster_start_sig: [bool; 2],
+    inter_cluster_done_sig: [bool; 2],
+    inter_cluster_start_us: [f64; 2],
+    inter_cluster_done_us: [f64; 2],
+}
+
+impl AriesVm {
+    /// Construct a fresh ARIES MLA100 virtual machine with zeroed sparse DDR and SRAM.
+    pub fn new(config: VmConfig) -> Result<Self, SimError> {
+        let ddr = DdrMemory::new(config.ddr_banks)?;
+        Ok(Self {
+            config,
+            ddr,
+            clusters: [ClusterState::new(0), ClusterState::new(1)],
+            inter_cluster_start_sig: [false; 2],
+            inter_cluster_done_sig: [false; 2],
+            inter_cluster_start_us: [0.0; 2],
+            inter_cluster_done_us: [0.0; 2],
+        })
+    }
+
+    /// Inspect whether an `.mxq` container is marked `host-reference-only` / `isUnsupported: true`
+    /// in `@MMA` (e.g., vision models whose vector/depthwise ISA lowering is still in progress).
+    pub fn is_host_reference_only(mxq: &MxqFile) -> bool {
+        let Some(mma) = mxq.mma.first() else {
+            return false;
+        };
+        let Ok(json) = mma.decode_json() else {
+            return false;
+        };
+        let status_ref = json
+            .get("provenance")
+            .and_then(|p| p.get("programStatus"))
+            .and_then(|v| v.as_str())
+            == Some("host-reference-only");
+        let sg_unsup = json
+            .get("sg1")
+            .and_then(|s| s.get("isUnsupported"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        status_ref || sg_unsup
+    }
+
+    /// Load an `.mxq` container's first bundle into DDR (applying `@RLC`/`@INB` relocations if
+    /// `config.relocate_ddr_base` is set) and populate the entry core IMEM(s) with `0xFF14`
+    /// bootstrap code.
+    pub fn load_mxq(&mut self, mxq: &MxqFile) -> Result<LoadedProgram, SimError> {
+        if Self::is_host_reference_only(mxq) {
+            return Err(SimError::HostReferenceOnly);
+        }
+        let bundle = mxq
+            .bundles
+            .first()
+            .ok_or_else(|| SimError::Container("MXQ file has no @BDY bundles".to_string()))?;
+        self.load_bundle(bundle, self.config.relocate_ddr_base)
+    }
+
+    /// Load a specific `.mxq` bundle at an explicit optional DDR base address.
+    ///
+    /// Multiple subgraphs can be loaded simultaneously into distinct DDR regions/banks on the
+    /// same `AriesVm` instance to simulate multi-subgraph LLM chains.
+    pub fn load_bundle(
+        &mut self,
+        bundle: &Bundle,
+        relocate_base: Option<u64>,
+    ) -> Result<LoadedProgram, SimError> {
+        // Gather all blobs + optional patches from MXQv7 (@BIN + @RLC) or MXQv8 (@BIN + @INB)
+        let (all_blobs, patches_by_blob) = collect_bundle_blobs_and_patches(bundle);
+
+        let mode = select_exec_mode(bundle, &all_blobs, self.config.mode)?;
+        let target_nib: u32 = match mode {
+            LatencyExecMode::Single => 0x0,
+            LatencyExecMode::Global4 => 0x3,
+            LatencyExecMode::Global8 => 0x4,
+        };
+
+        // Compute optional relocation shift across all DDR regions referenced by this bundle
+        let ddr_delta: i128 = if let Some(new_base) = relocate_base {
+            let min_ddr = find_min_ddr_addr(bundle, &all_blobs).unwrap_or(ARIES_DRAM_BASE_ADDR);
+            (new_base as i128) - (min_ddr as i128)
+        } else {
+            0
+        };
+        let num_banks = self.ddr.num_banks();
+        let remap_ddr = |addr: u64| -> Result<u64, SimError> {
+            if addr < ARIES_DRAM_BASE_ADDR {
+                return Ok(addr);
+            }
+            let shifted = (addr as i128) + ddr_delta;
+            if shifted < (ARIES_DRAM_BASE_ADDR as i128) {
+                return Err(SimError::DdrOutOfBounds {
+                    addr,
+                    len: 0,
+                    banks: num_banks,
+                });
+            }
+            Ok(shifted as u64)
+        };
+
+        // Collect all DDR data and instruction blobs matching this mode and place them in DDR
+        let mut boot_loaded_c0_local = false;
+        let mut boot_loaded_c0_global = false;
+        let mut boot_loaded_c1_global = false;
+
+        for (idx, blob) in all_blobs.iter().enumerate() {
+            let loc = match pick_loc_for_mode(&blob.locs, target_nib) {
+                Some(l) => l,
+                None => continue,
+            };
+
+            let mut bytes = blob.data.clone();
+            if let Some(patches) = patches_by_blob.get(&idx)
+                && ddr_delta != 0
+            {
+                apply_relocations(&mut bytes, patches, |orig| {
+                    if orig >= ARIES_DRAM_BASE_ADDR {
+                        remap_ddr(orig).ok()
+                    } else {
+                        None
+                    }
+                })?;
+            }
+
+            match blob.kind {
+                BlobKind::Weights | BlobKind::Params | BlobKind::Lut | BlobKind::Instructions => {
+                    if loc.npu_addr >= ARIES_DRAM_BASE_ADDR {
+                        let dst = remap_ddr(loc.npu_addr)?;
+                        self.ddr.write_host(dst, &bytes)?;
+                    }
+                }
+                BlobKind::Bootstrap => match (mode, loc.npu_addr) {
+                    (LatencyExecMode::Single, ARIES_IMEM_C0_LOCAL0) => {
+                        self.clusters[0].local_srams[0].load_imem("cl0_hc0", &bytes)?;
+                        boot_loaded_c0_local = true;
+                    }
+                    (LatencyExecMode::Global4 | LatencyExecMode::Global8, ARIES_IMEM_C0_GLOBAL) => {
+                        self.clusters[0]
+                            .global_sram
+                            .load_imem("cl0_global", &bytes)?;
+                        boot_loaded_c0_global = true;
+                    }
+                    (LatencyExecMode::Global8, ARIES_IMEM_C1_GLOBAL) => {
+                        self.clusters[1]
+                            .global_sram
+                            .load_imem("cl1_global", &bytes)?;
+                        boot_loaded_c1_global = true;
+                    }
+                    _ => {}
+                },
+                BlobKind::Unknown(code) => {
+                    return Err(SimError::Container(format!(
+                        "unsupported @BIN blob kind 0x{code:04x}"
+                    )));
+                }
+            }
+        }
+
+        match mode {
+            LatencyExecMode::Single if !boot_loaded_c0_local => {
+                return Err(SimError::Container(
+                    "Single mode bundle missing 0xFF14 bootstrap at ARIES_IMEM_C0_LOCAL0"
+                        .to_string(),
+                ));
+            }
+            LatencyExecMode::Global4 if !boot_loaded_c0_global => {
+                return Err(SimError::Container(
+                    "Global4 mode bundle missing 0xFF14 bootstrap at ARIES_IMEM_C0_GLOBAL"
+                        .to_string(),
+                ));
+            }
+            LatencyExecMode::Global8 if !(boot_loaded_c0_global && boot_loaded_c1_global) => {
+                return Err(SimError::Container(
+                    "Global8 mode bundle missing 0xFF14 bootstrap(s) at C0/C1 GLOBAL IMEM"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        let mut inputs = Vec::with_capacity(bundle.inputs.len());
+        for ipt in &bundle.inputs {
+            let loc = pick_loc_for_mode(&ipt.locs, target_nib).ok_or_else(|| {
+                SimError::Container(format!(
+                    "input {:?} has no TargetLoc for mode {mode:?}",
+                    ipt.name
+                ))
+            })?;
+            inputs.push((ipt.clone(), remap_ddr(loc.npu_addr)?));
+        }
+
+        let mut outputs = Vec::with_capacity(bundle.outputs.len());
+        for opt in &bundle.outputs {
+            let loc = pick_loc_for_mode(&opt.locs, target_nib).ok_or_else(|| {
+                SimError::Container(format!(
+                    "output {:?} has no TargetLoc for mode {mode:?}",
+                    opt.name
+                ))
+            })?;
+            outputs.push((opt.clone(), remap_ddr(loc.npu_addr)?));
+        }
+
+        Ok(LoadedProgram {
+            mode,
+            inputs,
+            outputs,
+            has_booted_cold: false,
+        })
+    }
+
+    /// Execute an already-loaded program with raw signed INT8 inputs (one slice per `@IPT` in order).
+    ///
+    /// The first invocation runs cold boot (`0xFF14` -> `0xFF40` cold path); subsequent calls on
+    /// the same `LoadedProgram` run warm re-entry (`0xFF40` warm path directly from IMEM!).
+    pub fn execute_loaded(
+        &mut self,
+        prog: &mut LoadedProgram,
+        inputs_i8: &[&[i8]],
+    ) -> Result<VmRunResult, SimError> {
+        if inputs_i8.len() != prog.inputs.len() {
+            return Err(SimError::Io(format!(
+                "expected {} input tensor(s), got {}",
+                prog.inputs.len(),
+                inputs_i8.len()
+            )));
+        }
+
+        // 1. Scatter host logical INT8 inputs into DDR according to @IPT copy maps
+        for ((desc, addr), raw_i8) in prog.inputs.iter().zip(inputs_i8.iter()) {
+            let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v as u8).collect();
+            let logical_len = (desc.logical_shape[0] as usize)
+                * (desc.logical_shape[1] as usize)
+                * (desc.logical_shape[2] as usize);
+            let padded_len = (desc.padded_shape[0] as usize)
+                * (desc.padded_shape[1] as usize)
+                * (desc.padded_shape[2] as usize);
+            if raw_u8.len() != logical_len && raw_u8.len() != padded_len {
+                return Err(SimError::Io(format!(
+                    "input {:?} length {} does not match logical ({logical_len}) or padded ({padded_len}) shape {:?}",
+                    desc.name,
+                    raw_u8.len(),
+                    desc.logical_shape
+                )));
+            }
+            // Zero padded region first so trailing padding channels are deterministic zeros
+            if padded_len > 0 {
+                self.ddr.write_host(*addr, &vec![0u8; padded_len])?;
+            }
+            if raw_u8.len() == logical_len
+                && let Some(map) = &desc.copy_map
+            {
+                for ((&src_off, &dst_off), &len) in map
+                    .src_offsets
+                    .iter()
+                    .zip(&map.dst_offsets)
+                    .zip(&map.lengths)
+                {
+                    let s = src_off as usize;
+                    let l = len as usize;
+                    let end = s
+                        .checked_add(l)
+                        .ok_or_else(|| SimError::Io("input copy_map slice overflow".to_string()))?;
+                    if end > raw_u8.len() {
+                        return Err(SimError::Io(format!(
+                            "input {:?} copy_map range [{s}..{end}) exceeds input len {}",
+                            desc.name,
+                            raw_u8.len()
+                        )));
+                    }
+                    self.ddr
+                        .write_host(addr + u64::from(dst_off), &raw_u8[s..end])?;
+                }
+            } else {
+                self.ddr.write_host(*addr, &raw_u8)?;
+            }
+        }
+
+        // 2. Zero output DDR buffers before run so stale outputs cannot mask bugs
+        for (desc, addr) in &prog.outputs {
+            let padded_len = (desc.padded_shape[0] as usize)
+                * (desc.padded_shape[1] as usize)
+                * (desc.padded_shape[2] as usize);
+            if padded_len > 0 {
+                self.ddr.write_host(*addr, &vec![0u8; padded_len])?;
+            }
+        }
+
+        // 3. Reset core execution state (preserving IMEM / SRAM across cold -> warm)
+        let cold_start = !prog.has_booted_cold;
+        self.ddr.reset_stats();
+        self.clusters[0].reset_for_run();
+        self.clusters[1].reset_for_run();
+        self.inter_cluster_start_sig = [false; 2];
+        self.inter_cluster_done_sig = [false; 2];
+        self.inter_cluster_start_us = [0.0; 2];
+        self.inter_cluster_done_us = [0.0; 2];
+
+        match prog.mode {
+            LatencyExecMode::Single => {
+                self.clusters[0].local_cores[0].state = CoreRunState::Running;
+            }
+            LatencyExecMode::Global4 => {
+                self.clusters[0].global_core.state = CoreRunState::Running;
+            }
+            LatencyExecMode::Global8 => {
+                self.clusters[0].global_core.state = CoreRunState::Running;
+                self.clusters[1].global_core.state = CoreRunState::Running;
+            }
+        }
+
+        // 4. Cooperative multi-cluster / multi-core execution loop
+        let mut trace_events = Vec::new();
+        self.run_scheduler(prog.mode, &mut trace_events)?;
+        prog.has_booted_cold = true;
+
+        // 5. Gather @OPT outputs from DDR
+        let mut outputs = Vec::with_capacity(prog.outputs.len());
+        for (desc, addr) in &prog.outputs {
+            let logical_len = (desc.logical_shape[0] as usize)
+                * (desc.logical_shape[1] as usize)
+                * (desc.logical_shape[2] as usize);
+            let mut host_buf = vec![0u8; logical_len];
+            if let Some(map) = &desc.copy_map {
+                let padded_len = (desc.padded_shape[0] as usize)
+                    * (desc.padded_shape[1] as usize)
+                    * (desc.padded_shape[2] as usize);
+                let mut ddr_buf = vec![0u8; padded_len.max(logical_len)];
+                self.ddr.read_host(*addr, &mut ddr_buf)?;
+                for ((&src_off, &dst_off), &len) in map
+                    .src_offsets
+                    .iter()
+                    .zip(&map.dst_offsets)
+                    .zip(&map.lengths)
+                {
+                    let s = src_off as usize;
+                    let d = dst_off as usize;
+                    let l = len as usize;
+                    if s + l <= ddr_buf.len() && d + l <= host_buf.len() {
+                        host_buf[d..d + l].copy_from_slice(&ddr_buf[s..s + l]);
+                    }
+                }
+            } else {
+                self.ddr.read_host(*addr, &mut host_buf)?;
+            }
+            let data_i8: Vec<i8> = host_buf.into_iter().map(|b| b as i8).collect();
+            outputs.push(VmOutputTensor {
+                name: desc.name.clone(),
+                logical_shape: desc.logical_shape,
+                padded_shape: desc.padded_shape,
+                scales: desc.scales.clone(),
+                data_i8,
+            });
+        }
+
+        // 6. Collect active core timelines and compute calibrated approximate latency estimate
+        let mut timelines = Vec::new();
+        match prog.mode {
+            LatencyExecMode::Single => {
+                timelines.push(self.clusters[0].local_cores[0].timeline.clone());
+            }
+            LatencyExecMode::Global4 => {
+                timelines.push(self.clusters[0].global_core.timeline.clone());
+                for c in 0..4 {
+                    if (self.clusters[0].barrier.local_kicked_mask & (1 << c)) != 0 {
+                        timelines.push(self.clusters[0].local_cores[c].timeline.clone());
+                    }
+                }
+            }
+            LatencyExecMode::Global8 => {
+                for cluster in &self.clusters {
+                    timelines.push(cluster.global_core.timeline.clone());
+                    for (c, lc) in cluster.local_cores.iter().enumerate() {
+                        if (cluster.barrier.local_kicked_mask & (1 << c)) != 0 {
+                            timelines.push(lc.timeline.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let latency = finalize_latency_estimate(
+            &self.config.latency_calibration,
+            prog.mode,
+            cold_start,
+            &timelines,
+        );
+
+        Ok(VmRunResult {
+            mode: prog.mode,
+            outputs,
+            latency,
+            timelines,
+            trace_events,
+            ddr_allocated_pages: self.ddr.allocated_pages(),
+            ddr_resident_bytes: self.ddr.resident_bytes(),
+        })
+    }
+
+    /// Convenience one-shot execution: load `.mxq` into this VM and run with raw INT8 inputs.
+    pub fn run_mxq_i8(
+        &mut self,
+        mxq: &MxqFile,
+        inputs_i8: &[&[i8]],
+    ) -> Result<VmRunResult, SimError> {
+        let mut prog = self.load_mxq(mxq)?;
+        self.execute_loaded(&mut prog, inputs_i8)
+    }
+
+    /// Run all active cores cooperatively until all halted or a barrier deadlock is detected.
+    fn run_scheduler(
+        &mut self,
+        mode: LatencyExecMode,
+        trace_events: &mut Vec<TraceEvent>,
+    ) -> Result<(), SimError> {
+        let ddr_bw_scale = match mode {
+            LatencyExecMode::Single => 1.0,
+            LatencyExecMode::Global4 => 0.35,
+            LatencyExecMode::Global8 => 0.19,
+        };
+        let cal = self.config.latency_calibration.clone();
+        let record_trace = self.config.record_trace;
+        let max_steps = self.config.max_steps_per_core;
+
+        loop {
+            self.unblock_ready_barriers(&cal);
+
+            let mut any_running = false;
+            let mut any_blocked = false;
+            let mut progressed = false;
+
+            // Step global cores first, then local cores, in deterministic order
+            for cl in 0..2 {
+                match self.clusters[cl].global_core.state {
+                    CoreRunState::Running => {
+                        any_running = true;
+                        // Run a short quantum (up to 64 instructions or until yield/barrier/halt)
+                        for _ in 0..64 {
+                            if self.clusters[cl].global_core.state != CoreRunState::Running {
+                                break;
+                            }
+                            self.step_global_core(
+                                cl,
+                                &cal,
+                                ddr_bw_scale,
+                                max_steps,
+                                if record_trace {
+                                    Some(&mut *trace_events)
+                                } else {
+                                    None
+                                },
+                            )?;
+                            progressed = true;
+                        }
+                    }
+                    CoreRunState::BlockedOnBarrier(_) => {
+                        any_blocked = true;
+                    }
+                    CoreRunState::Idle | CoreRunState::Halted => {}
+                }
+
+                for lc in 0..4 {
+                    match self.clusters[cl].local_cores[lc].state {
+                        CoreRunState::Running => {
+                            any_running = true;
+                            for _ in 0..256 {
+                                if self.clusters[cl].local_cores[lc].state != CoreRunState::Running
+                                {
+                                    break;
+                                }
+                                self.step_local_core(
+                                    cl,
+                                    lc,
+                                    &cal,
+                                    ddr_bw_scale,
+                                    max_steps,
+                                    if record_trace {
+                                        Some(&mut *trace_events)
+                                    } else {
+                                        None
+                                    },
+                                )?;
+                                progressed = true;
+                            }
+                        }
+                        CoreRunState::BlockedOnBarrier(_) => {
+                            any_blocked = true;
+                        }
+                        CoreRunState::Idle | CoreRunState::Halted => {}
+                    }
+                }
+            }
+
+            if !any_running && !any_blocked {
+                break;
+            }
+            if !progressed {
+                // Re-check barriers once before declaring deadlock
+                if !self.unblock_ready_barriers(&cal) {
+                    let mut blocked_desc = Vec::new();
+                    for cluster in &self.clusters {
+                        if let CoreRunState::BlockedOnBarrier(w) = cluster.global_core.state {
+                            blocked_desc.push(format!(
+                                "{}(pc=0x{:x}, {w:?})",
+                                cluster.global_core.name, cluster.global_core.pc
+                            ));
+                        }
+                        for lc in &cluster.local_cores {
+                            if let CoreRunState::BlockedOnBarrier(w) = lc.state {
+                                blocked_desc.push(format!("{}(pc=0x{:x}, {w:?})", lc.name, lc.pc));
+                            }
+                        }
+                    }
+                    return Err(SimError::Deadlock {
+                        detail: format!(
+                            "all active cores blocked on 0x70 barriers: {}",
+                            blocked_desc.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn unblock_ready_barriers(&mut self, cal: &LatencyCalibration) -> bool {
+        let mut unblocked = false;
+        for cl in 0..2 {
+            let kicked_count = self.clusters[cl].barrier.local_kicked_mask.count_ones() as u8;
+            if let CoreRunState::BlockedOnBarrier(wait) = self.clusters[cl].global_core.state {
+                match wait {
+                    BarrierWait::GlobalWaitLocalsStart => {
+                        if kicked_count > 0
+                            && self.clusters[cl].barrier.local_start_arrived >= kicked_count
+                        {
+                            let peer_us = self.clusters[cl].barrier.start_barrier_max_us;
+                            self.clusters[cl]
+                                .global_core
+                                .timeline
+                                .record_barrier(cal, false, peer_us);
+                            self.clusters[cl].global_core.state = CoreRunState::Running;
+                            unblocked = true;
+                        }
+                    }
+                    BarrierWait::GlobalWaitPeerStart { peer_cluster } => {
+                        if self.inter_cluster_start_sig[peer_cluster] {
+                            let peer_us = self.inter_cluster_start_us[peer_cluster];
+                            self.clusters[cl]
+                                .global_core
+                                .timeline
+                                .record_barrier(cal, true, peer_us);
+                            self.clusters[cl].global_core.state = CoreRunState::Running;
+                            unblocked = true;
+                        }
+                    }
+                    BarrierWait::GlobalWaitLocalsDone { signal_peer_after } => {
+                        if kicked_count > 0
+                            && self.clusters[cl].barrier.local_done_arrived >= kicked_count
+                        {
+                            let peer_us = self.clusters[cl].barrier.done_barrier_max_us;
+                            self.clusters[cl]
+                                .global_core
+                                .timeline
+                                .record_barrier(cal, false, peer_us);
+                            if signal_peer_after {
+                                self.inter_cluster_done_sig[cl] = true;
+                                self.inter_cluster_done_us[cl] =
+                                    self.clusters[cl].global_core.timeline.max_clock_us();
+                            }
+                            self.clusters[cl].global_core.state = CoreRunState::Running;
+                            unblocked = true;
+                        }
+                    }
+                    BarrierWait::GlobalWaitPeerDone { peer_cluster } => {
+                        if self.inter_cluster_done_sig[peer_cluster] {
+                            let peer_us = self.inter_cluster_done_us[peer_cluster];
+                            self.clusters[cl]
+                                .global_core
+                                .timeline
+                                .record_barrier(cal, true, peer_us);
+                            self.clusters[cl].global_core.state = CoreRunState::Running;
+                            unblocked = true;
+                        }
+                    }
+                    BarrierWait::LocalWaitGlobalStart => {}
+                }
+            }
+
+            if self.clusters[cl].barrier.global_start_released {
+                let g_us = self.clusters[cl].global_core.timeline.max_clock_us();
+                for lc in &mut self.clusters[cl].local_cores {
+                    if lc.state == CoreRunState::BlockedOnBarrier(BarrierWait::LocalWaitGlobalStart)
+                    {
+                        lc.timeline.record_barrier(cal, false, g_us);
+                        lc.state = CoreRunState::Running;
+                        unblocked = true;
+                    }
+                }
+            }
+        }
+        unblocked
+    }
+
+    fn step_global_core(
+        &mut self,
+        cl: usize,
+        cal: &LatencyCalibration,
+        ddr_bw_scale: f64,
+        max_steps: u64,
+        trace: Option<&mut Vec<TraceEvent>>,
+    ) -> Result<(), SimError> {
+        let pc = self.clusters[cl].global_core.pc;
+        let core_name = self.clusters[cl].global_core.name.clone();
+        self.clusters[cl].global_core.steps += 1;
+        if self.clusters[cl].global_core.steps > max_steps {
+            return Err(SimError::StepLimitExceeded {
+                core: core_name,
+                pc,
+                limit: max_steps,
+            });
+        }
+
+        let raw = self.clusters[cl]
+            .global_sram
+            .fetch_imem_word(&core_name, pc)?;
+        let lo = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if hi == 0 && lo == 0 {
+            return Err(SimError::ZeroPadExecuted {
+                core: core_name,
+                pc,
+            });
+        }
+        let op = (hi >> 24) as u8;
+
+        match op {
+            0x00 | 0x02 | 0x04..=0x06 | 0x08 | 0x77 => {
+                self.clusters[cl].global_core.timeline.record_scalar(cal);
+                self.clusters[cl].global_core.pc = pc + 8;
+            }
+            0x0c => {
+                let regs = self.clusters[cl].global_core.regs;
+                match decode_dma_op(&core_name, pc, hi, lo, &regs, true)? {
+                    DmaDecoded::Sync { .. } | DmaDecoded::GlobalSyncHelper => {
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    DmaDecoded::GlobalDoorbell => {
+                        self.clusters[cl].global_core.doorbell_rung = true;
+                        self.clusters[cl].global_core.timeline.record_fence();
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    DmaDecoded::LocalCoreKickMmio {
+                        core_idx,
+                        pulse_value,
+                    } => {
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                        if pulse_value == 1 {
+                            self.clusters[cl].barrier.local_kicked_mask |= 1 << core_idx;
+                            let start_us = self.clusters[cl].global_core.timeline.max_clock_us();
+                            let lc = &mut self.clusters[cl].local_cores[core_idx];
+                            lc.reset_for_run();
+                            lc.timeline.scalar_us = start_us;
+                            lc.state = CoreRunState::Running;
+                        }
+                    }
+                    DmaDecoded::Transfer2d {
+                        unit,
+                        src_reg,
+                        src_stride_reg,
+                        chunk_len_reg,
+                        num_lines_reg,
+                        dst_reg,
+                        dst_stride_reg,
+                        bank_src,
+                        bank_dst,
+                    } => {
+                        let local_names: [String; 4] =
+                            std::array::from_fn(|c| self.clusters[cl].local_cores[c].name.clone());
+                        let cluster = &mut self.clusters[cl];
+                        let m = execute_global_dma_2d(
+                            &core_name,
+                            unit,
+                            &regs,
+                            src_reg,
+                            src_stride_reg,
+                            chunk_len_reg,
+                            num_lines_reg,
+                            dst_reg,
+                            dst_stride_reg,
+                            bank_src,
+                            bank_dst,
+                            &mut self.ddr,
+                            &mut cluster.global_sram,
+                            &mut cluster.local_srams,
+                            &local_names,
+                        )?;
+                        cluster.global_core.timeline.record_dma(
+                            cal,
+                            m.unit,
+                            m.total_bytes,
+                            m.bank_src,
+                            m.bank_dst,
+                            ddr_bw_scale,
+                            trace,
+                        );
+                    }
+                    DmaDecoded::LocalDoorbell { .. } => {
+                        return Err(SimError::UnsupportedSubOp {
+                            core: core_name,
+                            pc,
+                            unit: "DMA",
+                            detail: "local doorbell issued on global core".to_string(),
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        });
+                    }
+                }
+                self.clusters[cl].global_core.pc = pc + 8;
+            }
+            0x20 | 0x24 | 0x2c | 0x2e | 0x48 | 0x49 | 0x4c | 0x4d => {
+                execute_scalar_op(
+                    &core_name,
+                    pc,
+                    op,
+                    hi,
+                    lo,
+                    &mut self.clusters[cl].global_core.regs,
+                )?;
+                self.clusters[cl].global_core.timeline.record_scalar(cal);
+                self.clusters[cl].global_core.pc = pc + 8;
+            }
+            0x68 | 0x6a | 0x6b => {
+                let next_pc = execute_branch_op(
+                    &core_name,
+                    pc,
+                    op,
+                    hi,
+                    lo,
+                    &self.clusters[cl].global_core.regs,
+                )?;
+                self.clusters[cl].global_core.timeline.record_scalar(cal);
+                self.clusters[cl].global_core.pc = next_pc;
+            }
+            0x6c => {
+                self.clusters[cl].global_core.timeline.record_fence();
+                self.clusters[cl].global_core.timeline.record_scalar(cal);
+                self.clusters[cl].global_core.pc = pc + 8;
+            }
+            0x70 => {
+                let sub = hi & 0x00ff_ffff;
+                let sig = (lo >> 16) as u16;
+                let wait = (lo & 0xffff) as u16;
+                self.clusters[cl].global_core.pc = pc + 8;
+                let peer = 1 - cl;
+
+                match (sub, sig, wait) {
+                    // Initial global sync token (`sub=2, sig=0x0021, wait=0x0000`)
+                    (2, 0x0021, 0x0000) => {
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    // Start barrier: wait for cluster's 4 local cores (`wait=0x03c8`)
+                    (0, 0x0010, 0x03c8) => {
+                        self.clusters[cl].global_core.state =
+                            CoreRunState::BlockedOnBarrier(BarrierWait::GlobalWaitLocalsStart);
+                    }
+                    // Global8 inter-cluster start wait (`sig=0x0010, wait=0x0410`)
+                    (0, 0x0010, 0x0410) => {
+                        self.clusters[cl].global_core.state =
+                            CoreRunState::BlockedOnBarrier(BarrierWait::GlobalWaitPeerStart {
+                                peer_cluster: peer,
+                            });
+                    }
+                    // Global8 inter-cluster start signal (`sig=0x0410, wait=0x0010`)
+                    (0, 0x0410, 0x0010) => {
+                        self.inter_cluster_start_sig[cl] = true;
+                        self.inter_cluster_start_us[cl] =
+                            self.clusters[cl].global_core.timeline.max_clock_us();
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    // Release cluster's 4 local cores (`sig=0x0011, wait=0x0010`)
+                    (0, 0x0011, 0x0010) => {
+                        self.clusters[cl].barrier.global_start_released = true;
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    // Completion barrier arm (`sig=0x03d0, wait=0x0011`)
+                    (0, 0x03d0, 0x0011) => {
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    // Global4 completion wait (`sig=0x0011, wait=0x03d0`)
+                    (0, 0x0011, 0x03d0) => {
+                        self.clusters[cl].global_core.state =
+                            CoreRunState::BlockedOnBarrier(BarrierWait::GlobalWaitLocalsDone {
+                                signal_peer_after: false,
+                            });
+                    }
+                    // Global8 symmetric completion: wait for own 4 locals, then signal peer (`sig=0x0410, wait=0x03d0`)
+                    (0, 0x0410, 0x03d0) => {
+                        self.clusters[cl].global_core.state =
+                            CoreRunState::BlockedOnBarrier(BarrierWait::GlobalWaitLocalsDone {
+                                signal_peer_after: true,
+                            });
+                    }
+                    // Global8 symmetric completion peer wait (`sig=0x0011, wait=0x0410`)
+                    (0, 0x0011, 0x0410) => {
+                        self.clusters[cl].global_core.state =
+                            CoreRunState::BlockedOnBarrier(BarrierWait::GlobalWaitPeerDone {
+                                peer_cluster: peer,
+                            });
+                    }
+                    _ => {
+                        return Err(SimError::UnsupportedSubOp {
+                            core: core_name,
+                            pc,
+                            unit: "GLOBAL_70",
+                            detail: format!(
+                                "unrecognized global 0x70 barrier sub=0x{sub:x} sig=0x{sig:04x} wait=0x{wait:04x}"
+                            ),
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        });
+                    }
+                }
+            }
+            0x7c => {
+                self.clusters[cl].global_core.timeline.record_fence();
+                self.clusters[cl].global_core.state = CoreRunState::Halted;
+            }
+            _ => {
+                return Err(SimError::UnknownOpcode {
+                    core: core_name,
+                    pc,
+                    opcode: op,
+                    raw_words: [lo, hi],
+                });
+            }
+        }
+        enforce_hardwired_regs(&mut self.clusters[cl].global_core.regs);
+        Ok(())
+    }
+
+    fn step_local_core(
+        &mut self,
+        cl: usize,
+        lc: usize,
+        cal: &LatencyCalibration,
+        ddr_bw_scale: f64,
+        max_steps: u64,
+        trace: Option<&mut Vec<TraceEvent>>,
+    ) -> Result<(), SimError> {
+        let pc = self.clusters[cl].local_cores[lc].pc;
+        let core_name = self.clusters[cl].local_cores[lc].name.clone();
+        self.clusters[cl].local_cores[lc].steps += 1;
+        if self.clusters[cl].local_cores[lc].steps > max_steps {
+            return Err(SimError::StepLimitExceeded {
+                core: core_name,
+                pc,
+                limit: max_steps,
+            });
+        }
+
+        let raw = self.clusters[cl].local_srams[lc].fetch_imem_word(&core_name, pc)?;
+        let lo = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        if hi == 0 && lo == 0 {
+            return Err(SimError::ZeroPadExecuted {
+                core: core_name,
+                pc,
+            });
+        }
+        let op = (hi >> 24) as u8;
+
+        match op {
+            // Immediate / dynamic scoreboard descriptors, SRAM_08 region tracker, CTRL 0x77
+            0x00 | 0x02 | 0x04..=0x06 | 0x08 | 0x77 => {
+                self.clusters[cl].local_cores[lc]
+                    .timeline
+                    .record_scalar(cal);
+                self.clusters[cl].local_cores[lc].pc = pc + 8;
+            }
+            // DMA engine: 2D transfer, sync, or local completion doorbell
+            0x0c => {
+                let regs = self.clusters[cl].local_cores[lc].regs;
+                match decode_dma_op(&core_name, pc, hi, lo, &regs, false)? {
+                    DmaDecoded::Sync { .. } => {
+                        self.clusters[cl].local_cores[lc]
+                            .timeline
+                            .record_scalar(cal);
+                    }
+                    DmaDecoded::LocalDoorbell { .. } => {
+                        self.clusters[cl].local_cores[lc].doorbell_rung = true;
+                        self.clusters[cl].local_cores[lc].timeline.record_fence();
+                        self.clusters[cl].local_cores[lc]
+                            .timeline
+                            .record_scalar(cal);
+                    }
+                    DmaDecoded::Transfer2d {
+                        unit,
+                        src_reg,
+                        src_stride_reg,
+                        chunk_len_reg,
+                        num_lines_reg,
+                        dst_reg,
+                        dst_stride_reg,
+                        bank_src,
+                        bank_dst,
+                    } => {
+                        let m = execute_local_dma_2d(
+                            &core_name,
+                            unit,
+                            &regs,
+                            src_reg,
+                            src_stride_reg,
+                            chunk_len_reg,
+                            num_lines_reg,
+                            dst_reg,
+                            dst_stride_reg,
+                            bank_src,
+                            bank_dst,
+                            &mut self.ddr,
+                            &mut self.clusters[cl].local_srams[lc],
+                        )?;
+                        self.clusters[cl].local_cores[lc].timeline.record_dma(
+                            cal,
+                            m.unit,
+                            m.total_bytes,
+                            m.bank_src,
+                            m.bank_dst,
+                            ddr_bw_scale,
+                            trace,
+                        );
+                    }
+                    DmaDecoded::GlobalDoorbell
+                    | DmaDecoded::GlobalSyncHelper
+                    | DmaDecoded::LocalCoreKickMmio { .. } => {
+                        return Err(SimError::UnsupportedSubOp {
+                            core: core_name,
+                            pc,
+                            unit: "DMA",
+                            detail: "global-core DMA control word issued on local core".to_string(),
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        });
+                    }
+                }
+                self.clusters[cl].local_cores[lc].pc = pc + 8;
+            }
+            // Systolic MAC engine (0x10..=0x13)
+            0x10..=0x13 => {
+                let cluster = &mut self.clusters[cl];
+                let core = &mut cluster.local_cores[lc];
+                let sram = &mut cluster.local_srams[lc];
+                execute_mac_exec(core, sram, pc, hi, lo, cal, trace)?;
+                core.pc = pc + 8;
+            }
+            // Vector / Spatial engine (0x14..=0x17)
+            0x14..=0x17 => {
+                let cluster = &mut self.clusters[cl];
+                let core = &mut cluster.local_cores[lc];
+                let sram = &mut cluster.local_srams[lc];
+                execute_vec_exec(core, sram, pc, hi, lo, cal, trace)?;
+                core.pc = pc + 8;
+            }
+            // Special Function Unit (0x18..=0x1b)
+            0x18..=0x1b => {
+                let cluster = &mut self.clusters[cl];
+                let core = &mut cluster.local_cores[lc];
+                let sram = &mut cluster.local_srams[lc];
+                execute_sfu_exec(core, sram, pc, hi, lo, cal, trace)?;
+                core.pc = pc + 8;
+            }
+            // Scalar moves & ALU
+            0x20 | 0x24 | 0x2c | 0x2e | 0x48 | 0x49 | 0x4c | 0x4d => {
+                execute_scalar_op(
+                    &core_name,
+                    pc,
+                    op,
+                    hi,
+                    lo,
+                    &mut self.clusters[cl].local_cores[lc].regs,
+                )?;
+                self.clusters[cl].local_cores[lc]
+                    .timeline
+                    .record_scalar(cal);
+                self.clusters[cl].local_cores[lc].pc = pc + 8;
+            }
+            // Branches & NOP_STALL
+            0x68 | 0x6a | 0x6b => {
+                let next_pc = execute_branch_op(
+                    &core_name,
+                    pc,
+                    op,
+                    hi,
+                    lo,
+                    &self.clusters[cl].local_cores[lc].regs,
+                )?;
+                self.clusters[cl].local_cores[lc]
+                    .timeline
+                    .record_scalar(cal);
+                self.clusters[cl].local_cores[lc].pc = next_pc;
+            }
+            // Pipeline fence
+            0x6c => {
+                self.clusters[cl].local_cores[lc].timeline.record_fence();
+                self.clusters[cl].local_cores[lc]
+                    .timeline
+                    .record_scalar(cal);
+                self.clusters[cl].local_cores[lc].pc = pc + 8;
+            }
+            // Cluster barrier on local core (Global4 / Global8)
+            0x70 => {
+                let sub = hi & 0x00ff_ffff;
+                let sig = (lo >> 16) as u16;
+                let wait = (lo & 0xffff) as u16;
+                self.clusters[cl].local_cores[lc].pc = pc + 8;
+
+                match (sub, sig, wait) {
+                    // Local start barrier arrive
+                    (0, 0x1800, 0x0000) => {
+                        let t = self.clusters[cl].local_cores[lc].timeline.max_clock_us();
+                        self.clusters[cl].barrier.start_barrier_max_us =
+                            self.clusters[cl].barrier.start_barrier_max_us.max(t);
+                        self.clusters[cl].barrier.local_start_arrived += 1;
+                        self.clusters[cl].local_cores[lc]
+                            .timeline
+                            .record_scalar(cal);
+                    }
+                    // Local start barrier wait for Global Core release
+                    (0, 0x0820, 0x1800) => {
+                        self.clusters[cl].local_cores[lc].state =
+                            CoreRunState::BlockedOnBarrier(BarrierWait::LocalWaitGlobalStart);
+                    }
+                    // Local completion barrier arrive
+                    (0, 0x1840, 0x0840) => {
+                        self.clusters[cl].local_cores[lc].timeline.record_fence();
+                        let t = self.clusters[cl].local_cores[lc].timeline.max_clock_us();
+                        self.clusters[cl].barrier.done_barrier_max_us =
+                            self.clusters[cl].barrier.done_barrier_max_us.max(t);
+                        self.clusters[cl].barrier.local_done_arrived += 1;
+                        self.clusters[cl].local_cores[lc]
+                            .timeline
+                            .record_scalar(cal);
+                    }
+                    _ => {
+                        return Err(SimError::UnsupportedSubOp {
+                            core: core_name,
+                            pc,
+                            unit: "GLOBAL_70",
+                            detail: format!(
+                                "unrecognized local 0x70 barrier sub=0x{sub:x} sig=0x{sig:04x} wait=0x{wait:04x}"
+                            ),
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        });
+                    }
+                }
+            }
+            // Program terminator
+            0x7c => {
+                self.clusters[cl].local_cores[lc].timeline.record_fence();
+                self.clusters[cl].local_cores[lc].state = CoreRunState::Halted;
+            }
+            // Strict fail-loud on every unknown or unimplemented opcode
+            _ => {
+                return Err(SimError::UnknownOpcode {
+                    core: core_name,
+                    pc,
+                    opcode: op,
+                    raw_words: [lo, hi],
+                });
+            }
+        }
+        enforce_hardwired_regs(&mut self.clusters[cl].local_cores[lc].regs);
+        Ok(())
+    }
+}
+
+#[inline]
+fn enforce_hardwired_regs(regs: &mut [u32; 64]) {
+    regs[0] = 0;
+    regs[1] = 1;
+}
+
+#[inline]
+fn decode_10_regs(hi: u32, lo: u32) -> ([usize; 10], u8) {
+    let word = (u64::from(hi) << 32) | u64::from(lo);
+    let mut regs = [0usize; 10];
+    for (i, slot) in regs.iter_mut().enumerate() {
+        let shift = 53 - i * 5;
+        *slot = ((word >> shift) & 0x1f) as usize;
+    }
+    (regs, (lo & 0xff) as u8)
+}
+
+fn execute_scalar_op(
+    core_name: &str,
+    pc: u32,
+    op: u8,
+    hi: u32,
+    lo: u32,
+    r: &mut [u32; 64],
+) -> Result<(), SimError> {
+    match op {
+        0x20 => {
+            r[(hi & 0x3f) as usize] = lo;
+        }
+        0x24 => {
+            r[((hi >> 6) & 0x3f) as usize] = lo >> 16;
+            r[(hi & 0x3f) as usize] = lo & 0xffff;
+        }
+        0x2e => {
+            let rd = (hi & 0x3f) as usize;
+            let rs = ((lo >> 26) & 0x3f) as usize;
+            r[rd] = r[rs];
+        }
+        0x2c => {
+            let rd0 = (hi & 0x3f) as usize;
+            let rd1 = ((hi >> 6) & 0x3f) as usize;
+            let rs0 = ((lo >> 26) & 0x3f) as usize;
+            let rs1 = ((lo >> 20) & 0x3f) as usize;
+            let (v0, v1) = (r[rs0], r[rs1]);
+            r[rd0] = v0;
+            r[rd1] = v1;
+        }
+        0x48 => {
+            let sub = (hi >> 20) & 0xf;
+            let rs = ((hi >> 6) & 0x3f) as usize;
+            let rd = (hi & 0x3f) as usize;
+            r[rd] = match sub {
+                0x0 | 0x1 => r[rs].wrapping_add(lo),
+                0x2 => r[rs].wrapping_shl(lo & 31),
+                0x4 => r[rs].wrapping_shr(lo & 31),
+                0x8 | 0x9 => r[rs].wrapping_mul(lo),
+                0xa => r[rs] & lo,
+                _ => {
+                    return Err(SimError::UnsupportedSubOp {
+                        core: core_name.to_string(),
+                        pc,
+                        unit: "ALU_IMM(0x48)",
+                        detail: format!("unknown sub-opcode 0x{sub:x}"),
+                        raw_hi: hi,
+                        raw_lo: lo,
+                    });
+                }
+            };
+        }
+        0x49 => {
+            let sub = (hi >> 20) & 0xf;
+            if sub != 0 {
+                return Err(SimError::UnsupportedSubOp {
+                    core: core_name.to_string(),
+                    pc,
+                    unit: "ALU_SUB_IMM(0x49)",
+                    detail: format!("unknown sub-opcode 0x{sub:x}"),
+                    raw_hi: hi,
+                    raw_lo: lo,
+                });
+            }
+            let rs = ((hi >> 6) & 0x3f) as usize;
+            let rd = (hi & 0x3f) as usize;
+            r[rd] = r[rs].wrapping_sub(lo);
+        }
+        0x4c => {
+            let sub = (hi >> 18) & 0x3f;
+            let rs2 = ((hi >> 12) & 0x3f) as usize;
+            let rs1 = ((hi >> 6) & 0x3f) as usize;
+            let rd = (hi & 0x3f) as usize;
+            r[rd] = match sub {
+                0x00 => r[rs1].wrapping_add(r[rs2]),
+                0x20 => r[rs1].wrapping_mul(r[rs2]),
+                _ => {
+                    return Err(SimError::UnsupportedSubOp {
+                        core: core_name.to_string(),
+                        pc,
+                        unit: "ALU_REG(0x4c)",
+                        detail: format!("unknown sub-opcode 0x{sub:02x}"),
+                        raw_hi: hi,
+                        raw_lo: lo,
+                    });
+                }
+            };
+        }
+        0x4d => {
+            let sub = (hi >> 18) & 0x3f;
+            if sub != 0x00 {
+                return Err(SimError::UnsupportedSubOp {
+                    core: core_name.to_string(),
+                    pc,
+                    unit: "ALU_SUB_REG(0x4d)",
+                    detail: format!("unknown sub-opcode 0x{sub:02x}"),
+                    raw_hi: hi,
+                    raw_lo: lo,
+                });
+            }
+            let rs2 = ((hi >> 12) & 0x3f) as usize;
+            let rs1 = ((hi >> 6) & 0x3f) as usize;
+            let rd = (hi & 0x3f) as usize;
+            r[rd] = r[rs1].wrapping_sub(r[rs2]);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn execute_branch_op(
+    core_name: &str,
+    pc: u32,
+    op: u8,
+    hi: u32,
+    lo: u32,
+    r: &[u32; 64],
+) -> Result<u32, SimError> {
+    match op {
+        0x68 => {
+            if hi == 0x6800_0040 && lo == 0 {
+                Ok(pc + 8)
+            } else if hi == 0x6800_0000 {
+                if !lo.is_multiple_of(8) {
+                    return Err(SimError::InvalidPc {
+                        core: core_name.to_string(),
+                        pc: lo,
+                    });
+                }
+                Ok(lo)
+            } else {
+                Err(SimError::UnsupportedSubOp {
+                    core: core_name.to_string(),
+                    pc,
+                    unit: "BRANCH(0x68)",
+                    detail: format!(
+                        "unrecognized 0x68 condition flags 0x{:06x}",
+                        hi & 0x00ff_ffff
+                    ),
+                    raw_hi: hi,
+                    raw_lo: lo,
+                })
+            }
+        }
+        0x6a | 0x6b => {
+            let ra = ((hi >> 6) & 0x3f) as usize;
+            let rb = (hi & 0x3f) as usize;
+            let taken = if op == 0x6a {
+                r[ra] == r[rb]
+            } else {
+                r[ra] < r[rb]
+            };
+            if taken {
+                if !lo.is_multiple_of(8) {
+                    return Err(SimError::InvalidPc {
+                        core: core_name.to_string(),
+                        pc: lo,
+                    });
+                }
+                Ok(lo)
+            } else {
+                Ok(pc + 8)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn execute_mac_exec(
+    core: &mut CoreExecState,
+    sram: &mut LocalSram,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    cal: &LatencyCalibration,
+    trace: Option<&mut Vec<TraceEvent>>,
+) -> Result<(), SimError> {
+    let (ridx, flags) = decode_10_regs(hi, lo);
+
+    // Engine-init dummy cycle (`flags == 0x20`): reset MAC pipeline state cleanly
+    if flags == 0x20 {
+        core.mac_acc.clear();
+        core.timeline.record_mac(cal, 1, 0, flags, trace);
+        return Ok(());
+    }
+
+    if !matches!(flags, 0x00 | 0x01 | 0x03) {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: format!("unsupported MAC_EXEC flags=0x{flags:02x}"),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
+
+    let r = &core.regs;
+    if r[63] != 0 {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: format!("dual-bank / A16 r63=0x{:08x} is not supported", r[63]),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
+    let reg9 = r[ridx[9]];
+    if reg9 != 0 && reg9 != 0x0080 {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: format!("unsupported MAC_EXEC regs[9]=0x{reg9:08x}"),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
+
+    let reg6 = r[ridx[6]];
+    let Some((w_fmt, w_byte_off)) = MacWeightFormat::decode_reg6(reg6) else {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: format!("unsupported weight mode in regs[6]=0x{reg6:08x}"),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    };
+
+    let param_line = r[ridx[0]] & 0xffff;
+    let reg1 = r[ridx[1]];
+    let reg2 = r[ridx[2]];
+    let k_acc = r[ridx[3]];
+    let k_total = r[ridx[5]];
+    let reg7 = r[ridx[7]];
+    let reg8 = r[ridx[8]];
+
+    if k_total == 0 || !k_total.is_multiple_of(64) {
+        return Err(SimError::MalformedDescriptor {
+            core: core.name.clone(),
+            pc,
+            message: format!("MAC_EXEC K={k_total} must be a non-zero multiple of 64"),
+        });
+    }
+    let total_k_tiles = k_total / 64;
+    let is_first_pass = k_acc == 0;
+    let is_final_pass = r[50] != 0 || (k_acc + 1 >= total_k_tiles);
+
+    let in_sram_base = r[58];
+    let out_sram_base = r[59];
+    let in_row_stride = r[60];
+    let out_row_stride = r[61];
+    let w_sram_base = SRAM_WEIGHT_B0.wrapping_add(w_byte_off);
+    let tile_bytes = w_fmt.tile_bytes();
+
+    let is_conv2d = reg7 != 0 || (reg8 >> 24) != 0 || (reg8 & 0xffff) != 0;
+
+    if !is_conv2d {
+        // Linear / 1x1 GEMM tiling
+        let k_tiles_pass = ((reg8 >> 16) & 0xff) + 1;
+        let m_rows = reg1 as usize;
+        let w_out = if k_tiles_pass > 0 && reg2.is_multiple_of(k_tiles_pass) {
+            (reg2 / k_tiles_pass) as usize
+        } else {
+            return Err(SimError::MalformedDescriptor {
+                core: core.name.clone(),
+                pc,
+                message: format!(
+                    "MAC_EXEC regs[2]={reg2} is not a multiple of k_tiles_pass={k_tiles_pass}"
+                ),
+            });
+        };
+        let num_vecs = m_rows * w_out;
+        if num_vecs == 0 {
+            return Err(SimError::MalformedDescriptor {
+                core: core.name.clone(),
+                pc,
+                message: "MAC_EXEC zero output rows".to_string(),
+            });
+        }
+        if is_first_pass {
+            core.mac_acc.clear();
+            core.mac_acc.resize(num_vecs, [0i64; 64]);
+        } else if core.mac_acc.len() != num_vecs {
+            return Err(SimError::MalformedDescriptor {
+                core: core.name.clone(),
+                pc,
+                message: format!(
+                    "MAC_EXEC K-accumulation row mismatch: prev={} vs cur={num_vecs}",
+                    core.mac_acc.len()
+                ),
+            });
+        }
+
+        let mut act_64 = [0u8; 64];
+        let mut w_tile = vec![0u8; tile_bytes];
+        for kt in 0..(k_tiles_pass as usize) {
+            let w_addr = w_sram_base.wrapping_add((kt * tile_bytes) as u32);
+            sram.read(&core.name, w_addr, &mut w_tile)?;
+            for row in 0..num_vecs {
+                let x_addr =
+                    in_sram_base.wrapping_add(((row * (k_tiles_pass as usize) + kt) * 64) as u32);
+                sram.read(&core.name, x_addr, &mut act_64)?;
+                mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, &mut core.mac_acc[row]);
+            }
+        }
+
+        if is_final_pass {
+            let param_addr = SRAM_PARAM_BASE.wrapping_add(param_line * 64);
+            let avail = LOCAL_PARAM_END.saturating_sub(param_addr) as usize;
+            let read_len = avail.min(640);
+            let mut pbuf = vec![0u8; read_len];
+            sram.read(&core.name, param_addr, &mut pbuf)?;
+            let params =
+                decode_param_tile_64(&pbuf).ok_or_else(|| SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: format!(
+                        "truncated 0xFF44 Param SRAM tile at 0x{param_addr:08x} (avail={read_len})"
+                    ),
+                })?;
+
+            for row in 0..num_vecs {
+                let out_64 =
+                    mac_finalize_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
+                        SimError::UnsupportedSubOp {
+                            core: core.name.clone(),
+                            pc,
+                            unit: "MAC_EXEC",
+                            detail: msg,
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        }
+                    })?;
+                let dst_addr = out_sram_base.wrapping_add((row * 64) as u32);
+                sram.write(&core.name, dst_addr, &out_64)?;
+            }
+        }
+
+        let tile_ops = (num_vecs as u64) * u64::from(k_tiles_pass);
+        let out_vecs = if is_final_pass { num_vecs as u64 } else { 0 };
+        core.timeline
+            .record_mac(cal, tile_ops, out_vecs, flags, trace);
+    } else {
+        // 2D Conv2D tiling (silicon-confirmed by p2_04 3x3 s=1 p=1 and p2_05a 3x3 s=2 p=1)
+        let pad_top = ((reg7 >> 24) & 0xff) as usize;
+        let pad_bottom = ((reg7 >> 16) & 0xff) as usize;
+        let pad_left = ((reg7 >> 8) & 0xff) as usize;
+        let pad_right = (reg7 & 0xff) as usize;
+        let kh = (((reg8 >> 24) & 0xff) + 1) as usize;
+        let kw = (((reg8 >> 16) & 0xff) + 1) as usize;
+        let sh = (((reg8 >> 8) & 0xff) + 1) as usize;
+        let sw = ((reg8 & 0xff) + 1) as usize;
+
+        let (h_in, w_in, h_out, w_out) = if sh == 1 && sw == 1 {
+            let ho = reg1 as usize;
+            let wo = reg2 as usize;
+            if ho == 0 || wo == 0 {
+                return Err(SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: "MAC_EXEC Conv2D zero output spatial size".to_string(),
+                });
+            }
+            let hi_calc = (ho - 1) * sh + kh;
+            let wi_calc = (wo - 1) * sw + kw;
+            if hi_calc < pad_top + pad_bottom || wi_calc < pad_left + pad_right {
+                return Err(SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: "MAC_EXEC Conv2D padding exceeds spatial window".to_string(),
+                });
+            }
+            (
+                hi_calc - pad_top - pad_bottom,
+                wi_calc - pad_left - pad_right,
+                ho,
+                wo,
+            )
+        } else {
+            // Strided Conv2D: regs[1] = W_in, regs[2] = H_in
+            let wi = reg1 as usize;
+            let hi_v = reg2 as usize;
+            if hi_v + pad_top + pad_bottom < kh || wi + pad_left + pad_right < kw {
+                return Err(SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: "MAC_EXEC strided Conv2D input smaller than kernel".to_string(),
+                });
+            }
+            let ho = (hi_v + pad_top + pad_bottom - kh) / sh + 1;
+            let wo = (wi + pad_left + pad_right - kw) / sw + 1;
+            (hi_v, wi, ho, wo)
+        };
+
+        let num_pixels = h_out * w_out;
+        if is_first_pass {
+            core.mac_acc.clear();
+            core.mac_acc.resize(num_pixels, [0i64; 64]);
+        } else if core.mac_acc.len() != num_pixels {
+            return Err(SimError::MalformedDescriptor {
+                core: core.name.clone(),
+                pc,
+                message: format!(
+                    "MAC_EXEC Conv2D K-acc pixel mismatch: prev={} vs cur={num_pixels}",
+                    core.mac_acc.len()
+                ),
+            });
+        }
+
+        let ic_tiles_pass = total_k_tiles as usize;
+        let mut act_64 = [0u8; 64];
+        let mut w_tile = vec![0u8; tile_bytes];
+        for ic_t in 0..ic_tiles_pass {
+            for ky in 0..kh {
+                for kx in 0..kw {
+                    let tap_tile_idx = (ic_t * kh + ky) * kw + kx;
+                    let w_addr = w_sram_base.wrapping_add((tap_tile_idx * tile_bytes) as u32);
+                    sram.read(&core.name, w_addr, &mut w_tile)?;
+
+                    for oy in 0..h_out {
+                        let iy = (oy * sh + ky) as isize - pad_top as isize;
+                        if iy < 0 || iy >= h_in as isize {
+                            continue;
+                        }
+                        for ox in 0..w_out {
+                            let ix = (ox * sw + kx) as isize - pad_left as isize;
+                            if ix < 0 || ix >= w_in as isize {
+                                continue;
+                            }
+                            let x_addr = in_sram_base
+                                .wrapping_add((iy as u32).wrapping_mul(in_row_stride))
+                                .wrapping_add(((ix as usize * ic_tiles_pass + ic_t) * 64) as u32);
+                            sram.read(&core.name, x_addr, &mut act_64)?;
+                            mac_accumulate_tile_64x64(
+                                &act_64,
+                                &w_tile,
+                                w_fmt,
+                                &mut core.mac_acc[oy * w_out + ox],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_final_pass {
+            let param_addr = SRAM_PARAM_BASE.wrapping_add(param_line * 64);
+            let avail = LOCAL_PARAM_END.saturating_sub(param_addr) as usize;
+            let read_len = avail.min(640);
+            let mut pbuf = vec![0u8; read_len];
+            sram.read(&core.name, param_addr, &mut pbuf)?;
+            let params =
+                decode_param_tile_64(&pbuf).ok_or_else(|| SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: format!("truncated 0xFF44 Param SRAM tile at 0x{param_addr:08x}"),
+                })?;
+
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let out_64 = mac_finalize_64(&core.mac_acc[oy * w_out + ox], &params, flags)
+                        .map_err(|msg| SimError::UnsupportedSubOp {
+                            core: core.name.clone(),
+                            pc,
+                            unit: "MAC_EXEC",
+                            detail: msg,
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        })?;
+                    let dst_addr = out_sram_base
+                        .wrapping_add((oy as u32).wrapping_mul(out_row_stride))
+                        .wrapping_add((ox * 64) as u32);
+                    sram.write(&core.name, dst_addr, &out_64)?;
+                }
+            }
+        }
+
+        let tile_ops = (num_pixels * kh * kw * ic_tiles_pass) as u64;
+        let out_vecs = if is_final_pass { num_pixels as u64 } else { 0 };
+        core.timeline
+            .record_mac(cal, tile_ops, out_vecs, flags, trace);
+    }
+
+    Ok(())
+}
+
+fn execute_vec_exec(
+    core: &mut CoreExecState,
+    sram: &mut LocalSram,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    cal: &LatencyCalibration,
+    trace: Option<&mut Vec<TraceEvent>>,
+) -> Result<(), SimError> {
+    let (ridx, flags) = decode_10_regs(hi, lo);
+    let r = &core.regs;
+
+    let lut_line = r[ridx[0]] & 0xffff;
+    let w_in = r[ridx[1]] as usize;
+    let h_in = r[ridx[2]] as usize;
+    let src_base = r[ridx[3]];
+    let dst_base = r[ridx[4]];
+    let in_stride = r[ridx[5]] as usize;
+    let out_stride = r[ridx[6]] as usize;
+    let pad_cfg = r[ridx[7]];
+    let kcfg = r[ridx[8]];
+
+    let kw = (((kcfg >> 24) & 0xff) + 1) as usize;
+    let kh = (((kcfg >> 16) & 0xff) + 1) as usize;
+    let sw = (((kcfg >> 8) & 0xff) + 1) as usize;
+    let sh = ((kcfg & 0xff) + 1) as usize;
+
+    let pad_top = ((pad_cfg >> 24) & 0xff) as usize;
+    let pad_bottom = ((pad_cfg >> 16) & 0xff) as usize;
+    let pad_left = ((pad_cfg >> 8) & 0xff) as usize;
+    let pad_right = (pad_cfg & 0xff) as usize;
+
+    // Hardware bounds guard (prevents unsigned loop underflow / core_st hang)
+    if w_in + pad_left + pad_right < kw || h_in + pad_top + pad_bottom < kh {
+        return Err(SimError::MalformedDescriptor {
+            core: core.name.clone(),
+            pc,
+            message: format!(
+                "VEC_EXEC kernel bounds underflow: W_in={w_in} (pad={pad_left}+{pad_right}) < KW={kw} or H_in={h_in} (pad={pad_top}+{pad_bottom}) < KH={kh}"
+            ),
+        });
+    }
+
+    let w_out = (w_in + pad_left + pad_right - kw) / sw + 1;
+    let h_out = (h_in + pad_top + pad_bottom - kh) / sh + 1;
+
+    match flags {
+        // 0x00: 2D MaxPool / 1x1 copy / strided row-scatter (silicon-confirmed p2_08a/b, p2_12)
+        0x00 => {
+            let mut pix = [0u8; 64];
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let mut best = [i8::MIN; 64];
+                    let mut any = false;
+                    for ky in 0..kh {
+                        let iy = (oy * sh + ky) as isize - pad_top as isize;
+                        if iy < 0 || iy >= h_in as isize {
+                            continue;
+                        }
+                        for kx in 0..kw {
+                            let ix = (ox * sw + kx) as isize - pad_left as isize;
+                            if ix < 0 || ix >= w_in as isize {
+                                continue;
+                            }
+                            let s_addr = src_base.wrapping_add(
+                                ((iy as usize * in_stride + ix as usize) * 64) as u32,
+                            );
+                            sram.read(&core.name, s_addr, &mut pix)?;
+                            for c in 0..64 {
+                                best[c] = best[c].max(pix[c] as i8);
+                            }
+                            any = true;
+                        }
+                    }
+                    let out_bytes: [u8; 64] = if any {
+                        std::array::from_fn(|c| best[c] as u8)
+                    } else {
+                        [0u8; 64]
+                    };
+                    let d_addr = dst_base.wrapping_add(((oy * out_stride + ox) * 64) as u32);
+                    sram.write(&core.name, d_addr, &out_bytes)?;
+                }
+            }
+            core.timeline
+                .record_vec(cal, (h_out * w_out) as u64, (kh * kw) as u64, flags, trace);
+        }
+        // 0x18: 2D Depthwise Conv2D / AvgPool reading 0xFF48 (silicon-confirmed p2_09, p2_10)
+        0x18 => {
+            let rec_addr = SRAM_LUT_BASE.wrapping_add(lut_line * 64);
+            let mut hdr_buf = [0u8; 640];
+            sram.read(&core.name, rec_addr, &mut hdr_buf)?;
+            let params =
+                decode_param_tile_64(&hdr_buf).ok_or_else(|| SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: format!("invalid 0xFF48 DWConv/AvgPool header at 0x{rec_addr:08x}"),
+                })?;
+            let w_off: u32 = if params.inline_lut_enabled { 640 } else { 512 };
+            let taps_bytes = kh * kw * 64;
+            let mut taps = vec![0u8; taps_bytes];
+            sram.read(&core.name, rec_addr.wrapping_add(w_off), &mut taps)?;
+
+            let post_fl = if params.inline_lut_enabled {
+                0x03
+            } else {
+                0x00
+            };
+            let mut pix = [0u8; 64];
+            for oy in 0..h_out {
+                for ox in 0..w_out {
+                    let mut acc = [0i64; 64];
+                    for ky in 0..kh {
+                        let iy = (oy * sh + ky) as isize - pad_top as isize;
+                        if iy < 0 || iy >= h_in as isize {
+                            continue;
+                        }
+                        for kx in 0..kw {
+                            let ix = (ox * sw + kx) as isize - pad_left as isize;
+                            if ix < 0 || ix >= w_in as isize {
+                                continue;
+                            }
+                            let s_addr = src_base.wrapping_add(
+                                ((iy as usize * in_stride + ix as usize) * 64) as u32,
+                            );
+                            sram.read(&core.name, s_addr, &mut pix)?;
+                            let w_row = &taps[(ky * kw + kx) * 64..(ky * kw + kx + 1) * 64];
+                            for c in 0..64 {
+                                acc[c] += i64::from(pix[c] as i8) * i64::from(w_row[c] as i8);
+                            }
+                        }
+                    }
+                    let out_bytes = mac_finalize_64(&acc, &params, post_fl).map_err(|msg| {
+                        SimError::UnsupportedSubOp {
+                            core: core.name.clone(),
+                            pc,
+                            unit: "VEC_EXEC",
+                            detail: msg,
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        }
+                    })?;
+                    let d_addr = dst_base.wrapping_add(((oy * out_stride + ox) * 64) as u32);
+                    sram.write(&core.name, d_addr, &out_bytes)?;
+                }
+            }
+            core.timeline
+                .record_vec(cal, (h_out * w_out) as u64, (kh * kw) as u64, flags, trace);
+        }
+        _ => {
+            return Err(SimError::UnsupportedSubOp {
+                core: core.name.clone(),
+                pc,
+                unit: "VEC_EXEC",
+                detail: format!("unsupported VEC_EXEC flags=0x{flags:02x}"),
+                raw_hi: hi,
+                raw_lo: lo,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn execute_sfu_exec(
+    core: &mut CoreExecState,
+    sram: &mut LocalSram,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    cal: &LatencyCalibration,
+    trace: Option<&mut Vec<TraceEvent>>,
+) -> Result<(), SimError> {
+    let (ridx, flags) = decode_10_regs(hi, lo);
+    let r = &core.regs;
+
+    match flags {
+        // Exact engine-init SFU priming cycle (`0x1801_080e_009c_2010`)
+        0x10 if hi == 0x1801_080e && lo == 0x009c_2010 => {
+            let dst = r[ridx[4]];
+            sram.write(&core.name, dst, &[0u8; 64])?;
+            core.timeline.record_sfu(cal, 1, flags, trace);
+        }
+        // Silicon-confirmed ActSRAM zero-fill / clear (`p2_13_sfu_fill_fl12` 64/64 exact)
+        0x12 => {
+            let mode = r[ridx[0]];
+            if mode != 0x0000_ffff {
+                return Err(SimError::UnsupportedSubOp {
+                    core: core.name.clone(),
+                    pc,
+                    unit: "SFU_EXEC",
+                    detail: format!("SFU fl=0x12 only supports mode 0x0000ffff, got 0x{mode:08x}"),
+                    raw_hi: hi,
+                    raw_lo: lo,
+                });
+            }
+            let row_bytes = r[ridx[1]] as usize;
+            let rows = r[ridx[2]] as usize;
+            let dst_base = r[ridx[4]];
+            let out_stride = r[ridx[6]] as usize;
+            let zeros = vec![0u8; row_bytes];
+            for row in 0..rows {
+                let d_addr = dst_base.wrapping_add((row * out_stride) as u32);
+                sram.write(&core.name, d_addr, &zeros)?;
+            }
+            let tiles = ((rows * row_bytes).div_ceil(64)) as u64;
+            core.timeline.record_sfu(cal, tiles, flags, trace);
+        }
+        _ => {
+            return Err(SimError::UnsupportedSubOp {
+                core: core.name.clone(),
+                pc,
+                unit: "SFU_EXEC",
+                detail: format!("unsupported SFU_EXEC flags=0x{flags:02x}"),
+                raw_hi: hi,
+                raw_lo: lo,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_bundle_blobs_and_patches(
+    bundle: &Bundle,
+) -> (Vec<BinBlob>, HashMap<usize, Vec<RlcPatch>>) {
+    let mut blobs: Vec<BinBlob> = bundle.blobs.clone();
+    let mut patches: HashMap<usize, Vec<RlcPatch>> = HashMap::new();
+
+    match &bundle.tail {
+        TailSection::V7Rlc(groups) => {
+            let mut isa_indices: Vec<usize> = blobs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    matches!(b.kind, BlobKind::Instructions | BlobKind::Bootstrap).then_some(i)
+                })
+                .collect();
+            let mut used = std::collections::HashSet::new();
+            for (gi, g) in groups.iter().enumerate() {
+                let Some(tb) = g.target_blobs.first() else {
+                    continue;
+                };
+                let matched = isa_indices
+                    .get(gi)
+                    .copied()
+                    .filter(|&bi| {
+                        !used.contains(&bi)
+                            && blobs[bi].locs.iter().any(|l| l.npu_addr == tb.blob_addr)
+                    })
+                    .or_else(|| {
+                        isa_indices.iter().copied().find(|&bi| {
+                            !used.contains(&bi)
+                                && blobs[bi].locs.iter().any(|l| l.npu_addr == tb.blob_addr)
+                        })
+                    });
+                if let Some(bi) = matched {
+                    used.insert(bi);
+                    patches.insert(bi, g.patches.clone());
+                }
+            }
+            let _ = &mut isa_indices;
+        }
+        TailSection::V8InbIvg { inb, .. } => {
+            for entry in inb {
+                let idx = blobs.len();
+                blobs.push(entry.blob.clone());
+                patches.insert(idx, entry.patches.clone());
+            }
+        }
+    }
+
+    (blobs, patches)
+}
+
+fn select_exec_mode(
+    bundle: &Bundle,
+    all_blobs: &[BinBlob],
+    pref: VmMode,
+) -> Result<LatencyExecMode, SimError> {
+    let has_single = all_blobs.iter().any(|b| {
+        b.kind == BlobKind::Bootstrap
+            && b.locs
+                .iter()
+                .any(|l| l.npu_addr == ARIES_IMEM_C0_LOCAL0 && (l.mode_mask & 0xf) == 0)
+    });
+    let has_c0_global = all_blobs.iter().any(|b| {
+        b.kind == BlobKind::Bootstrap && b.locs.iter().any(|l| l.npu_addr == ARIES_IMEM_C0_GLOBAL)
+    });
+    let has_c1_global = all_blobs.iter().any(|b| {
+        b.kind == BlobKind::Bootstrap && b.locs.iter().any(|l| l.npu_addr == ARIES_IMEM_C1_GLOBAL)
+    });
+    let has_global4 = has_c0_global
+        && all_blobs.iter().any(|b| {
+            b.kind == BlobKind::Bootstrap
+                && b.locs
+                    .iter()
+                    .any(|l| l.npu_addr == ARIES_IMEM_C0_GLOBAL && (l.mode_mask & 0xf) == 3)
+        });
+    let has_global8 = has_c0_global
+        && has_c1_global
+        && all_blobs.iter().any(|b| {
+            b.kind == BlobKind::Bootstrap
+                && b.locs
+                    .iter()
+                    .any(|l| l.npu_addr == ARIES_IMEM_C1_GLOBAL && (l.mode_mask & 0xf) == 4)
+        });
+
+    match pref {
+        VmMode::Single => Ok(LatencyExecMode::Single),
+        VmMode::Global4 => Ok(LatencyExecMode::Global4),
+        VmMode::Global8 => Ok(LatencyExecMode::Global8),
+        VmMode::Auto => {
+            if has_global8 && !has_single && !has_global4 {
+                Ok(LatencyExecMode::Global8)
+            } else if has_global4 && !has_single {
+                Ok(LatencyExecMode::Global4)
+            } else if has_single {
+                Ok(LatencyExecMode::Single)
+            } else if has_global8 || (has_c0_global && has_c1_global) {
+                Ok(LatencyExecMode::Global8)
+            } else if has_c0_global {
+                Ok(LatencyExecMode::Global4)
+            } else if bundle.cores.iter().any(|c| (c.mode_mask & 0xf) == 4) {
+                Ok(LatencyExecMode::Global8)
+            } else if bundle.cores.iter().any(|c| (c.mode_mask & 0xf) == 3) {
+                Ok(LatencyExecMode::Global4)
+            } else {
+                Ok(LatencyExecMode::Single)
+            }
+        }
+    }
+}
+
+fn pick_loc_for_mode(
+    locs: &[mxcc_container::TargetLoc],
+    target_nib: u32,
+) -> Option<mxcc_container::TargetLoc> {
+    locs.iter()
+        .copied()
+        .find(|l| (l.mode_mask & 0xf) == target_nib)
+        .or_else(|| (locs.len() == 1).then_some(locs[0]))
+}
+
+fn find_min_ddr_addr(bundle: &Bundle, all_blobs: &[BinBlob]) -> Option<u64> {
+    let mut min_addr: Option<u64> = None;
+    let mut consider = |addr: u64| {
+        if addr >= ARIES_DRAM_BASE_ADDR {
+            min_addr = Some(min_addr.map_or(addr, |cur| cur.min(addr)));
+        }
+    };
+    for t in bundle.inputs.iter().chain(&bundle.outputs) {
+        for l in &t.locs {
+            consider(l.npu_addr);
+        }
+    }
+    for b in all_blobs {
+        for l in &b.locs {
+            consider(l.npu_addr);
+        }
+    }
+    min_addr
+}

@@ -9,6 +9,7 @@ members = [
     "crates/mxcc-quant",
     "crates/mxcc-calib",
     "crates/mxcc-target",
+    "crates/mxcc-sim",
     "crates/mxcc-emit",
     "crates/mxcc",
 ]
@@ -30,6 +31,7 @@ mxcc-ir = { path = "crates/mxcc-ir" }
 mxcc-quant = { path = "crates/mxcc-quant" }
 mxcc-calib = { path = "crates/mxcc-calib" }
 mxcc-target = { path = "crates/mxcc-target" }
+mxcc-sim = { path = "crates/mxcc-sim" }
 mxcc-emit = { path = "crates/mxcc-emit" }
 
 anyhow = "1.0"

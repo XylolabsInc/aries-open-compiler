@@ -21,6 +21,7 @@ mxcc-ir.workspace = true
 mxcc-quant.workspace = true
 mxcc-calib.workspace = true
 mxcc-target.workspace = true
+mxcc-sim.workspace = true
 mxcc-emit.workspace = true
 anyhow.workspace = true
 clap.workspace = true

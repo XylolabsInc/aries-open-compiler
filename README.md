@@ -34,7 +34,8 @@
 | `crates/mxcc-quant` | Per-channel INT8/INT4 quantizers (MinMax, MSE clip, SmoothQuant, GPTQ), bias correction, ARIES `0xFF4C`/`0xFF44`/`0xFF48` packers |
 | `crates/mxcc-calib` | Float32 reference graph evaluator, `.npy` reader/writer, activation and Hessian calibrator |
 | `crates/mxcc-target` | `Target` trait and `AriesMla100` (`aries-rb`) DDR allocator, multi-core partitioner, and ISA lowering |
-| `crates/mxcc-emit` | End-to-end compilation pipeline, host INT8/INT4 simulator, and float accuracy comparator |
+| `crates/mxcc-sim` | Standalone bit-exact 64-bit ARIES ISA functional simulator (`AriesVm`), sparse multi-bank DDR/SRAM/DMA model, approximate calibrated latency estimator, and Chrome Trace exporter |
+| `crates/mxcc-emit` | End-to-end compilation pipeline, host simulation facade, and float accuracy comparator |
 | `crates/mxcc` | `mxcc` CLI binary |
 
 ## Build
@@ -67,7 +68,8 @@ mxcc validate model.mxq
 # Structural and ISA word diff between two .mxq files
 mxcc diff a.mxq b.mxq --isa
 
-# Run host INT8/INT4 simulation directly from packed container blobs
+# Run bit-exact 64-bit ARIES ISA simulation with approximate latency and Chrome Trace export
+mxcc sim model.mxq --inputs x.npy --outputs ./out/ --latency --json --trace trace.json
 mxcc sim model.mxq --input x.npy -o y.npy
 
 # Compare float32 ONNX output against simulated ARIES INT8/INT4 output
@@ -111,6 +113,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 | YOLOv8n detection | `--yolo-heads` lowers the six pre-DFL box/class heads with static channel `Split`/`Concat` and nearest `Resize`; `decode-yolo` runs host DFL/grid/sigmoid and `score-yolo` computes class-aware NMS and COCO AP |
 | Vision calibration and host dump | `--calib images.npy --weights mse --act p99.99` accepts finite C-order float32 `[S,C,H,W]` inputs; `mxcc sim --runtime-input x.f32 --raw-output y.i8` emits logical HWC inputs and raw signed `@OPT` bytes |
 | LLM native GEMM bundles | `mxcc compile-llm` compiles streaming Hugging Face `LlamaForCausalLM` checkpoints into SmoothQuant W8A8/W4A8 `.mxqpack` bundles with per-channel `0xFF44` scales, uniform `lm_head` scaling, vertical QKV/MLP fusion, and 8-core `--oc-shards` |
+| Functional simulator (`crates/mxcc-sim`) | Bit-exact 64-bit ARIES ISA VM (`W8`/`W4`/`W2`, 640 B inline PWL LUT, `3x3` Conv2D, `VEC_EXEC`, `SFU_EXEC`, sparse 4-bank / 16 GiB DDR, `Global4`/`Global8` `0x70` barriers, fail-loud unknown opcodes, approximate latency + Perfetto trace); see [docs/simulator.md](docs/simulator.md) |
 | Physical MLA100 silicon execution | Bit-exact on live MLA100 hardware: 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) W4A8 8-core fused generation; general ONNX vision streams remain `host-reference-only` until vector/pool/depthwise lowering lands; see [docs/llm-and-validation.md](docs/llm-and-validation.md) |
 
 ## Documentation
@@ -118,6 +121,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 - [docs/README.md](docs/README.md): compiler engineering documentation index and cross-links across the ARIES open stack.
 - [docs/container-format.md](docs/container-format.md): `.mxq` v7/v8 container sections, checksums, `@MMA xylo_ext`, and `.mxqpack` (`MXQP` v1).
 - [docs/isa.md](docs/isa.md): decoded 64-bit ARIES ISA reference, scoreboard, `MAC_EXEC`, `0xFF44`/`0xFF4C`/`0xFF14`/`0x8003` layouts, relocations, and open unknowns.
+- [docs/simulator.md](docs/simulator.md): bit-exact `mxcc-sim` ISA VM architecture, opcode coverage table, approximate latency model, and `mxcc sim` CLI usage.
 - [docs/quantization.md](docs/quantization.md): INT8/INT4 per-channel quantization, MinMax/MSE/SmoothQuant/GPTQ, homogeneous dynamic A8 scaling, and unsupported formats.
 - [docs/llm-and-validation.md](docs/llm-and-validation.md): `skt/A.X-3.1-Light` clean-room `compile-llm` pipeline, 17-probe micro-suite, and vision lowering status.
 - [FORMAT.md](FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md), and [ORIGINS.md](ORIGINS.md): wire-level format specs and public artifact provenance.

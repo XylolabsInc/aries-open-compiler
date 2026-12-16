@@ -8,6 +8,7 @@ Engineering reference for `aries-open-compiler` (`mxcc`), the pure-Rust (`Apache
 | --- | --- |
 | [container-format.md](container-format.md) | `.mxq` v7/v8 header and section grammar (`@MMA`, `@GCX`, `@BDY`, `@CRE`, `@IPT`/`@OPT`, `@SQL`, `@BIN`, `@RMI`, `@CAD`, `@RLC`/`@INB`/`@IVG`), `xylo_ext`, `.mxqpack` (`MXQP` v1), and byte-sum/CRC/SHA checksums |
 | [isa.md](isa.md) | 64-bit ISA word encoding, local SRAM map, scoreboard `(SIGNAL << 16) | WAIT`, opcodes, 10-reg `MAC_EXEC` + W4 bit 14, `0xFF44` Stripe-7 `byte[496] = blk_min_sh + 23`, `0xFF4C` W4 `(2*c, 2*c+1)`, `0xFF14` bootstraps, `0x8003` FP16, relocations, and explicit open unknowns |
+| [simulator.md](simulator.md) | Standalone bit-exact ARIES functional simulator (`crates/mxcc-sim`), sparse multi-bank DDR/SRAM/DMA model, opcode coverage table, approximate calibrated latency model, and `mxcc sim` CLI reference |
 | [quantization.md](quantization.md) | INT8/INT4 per-channel quantization, MinMax/MSE/SmoothQuant/GPTQ, W4A8/W8A8, homogeneous dynamic A8 scaling, and explicit unsupported list (16-bit activations, W4V8 mixes, weightGrid, rotations) |
 | [llm-and-validation.md](llm-and-validation.md) | Clean-room `mxcc compile-llm` (`skt/A.X-3.1-Light`, 225 subgraphs across 4 DDR banks), `BR_6b` loop emission, 17-probe micro-suite, and vision lowering status |
 | [../FORMAT.md](../FORMAT.md) | Compact wire-level `.MXQ` specification |
