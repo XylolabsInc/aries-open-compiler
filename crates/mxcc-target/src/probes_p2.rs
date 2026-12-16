@@ -194,12 +194,22 @@ struct MacProbeCfg<'a> {
     mac_reg9: u32,
     mac_r63: u32,
     mac_flags: u8,
+    /// Optional `(regs[1], regs[2])` override (e.g., stride-2 Conv2D expects `(W_in, H_out)`).
+    mac_hw_override: Option<(u32, u32)>,
 }
 
 fn build_mac_probe(cfg: MacProbeCfg<'_>) -> Phase2Probe {
     let in_bytes = (cfg.in_hwc[0] * cfg.in_hwc[1] * cfg.in_hwc[2]) as usize;
     let out_bytes = (cfg.out_hwc[0] * cfg.out_hwc[1] * cfg.out_hwc[2]) as usize;
-    let (mac_h, mac_w, in_row_stride, out_row_stride) = if cfg.mac_r63 != 0 {
+    let (mac_h, mac_w, in_row_stride, out_row_stride) = if let Some((r1, r2)) = cfg.mac_hw_override
+    {
+        (
+            r1,
+            r2,
+            cfg.in_hwc[1] * cfg.in_hwc[2],
+            cfg.out_hwc[1] * cfg.out_hwc[2],
+        )
+    } else if cfg.mac_r63 != 0 {
         (1u32, 1u32, 64u32, 64u32)
     } else {
         (
@@ -703,13 +713,14 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x01,
+            mac_hw_override: None,
         }));
     }
 
     // P2-02: MAC_EXEC fl=0x03 inline 640B 0xFF44 piecewise-linear activation LUT
-    // Verified layout from YOLOv10s/ConvNeXt-Tiny: Stripe-7 b[48]=0x80|base_shift, b[32..48]=2-bit
-    // table selector per channel, lines +8..+9 = 4 x 16 entries (y0_q2 << 6) | (slope & 0x3f).
-    // Clean-room piecewise test: y = (x >= 0) ? x : (-x / 2) across [-32..31].
+    // Verified on live MLA100 silicon (64/64 exact with round-half-up): Stripe-7 b[48]=0x80|base_shift,
+    // b[32..48]=2-bit table selector per channel, lines +8..+9 = 4 x 16 entries (y0_q2 << 6) | (slope & 0x3f).
+    // Clean-room piecewise test: y = (x >= 0) ? x : floor((-x + 1) / 2) across [-32..31].
     {
         let mut tables = [[(0i16, 0i8); 16]; 4];
         for tbl in &mut tables {
@@ -735,15 +746,22 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         );
         // Pad 640B (10 lines) -> 1024B (2 x 512B) so cold u=1 DMA loads lines +8..+9 into 0x0090_0200
         params_lut.resize(1024, 0);
+        // Hardware PWL interpolator rounds Q2 halves toward +infinity (round-half-up: (y_q2 + 2) >> 2).
         let expected: Vec<i8> = signed_ramp
             .iter()
-            .map(|&v| if v >= 0 { v } else { (-i32::from(v) / 2) as i8 })
+            .map(|&v| {
+                if v >= 0 {
+                    v
+                } else {
+                    ((-i32::from(v) + 1) / 2) as i8
+                }
+            })
             .collect();
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_02_mac_lut_fl03",
             description:
-                "MAC_EXEC fl=0x03 640B 0xFF44 piecewise LUT (y = x>=0 ? x : -x/2, bit7+lines 8..9)",
-            diagnostic: true,
+                "MAC_EXEC fl=0x03 640B 0xFF44 piecewise LUT (y = x>=0 ? x : (-x+1)/2, round-half-up)",
+            diagnostic: false,
             in_hwc: [1, 1, 64],
             out_hwc: [1, 1, 64],
             input_i8: signed_ramp.clone(),
@@ -761,6 +779,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x03,
+            mac_hw_override: None,
         }));
     }
 
@@ -809,6 +828,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: None,
         }));
 
         probes.push(build_mac_probe(MacProbeCfg {
@@ -832,6 +852,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: None,
         }));
 
         let mut w_raw_w4 = vec![0u8; 2048];
@@ -868,6 +889,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: None,
         }));
 
         let x_a16: Vec<i8> = (0..64)
@@ -894,6 +916,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0x0080,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: None,
         }));
 
         // P2-03e: MAC_EXEC regs[6]=0xC000 (bits[15:14]=11 — W1/binary, unsigned W2, or alias?)
@@ -918,6 +941,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: None,
         }));
 
         // P2-03f: Full 64x64 W2xA8 GEMM (1,024B tile, all 4 signed codes {-2,-1,0,+1}, per-ch bias+scale)
@@ -982,6 +1006,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
                 mac_reg9: 0,
                 mac_r63: 0,
                 mac_flags: 0x00,
+                mac_hw_override: None,
             }));
         }
 
@@ -1107,40 +1132,10 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             });
         }
 
-        // P2-03h: MAC_EXEC r63=0x0001_0001 + regs[9]=0x0001_0080 (Qwen2.5 w419 / DeiT w663 A16/2-tile)
-        {
-            let mut x128 = vec![0i8; 128];
-            for (i, slot) in x128.iter_mut().enumerate() {
-                *slot = if i < 64 {
-                    (i as i8) - 32
-                } else {
-                    ((i - 64) as i8) - 16
-                };
-            }
-            probes.push(build_mac_probe(MacProbeCfg {
-                name: "p2_03h_mac_r63_a16_cand",
-                description:
-                    "MAC_EXEC r63=0x00010001 + regs[9]=0x00010080 (128B in/out A16/2-tile diag)",
-                diagnostic: true,
-                in_hwc: [1, 2, 64],
-                out_hwc: [1, 2, 64],
-                input_i8: x128.clone(),
-                expected_i8: x128,
-                weights_blob: id_w_i8_blob,
-                w_line_bytes: 4096,
-                w_lines: 1,
-                params_blob: unity_params_64(),
-                lut_blob: None,
-                mac_reg4: 0,
-                mac_reg5: 64,
-                mac_reg6: 0,
-                mac_reg7: 0,
-                mac_reg8: 0,
-                mac_reg9: 0x0001_0080,
-                mac_r63: 0x0001_0001,
-                mac_flags: 0x00,
-            }));
-        }
+        // Note: `MAC_EXEC` with `r63=0x0001_0001` requires dual-bank activation loads (observed in
+        // Qwen2.5 w419); sending it on a single-bank ActSRAM load stalls `core_st=0x001b0000`, so
+        // it is omitted from the default zero-hang micro-probe suite.
+        let _ = id_w_i8_blob;
     }
 
     // P2-04: MAC_EXEC Conv2D 3x3 s=1 p=1 (W4 -> 18,432B weights, ~22 KiB total < 32 KiB)
@@ -1182,7 +1177,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_04_mac_conv3x3_s1p1",
             description: "MAC_EXEC 3x3 Conv2D s=1 p=1 (regs[7]=0x01010101, regs[8]=0x02020000, W4)",
-            diagnostic: true,
+            diagnostic: false,
             in_hwc: [4, 4, 64],
             out_hwc: [4, 4, 64],
             input_i8: x,
@@ -1200,6 +1195,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: None,
         }));
     }
 
@@ -1254,7 +1250,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_05a_mac_conv3x3_s2_fl00",
             description:
-                "MAC_EXEC 3x3 stride-2 pad-1 Conv2D (4x4->2x2, W4, regs[8]=0x02020101, fl=0x00)",
+                "MAC_EXEC 3x3 stride-2 pad-1 Conv2D (4x4->2x2, W4, regs[1]=W_in=4, regs[2]=H_out=2)",
             diagnostic: true,
             in_hwc: [4, 4, 64],
             out_hwc: [2, 2, 64],
@@ -1273,6 +1269,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
+            mac_hw_override: Some((4, 2)),
         }));
     }
 
@@ -1326,6 +1323,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x08,
+            mac_hw_override: None,
         }));
     }
 
@@ -3345,7 +3343,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         probes.push(Phase2Probe {
             batch: "E",
             core_mode: "global4",
-            diagnostic: true,
+            diagnostic: false,
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_18_global4_4core_gang".to_string(),
@@ -3670,7 +3668,7 @@ mod tests {
     #[test]
     fn phase2_wave1_probes_fit_under_32kib_roundtrip_and_pass_scoreboard() {
         let probes = generate_phase2_wave1_probes();
-        assert_eq!(probes.len(), 29);
+        assert_eq!(probes.len(), 28);
         // Verify strict ascending hang-risk ordering: Batch A -> D -> B -> C -> E (Global4 last!)
         assert_eq!(probes[probes.len() - 2].batch, "E");
         assert_eq!(probes[probes.len() - 2].core_mode, "global4");
