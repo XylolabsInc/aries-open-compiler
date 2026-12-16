@@ -23,9 +23,10 @@ pub use llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,
     LlamaWeightSource, LlmEvalReport, LlmVerifyReport, SafetensorsDir, SyntheticLlamaModel,
     calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_chunks,
-    calibrate_llama_smooth_fp32_with_opts, compile_llama_to_mxqpack,
-    compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks, export_layer0_silicon_probes,
-    forward_llama_fp32_with_calib, parse_layer_spec, parse_proj_spec, verify_llama_mxqpack,
+    calibrate_llama_smooth_fp32_chunks_rot, calibrate_llama_smooth_fp32_with_opts,
+    compile_llama_to_mxqpack, compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks,
+    export_layer0_silicon_probes, forward_llama_fp32_with_calib, fwht_blocks_inplace,
+    hadamard_block_for_dim, parse_layer_spec, parse_proj_spec, verify_llama_mxqpack,
 };
 pub use sim::{load_sim_plan, runtime_order, simulate_mxq, simulate_outputs};
 
@@ -1081,5 +1082,46 @@ mod tests {
         assert_eq!(eval_2ch.nll_positions, 10);
         assert!(eval_2ch.fp32_ppl.is_finite() && eval_2ch.fp32_ppl > 1.0);
         assert!(eval_2ch.quant_ppl.is_finite() && eval_2ch.quant_ppl > 1.0);
+
+        // Verify orthonormal Hadamard involution (H^2 = I) and Hadamard+GPTQ Qwen3 end-to-end
+        let mut hv: Vec<f32> = (0..384).map(|i| (i as f32 * 0.13).sin()).collect();
+        let orig = hv.clone();
+        assert_eq!(hadamard_block_for_dim(384, 2048), 128);
+        assert_eq!(hadamard_block_for_dim(2048, 2048), 2048);
+        assert_eq!(hadamard_block_for_dim(6144, 2048), 2048);
+        fwht_blocks_inplace(&mut hv, 2048);
+        fwht_blocks_inplace(&mut hv, 2048);
+        let max_inv_err = hv
+            .iter()
+            .zip(orig.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_inv_err < 1e-5, "FWHT H^2 != I: err={max_inv_err}");
+
+        let (_, calib_h) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[&c0[..], &c1[..]],
+            None,
+            0.0,
+            8,
+            true,
+            2048,
+        )
+        .expect("qwen3 hadamard calib");
+        let opts_h = CompileLlmOptions {
+            hadamard_max_block: 2048,
+            ..opts
+        };
+        let (pack_h, _) = compile_llama_to_mxqpack_calibrated(&model, &opts_h, Some(&calib_h))
+            .expect("compile qwen3 hadamard");
+        let eval_h = eval_llm_mxqpack_chunks(&model, &pack_h, &[&c0[..]]).expect("eval hadamard");
+        let ver_h = verify_llama_mxqpack(&model, &pack_h, &c0).expect("verify hadamard");
+        assert!((eval_h.mean_kl_div - ver_h.mean_kl_div).abs() < 1e-12);
+        assert!(
+            eval_h.mean_logit_cosine >= 0.995 && eval_h.mean_kl_div < 0.02,
+            "Qwen3 Hadamard+GPTQ regression: cos={:.6} kl={:.6}",
+            eval_h.mean_logit_cosine,
+            eval_h.mean_kl_div
+        );
     }
 }
