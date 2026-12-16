@@ -4,6 +4,7 @@
 //! End-to-end compilation pipeline (`ONNX -> IR -> Calib -> Quant -> ARIES -> .MXQ`) and accuracy checker.
 
 pub mod gemma4;
+pub mod gemma4_mm;
 pub mod llm;
 pub mod sim;
 pub mod yolo;
@@ -25,6 +26,13 @@ pub use gemma4::{
     SyntheticGemma4Model, calibrate_gemma4_fp32_chunks_rot, compile_gemma4_to_mxqpack_calibrated,
     eval_gemma4_mxqpack_chunks, export_gemma4_layer0_probes, forward_gemma4_fp32_with_hooks,
     is_gemma4_config_json,
+};
+pub use gemma4_mm::{
+    CompileGemma4MmOptions, CompileGemma4MmSummary, Gemma4AudioConfig, Gemma4MmKind,
+    Gemma4UnifiedMmConfig, Gemma4VisionConfig, compile_gemma4_audio_to_mxqpack,
+    compile_gemma4_mm_dir, compile_gemma4_unified_mm_to_mxqpack, compile_gemma4_vision_to_mxqpack,
+    forward_gemma4_audio_fp32, forward_gemma4_unified_audio_fp32,
+    forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32,
 };
 pub use llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,

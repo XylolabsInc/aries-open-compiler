@@ -544,7 +544,7 @@ pub trait Gemma4WeightSource {
 }
 
 #[inline]
-fn quantize_row_q8_groups(
+pub(crate) fn quantize_row_q8_groups(
     src: &[f32],
     group_cols: usize,
     dst_q8: &mut [u8],
@@ -1898,7 +1898,7 @@ fn effective_bits_for_gemma4(opts: &CompileLlmOptions, layer: Option<usize>, rol
 
 /// Compute tile-safe and chunk-safe OC shard count for a projection (`<= 56 MiB` weight blob per
 /// shard, every shard `>= 64` OC tiles, and `lm_head` rounded to a multiple of `oc_shards`).
-fn compute_shard_count(
+pub(crate) fn compute_shard_count(
     oc: usize,
     ic: usize,
     bits: u8,
