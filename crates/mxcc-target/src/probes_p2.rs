@@ -3585,7 +3585,7 @@ pub fn verify_probe_scoreboard(
     r[1] = 1;
     let mut pc = start_wi;
 
-    let units: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10];
+    let units: [usize; 11] = [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11];
     let mut fifos: [VecDeque<(usize, u16, u16, bool)>; 16] =
         std::array::from_fn(|_| VecDeque::new());
     let mut tokens = [[0i32; 16]; 16];
@@ -3615,8 +3615,11 @@ pub fn verify_probe_scoreboard(
                         break;
                     }
                     let lo_bit = if check_self_peer { 0 } else { 2 };
+                    // Local CTRL_70 (unit 11) waits on local unit bits 0..12 (bits 12..13 come
+                    // from the cluster Global Core controller).
+                    let hi_bit = if ubit == 11 { 12 } else { 14 };
                     let mut ok = true;
-                    for (sb, &tok) in tokens[ubit].iter().enumerate().take(14).skip(lo_bit) {
+                    for (sb, &tok) in tokens[ubit].iter().enumerate().take(hi_bit).skip(lo_bit) {
                         if ((wait >> sb) & 1) != 0 && tok <= 0 {
                             ok = false;
                             break;
@@ -3629,7 +3632,12 @@ pub fn verify_probe_scoreboard(
                     if need_s8 {
                         *sram08.entry(um).or_default() -= 1;
                     }
-                    for (sb, tok) in tokens[ubit].iter_mut().enumerate().take(14).skip(lo_bit) {
+                    for (sb, tok) in tokens[ubit]
+                        .iter_mut()
+                        .enumerate()
+                        .take(hi_bit)
+                        .skip(lo_bit)
+                    {
                         if ((wait >> sb) & 1) != 0 {
                             *tok -= 1;
                         }
@@ -3849,19 +3857,21 @@ pub fn verify_probe_scoreboard(
                 pc += 1;
             }
             0x70 => {
-                // Model hardware cluster barrier token signaling:
-                // - On local cores, GLOBAL_70 is unit bit 11 (0x0800) signaling `sig` bits.
+                // Model hardware cluster barrier wait + signal:
+                // - On local cores, CTRL_70 is unit bit 11 (0x0800), waiting on local bits 0..12
+                //   before signaling `sig` bits.
                 // - On global cores, sub=0 signals unit bit 4 (0x0010) and sub=2 signals bit 5 (0x0020).
                 let sig = (lo >> 16) as u16;
-                let src_bit = if is_global {
-                    if (hi & 0xf) == 2 { 5 } else { 4 }
-                } else {
-                    11
-                };
-                for (db, row) in tokens.iter_mut().enumerate().take(14) {
-                    if ((sig >> db) & 1) != 0 {
-                        row[src_bit] += 1;
+                let wait = (lo & 0xffff) as u16;
+                if is_global {
+                    let src_bit = if (hi & 0xf) == 2 { 5 } else { 4 };
+                    for (db, row) in tokens.iter_mut().enumerate().take(14) {
+                        if ((sig >> db) & 1) != 0 {
+                            row[src_bit] += 1;
+                        }
                     }
+                } else {
+                    fifos[11].push_back((pc, sig, wait, true));
                 }
                 drain_ready(&mut fifos, &mut tokens, &mut sram08);
                 pc += 1;
@@ -4083,6 +4093,30 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
             .iter()
             .any(|w| (0x10..=0x13).contains(&w.major_opcode()) && (w.lo & 0xff) != 0x20);
         if has_real_mac {
+            if linsts
+                .iter()
+                .any(|&w| w == Instruction::dep_first(0x0, 0, 0x0042, 0x0042))
+            {
+                return Err(format!(
+                    "LOCAL[{li}] (0x{addr:x}) uses SINGLE-only u=1 weight DEP 04000000_00420042 in GLOCAL; must fence via 04000000_08400042 -> DMA_2D(u=1) -> 70000000_08400840 -> 04000000_00420840 -> DMA_SYNC(u=1)"
+                ));
+            }
+            let has_local_w_fence = linsts.windows(5).any(|win| {
+                win[0] == Instruction::dep_first(0x0, 0, 0x0840, 0x0042)
+                    && win[1].major_opcode() == 0x0c
+                    && ((win[1].hi >> 21) & 0x7) == 1
+                    && win[2] == Instruction::global_barrier(0, 0x0840, 0x0840)
+                    && win[3] == Instruction::dep_first(0x0, 0, 0x0042, 0x0840)
+                    && win[4] == Instruction::dma_sync(1)
+            });
+            let has_bcast_w_fence = linsts
+                .iter()
+                .any(|&w| w == Instruction::global_barrier(0, 0x2800, 0x0840));
+            if !(has_local_w_fence || has_bcast_w_fence) {
+                return Err(format!(
+                    "LOCAL[{li}] (0x{addr:x}) MAC stream missing GLOCAL u=1 CTRL_70 weight-load fence"
+                ));
+            }
             let has_u4_to_u1 = linsts.windows(4).any(|win| {
                 win[0] == Instruction::dep_first(0x0, 0, 0x0240, 0x0200)
                     && win[1] == Instruction::dma_sync(4)
@@ -4093,6 +4127,28 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
                 return Err(format!(
                     "LOCAL[{li}] (0x{addr:x}) MAC stream missing u=4 -> u=1 epilogue drain before 0x70"
                 ));
+            }
+        }
+        // Reject u=1 param DEP sig=0x0140 attached directly to a DMA_2D transfer.
+        let mut active_dep: Option<u32> = None;
+        for (wi, &w) in linsts.iter().enumerate() {
+            let op = w.major_opcode();
+            if op == 0x04 && ((w.hi >> 20) & 0xf) == 0 {
+                active_dep = Some(w.lo);
+            } else if op == 0x0c {
+                let u = ((w.hi >> 21) & 0x7) as u8;
+                let is_sync = (w.hi & 0x001f_ffff) == 0 && w.lo == 0x0001_0000;
+                if let Some(dlo) = active_dep.take()
+                    && !is_sync
+                    && u == 1
+                    && (dlo >> 16) == 0x0140
+                {
+                    return Err(format!(
+                        "LOCAL[{li}] (0x{addr:x}) word {wi} attaches u=1 sig=0x0140 directly to DMA_2D instead of DMA_SYNC(u=1)"
+                    ));
+                }
+            } else if matches!(op, 0x14..=0x1b | 0x6c | 0x7c) {
+                active_dep = None;
             }
         }
     }
@@ -4323,5 +4379,59 @@ mod tests {
         }
         bad_init.bundles[0].blobs[2].data = encode_stream(&ws);
         assert!(verify_global_cluster_contract(&bad_init).is_err());
+        assert!(!validate_container(&bad_init).is_ok());
+
+        // Defect 7: SINGLE-only u=1 weight DEP 04000000_00420042 in GLOCAL (pre-fix p2_19/p2_20).
+        let mut bad_w_dep = p20.clone();
+        let mut ws7 = decode_stream(&bad_w_dep.bundles[0].blobs[2].data).unwrap();
+        let mut replaced_w = false;
+        for w in &mut ws7 {
+            if *w == Instruction::dep_first(0x0, 0, 0x0840, 0x0042) {
+                *w = Instruction::dep_first(0x0, 0, 0x0042, 0x0042);
+                replaced_w = true;
+            }
+        }
+        assert!(replaced_w, "expected GLOCAL 04000000_08400042 in p2_20");
+        bad_w_dep.bundles[0].blobs[2].data = encode_stream(&ws7);
+        assert!(verify_global_cluster_contract(&bad_w_dep).is_err());
+        assert!(!validate_container(&bad_w_dep).is_ok());
+
+        // Defect 8: u=1 param DEP 04000000_01400040 attached directly to DMA_2D instead of DMA_SYNC(1).
+        let mut bad_p_dep = p19.clone();
+        let mut ws8 = decode_stream(&bad_p_dep.bundles[0].blobs[2].data).unwrap();
+        let mut replaced_p = false;
+        for i in 0..ws8.len().saturating_sub(1) {
+            if ws8[i] == Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD)
+                && ws8[i + 1].major_opcode() == 0x0c
+                && ((ws8[i + 1].hi >> 21) & 0x7) == 1
+                && ws8[i + 1].lo != 0x0001_0000
+            {
+                ws8[i] = Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+                    DEP_DMA_SYS_LOAD,
+                );
+                replaced_p = true;
+                break;
+            }
+        }
+        assert!(replaced_p, "expected u=1 param DMA_2D in p2_19");
+        bad_p_dep.bundles[0].blobs[2].data = encode_stream(&ws8);
+        assert!(verify_global_cluster_contract(&bad_p_dep).is_err());
+        assert!(!validate_container(&bad_p_dep).is_ok());
+
+        // Defect 9: GLOCAL 04000000_08400042 weight DMA missing 70000000_08400840 fence.
+        let mut bad_fence = p19.clone();
+        let mut ws9 = decode_stream(&bad_fence.bundles[0].blobs[2].data).unwrap();
+        let orig_len = ws9.len();
+        ws9.retain(|&w| w != Instruction::global_barrier(0, 0x0840, 0x0840));
+        assert!(ws9.len() < orig_len, "expected 70000000_08400840 in p2_19");
+        while ws9.len() * 8 < 4096 {
+            ws9.push(Instruction::zero_pad());
+        }
+        bad_fence.bundles[0].blobs[2].data = encode_stream(&ws9);
+        assert!(verify_global_cluster_contract(&bad_fence).is_err());
+        assert!(!validate_container(&bad_fence).is_ok());
     }
 }

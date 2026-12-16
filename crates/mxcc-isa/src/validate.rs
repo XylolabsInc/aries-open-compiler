@@ -156,6 +156,88 @@ fn validate_isa_blob(
         report.warn(loc_label, "IMEM bootstrap has no BRANCH (0x68) jump");
     }
 
+    // Enforce verified local-core u=1 (DMA_SYS_LOAD) and Global-local (GLOCAL) ISA contracts.
+    if !is_bootstrap {
+        let is_gctrl = insts
+            .iter()
+            .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
+        let is_glocal = !is_gctrl && insts.iter().any(|w| w.major_opcode() == 0x70);
+
+        if is_glocal {
+            for (idx, inst) in insts.iter().enumerate() {
+                if inst.hi == 0x0400_0000 && inst.lo == 0x0042_0042 {
+                    report.err(
+                        format!("{loc_label}[word {idx}]"),
+                        "GLOCAL stream uses SINGLE-only u=1 weight DEP 04000000_00420042; fence via 04000000_08400042 -> DMA_2D(u=1) -> 70000000_08400840 -> 04000000_00420840 -> DMA_SYNC(u=1)",
+                    );
+                } else if inst.hi == 0x0400_0000 && inst.lo == 0x0020_0278 {
+                    report.err(
+                        format!("{loc_label}[word {idx}]"),
+                        "GLOCAL stream uses SINGLE-only engine-init drain 04000000_00200278 instead of 04000000_00200a78",
+                    );
+                } else if inst.hi == 0x0400_0000 && inst.lo == 0x0040_0440 {
+                    report.err(
+                        format!("{loc_label}[word {idx}]"),
+                        "GLOCAL stream uses SINGLE-only epilogue DEP 04000000_00400440 instead of 0x70 completion handshake",
+                    );
+                }
+            }
+        }
+
+        if !is_gctrl {
+            let mut active_ch0_dep: Option<(usize, u32)> = None;
+            for (idx, inst) in insts.iter().enumerate() {
+                let op = inst.major_opcode();
+                if op == 0x04 && ((inst.hi >> 20) & 0xf) == 0 {
+                    active_ch0_dep = Some((idx, inst.lo));
+                } else if op == 0x0c {
+                    let u = ((inst.hi >> 21) & 0x7) as u8;
+                    let is_sync = (inst.hi & 0x001f_ffff) == 0 && inst.lo == 0x0001_0000;
+                    if let Some((dep_idx, dep_lo)) = active_ch0_dep.take() {
+                        if !is_sync && u == 1 && (dep_lo >> 16) == 0x0140 {
+                            report.err(
+                                format!("{loc_label}[word {dep_idx}]"),
+                                format!(
+                                    "u=1 DEP 04000000_{dep_lo:08x} attached directly to DMA_2D at word {idx}; emit DEP(0x0040, wait) -> DMA_2D(u=1) -> DEP(0x0140, 0x0040) -> DMA_SYNC(u=1)"
+                                ),
+                            );
+                        }
+                        if is_glocal && !is_sync && u == 1 && dep_lo == 0x0840_0042 {
+                            // Verify ordered local CTRL_70 weight-load fence before next MAC/DMA/HALT.
+                            let mut stage = 0u8;
+                            for tail in insts.iter().skip(idx + 1).take(16) {
+                                if stage == 0 && tail.hi == 0x7000_0000 && tail.lo == 0x0840_0840 {
+                                    stage = 1;
+                                } else if stage == 1
+                                    && tail.hi == 0x0400_0000
+                                    && tail.lo == 0x0042_0840
+                                {
+                                    stage = 2;
+                                } else if stage == 2
+                                    && tail.hi == 0x0c20_0000
+                                    && tail.lo == 0x0001_0000
+                                {
+                                    stage = 3;
+                                    break;
+                                } else if matches!(tail.major_opcode(), 0x10..=0x13 | 0x7c) {
+                                    break;
+                                }
+                            }
+                            if stage < 3 {
+                                report.err(
+                                    format!("{loc_label}[word {idx}]"),
+                                    "GLOCAL u=1 weight DMA_2D (04000000_08400042) missing complete local fence 70000000_08400840 -> 04000000_00420840 -> DMA_SYNC(u=1)",
+                                );
+                            }
+                        }
+                    }
+                } else if matches!(op, 0x14..=0x1b | 0x6c | 0x7c) {
+                    active_ch0_dep = None;
+                }
+            }
+        }
+    }
+
     if let Some(patch_list) = patches {
         for p in patch_list {
             for &word_idx in &p.movi_sites {
