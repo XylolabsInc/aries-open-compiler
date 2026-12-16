@@ -859,8 +859,11 @@ mod tests {
         let reader_g4 = MxqPackReader::parse(&pack_g4).expect("parse g4 pack");
         let q0_mxq = MxqFile::parse(&reader_g4.read_entry("layer_00_q_proj.mxq").expect("q0"))
             .expect("parse q0");
-        assert_eq!(q0_mxq.bundles[0].cores[0].core_id, -2);
-        assert_eq!(q0_mxq.bundles[0].cores[0].mode_mask, 0x03);
+        assert_eq!(q0_mxq.bundles[0].cores.len(), 5);
+        assert_eq!(q0_mxq.bundles[0].cores[0].core_id, 1);
+        assert_eq!(q0_mxq.bundles[0].cores[0].mode_mask, 0x23);
+        assert_eq!(q0_mxq.bundles[0].cores[4].core_id, -2);
+        assert_eq!(q0_mxq.bundles[0].cores[4].mode_mask, 0x03);
         let ver_g4 = verify_llama_mxqpack(&model, &pack_g4, &tokens).expect("verify GPTQ Global4");
         assert!(
             ver_g4.mean_logit_cosine >= 0.98 && ver_g4.mean_kl_div < 0.05,
@@ -937,9 +940,13 @@ mod tests {
                 .expect("gate0"),
         )
         .expect("parse gate0");
-        assert_eq!(gate0.bundles[0].cores.len(), 2);
-        assert_eq!(gate0.bundles[0].cores[0].mode_mask, 0x04);
-        assert_eq!(gate0.bundles[0].cores[1].cluster_id, 2);
+        assert_eq!(gate0.bundles[0].cores.len(), 10);
+        assert_eq!(gate0.bundles[0].cores[4].core_id, -2);
+        assert_eq!(gate0.bundles[0].cores[4].cluster_id, 1);
+        assert_eq!(gate0.bundles[0].cores[4].mode_mask, 0x04);
+        assert_eq!(gate0.bundles[0].cores[9].core_id, -2);
+        assert_eq!(gate0.bundles[0].cores[9].cluster_id, 2);
+        assert_eq!(gate0.bundles[0].cores[9].mode_mask, 0x04);
         let ver_mix = verify_llama_mxqpack(&model, &pack_mix, &tokens).expect("verify mixed");
         assert!(
             ver_mix.mean_logit_cosine >= 0.99 && ver_mix.mean_kl_div < ver_g4.mean_kl_div + 1e-4,

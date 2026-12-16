@@ -206,12 +206,35 @@ fn single_core_loc(npu_addr: u64) -> TargetLoc {
     }
 }
 
-fn global_core_cfg(cluster_id: u16, mode_mask: u32) -> CoreConfig {
-    CoreConfig {
-        core_id: -2,
-        cluster_id,
-        mode_mask,
-    }
+fn global_cluster_core_cfgs(cluster_id: u16, mode_mask: u32) -> [CoreConfig; 5] {
+    let nib = mode_mask & 0x0f;
+    [
+        CoreConfig {
+            core_id: 1,
+            cluster_id,
+            mode_mask: 0x20 | nib,
+        },
+        CoreConfig {
+            core_id: 2,
+            cluster_id,
+            mode_mask: 0x40 | nib,
+        },
+        CoreConfig {
+            core_id: 3,
+            cluster_id,
+            mode_mask: 0x80 | nib,
+        },
+        CoreConfig {
+            core_id: 4,
+            cluster_id,
+            mode_mask: 0x100 | nib,
+        },
+        CoreConfig {
+            core_id: -2,
+            cluster_id,
+            mode_mask: nib,
+        },
+    ]
 }
 
 fn global_core_loc(cluster_id: u16, mode_mask: u32, npu_addr: u64) -> TargetLoc {
@@ -260,21 +283,43 @@ fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: boo
     // Cluster start barrier (0x70) synchronized with Global Core before first ActLoad
     insts.push(Instruction::global_barrier(0, 0x1800, 0x0000));
     insts.push(Instruction::global_barrier(0, 0x0820, 0x1800));
-    insts.push(Instruction::dep_first(
-        0x0,
-        0,
-        DEP_DMA_ACT_LOAD,
-        0x0800 | DEP_DMA_ACT_LOAD,
-    ));
-    insts.push(Instruction::dma_sync(0));
-
     if use_engine_init {
-        insts.extend(Instruction::single_core_engine_init());
+        // Consume 0x70's 0x0800 token atomically with engine-init drain (0x0a78 = 0x0800 | 0x0278),
+        // matching AlexNet, MobileNetV2, and ConvNeXt-Tiny Global4/Global8 local streams.
+        insts.extend(Instruction::single_core_engine_init_with_wait(0x0a78));
+    } else {
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_ACT_LOAD,
+            0x0800 | DEP_DMA_ACT_LOAD,
+        ));
+        insts.push(Instruction::dma_sync(0));
     }
 }
 
 /// Local core epilogue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
-fn emit_global_local_epilogue(insts: &mut Vec<Instruction>) {
+///
+/// When `drain_u4_to_u1` is true (MAC/GEMM streams), drains `u=4` (`MAC -> ActSRAM` sync) into
+/// `u=1` prior to the `0x0081_ffc0` + `0x70` completion handshake, matching public `AlexNet`,
+/// `MobileNetV2`, `ConvNeXt-Tiny`, and `DeiT-Tiny` `Global4`/`Global8` local epilogues.
+fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, drain_u4_to_u1: bool) {
+    if drain_u4_to_u1 {
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
+            DEP_SYNC_MAC_OUT,
+        ));
+        insts.push(Instruction::dma_sync(4));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_DMA_SYS_LOAD,
+            DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
+        ));
+        insts.push(Instruction::dma_sync(1));
+    }
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::dep_first(0x0, 0, 0x0440, 0x0400));
     insts.push(Instruction::dma_sync(5));
@@ -293,11 +338,14 @@ fn emit_global_local_epilogue(insts: &mut Vec<Instruction>) {
 }
 
 /// Emit a Cluster Global Core controller stream (`0x0880_0000`) that cold-loads all 4 Local Core
-/// IMEMs (`0x0080_0000..0x0380_0000`), kicks all 4 Local Cores via per-core MMIO registers, runs
-/// start/end `0x70` cluster barriers, and rings a single completion doorbell.
+/// IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages, kicks all 4 Local Cores via per-core MMIO
+/// registers, runs start/end `0x70` intra-cluster (and `0x0410` inter-cluster for `Global8`)
+/// barriers, and rings a single completion doorbell.
 fn emit_global_controller_stream(
     local_addrs: &[u64; 4],
     local_padded_len: usize,
+    is_global8: bool,
+    cluster_idx: usize,
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
     let mut ginsts = Vec::new();
     let mut gpatches = GemmPatches::default();
@@ -312,15 +360,12 @@ fn emit_global_controller_stream(
     ginsts.push(Instruction::branch(0, 0x40));
     ginsts.push(Instruction::fence());
 
-    // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs in <= 4 KiB AXI lines
-    let (line_bytes, n_lines) = if local_padded_len <= 4096 {
-        (local_padded_len as u32, 1u32)
-    } else {
-        debug_assert!(local_padded_len.is_multiple_of(4096));
-        (4096u32, (local_padded_len / 4096) as u32)
-    };
-    ginsts.push(Instruction::movi(5, line_bytes));
-    ginsts.push(Instruction::movi(4, n_lines));
+    // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs in 4 KiB pages (r5 = 0x1000)
+    debug_assert!(local_padded_len.is_multiple_of(4096) && local_padded_len >= 4096);
+    let n_pages = (local_padded_len / 4096) as u32;
+    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+    ginsts.push(Instruction::movi(5, 0x1000));
+    ginsts.push(Instruction::movi(4, n_pages));
     for (c, &laddr) in local_addrs.iter().enumerate() {
         let m_idx = ginsts.len();
         ginsts.push(Instruction::movi(2, (laddr - ARIES_DRAM_BASE_ADDR) as u32));
@@ -332,12 +377,12 @@ fn emit_global_controller_stream(
         gpatches.dma_load(laddr, d_idx);
     }
 
-    // Warm re-entry target: Global->Bcast scratch, u=2/u=0/u=3 sync, kick Local Cores 0..3
+    // Warm re-entry target: Global->Bcast scratch (4 KiB), u=2/u=0/u=3 sync, kick Local Cores 0..3
     let warm_pc = (ginsts.len() * 8) as u32;
     ginsts[warm_branch_idx] = Instruction::branch(0, warm_pc);
     ginsts.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
     ginsts.push(Instruction::movi(3, SRAM_BCAST_SCRATCH));
-    ginsts.push(Instruction::movi(4, 64));
+    ginsts.push(Instruction::movi(4, 0x1000));
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
     ginsts.push(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
 
@@ -361,17 +406,35 @@ fn emit_global_controller_stream(
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
     ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
 
-    // Intra-cluster start & completion 0x70 barriers + single cluster doorbell
+    // Intra-cluster (and inter-cluster 0x0410 for Global8) start & completion 0x70 barriers
     ginsts.push(Instruction::global_barrier(2, 0x0021, 0x0000));
     ginsts.push(Instruction::global_barrier(0, 0x0010, 0x03c8));
+    if is_global8 {
+        if cluster_idx == 0 {
+            ginsts.push(Instruction::global_barrier(0, 0x0010, 0x0410));
+            ginsts.push(Instruction::global_barrier(0, 0x0410, 0x0010));
+        } else {
+            ginsts.push(Instruction::global_barrier(0, 0x0410, 0x0010));
+            ginsts.push(Instruction::global_barrier(0, 0x0010, 0x0410));
+        }
+    }
     ginsts.push(Instruction::global_barrier(0, 0x0011, 0x0010));
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0011, 0x0031));
     ginsts.push(Instruction::dma_xfer(0x00_0410, 0x2005_0001));
     ginsts.push(Instruction::global_barrier(0, 0x03d0, 0x0011));
-    ginsts.push(Instruction::global_barrier(0, 0x0011, 0x03d0));
+    if is_global8 {
+        // Symmetric inter-cluster completion handshake: each cluster waits for all 4 of its
+        // local cores (0x03c0 + self 0x0010), sends 0x0400 to its peer cluster, and awaits the
+        // peer's 0x0400 so neither cluster rings its completion doorbell before all 8 local
+        // cores finish.
+        ginsts.push(Instruction::global_barrier(0, 0x0410, 0x03d0));
+        ginsts.push(Instruction::global_barrier(0, 0x0011, 0x0410));
+    } else {
+        ginsts.push(Instruction::global_barrier(0, 0x0011, 0x03d0));
+    }
+    ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0011));
     ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-    ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
     ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
     ginsts.push(Instruction::fence());
@@ -1341,29 +1404,24 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         ),
                         patches: vec![boot_patch],
                         blob_addr: ARIES_IMEM_C0_LOCAL0,
-                        blob_slot: 0x14,
+                        blob_slot: 0x10,
                     },
                 ];
                 (vec![single_core_cfg()], single_core_loc, entries)
             }
             CoreMode::Global4 | CoreMode::Global8 => {
-                let n_clusters = if effective_mode == CoreMode::Global8 {
-                    2usize
-                } else {
-                    1usize
-                };
-                let mode_mask: u32 = if effective_mode == CoreMode::Global8 {
-                    0x04
-                } else {
-                    0x03
-                };
+                let is_global8 = effective_mode == CoreMode::Global8;
+                let n_clusters = if is_global8 { 2usize } else { 1usize };
+                let mode_mask: u32 = if is_global8 { 0x04 } else { 0x03 };
+                let isa_slot: u32 = mode_mask;
+                let boot_slot: u32 = 0x10 | mode_mask;
                 let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
                 let mut entries = Vec::with_capacity(n_clusters * 6);
-                let mut core_cfgs = Vec::with_capacity(n_clusters);
+                let mut core_cfgs = Vec::with_capacity(n_clusters * 5);
 
                 for cl in 0..n_clusters {
                     let cluster_id = (cl + 1) as u16;
-                    core_cfgs.push(global_core_cfg(cluster_id, mode_mask));
+                    core_cfgs.extend_from_slice(&global_cluster_core_cfgs(cluster_id, mode_mask));
                     let boot_imem = if cl == 0 {
                         ARIES_IMEM_C0_GLOBAL
                     } else {
@@ -1395,7 +1453,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                             spec.bits,
                             spec.knobs,
                         );
-                        emit_global_local_epilogue(&mut linsts);
+                        emit_global_local_epilogue(&mut linsts, true);
                         raw_locals.push((linsts, lpatches.finish()));
                     }
 
@@ -1403,12 +1461,8 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         .iter()
                         .map(|(ins, _)| ins.len() * 8)
                         .max()
-                        .unwrap_or(512);
-                    let common_len = if raw_max_bytes <= 4096 {
-                        align_up(raw_max_bytes, 512)
-                    } else {
-                        align_up(raw_max_bytes, 4096)
-                    };
+                        .unwrap_or(4096);
+                    let common_len = align_up(raw_max_bytes.max(4096), 4096);
                     let mut local_addrs = [0u64; 4];
                     for (c, (mut linsts, lp)) in raw_locals.into_iter().enumerate() {
                         while linsts.len() * 8 < common_len {
@@ -1416,34 +1470,34 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         }
                         let lbytes = encode_stream(&linsts);
                         debug_assert_eq!(lbytes.len(), common_len);
-                        let laddr = arena.alloc(align_up(common_len, 4096), 4096, 6);
+                        let laddr = arena.alloc(common_len, 4096, 6);
                         local_addrs[c] = laddr;
                         entries.push(ExecEntry {
                             blob: BinBlob::new(
                                 BlobKind::Instructions,
-                                vec![global_core_loc(cluster_id, mode_mask, laddr)],
+                                vec![global_core_loc(1, mode_mask, laddr)],
                                 lbytes,
                             ),
                             patches: lp,
                             blob_addr: laddr,
-                            blob_slot: 0,
+                            blob_slot: isa_slot,
                         });
                     }
 
                     let (ginsts, gpatches) =
-                        emit_global_controller_stream(&local_addrs, common_len);
+                        emit_global_controller_stream(&local_addrs, common_len, is_global8, cl);
                     let gbytes = encode_stream(&ginsts);
                     let glen = gbytes.len();
                     let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6);
                     entries.push(ExecEntry {
                         blob: BinBlob::new(
                             BlobKind::Instructions,
-                            vec![global_core_loc(cluster_id, mode_mask, gaddr)],
+                            vec![global_core_loc(1, mode_mask, gaddr)],
                             gbytes,
                         ),
                         patches: gpatches,
                         blob_addr: gaddr,
-                        blob_slot: 0,
+                        blob_slot: isa_slot,
                     });
 
                     let boot_bytes =
@@ -1458,16 +1512,16 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                     entries.push(ExecEntry {
                         blob: BinBlob::new(
                             BlobKind::Bootstrap,
-                            vec![global_core_loc(cluster_id, mode_mask, boot_imem)],
+                            vec![global_core_loc(1, mode_mask, boot_imem)],
                             boot_bytes,
                         ),
                         patches: vec![boot_patch],
                         blob_addr: boot_imem,
-                        blob_slot: 0x14,
+                        blob_slot: boot_slot,
                     });
                 }
 
-                let mk_data_loc: LocFn = if effective_mode == CoreMode::Global8 {
+                let mk_data_loc: LocFn = if is_global8 {
                     |addr| global_core_loc(1, 0x04, addr)
                 } else {
                     |addr| global_core_loc(1, 0x03, addr)
@@ -2174,17 +2228,17 @@ mod tests {
 
     #[test]
     fn global4_and_global8_gemm_pass_validation_and_scoreboard_cold_and_warm() {
-        use crate::probes_p2::verify_probe_scoreboard;
+        use crate::probes_p2::{verify_global_cluster_contract, verify_probe_scoreboard};
         use mxcc_isa::{decode_stream, validate_container};
 
         let cases: &[(&str, usize, usize, u8, CoreMode, usize, usize)] = &[
-            ("g4_128x256_w4", 128, 256, 4, CoreMode::Global4, 1, 5),
-            ("g4_256x256_w2", 256, 256, 2, CoreMode::Global4, 1, 5),
-            ("g4_256x512_w8", 256, 512, 8, CoreMode::Global4, 1, 5),
-            ("g4_256x10880_w4", 256, 10880, 4, CoreMode::Global4, 1, 5),
-            ("g8_64x512_w2", 64, 512, 2, CoreMode::Global8, 2, 10),
-            ("g8_256x512_w4", 256, 512, 4, CoreMode::Global8, 2, 10),
-            ("g8_256x10880_w4", 256, 10880, 4, CoreMode::Global8, 2, 10),
+            ("g4_128x256_w4", 128, 256, 4, CoreMode::Global4, 5, 5),
+            ("g4_256x256_w2", 256, 256, 2, CoreMode::Global4, 5, 5),
+            ("g4_256x512_w8", 256, 512, 8, CoreMode::Global4, 5, 5),
+            ("g4_256x10880_w4", 256, 10880, 4, CoreMode::Global4, 5, 5),
+            ("g8_64x512_w2", 64, 512, 2, CoreMode::Global8, 10, 10),
+            ("g8_256x512_w4", 256, 512, 4, CoreMode::Global8, 10, 10),
+            ("g8_256x10880_w4", 256, 10880, 4, CoreMode::Global8, 10, 10),
         ];
 
         for &(label, k, n, bits, mode, exp_cores, exp_isa_blobs) in cases {
@@ -2218,6 +2272,8 @@ mod tests {
                 "{label} validate_container errors: {:?}",
                 vrep.findings
             );
+            verify_global_cluster_contract(&reparsed)
+                .unwrap_or_else(|e| panic!("{label} verify_global_cluster_contract failed: {e}"));
 
             let isa_blobs: Vec<&BinBlob> = reparsed.bundles[0]
                 .blobs

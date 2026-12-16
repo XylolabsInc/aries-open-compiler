@@ -589,6 +589,13 @@ impl Instruction {
     /// drains all scoreboard tokens (`0x0278`) and primes `ch=0x9` so subsequent DMA/MAC ops
     /// execute from a clean, deterministic hardware state.
     pub fn single_core_engine_init() -> Vec<Self> {
+        Self::single_core_engine_init_with_wait(0x0278)
+    }
+
+    /// Emit the 48-word hardware engine priming sequence with a custom final `u=0` wait mask
+    /// (`0x0278` for `Single` mode; `0x0a78 = 0x0800 | 0x0278` for `Global4`/`Global8` local cores
+    /// so the `0x70` cluster start barrier token is consumed together with engine init).
+    pub fn single_core_engine_init_with_wait(final_u0_wait: u16) -> Vec<Self> {
         vec![
             Self::movi(48, SRAM_DUMMY_SCRATCH),
             Self::movi(49, SRAM_DUMMY_SCRATCH),
@@ -635,7 +642,7 @@ impl Instruction {
             Self::new(0x1801_080e, 0x009c_2010),
             Self::dep_first(0x0, 0, 0x0060, 0x0040),
             Self::dma_sync(1),
-            Self::dep_first(0x0, 0, 0x0020, 0x0278),
+            Self::dep_first(0x0, 0, 0x0020, final_u0_wait),
             Self::dma_sync(0),
             Self::dep_last(0x9, 0, 0x0003, 0x0003),
         ]

@@ -14,7 +14,8 @@ pub use probes::{
     generate_silicon_probe_suite,
 };
 pub use probes_p2::{
-    Phase2ManifestEntry, Phase2Probe, generate_phase2_wave1_probes, verify_probe_scoreboard,
+    Phase2ManifestEntry, Phase2Probe, generate_phase2_wave1_probes, verify_global_cluster_contract,
+    verify_probe_scoreboard,
 };
 use std::collections::BTreeMap;
 

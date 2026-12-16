@@ -795,7 +795,7 @@ pub(crate) fn build_probe_mxq(
             patches: vec![boot_patch],
             target_blobs: vec![RlcTargetBlob {
                 blob_addr: ARIES_IMEM_C0_LOCAL0,
-                blob_slot: 0x14,
+                blob_slot: 0x10,
             }],
         },
     ];

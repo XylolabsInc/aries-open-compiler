@@ -27,7 +27,8 @@ use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
 use mxcc_target::{
     CompileTargetOptions, CoreMode, Phase2ManifestEntry, ProbeManifestEntry,
-    generate_phase2_wave1_probes, generate_silicon_probe_suite, verify_probe_scoreboard,
+    generate_phase2_wave1_probes, generate_silicon_probe_suite, verify_global_cluster_contract,
+    verify_probe_scoreboard,
 };
 
 #[derive(Parser)]
@@ -1096,8 +1097,8 @@ fn main() -> Result<()> {
             for item in &probes {
                 let p = &item.probe;
                 let mxq_bytes = p.mxq.to_bytes();
-                let size_cap = if item.core_mode == "global8" {
-                    48 * 1024
+                let size_cap = if item.core_mode == "global4" || item.core_mode == "global8" {
+                    64 * 1024
                 } else {
                     32 * 1024
                 };
@@ -1117,6 +1118,9 @@ fn main() -> Result<()> {
                         rep.errors().collect::<Vec<_>>()
                     );
                 }
+                verify_global_cluster_contract(&p.mxq).map_err(|e| {
+                    anyhow::anyhow!("Phase-2 probe {} global cluster contract: {e}", p.name)
+                })?;
                 let isa_blobs: Vec<_> = p.mxq.bundles[0]
                     .blobs
                     .iter()

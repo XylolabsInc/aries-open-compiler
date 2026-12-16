@@ -68,6 +68,32 @@ fn global4_core() -> CoreConfig {
     }
 }
 
+fn global4_cores() -> Vec<CoreConfig> {
+    vec![
+        CoreConfig {
+            core_id: 1,
+            cluster_id: 1,
+            mode_mask: 0x23,
+        },
+        CoreConfig {
+            core_id: 2,
+            cluster_id: 1,
+            mode_mask: 0x43,
+        },
+        CoreConfig {
+            core_id: 3,
+            cluster_id: 1,
+            mode_mask: 0x83,
+        },
+        CoreConfig {
+            core_id: 4,
+            cluster_id: 1,
+            mode_mask: 0x103,
+        },
+        global4_core(),
+    ]
+}
+
 fn global4_loc(npu_addr: u64) -> TargetLoc {
     let c = global4_core();
     TargetLoc {
@@ -507,7 +533,7 @@ fn build_global4_probe_mxq(
             patches,
             target_blobs: vec![RlcTargetBlob {
                 blob_addr: isa_addr,
-                blob_slot: 0,
+                blob_slot: 0x03,
             }],
         },
         RlcGroup {
@@ -515,7 +541,7 @@ fn build_global4_probe_mxq(
             patches: vec![boot_patch],
             target_blobs: vec![RlcTargetBlob {
                 blob_addr: ARIES_IMEM_C0_GLOBAL,
-                blob_slot: 0x14,
+                blob_slot: 0x13,
             }],
         },
     ];
@@ -619,7 +645,7 @@ fn build_global4_probe_mxq(
         gcx: None,
         bundles: vec![Bundle {
             mta: [0, 0],
-            cores: vec![global4_core()],
+            cores: global4_cores(),
             inputs: vec![ipt],
             outputs: vec![opt],
             sql: vec![],
@@ -1250,7 +1276,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_05a_mac_conv3x3_s2_fl00",
             description:
-                "MAC_EXEC 3x3 stride-2 pad-1 Conv2D (4x4->2x2, W4, regs[1]=W_in=4, regs[2]=H_out=2)",
+                "MAC_EXEC 3x3 stride-2 pad-1 Conv2D (4x4->2x2, W4, regs[1]=W_in=4, regs[2]=H_in=4)",
             diagnostic: true,
             in_hwc: [4, 4, 64],
             out_hwc: [2, 2, 64],
@@ -1269,7 +1295,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             mac_reg9: 0,
             mac_r63: 0,
             mac_flags: 0x00,
-            mac_hw_override: Some((4, 2)),
+            mac_hw_override: Some((4, 4)),
         }));
     }
 
@@ -2921,6 +2947,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         insts.push(Instruction::fence());
 
         // Word 8 (0x40): Global Core u=0 DMA: DDR (bs=8) -> Global SRAM 0x08c0_0000 (bd=1)
+        insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         insts.push(Instruction::movi(5, 64));
         let in_movi = insts.len();
         insts.push(Instruction::movi(
@@ -2937,6 +2964,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         // Global Core u=0 DMA: Global SRAM 0x08c0_0000 (bs=1) -> Broadcast 0x0bc0_0000 (bd=1)
         // (verbatim AlexNet/MobileNetV2/DeiT/ConvNeXt Global4 controller w35..w39 contract)
         insts.push(Instruction::movi(4, SRAM_BCAST_SCRATCH));
+        insts.push(Instruction::movi(5, 0x1000));
         insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         insts.push(Instruction::dma_2d(0, 3, 5, 5, 1, 4, 5, 1, 1));
 
@@ -3083,15 +3111,15 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             for _ in 0..7 {
                 linsts.push(Instruction::halt());
             }
-            while !(linsts.len() * 8).is_multiple_of(512) {
+            while !(linsts.len() * 8).is_multiple_of(4096) {
                 linsts.push(Instruction::zero_pad());
             }
             let lbytes = encode_stream(&linsts);
-            let laddr = arena.alloc(align_up(lbytes.len(), 4096), 4096, 6);
+            let laddr = arena.alloc(lbytes.len(), 4096, 6);
             local_blobs_info.push((laddr, lbytes, lpatches.finish()));
         }
 
-        // Global Core controller (exact AlexNet Global4 blob#21 cold IMEM broadcast + kick + 0x70)
+        // Global Core controller (exact AlexNet Global4 blob#21 cold 4 KiB page IMEM load + kick + 0x70)
         let mut ginsts = Vec::new();
         let mut gpatches = PatchBuilder::default();
         ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
@@ -3104,25 +3132,30 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         ginsts.push(Instruction::branch(0, 0x40));
         ginsts.push(Instruction::fence());
 
-        // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs (0x0080_0000..0x0380_0000)
-        ginsts.push(Instruction::movi(5, local_blobs_info[0].1.len() as u32));
+        // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs in 4 KiB pages (r5 = 0x1000)
+        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
+        ginsts.push(Instruction::movi(5, 0x1000));
+        ginsts.push(Instruction::movi(
+            4,
+            (local_blobs_info[0].1.len() / 4096) as u32,
+        ));
         for (c, (laddr, _, _)) in local_blobs_info.iter().enumerate() {
             let m_idx = ginsts.len();
             ginsts.push(Instruction::movi(2, (*laddr - ARIES_DRAM_BASE_ADDR) as u32));
             ginsts.push(Instruction::movi(3, 0x0080_0000 + ((c as u32) << 24)));
             ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
             let d_idx = ginsts.len();
-            ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 1, 3, 5, 8, 1));
+            ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
             gpatches.movi(*laddr, m_idx);
             gpatches.dma_load(*laddr, d_idx);
         }
 
-        // Warm re-entry target: Global->Bcast scratch, u=2/u=0/u=3 sync, kick Local Cores 0..3
+        // Warm re-entry target: Global->Bcast scratch (4 KiB), u=2/u=0/u=3 sync, kick Local Cores 0..3
         let warm_pc = (ginsts.len() * 8) as u32;
         ginsts[warm_branch_idx] = Instruction::branch(0, warm_pc);
         ginsts.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
         ginsts.push(Instruction::movi(3, SRAM_BCAST_SCRATCH));
-        ginsts.push(Instruction::movi(4, 64));
+        ginsts.push(Instruction::movi(4, 0x1000));
         ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         ginsts.push(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
 
@@ -3154,9 +3187,9 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         ginsts.push(Instruction::dma_xfer(0x00_0410, 0x2005_0001));
         ginsts.push(Instruction::global_barrier(0, 0x03d0, 0x0011));
         ginsts.push(Instruction::global_barrier(0, 0x0011, 0x03d0));
+        ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
         ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0011));
         ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-        ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
         ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
         ginsts.push(Instruction::fence());
@@ -3184,7 +3217,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
                 patches: lp,
                 target_blobs: vec![RlcTargetBlob {
                     blob_addr: laddr,
-                    blob_slot: 0,
+                    blob_slot: 0x03,
                 }],
             });
         }
@@ -3198,7 +3231,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             patches: gpatches.finish(),
             target_blobs: vec![RlcTargetBlob {
                 blob_addr: g_addr,
-                blob_slot: 0,
+                blob_slot: 0x03,
             }],
         });
 
@@ -3219,7 +3252,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             }],
             target_blobs: vec![RlcTargetBlob {
                 blob_addr: ARIES_IMEM_C0_GLOBAL,
-                blob_slot: 0x14,
+                blob_slot: 0x13,
             }],
         });
 
@@ -3314,7 +3347,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             gcx: None,
             bundles: vec![Bundle {
                 mta: [0, 0],
-                cores: vec![global4_core()],
+                cores: global4_cores(),
                 inputs: vec![ipt],
                 outputs: vec![opt],
                 sql: vec![],
@@ -3454,22 +3487,31 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         let mut w_q = vec![0i8; n_dim * k_dim];
         for oc in 0..n_dim {
             for ic in 0..k_dim {
-                w_q[oc * k_dim + ic] = codes[(oc * 5 + ic * 13 + (oc ^ ic)) % 4];
+                // Non-periodic splitmix hash so every 64-OC core slice across all 8 cores has a
+                // distinct, wide-range signed output signature (min=-85, max=+67, 505/512 nonzero).
+                let mut h = (oc as u32).wrapping_mul(0x9e37_79b1)
+                    ^ (ic as u32).wrapping_mul(0x85eb_ca77)
+                    ^ ((oc as u32 + 1)
+                        .wrapping_mul(ic as u32 + 3)
+                        .wrapping_mul(0xc2b2_ae3d));
+                h ^= h >> 16;
+                w_q[oc * k_dim + ic] = codes[((h >> 8) & 3) as usize];
             }
         }
         let x_i8: Vec<i8> = (0..k_dim)
-            .map(|ic| (((ic as i32 * 11 + 3) % 41) - 20) as i8)
+            .map(|ic| (((ic as i32 * 23 + 11) % 81) - 40) as i8)
             .collect();
         let w_scales = vec![1.0f32; n_dim];
-        let out_scale = 32.0f32; // exact power-of-2 scale -> mult=32768, nib=0, base_shift_hw=27
+        let out_scale = 8.0f32; // exact power-of-2 scale -> mult=32768, nib=0, base_shift_hw=25
         let mut bias = vec![0.0f32; n_dim];
         for (oc, bslot) in bias.iter_mut().enumerate() {
             let mut dot = 0i64;
             for ic in 0..k_dim {
                 dot += i64::from(x_i8[ic]) * i64::from(w_q[oc * k_dim + ic]);
             }
-            if (dot.abs() & 31) == 16 {
-                *bslot = 4.0;
+            // Shift off exact .5 ties on /8
+            if (dot.abs() & 7) == 4 {
+                *bslot = 2.0;
             }
         }
         let spec = AriesGemmSpec {
@@ -3508,7 +3550,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         probes.push(Phase2Probe {
             batch: "E",
             core_mode: "global8",
-            diagnostic: true,
+            diagnostic: false,
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_20_global8_8core_gemm_w2".to_string(),
@@ -3837,6 +3879,295 @@ pub fn verify_probe_scoreboard(
     Err(format!("stream did not HALT within {max_steps} steps"))
 }
 
+/// Verify multi-core `Global4` / `Global8` container metadata, controller IMEM/broadcast scratch
+/// descriptors, local prologue/epilogue drain contracts, and coupled dual-cluster `0x70` `0x0410`
+/// inter-cluster handshakes.
+pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), String> {
+    use mxcc_isa::decode_stream;
+
+    let bundle = mxq
+        .bundles
+        .first()
+        .ok_or_else(|| "archive has no bundles".to_string())?;
+    let primary_nib = bundle
+        .cores
+        .iter()
+        .find(|c| c.core_id == -2)
+        .map(|c| c.mode_mask & 0x0f)
+        .unwrap_or(0);
+
+    // 1. Check @RLC mode-nibble alignment for all modes (Single=0x00/0x10, Global4=0x03/0x13, Global8=0x04/0x14).
+    if let TailSection::V7Rlc(groups) = &bundle.tail {
+        for (gi, g) in groups.iter().enumerate() {
+            for tb in &g.target_blobs {
+                if (tb.blob_slot & 0x0f) != primary_nib {
+                    return Err(format!(
+                        "@RLC group[{gi}] target 0x{:x} has blob_slot=0x{:02x}, expected low nibble 0x{:x}",
+                        tb.blob_addr, tb.blob_slot, primary_nib
+                    ));
+                }
+            }
+        }
+    }
+
+    if primary_nib != 3 && primary_nib != 4 {
+        return Ok(());
+    }
+    let is_global8 = primary_nib == 4;
+    let expected_clusters: u16 = if is_global8 { 2 } else { 1 };
+    let expected_cores = (expected_clusters as usize) * 5;
+
+    // 2. Full @CRE entries (4 local cores 1..4 + global core -2 per cluster).
+    if bundle.cores.len() != expected_cores {
+        return Err(format!(
+            "@CRE has {} entries, expected {} for mode nibble 0x{:x}",
+            bundle.cores.len(),
+            expected_cores,
+            primary_nib
+        ));
+    }
+    for cl in 0..expected_clusters {
+        let base = (cl as usize) * 5;
+        let exp: [(i16, u32); 5] = [
+            (1, 0x20 | primary_nib),
+            (2, 0x40 | primary_nib),
+            (3, 0x80 | primary_nib),
+            (4, 0x100 | primary_nib),
+            (-2, primary_nib),
+        ];
+        for (idx, &(cid, mm)) in exp.iter().enumerate() {
+            let got = &bundle.cores[base + idx];
+            if got.core_id != cid || got.cluster_id != cl + 1 || got.mode_mask != mm {
+                return Err(format!(
+                    "@CRE[{}] = (core={}, cl={}, mm=0x{:x}), expected ({}, {}, 0x{:x})",
+                    base + idx,
+                    got.core_id,
+                    got.cluster_id,
+                    got.mode_mask,
+                    cid,
+                    cl + 1,
+                    mm
+                ));
+            }
+        }
+    }
+
+    // 3. @BIN TargetLoc consistency (cluster_id == 1, mode_mask == nib).
+    for (bi, blob) in bundle.blobs.iter().enumerate() {
+        for loc in &blob.locs {
+            if loc.cluster_id != 1 || loc.mode_mask != primary_nib {
+                return Err(format!(
+                    "@BIN[{bi}] TargetLoc has cluster_id={} mode_mask=0x{:x}, expected (1, 0x{:x})",
+                    loc.cluster_id, loc.mode_mask, primary_nib
+                ));
+            }
+        }
+    }
+
+    // 4. Separate Global controller streams vs Local core streams.
+    let mut gctrl_streams: Vec<(u64, Vec<Instruction>)> = Vec::new();
+    let mut local_streams: Vec<(u64, usize, Vec<Instruction>)> = Vec::new();
+    for blob in &bundle.blobs {
+        if blob.kind != BlobKind::Instructions {
+            continue;
+        }
+        let insts = decode_stream(&blob.data).map_err(|e| format!("decode ISA blob: {e}"))?;
+        let addr = blob.locs.first().map(|l| l.npu_addr).unwrap_or(0);
+        let is_gctrl = insts
+            .iter()
+            .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
+        if is_gctrl {
+            gctrl_streams.push((addr, insts));
+        } else {
+            local_streams.push((addr, blob.data.len(), insts));
+        }
+    }
+
+    if gctrl_streams.len() != expected_clusters as usize {
+        return Err(format!(
+            "found {} Global controller streams, expected {}",
+            gctrl_streams.len(),
+            expected_clusters
+        ));
+    }
+    let has_locals = !local_streams.is_empty();
+    if is_global8 && local_streams.len() != 8 {
+        return Err(format!(
+            "Global8 requires 8 local core streams, found {}",
+            local_streams.len()
+        ));
+    }
+    if !is_global8 && has_locals && local_streams.len() != 4 {
+        return Err(format!(
+            "Global4 with local streams requires 4 local streams, found {}",
+            local_streams.len()
+        ));
+    }
+
+    // 5. Inspect every Global controller stream.
+    let mut peer_ops: Vec<Vec<(u16, u16)>> = Vec::new();
+    for (ci, (addr, ginsts)) in gctrl_streams.iter().enumerate() {
+        if ginsts.len() <= 8 || ginsts[8] != Instruction::dep_first(0x0, 0, 0x0001, 0x0001) {
+            return Err(format!(
+                "GCTRL[{ci}] (0x{addr:x}) missing word-8 DEP(0x0001, 0x0001)"
+            ));
+        }
+        if has_locals {
+            let has_page_r5 = ginsts.iter().any(|&w| w == Instruction::movi(5, 0x1000));
+            if !has_page_r5 {
+                return Err(format!(
+                    "GCTRL[{ci}] (0x{addr:x}) does not load local IMEMs in 4 KiB pages (r5=0x1000)"
+                ));
+            }
+            let has_bcast_4k = ginsts.iter().any(|&w| w == Instruction::movi(4, 0x1000));
+            if !has_bcast_4k {
+                return Err(format!(
+                    "GCTRL[{ci}] (0x{addr:x}) missing 4 KiB warm broadcast scratch sync (r4=0x1000)"
+                ));
+            }
+        }
+        let ops: Vec<(u16, u16)> = ginsts
+            .iter()
+            .filter(|w| w.major_opcode() == 0x70 && (w.hi & 0xf) == 0)
+            .map(|w| ((w.lo >> 16) as u16, (w.lo & 0xffff) as u16))
+            .filter(|&(sig, wait)| ((sig | wait) & 0x0400) != 0)
+            .collect();
+        peer_ops.push(ops);
+    }
+
+    // 6. Inspect every Local core stream (4 KiB page size, atomic 0x0a78 init, u=4->u=1 drain).
+    for (li, (addr, byte_len, linsts)) in local_streams.iter().enumerate() {
+        if *byte_len < 4096 || !byte_len.is_multiple_of(4096) {
+            return Err(format!(
+                "LOCAL[{li}] (0x{addr:x}) length {byte_len} is not a 4 KiB page multiple"
+            ));
+        }
+        let has_start_a = linsts
+            .iter()
+            .any(|&w| w == Instruction::global_barrier(0, 0x1800, 0x0000));
+        let has_start_b = linsts
+            .iter()
+            .any(|&w| w == Instruction::global_barrier(0, 0x0820, 0x1800));
+        let has_end = linsts
+            .iter()
+            .any(|&w| w == Instruction::global_barrier(0, 0x1840, 0x0840));
+        if !(has_start_a && has_start_b && has_end) {
+            return Err(format!(
+                "LOCAL[{li}] (0x{addr:x}) missing required 0x70 start/end cluster barriers"
+            ));
+        }
+
+        let has_engine_init = linsts
+            .iter()
+            .any(|w| (0x10..=0x13).contains(&w.major_opcode()) && (w.lo & 0xff) == 0x20);
+        if has_engine_init {
+            let stray_pre_sync = linsts
+                .iter()
+                .any(|&w| w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0820));
+            if stray_pre_sync {
+                return Err(format!(
+                    "LOCAL[{li}] (0x{addr:x}) has stray pre-init u=0 wait 0x0820 instead of atomic 0x0a78 drain"
+                ));
+            }
+            let has_0a78 = linsts
+                .iter()
+                .any(|&w| w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0a78));
+            if !has_0a78 {
+                return Err(format!(
+                    "LOCAL[{li}] (0x{addr:x}) engine init missing final u=0 wait 0x0a78"
+                ));
+            }
+        }
+
+        let has_real_mac = linsts
+            .iter()
+            .any(|w| (0x10..=0x13).contains(&w.major_opcode()) && (w.lo & 0xff) != 0x20);
+        if has_real_mac {
+            let has_u4_to_u1 = linsts.windows(4).any(|win| {
+                win[0] == Instruction::dep_first(0x0, 0, 0x0240, 0x0200)
+                    && win[1] == Instruction::dma_sync(4)
+                    && win[2] == Instruction::dep_first(0x0, 0, 0x0040, 0x0240)
+                    && win[3] == Instruction::dma_sync(1)
+            });
+            if !has_u4_to_u1 {
+                return Err(format!(
+                    "LOCAL[{li}] (0x{addr:x}) MAC stream missing u=4 -> u=1 epilogue drain before 0x70"
+                ));
+            }
+        }
+    }
+
+    // 7. Coupled 2-cluster Global8 inter-cluster 0x0410 barrier lockstep simulation.
+    if is_global8 {
+        if peer_ops[0].len() < 4 || peer_ops[1].len() < 4 {
+            return Err(format!(
+                "Global8 missing inter-cluster 0x0410 start/end handshakes (c0={}, c1={})",
+                peer_ops[0].len(),
+                peer_ops[1].len()
+            ));
+        }
+        // Verify both clusters wait for their own 4 local cores (0x03c0) before final 0x0400 signal.
+        for (ci, ops) in peer_ops.iter().enumerate() {
+            let last_sig = ops.iter().rev().find(|&&(sig, _)| (sig & 0x0400) != 0);
+            match last_sig {
+                Some(&(_, wait)) if (wait & 0x03c0) == 0x03c0 => {}
+                other => {
+                    return Err(format!(
+                        "Global8 GCTRL[{ci}] final 0x0400 signal ({other:?}) does not wait for all 4 local cores (0x03c0)"
+                    ));
+                }
+            }
+        }
+        let (mut i0, mut i1) = (0usize, 0usize);
+        let (mut c0_to_c1, mut c1_to_c0) = (0i32, 0i32);
+        while i0 < peer_ops[0].len() || i1 < peer_ops[1].len() {
+            let mut progressed = false;
+            if i0 < peer_ops[0].len() {
+                let (sig, wait) = peer_ops[0][i0];
+                let need_peer = (wait & 0x0400) != 0;
+                if !need_peer || c1_to_c0 > 0 {
+                    if need_peer {
+                        c1_to_c0 -= 1;
+                    }
+                    if (sig & 0x0400) != 0 {
+                        c0_to_c1 += 1;
+                    }
+                    i0 += 1;
+                    progressed = true;
+                }
+            }
+            if i1 < peer_ops[1].len() {
+                let (sig, wait) = peer_ops[1][i1];
+                let need_peer = (wait & 0x0400) != 0;
+                if !need_peer || c0_to_c1 > 0 {
+                    if need_peer {
+                        c0_to_c1 -= 1;
+                    }
+                    if (sig & 0x0400) != 0 {
+                        c1_to_c0 += 1;
+                    }
+                    i1 += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                return Err(format!(
+                    "Global8 inter-cluster 0x0410 barrier deadlock at c0[{i0}]={:?}, c1[{i1}]={:?}",
+                    peer_ops[0].get(i0),
+                    peer_ops[1].get(i1)
+                ));
+            }
+        }
+        if c0_to_c1 != 0 || c1_to_c0 != 0 {
+            return Err(format!(
+                "Global8 inter-cluster 0x0410 token imbalance at HALT (c0_to_c1={c0_to_c1}, c1_to_c0={c1_to_c0})"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3856,8 +4187,8 @@ mod tests {
 
         for p in &probes {
             let bytes = p.probe.mxq.to_bytes();
-            let size_limit = if p.core_mode == "global8" {
-                48 * 1024
+            let size_limit = if p.core_mode == "global4" || p.core_mode == "global8" {
+                64 * 1024
             } else {
                 32 * 1024
             };
@@ -3879,6 +4210,12 @@ mod tests {
                 p.probe.name,
                 vrep.findings
             );
+            verify_global_cluster_contract(&reparsed).unwrap_or_else(|e| {
+                panic!(
+                    "{} verify_global_cluster_contract failed: {e}",
+                    p.probe.name
+                )
+            });
 
             let isa_blobs: Vec<&BinBlob> = reparsed.bundles[0]
                 .blobs
@@ -3913,5 +4250,78 @@ mod tests {
             .unwrap();
         assert_eq!(p7.probe.input_i8.len(), 1024);
         assert_eq!(p7.probe.expected_i8, p7.probe.input_i8[448..512]);
+    }
+
+    #[test]
+    fn global_cluster_contract_rejects_prefx_defects_and_passes_fixed_streams() {
+        let probes = generate_phase2_wave1_probes();
+        let p19 = &probes
+            .iter()
+            .find(|p| p.probe.name == "p2_19_global4_4core_gemm_w4")
+            .unwrap()
+            .probe
+            .mxq;
+        let p20 = &probes
+            .iter()
+            .find(|p| p.probe.name == "p2_20_global8_8core_gemm_w2")
+            .unwrap()
+            .probe
+            .mxq;
+
+        // Fixed probes pass full Global4 / Global8 hardware contract.
+        verify_global_cluster_contract(p19).expect("fixed p2_19 passes");
+        verify_global_cluster_contract(p20).expect("fixed p2_20 passes");
+
+        // Defect 1: partial @CRE (only global -2 entries, missing local cores 1..4).
+        let mut bad_cre = p20.clone();
+        bad_cre.bundles[0].cores.retain(|c| c.core_id == -2);
+        assert!(verify_global_cluster_contract(&bad_cre).is_err());
+
+        // Defect 2: Cluster-1 @BIN TargetLoc using cluster_id=2 instead of 1.
+        let mut bad_cl = p20.clone();
+        bad_cl.bundles[0].blobs[8].locs[0].cluster_id = 2;
+        assert!(verify_global_cluster_contract(&bad_cl).is_err());
+
+        // Defect 3: mismatched @RLC blob_slot (0x00 instead of 0x04).
+        let mut bad_slot = p20.clone();
+        if let TailSection::V7Rlc(groups) = &mut bad_slot.bundles[0].tail {
+            groups[0].target_blobs[0].blob_slot = 0x00;
+        }
+        assert!(verify_global_cluster_contract(&bad_slot).is_err());
+
+        // Defect 4: sub-page 1536B local IMEM blob (< 4096 B).
+        let mut bad_len = p19.clone();
+        bad_len.bundles[0].blobs[2].data.truncate(1536);
+        assert!(verify_global_cluster_contract(&bad_len).is_err());
+
+        // Defect 5: Global8 missing inter-cluster 0x0410 barriers in GCTRL.
+        let mut bad_g8 = p20.clone();
+        for blob in &mut bad_g8.bundles[0].blobs {
+            if blob.kind != BlobKind::Instructions {
+                continue;
+            }
+            let mut ws = decode_stream(&blob.data).unwrap();
+            if ws
+                .iter()
+                .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801)
+            {
+                ws.retain(|w| {
+                    !(w.major_opcode() == 0x70 && ((w.lo >> 16) | (w.lo & 0xffff)) & 0x0400 != 0)
+                });
+                blob.data = encode_stream(&ws);
+            }
+        }
+        assert!(verify_global_cluster_contract(&bad_g8).is_err());
+
+        // Defect 6: stray pre-init u=0 wait 0x0820 before engine init (and 0x0278 instead of 0x0a78).
+        let mut bad_init = p19.clone();
+        let mut ws = decode_stream(&bad_init.bundles[0].blobs[2].data).unwrap();
+        for w in &mut ws {
+            if *w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0a78) {
+                *w = Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0278);
+            }
+        }
+        bad_init.bundles[0].blobs[2].data = encode_stream(&ws);
+        assert!(verify_global_cluster_contract(&bad_init).is_err());
     }
 }

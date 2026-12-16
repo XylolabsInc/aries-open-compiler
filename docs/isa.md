@@ -18,7 +18,7 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 
 ## Local and Global Core SRAM Map
 
-Confirmed on MLA100 silicon across Phase-1 (17/17) and Phase-2.5 (28/29 zero-hang) micro-probes:
+Confirmed on MLA100 silicon across Phase-1 (17/17) and Phase-2.5 (28/29 zero-hang, `p2_02` 64/64 exact inline LUT, `p2_19` `Global4` 4-core W4xA8 GEMM 256/256 exact) micro-probes:
 
 | Core address | Constant | Role |
 | --- | --- | --- |
@@ -101,8 +101,8 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 | Slot | Bits | Register Contents |
 | --- | --- | --- |
 | `regs[0]` | `[57:53]` | `0xFF44` Param SRAM 64 B-line pointer: `(layer_base_line << 16) | cur_oc_tile_line` |
-| `regs[1]` | `[52:48]` | `H_out` (`M` for 1-D linear; `W_in` observed on stride-2 Conv2D in `ConvNeXt-Tiny w215`) |
-| `regs[2]` | `[47:43]` | `W_out * K_tiles_this_pass` (`K_tiles_this_pass` for 1-D linear; `H_out` on stride-2 Conv2D) |
+| `regs[1]` | `[52:48]` | `H_out` (`M` for 1-D linear; `W_in` on stride-2 Conv2D, observed in `ConvNeXt-Tiny w215` and `p2_05a` row 0) |
+| `regs[2]` | `[47:43]` | `W_out * K_tiles_this_pass` (`K_tiles_this_pass` for 1-D linear; `H_in` on stride-2 Conv2D, divided by `stride_h` in hardware) |
 | `regs[3]` | `[42:38]` | K-accumulation progress (`0` on Pass 1 / single-pass; `total_K_tiles - 1` on final pass) |
 | `regs[4]` | `[37:33]` | `oc_tile` index (`0 .. N/64 - 1`, or `OC` in single-tile Conv2D) |
 | `regs[5]` | `[32:28]` | Total `K` input channels (multiple of 64) |
@@ -175,11 +175,11 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 - Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older public models overwrite `0x0880_0000` with the main program without restoring an entry trampoline on `HALT`, requiring the runtime to re-upload the bootstrap before every invocation.
 - 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus one `VEC` (`0x14`) and one `SFU` (`0x18`) init cycle, then drains scoreboard tokens (`0x0278`) and primes `ch=0x9` for deterministic first-run execution.
 - 6-word `single_core_done_epilogue()`: drains pending DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words so on-card firmware toggles `NPU_DONE_TOGGLE`.
-- 1-Doorbell `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18_global4_4core_gang` 256/256 exact in `54 us`):
-  - Host rings a single cluster doorbell (`Global4`: `core_id=-2, cluster_id=1, mode_mask=0x03`, `ARIES_IMEM_C0_GLOBAL`; `Global8`: both `cluster_id=1` and `cluster_id=2` with `mode_mask=0x04`, `ARIES_IMEM_C0_GLOBAL` + `ARIES_IMEM_C1_GLOBAL`).
-  - On cold start, the Cluster Global Core (`0x0880_0000`) loads all 4 Local Core IMEMs (`0x0080_0000..0x0380_0000`) via `dma_2d(u=0, bs=8, bd=1)` using `<= 4096 B` lines (`r5 = line_bytes`, `r4 = n_lines`).
-  - On every invocation (cold and warm), the Global Core syncs `0x08C0_0000 -> 0x0BC0_0000`, kicks all 4 Local Cores via per-core MMIO registers (`((0x10 << 24) | (0x30 << 16) | 0x08) + (c << 8)`), exchanges start/end cluster barriers (`0x70`: `0x0021/0x0000`, `0x0010/0x03C8`, `0x03D0/0x0011`, `0x0011/0x03D0`), and rings the cluster completion doorbell (`dma_xfer(0, 0x0101_0801)`).
-  - Each Local Core executes the `0x70` start barrier (`0x1800/0x0000`, `0x0820/0x1800`, `u=0` wait `0x0820`), runs its standard local compute stream on its OC slice, and exits through the `0x70` completion epilogue (`0x0081_FFC0` + `0x70 0x1840/0x0840` + `0x0081_FFC0` + `FENCE` + 7 `HALT`). Both Cluster 0 and Cluster 1 use identical cluster-relative local addresses.
+- 1-Doorbell `Global4` / 2-Doorbell `Global8` gang-dispatch (silicon-confirmed by `p2_18_global4_4core_gang` 256/256 exact in `54 us` and `p2_19_global4_4core_gemm_w4` 256/256 exact in `60 us`):
+  - Host rings a single cluster doorbell (`Global4`: `ARIES_IMEM_C0_GLOBAL`; `Global8`: `ARIES_IMEM_C0_GLOBAL` + `ARIES_IMEM_C1_GLOBAL`). `@CRE` lists 5 entries per cluster (local cores `1..4` with `mode_mask = {0x20, 0x40, 0x80, 0x100} | nib`, plus global core `-2` with `mode_mask = nib`), `@BIN` `TargetLoc`s use `cluster_id = 1`, and `@RLC` `blob_slot`s carry the mode nibble (`0x00/0x10` Single, `0x03/0x13` Global4, `0x04/0x14` Global8).
+  - On cold start (starting with word-8 `DEP(0x0001, 0x0001)`), the Cluster Global Core (`0x0880_0000`) loads all 4 Local Core IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages (`r5 = 0x1000`, `r4 = n_pages`, zero-padded 4 KiB local streams) via `dma_2d(u=0, bs=8, bd=1)`.
+  - On every invocation (cold and warm), the Global Core syncs 4 KiB (`r4 = 0x1000`) from `0x08C0_0000 -> 0x0BC0_0000`, kicks all 4 Local Cores via per-core MMIO registers (`((0x10 << 24) | (0x30 << 16) | 0x08) + (c << 8)`), exchanges intra-cluster `0x70` barriers (`0x0021/0x0000`, `0x0010/0x03C8`, `0x03D0/0x0011`, `0x0011/0x03D0`), and rings the cluster completion doorbell (`dma_xfer(0, 0x0101_0801)`). In `Global8`, Cluster 0 and Cluster 1 also exchange inter-cluster `0x0410` barriers at start (`C0: 0x0010/0x0410 -> 0x0410/0x0010`, `C1: 0x0410/0x0010 -> 0x0010/0x0410`) and symmetrically at completion (`0x0410/0x03D0 -> 0x0011/0x0410` on both clusters) so neither cluster rings its doorbell before all 8 local cores finish.
+  - Each Local Core executes the `0x70` start barrier (`0x1800/0x0000`, `0x0820/0x1800`), consumes the `0x0800` barrier token atomically inside `single_core_engine_init_with_wait(0x0a78)` (or `u=0` wait `0x0820` when engine init is omitted), runs its local compute stream on its OC slice, drains `u=4 -> u=1` (`0x0240/0x0200` + `dma_sync(4)`, `0x0040/0x0240` + `dma_sync(1)`) on MAC streams, and exits through the `0x70` completion epilogue (`0x0081_FFC0` + `0x70 0x1840/0x0840` + `0x0081_FFC0` + `FENCE` + 7 `HALT`). Both Cluster 0 and Cluster 1 use identical cluster-relative local addresses.
 
 ### `0x8003` Tensor Boundary Format
 
@@ -198,7 +198,7 @@ Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 
 Parts of the ARIES ISA that have **not** yet been reduced to bit-exact compiler formulas:
 
 1. Exact `0xFF48` polynomial coefficient scaling for `VEC fl=0x30` and `SFU fl=0x08/0x48/0x68/0xE0/0xE8/0xF3`: all 6 SFU modes and `VEC fl=0x30` execute cleanly without hanging on live silicon, and their 17-line / 8-line / 9-line `0xFF48` record structures are mapped, while exact polynomial/piecewise coefficient formulas for on-NPU `RMSNorm`, `Softmax`, `SiLU`, and `GELU` remain open.
-2. Stride-2 `MAC_EXEC` (`p2_05a`), `fl=0x08` upsample (`p2_05b`), and `regs[6] = 0xC000` (`p2_03e`): `p2_05a` (`regs[1] = W_in, regs[2] = H_out`) is updated for next-window silicon confirmation; exact tap mapping of `fl=0x08` and weight unpacking of `bits[15:14] = 11` (`0xC000`) are still under investigation.
+2. Stride-2 `MAC_EXEC` (`p2_05a`), `fl=0x08` upsample (`p2_05b`), and `regs[6] = 0xC000` (`p2_03e`): `p2_05a` (`regs[1] = W_in, regs[2] = H_in`, `4x4 -> 2x2`) matched `128/128` exact on row 0 and is updated for row-1 silicon confirmation; exact tap mapping of `fl=0x08` and weight unpacking of `bits[15:14] = 11` (`0xC000`) are still under investigation.
 3. Dual-bank 16-bit activations on `MAC_EXEC`: `r63 = 0x0001_0001` + `regs[9] = 0x0001_0080` requires paired dual-bank activation loads (`SRAM_ACT_2A` + `SRAM_ACT_2B`) rather than single-bank loads.
 4. `0x54` / `0x56` `PARAM_CFG` and `0x30` / `0x32` `LOOP_AGEN`: full sub-opcode and register maps are not yet established.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for `mxcc` emission.
