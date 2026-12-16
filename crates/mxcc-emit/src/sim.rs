@@ -984,6 +984,197 @@ pub fn simulate_outputs(mxq: &MxqFile, input: &TensorF32) -> Result<Vec<SimOutpu
         .collect()
 }
 
+/// Pre-unpacked single-op ARIES linear projection matching `simulate_mxq` bit-for-bit while
+/// amortizing `0xFF4C` weight unpacking and `0xFF44` parameter decoding across batches of tokens.
+pub(crate) struct CachedAriesLinear {
+    pub(crate) oc: usize,
+    pub(crate) ic: usize,
+    pub(crate) in_scale: f32,
+    pub(crate) out_scales: Vec<f32>,
+    w_q: Vec<i8>,
+    ch_params: Vec<mxcc_quant::PostMacChannelParam>,
+    base_shift: i32,
+    paired_shifts: bool,
+    act: FusedAct,
+    lut: Option<Vec<u8>>,
+}
+
+impl CachedAriesLinear {
+    pub(crate) fn from_mxq(mxq: &MxqFile) -> Result<Self, String> {
+        let plan = load_sim_plan(mxq)?;
+        if plan.ops.len() != 1 {
+            return Err("CachedAriesLinear requires single-op Linear MXQ".into());
+        }
+        let bundle = mxq.bundles.first().ok_or("MXQ has no bundles")?;
+        let op = &plan.ops[0];
+        let SimOpKind::Linear {
+            weight_blob_idx,
+            param_byte_offset,
+            base_shift,
+            lut_byte_offset,
+            oc,
+            ic,
+            bits,
+            bank_interleaved,
+            act,
+            smooth_scales,
+            ..
+        } = &op.kind
+        else {
+            return Err("MXQ op is not Linear".into());
+        };
+        if smooth_scales.is_some() {
+            return Err("CachedAriesLinear does not support inline smooth_scales".into());
+        }
+        let w_blob = bundle
+            .blobs
+            .get(*weight_blob_idx)
+            .filter(|b| b.kind == BlobKind::Weights)
+            .map(|b| b.data.as_slice())
+            .ok_or("missing weight blob")?;
+        if !matches!(*bits, 2 | 4 | 8)
+            || w_blob.len() != oc.div_ceil(64) * ic.div_ceil(64) * 512 * usize::from(*bits)
+        {
+            return Err("invalid weight blob length".into());
+        }
+        let w_q = match *bits {
+            2 => {
+                unpack_weights_aries_int2_with_interleave(w_blob, *oc, *ic, 1, 1, *bank_interleaved)
+            }
+            4 => {
+                unpack_weights_aries_int4_with_interleave(w_blob, *oc, *ic, 1, 1, *bank_interleaved)
+            }
+            _ => unpack_weights_aries_int8(w_blob, *oc, *ic, 1, 1, *bank_interleaved),
+        };
+        let params_bytes = plan
+            .params_blob_idx
+            .and_then(|i| bundle.blobs.get(i))
+            .filter(|b| b.kind == BlobKind::Params)
+            .map(|b| b.data.as_slice())
+            .ok_or("missing params blob")?;
+        let p_slice = params_bytes
+            .get(*param_byte_offset..)
+            .and_then(|s| s.get(..oc.div_ceil(64) * 512))
+            .ok_or("truncated post-MAC stripes")?;
+        let mut ch_params = decode_post_mac_params(p_slice, *oc);
+        if !plan.paired_shifts {
+            for (i, p) in ch_params.iter_mut().enumerate() {
+                let v = p_slice[i / 64 * 512 + 448 + i % 64];
+                p.shift_lo = v & 15;
+                p.shift_hi = v >> 4;
+            }
+        }
+        let lut = if let Some(off) = lut_byte_offset {
+            let lut_bytes = plan
+                .lut_blob_idx
+                .and_then(|i| bundle.blobs.get(i))
+                .filter(|b| b.kind == BlobKind::Lut)
+                .map(|b| b.data.as_slice())
+                .ok_or("missing lut blob")?;
+            let tbl = lut_bytes
+                .get(*off..)
+                .and_then(|s| s.get(..256))
+                .ok_or("truncated lut")?;
+            Some(tbl.to_vec())
+        } else {
+            None
+        };
+        let in_scale = bundle
+            .inputs
+            .first()
+            .and_then(|t| t.scales.first().copied())
+            .unwrap_or(plan.input_scale);
+        let out_scales = bundle
+            .outputs
+            .first()
+            .map(|t| t.scales.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![op.out_scale]);
+        Ok(Self {
+            oc: *oc,
+            ic: *ic,
+            in_scale,
+            out_scales,
+            w_q,
+            ch_params,
+            base_shift: *base_shift,
+            paired_shifts: plan.paired_shifts,
+            act: *act,
+            lut,
+        })
+    }
+
+    /// Execute a batch of `T` activation vectors with per-token homogeneous dynamic INT8 scaling,
+    /// matching `simulate_mxq` bit-for-bit.
+    pub(crate) fn run_batch_dynamic(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let n_tok = xs.len();
+        if n_tok == 0 {
+            return Vec::new();
+        }
+        let ic = self.ic;
+        let oc = self.oc;
+        let in_scale = self.in_scale;
+
+        let mut x_q_all = vec![0i8; n_tok * ic];
+        let mut inv_ratios = vec![1.0f32; n_tok];
+        for (t, x) in xs.iter().enumerate() {
+            let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let dyn_in = (amax / 127.0).max(1e-7);
+            let ratio = in_scale / dyn_in;
+            inv_ratios[t] = dyn_in / in_scale.max(1e-12);
+            let dst = &mut x_q_all[t * ic..(t + 1) * ic];
+            for (d, &v) in dst.iter_mut().zip(x.iter()) {
+                *d = quantize_f32_to_i8(v * ratio, in_scale);
+            }
+        }
+
+        let per_ch = self.out_scales.len() == oc;
+        let scalar_out = self.out_scales.first().copied().unwrap_or(1.0);
+        let base_shift = self.base_shift;
+        let paired_shifts = self.paired_shifts;
+        let act = self.act;
+        let lut = self.lut.as_deref();
+
+        // Compute [oc][n_tok] reading each weight row once across all tokens in the batch
+        let mut by_oc = vec![0.0f32; oc * n_tok];
+        by_oc
+            .par_chunks_mut(n_tok)
+            .enumerate()
+            .for_each(|(o, row_out)| {
+                let w_row = &self.w_q[o * ic..(o + 1) * ic];
+                let p = self.ch_params[o];
+                let os = if per_ch {
+                    self.out_scales[o]
+                } else {
+                    scalar_out
+                };
+                for t in 0..n_tok {
+                    let x_row = &x_q_all[t * ic..(t + 1) * ic];
+                    let mut acc = i64::from(p.bias_i24);
+                    for k in 0..ic {
+                        acc += i64::from(x_row[k]) * i64::from(w_row[k]);
+                    }
+                    let mut qv = requant_fixed(acc, p, base_shift, paired_shifts);
+                    if let Some(l) = lut {
+                        qv = l[qv as u8 as usize] as i8;
+                    } else if act == FusedAct::Relu {
+                        qv = qv.max(0);
+                    }
+                    row_out[t] = (f32::from(qv) * os) * inv_ratios[t];
+                }
+            });
+
+        let mut out = vec![vec![0.0f32; oc]; n_tok];
+        for o in 0..oc {
+            let src = &by_oc[o * n_tok..(o + 1) * n_tok];
+            for t in 0..n_tok {
+                out[t][o] = src[t];
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

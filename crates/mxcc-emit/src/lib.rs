@@ -21,9 +21,10 @@ use thiserror::Error;
 
 pub use llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,
-    LlamaWeightSource, LlmVerifyReport, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_with_opts, compile_llama_to_mxqpack,
-    compile_llama_to_mxqpack_calibrated, export_layer0_silicon_probes,
+    LlamaWeightSource, LlmEvalReport, LlmVerifyReport, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_chunks,
+    calibrate_llama_smooth_fp32_with_opts, compile_llama_to_mxqpack,
+    compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks, export_layer0_silicon_probes,
     forward_llama_fp32_with_calib, parse_layer_spec, parse_proj_spec, verify_llama_mxqpack,
 };
 pub use sim::{load_sim_plan, runtime_order, simulate_mxq, simulate_outputs};
@@ -979,5 +980,106 @@ mod tests {
             "W2xA8 end-to-end simulation cosine unexpectedly low: {:.6}",
             ver_w2.mean_logit_cosine
         );
+    }
+
+    #[test]
+    fn compile_llm_synthetic_qwen3_qknorm_tied_gptq_global8_matches_fp32() {
+        use mxcc_ext::{ArchFamily, MxqPackReader};
+        use mxcc_target::{CoreMode, verify_global_cluster_contract};
+
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 20261216);
+        assert!(model.config.is_qwen3());
+        assert!(model.has_tensor("model.layers.0.self_attn.q_norm.weight"));
+        assert!(model.has_tensor("model.layers.0.self_attn.k_norm.weight"));
+        assert!(!model.has_tensor("lm_head.weight"));
+
+        let c0 = [5usize, 19, 43, 87, 131, 211];
+        let c1 = [7usize, 29, 61, 109, 173, 251];
+        let (_, calib) =
+            calibrate_llama_smooth_fp32_chunks(&model, &[&c0[..], &c1[..]], None, 0.50, 8, true)
+                .expect("qwen3 multi-chunk calib");
+
+        let opts = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 256,
+            },
+            core_mode: CoreMode::Global8,
+            fuse_qkv_mlp: true,
+            mixed_w8_layers: parse_layer_spec("0", 2).unwrap(),
+            mixed_w8_projs: parse_proj_spec("down_proj,o_proj,lm_head").unwrap(),
+            ..Default::default()
+        };
+        let (pack, sum) = compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib))
+            .expect("compile qwen3");
+        // 2 layers * 4 fused projections (qkv, o, gate_up, down) + lm_head = 9 subgraphs
+        assert_eq!(sum.subgraphs_emitted, 9);
+
+        let reader = MxqPackReader::parse(&pack).expect("parse qwen3 pack");
+        let arch = reader
+            .manifest
+            .xylo_ext
+            .xylo_arch
+            .as_ref()
+            .expect("xylo_arch");
+        assert_eq!(arch.family, ArchFamily::Qwen3);
+        assert!(arch.tie_word_embeddings);
+        assert!(
+            reader
+                .manifest
+                .entries
+                .iter()
+                .any(|e| e.name == "layer_00_q_norm")
+        );
+        assert!(
+            reader
+                .manifest
+                .entries
+                .iter()
+                .any(|e| e.name == "layer_01_k_norm")
+        );
+        // Verify Global4/Global8 cluster contract on every emitted subgraph
+        for ent in &reader.manifest.entries {
+            if ent.name.ends_with(".mxq") {
+                let raw = reader.read_entry(&ent.name).expect("read subgraph");
+                let mxq = MxqFile::parse(&raw).expect("parse subgraph");
+                verify_global_cluster_contract(&mxq)
+                    .unwrap_or_else(|e| panic!("{} failed global contract: {e}", ent.name));
+            }
+        }
+
+        // Verify bit-exact parity between fast batched eval_llm_mxqpack_chunks and verify_llama_mxqpack
+        let ver_slow = verify_llama_mxqpack(&model, &pack, &c0).expect("verify slow");
+        let eval_fast = eval_llm_mxqpack_chunks(&model, &pack, &[&c0[..]]).expect("eval fast");
+        assert!(
+            (eval_fast.mean_kl_div - ver_slow.mean_kl_div).abs() < 1e-12,
+            "CachedAriesLinear KL drift vs simulate_mxq: fast={} slow={}",
+            eval_fast.mean_kl_div,
+            ver_slow.mean_kl_div
+        );
+        assert!(
+            (eval_fast.rmse - ver_slow.rmse).abs() < 1e-12,
+            "CachedAriesLinear RMSE drift vs simulate_mxq: fast={} slow={}",
+            eval_fast.rmse,
+            ver_slow.rmse
+        );
+        assert_eq!(eval_fast.top1_matches, ver_slow.top1_matches);
+        assert!(
+            eval_fast.mean_logit_cosine >= 0.995 && eval_fast.mean_kl_div < 0.02,
+            "Qwen3 GPTQ Global8 accuracy regression: cos={:.6} kl={:.6}",
+            eval_fast.mean_logit_cosine,
+            eval_fast.mean_kl_div
+        );
+
+        let eval_2ch =
+            eval_llm_mxqpack_chunks(&model, &pack, &[&c0[..], &c1[..]]).expect("eval 2 chunks");
+        assert_eq!(eval_2ch.chunks_checked, 2);
+        assert_eq!(eval_2ch.tokens_checked, 12);
+        assert_eq!(eval_2ch.nll_positions, 10);
+        assert!(eval_2ch.fp32_ppl.is_finite() && eval_2ch.fp32_ppl > 1.0);
+        assert!(eval_2ch.quant_ppl.is_finite() && eval_2ch.quant_ppl > 1.0);
     }
 }

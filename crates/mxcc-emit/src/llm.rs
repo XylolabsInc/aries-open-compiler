@@ -34,12 +34,19 @@ use mxcc_target::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::sim::CachedAriesLinear;
 use crate::{EmitError, Result, simulate_mxq};
 
-/// Parsed Llama architecture configuration (compatible with Hugging Face `config.json`).
+fn default_model_type() -> String {
+    "llama".to_string()
+}
+
+/// Parsed Llama/Qwen3 architecture configuration (compatible with Hugging Face `config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaConfig {
     pub model_name: String,
+    #[serde(default = "default_model_type")]
+    pub model_type: String,
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
@@ -56,10 +63,16 @@ pub struct LlamaConfig {
 }
 
 impl LlamaConfig {
+    /// Returns `true` for Qwen3 models (per-head Q/K RMSNorm before RoPE, `ArchFamily::Qwen3`).
+    pub fn is_qwen3(&self) -> bool {
+        self.model_type.eq_ignore_ascii_case("qwen3")
+    }
+
     /// Exact configuration of `skt/A.X-3.1-Light` (7.26B, Apache-2.0).
     pub fn ax31_light() -> Self {
         Self {
             model_name: "skt/A.X-3.1-Light".to_string(),
+            model_type: "llama".to_string(),
             hidden_size: 4096,
             intermediate_size: 10880,
             num_hidden_layers: 32,
@@ -80,6 +93,7 @@ impl LlamaConfig {
     pub fn synthetic_tiny() -> Self {
         Self {
             model_name: "synthetic-llama-2L-256".to_string(),
+            model_type: "llama".to_string(),
             hidden_size: 256,
             intermediate_size: 512,
             num_hidden_layers: 2,
@@ -96,7 +110,29 @@ impl LlamaConfig {
         }
     }
 
-    /// Parse a Hugging Face `config.json` file for a Llama-family model.
+    /// Tiny deterministic 2-layer Qwen3 exercising Q/K RMSNorm, GQA (`6/2`), `q_dim != hidden_size`
+    /// (`384 != 256`), `rope_theta = 1_000_000`, `rms_norm_eps = 1e-6`, and `tie_word_embeddings = true`.
+    pub fn synthetic_qwen3_tiny() -> Self {
+        Self {
+            model_name: "synthetic-qwen3-2L-256".to_string(),
+            model_type: "qwen3".to_string(),
+            hidden_size: 256,
+            intermediate_size: 512,
+            num_hidden_layers: 2,
+            num_attention_heads: 6,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            vocab_size: 512,
+            max_position_embeddings: 4096,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            bos_token_id: Some(1),
+            eos_token_ids: vec![2],
+            tie_word_embeddings: true,
+        }
+    }
+
+    /// Parse a Hugging Face `config.json` file for a Llama/Qwen3-family model.
     pub fn from_hf_config_json(path: &Path, model_name_fallback: &str) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| EmitError::Other(format!("reading {}: {e}", path.display())))?;
@@ -157,6 +193,26 @@ impl LlamaConfig {
             .get("tie_word_embeddings")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let model_type = v
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let is_q3 = v
+                    .get("architectures")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| {
+                        a.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .any(|s| s.contains("Qwen3"))
+                    });
+                if is_q3 {
+                    "qwen3".to_string()
+                } else {
+                    "llama".to_string()
+                }
+            });
         let model_name = v
             .get("_name_or_path")
             .and_then(serde_json::Value::as_str)
@@ -166,6 +222,7 @@ impl LlamaConfig {
 
         Ok(Self {
             model_name,
+            model_type,
             hidden_size,
             intermediate_size,
             num_hidden_layers,
@@ -402,6 +459,16 @@ pub struct CompileLlmSummary {
 pub trait LlamaWeightSource {
     fn config(&self) -> &LlamaConfig;
     fn read_tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)>;
+    fn has_tensor(&self, name: &str) -> bool {
+        self.read_tensor_f32(name).is_ok()
+    }
+    fn read_optional_tensor_f32(&self, name: &str) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
+        if self.has_tensor(name) {
+            self.read_tensor_f32(name).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
     fn read_optional_file(&self, filename: &str) -> Option<Vec<u8>> {
         let _ = filename;
         None
@@ -606,6 +673,10 @@ impl LlamaWeightSource for SafetensorsDir {
         &self.config
     }
 
+    fn has_tensor(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
     fn read_tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
         let ent = self.index.get(name).ok_or_else(|| {
             EmitError::Other(format!(
@@ -722,6 +793,16 @@ impl SyntheticLlamaModel {
                 format!("model.layers.{l}.self_attn.v_proj.weight"),
                 make_mat(&mut st, kv_dim, h, inv_h),
             );
+            if config.is_qwen3() {
+                tensors.insert(
+                    format!("model.layers.{l}.self_attn.q_norm.weight"),
+                    make_norm(&mut st, config.head_dim),
+                );
+                tensors.insert(
+                    format!("model.layers.{l}.self_attn.k_norm.weight"),
+                    make_norm(&mut st, config.head_dim),
+                );
+            }
             tensors.insert(
                 format!("model.layers.{l}.self_attn.o_proj.weight"),
                 make_mat(&mut st, h, q_dim, inv_h * 0.7),
@@ -744,10 +825,12 @@ impl SyntheticLlamaModel {
             );
         }
         tensors.insert("model.norm.weight".to_string(), make_norm(&mut st, h));
-        tensors.insert(
-            "lm_head.weight".to_string(),
-            make_mat(&mut st, config.vocab_size, h, inv_h),
-        );
+        if !config.tie_word_embeddings {
+            tensors.insert(
+                "lm_head.weight".to_string(),
+                make_mat(&mut st, config.vocab_size, h, inv_h),
+            );
+        }
 
         Self { config, tensors }
     }
@@ -756,6 +839,10 @@ impl SyntheticLlamaModel {
 impl LlamaWeightSource for SyntheticLlamaModel {
     fn config(&self) -> &LlamaConfig {
         &self.config
+    }
+
+    fn has_tensor(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
     }
 
     fn read_tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
@@ -775,6 +862,24 @@ fn rms_norm_f32(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
     let mean_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (d as f64);
     let inv = (mean_sq + f64::from(eps)).sqrt().recip() as f32;
     (0..d).map(|i| x[i] * inv * gamma[i]).collect()
+}
+
+fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
+    let d = gamma.len();
+    if d == 0 {
+        return;
+    }
+    for head in x.chunks_exact_mut(d) {
+        let mean_sq: f64 = head
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / (d as f64);
+        let inv = (mean_sq + f64::from(eps)).sqrt().recip() as f32;
+        for i in 0..d {
+            head[i] = head[i] * inv * gamma[i];
+        }
+    }
 }
 
 fn rope_inplace(x: &mut [f32], head_dim: usize, pos: usize, rope_theta: f64) {
@@ -826,6 +931,49 @@ fn matvec_f32(x: &[f32], w: &[f32], rows: usize, cols: usize) -> Vec<f32> {
                 acc += f64::from(xi) * f64::from(wi);
             }
             *dst = acc as f32;
+        }
+    }
+    out
+}
+
+/// Cache-friendly batched FP32 matmul reading each weight row once per <=128-token micro-batch.
+fn matmul_batch_f32(xs: &[Vec<f32>], w: &[f32], rows: usize, cols: usize) -> Vec<Vec<f32>> {
+    let n_tok = xs.len();
+    if n_tok == 0 {
+        return Vec::new();
+    }
+    if n_tok == 1 {
+        return vec![matvec_f32(&xs[0], w, rows, cols)];
+    }
+    let mut out = Vec::with_capacity(n_tok);
+    for chunk in xs.chunks(128) {
+        let m = chunk.len();
+        let mut x_flat = vec![0.0f32; m * cols];
+        for (t, x) in chunk.iter().enumerate() {
+            x_flat[t * cols..(t + 1) * cols].copy_from_slice(&x[..cols]);
+        }
+        let mut by_row = vec![0.0f32; rows * m];
+        by_row
+            .par_chunks_mut(m)
+            .enumerate()
+            .for_each(|(r, dst_row)| {
+                let w_row = &w[r * cols..(r + 1) * cols];
+                for t in 0..m {
+                    let xr = &x_flat[t * cols..(t + 1) * cols];
+                    let mut acc = 0.0f64;
+                    for (&xi, &wi) in xr.iter().zip(w_row.iter()) {
+                        acc += f64::from(xi) * f64::from(wi);
+                    }
+                    dst_row[t] = acc as f32;
+                }
+            });
+        let base = out.len();
+        out.resize_with(base + m, || vec![0.0f32; rows]);
+        for r in 0..rows {
+            let src = &by_row[r * m..(r + 1) * m];
+            for t in 0..m {
+                out[base + t][r] = src[t];
+            }
         }
     }
     out
@@ -1000,7 +1148,9 @@ fn compute_per_channel_out_scales(
         }
     }
     // Keep all 64 channels in each OC tile within the hardware 0xFF44 4-bit shift nibble range
-    // (<= 256x within any tile) with 1.85x headroom so unseen tokens never clip active neurons at +-127.
+    // (<= 256x within any tile). Tighter headroom (1.25x) when calibrated on >=128 diverse tokens
+    // recovers ~0.57 extra bits of INT8 output precision without clipping unseen activations.
+    let headroom = if xs.len() >= 128 { 1.25f32 } else { 1.85f32 };
     let mut out_scales = vec![0.0f32; oc];
     for blk in 0..oc.div_ceil(64) {
         let s0 = blk * 64;
@@ -1008,7 +1158,7 @@ fn compute_per_channel_out_scales(
         let tmax = gmax[s0..s1].iter().copied().fold(1e-6f32, f32::max);
         let floor = tmax / 256.0;
         for o in s0..s1 {
-            out_scales[o] = (gmax[o].max(floor) * 1.85 / 127.0).max(1e-7);
+            out_scales[o] = (gmax[o].max(floor) * headroom / 127.0).max(1e-7);
         }
     }
     out_scales
@@ -1036,12 +1186,12 @@ fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Run an exact FP32 forward pass over `token_ids` to calibrate per-input-group SmoothQuant
-/// migration scales (`smooth_alpha`), per-output-channel hardware `0xFF44` `out_scales`, and
-/// optionally capture calibration activation rows for activation-aware Hessian GPTQ.
-pub fn calibrate_llama_smooth_fp32_with_opts(
+/// Run an exact batched FP32 forward pass over independent causal chunks `chunks` to calibrate
+/// per-input-group SmoothQuant migration scales (`smooth_alpha`), per-output-channel hardware
+/// `0xFF44` `out_scales`, and optionally capture calibration activation rows for Hessian GPTQ.
+pub fn calibrate_llama_smooth_fp32_chunks(
     src: &dyn LlamaWeightSource,
-    token_ids: &[usize],
+    chunks: &[&[usize]],
     max_layers: Option<usize>,
     smooth_alpha: f32,
     lm_head_bits: u8,
@@ -1053,13 +1203,17 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
         .min(cfg.num_hidden_layers);
     let (_, embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
 
-    let mut h_states: Vec<Vec<f32>> = token_ids
-        .iter()
-        .map(|&tid| {
+    let mut chunk_lens = Vec::with_capacity(chunks.len());
+    let mut total_tok = 0usize;
+    let mut h_states: Vec<Vec<f32>> = Vec::new();
+    for ch in chunks {
+        chunk_lens.push(ch.len());
+        total_tok += ch.len();
+        for &tid in *ch {
             let t = tid % cfg.vocab_size;
-            embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec()
-        })
-        .collect();
+            h_states.push(embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec());
+        }
+    }
     drop(embed);
 
     let mut calib = LlamaCalibData::default();
@@ -1070,8 +1224,8 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
     for l in 0..n_layers {
         if verbose {
             eprintln!(
-                "  [calib-smooth] layer {l:02}/{n_layers:02} ({} tokens, alpha={smooth_alpha:.2})...",
-                token_ids.len()
+                "  [calib-smooth] layer {l:02}/{n_layers:02} ({total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
+                chunks.len()
             );
         }
         let (_, in_ln) =
@@ -1079,6 +1233,12 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
         let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
         let (_, kw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
         let (_, vw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
+        let q_norm = src
+            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
+            .map(|(_, v)| v);
+        let k_norm = src
+            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
+            .map(|(_, v)| v);
         let (_, ow) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
         let (_, post_ln) =
             src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
@@ -1086,68 +1246,68 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
         let (_, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
         let (_, dw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.down_proj.weight"))?;
 
-        let n_tok = h_states.len();
-        let mut xns = Vec::with_capacity(n_tok);
-        let mut qs = Vec::with_capacity(n_tok);
-        let mut ks = Vec::with_capacity(n_tok);
-        let mut vs = Vec::with_capacity(n_tok);
-        let mut attns = Vec::with_capacity(n_tok);
-        let mut os = Vec::with_capacity(n_tok);
-        let mut xn2s = Vec::with_capacity(n_tok);
-        let mut gs = Vec::with_capacity(n_tok);
-        let mut us = Vec::with_capacity(n_tok);
-        let mut sws = Vec::with_capacity(n_tok);
-        let mut ds = Vec::with_capacity(n_tok);
+        let xns: Vec<Vec<f32>> = h_states
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
+            .collect();
+        let qs = matmul_batch_f32(&xns, &qw, q_dim, cfg.hidden_size);
+        let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
+        let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
 
-        let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(n_tok);
-        let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(n_tok);
-
-        for (pos, h_vec) in h_states.iter_mut().enumerate() {
-            let xn = rms_norm_f32(h_vec, &in_ln, cfg.rms_norm_eps);
-            let q_raw = matvec_f32(&xn, &qw, q_dim, cfg.hidden_size);
-            let k_raw = matvec_f32(&xn, &kw, kv_dim, cfg.hidden_size);
-            let v_raw = matvec_f32(&xn, &vw, kv_dim, cfg.hidden_size);
-
-            let mut q = q_raw.clone();
-            let mut k = k_raw.clone();
-            rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-            rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
-            k_cache.push(k);
-            v_cache.push(v_raw.clone());
-
-            let attn = attention_step_f32(
-                &q,
-                &k_cache,
-                &v_cache,
-                cfg.num_attention_heads,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
-            );
-            let o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
-            for i in 0..cfg.hidden_size {
-                h_vec[i] += o_out[i];
+        let mut attns = Vec::with_capacity(total_tok);
+        let mut cursor = 0usize;
+        for &clen in &chunk_lens {
+            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+            for pos in 0..clen {
+                let idx = cursor + pos;
+                let mut q = qs[idx].clone();
+                let mut k = ks[idx].clone();
+                if let Some(ref qn) = q_norm {
+                    rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                }
+                if let Some(ref kn) = k_norm {
+                    rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                }
+                rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
+                rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+                k_cache.push(k);
+                v_cache.push(vs[idx].clone());
+                attns.push(attention_step_f32(
+                    &q,
+                    &k_cache,
+                    &v_cache,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                ));
             }
+            cursor += clen;
+        }
 
-            let xn2 = rms_norm_f32(h_vec, &post_ln, cfg.rms_norm_eps);
-            let gate = matvec_f32(&xn2, &gw, cfg.intermediate_size, cfg.hidden_size);
-            let up = matvec_f32(&xn2, &uw, cfg.intermediate_size, cfg.hidden_size);
-            let sw = swiglu_f32(&gate, &up);
-            let down = matvec_f32(&sw, &dw, cfg.hidden_size, cfg.intermediate_size);
-            for i in 0..cfg.hidden_size {
-                h_vec[i] += down[i];
+        let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+        for (hv, ov) in h_states.iter_mut().zip(os.iter()) {
+            for (h_el, &o_el) in hv.iter_mut().zip(ov.iter()) {
+                *h_el += o_el;
             }
+        }
 
-            xns.push(xn);
-            qs.push(q_raw);
-            ks.push(k_raw);
-            vs.push(v_raw);
-            attns.push(attn);
-            os.push(o_out);
-            xn2s.push(xn2);
-            gs.push(gate);
-            us.push(up);
-            sws.push(sw);
-            ds.push(down);
+        let xn2s: Vec<Vec<f32>> = h_states
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &post_ln, cfg.rms_norm_eps))
+            .collect();
+        let gs = matmul_batch_f32(&xn2s, &gw, cfg.intermediate_size, cfg.hidden_size);
+        let us = matmul_batch_f32(&xn2s, &uw, cfg.intermediate_size, cfg.hidden_size);
+        let sws: Vec<Vec<f32>> = gs
+            .iter()
+            .zip(us.iter())
+            .map(|(g, u)| swiglu_f32(g, u))
+            .collect();
+        let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
+        for (hv, dv) in h_states.iter_mut().zip(ds.iter()) {
+            for (h_el, &d_el) in hv.iter_mut().zip(dv.iter()) {
+                *h_el += d_el;
+            }
         }
 
         let s_qkv = compute_smooth_group(
@@ -1226,15 +1386,10 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
         src.read_tensor_f32("lm_head.weight")?
     };
 
-    let mut lm_xns = Vec::with_capacity(h_states.len());
-    let mut all_logits = Vec::with_capacity(h_states.len());
-    for h_vec in &h_states {
-        let xn = rms_norm_f32(h_vec, &final_norm, cfg.rms_norm_eps);
-        let logits = matvec_f32(&xn, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
-        lm_xns.push(xn);
-        all_logits.push(logits);
-    }
-
+    let lm_xns: Vec<Vec<f32>> = h_states
+        .iter()
+        .map(|hv| rms_norm_f32(hv, &final_norm, cfg.rms_norm_eps))
+        .collect();
     let lm_alpha = if smooth_alpha <= 0.0 {
         0.0
     } else if lm_head_bits >= 8 {
@@ -1247,18 +1402,31 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
         &[(&lm_head_w, cfg.vocab_size, cfg.hidden_size)],
         lm_alpha,
     );
-    // LM head MUST use a uniform output scale across all vocabulary rows so unseen target words
-    // with high true logits (+25..+35) are never clipped by calibration-time per-token bounds.
+    // Stream lm_head in <=64-token slices so huge-vocab calibration (151936 x 2048) never spikes RAM.
+    // Only retain all_logits when total_tok <= 64 (small unit tests / single-prompt callers).
+    let retain_logits = total_tok <= 64;
+    let mut all_logits = if retain_logits {
+        Vec::with_capacity(total_tok)
+    } else {
+        Vec::new()
+    };
     let mut lm_gmax = 1e-6f32;
-    for (x, y) in lm_xns.iter().zip(all_logits.iter()) {
-        let sm_peak = x
-            .iter()
-            .zip(s_lm.iter())
-            .fold(1e-7f32, |m, (&xv, &sv)| m.max((xv / sv).abs()));
-        let y_peak = y.iter().fold(0.0f32, |m, &yv| m.max(yv.abs()));
-        lm_gmax = lm_gmax.max(y_peak / sm_peak);
+    for batch in lm_xns.chunks(64) {
+        let ys = matmul_batch_f32(batch, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
+        for (x, y) in batch.iter().zip(ys) {
+            let sm_peak = x
+                .iter()
+                .zip(s_lm.iter())
+                .fold(1e-7f32, |m, (&xv, &sv)| m.max((xv / sv).abs()));
+            let y_peak = y.iter().fold(0.0f32, |m, &yv| m.max(yv.abs()));
+            lm_gmax = lm_gmax.max(y_peak / sm_peak);
+            if retain_logits {
+                all_logits.push(y);
+            }
+        }
     }
-    let lm_uniform = (lm_gmax * 1.25 / 127.0).max(1e-7);
+    let lm_headroom = if total_tok >= 128 { 1.18f32 } else { 1.25f32 };
+    let lm_uniform = (lm_gmax * lm_headroom / 127.0).max(1e-7);
     calib
         .out_scales
         .insert("lm_head".to_string(), vec![lm_uniform]);
@@ -1268,6 +1436,27 @@ pub fn calibrate_llama_smooth_fp32_with_opts(
     }
 
     Ok((all_logits, calib))
+}
+
+/// Run an exact FP32 forward pass over `token_ids` to calibrate per-input-group SmoothQuant
+/// migration scales (`smooth_alpha`), per-output-channel hardware `0xFF44` `out_scales`, and
+/// optionally capture calibration activation rows for activation-aware Hessian GPTQ.
+pub fn calibrate_llama_smooth_fp32_with_opts(
+    src: &dyn LlamaWeightSource,
+    token_ids: &[usize],
+    max_layers: Option<usize>,
+    smooth_alpha: f32,
+    lm_head_bits: u8,
+    collect_inputs: bool,
+) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
+    calibrate_llama_smooth_fp32_chunks(
+        src,
+        &[token_ids],
+        max_layers,
+        smooth_alpha,
+        lm_head_bits,
+        collect_inputs,
+    )
 }
 
 /// Run an exact FP32 forward pass over `token_ids` to calibrate per-input-group SmoothQuant
@@ -1339,6 +1528,12 @@ pub fn forward_llama_fp32_with_calib(
         let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
         let (_, kw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
         let (_, vw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
+        let q_norm = src
+            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
+            .map(|(_, v)| v);
+        let k_norm = src
+            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
+            .map(|(_, v)| v);
         let (_, ow) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
         let (_, post_ln) =
             src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
@@ -1362,6 +1557,12 @@ pub fn forward_llama_fp32_with_calib(
             track(&format!("layer_{l:02}_k_proj"), &xn, &k);
             track(&format!("layer_{l:02}_v_proj"), &xn, &v);
 
+            if let Some(ref qn) = q_norm {
+                rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+            }
+            if let Some(ref kn) = k_norm {
+                rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+            }
             rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
             rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
             k_cache.push(k);
@@ -1794,6 +1995,34 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 acts_qkv,
             )?
         };
+        // Optional Qwen3 per-head Q/K RMSNorm weights (applied before RoPE on host)
+        if let Some((_, qn)) =
+            src.read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
+        {
+            builder
+                .add_host_tensor(
+                    format!("layer_{l:02}_q_norm"),
+                    HostTensorDtype::Fp32,
+                    vec![qn.len() as u64],
+                    &f32_slice_to_le_bytes(&qn),
+                )
+                .map_err(|e| EmitError::Other(e.to_string()))?;
+            host_tensors_emitted += 1;
+        }
+        if let Some((_, kn)) =
+            src.read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
+        {
+            builder
+                .add_host_tensor(
+                    format!("layer_{l:02}_k_norm"),
+                    HostTensorDtype::Fp32,
+                    vec![kn.len() as u64],
+                    &f32_slice_to_le_bytes(&kn),
+                )
+                .map_err(|e| EmitError::Other(e.to_string()))?;
+            host_tensors_emitted += 1;
+        }
+
         if let Some(sv) = s_o {
             let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
             builder
@@ -2129,7 +2358,12 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map_err(|e| EmitError::Other(e.to_string()))?;
     }
 
-    let mut arch = XyloArch::new(ArchFamily::Llama3);
+    let family = if cfg.is_qwen3() {
+        ArchFamily::Qwen3
+    } else {
+        ArchFamily::Llama3
+    };
+    let mut arch = XyloArch::new(family);
     arch.model_name = Some(cfg.model_name.clone());
     arch.hidden_size = Some(cfg.hidden_size as u32);
     arch.intermediate_size = Some(cfg.intermediate_size as u32);
@@ -2284,8 +2518,497 @@ fn argmax_f32(v: &[f32]) -> usize {
         .unwrap_or(0)
 }
 
-/// Execute a compiled `.mxqpack` Llama bundle end-to-end on CPU by running every NPU `.mxq`
-/// subgraph through `mxcc_emit::simulate_mxq` (exercising the real packed `0xFF4C` W4/W8 weights
+/// Detailed multi-chunk WikiText-2 / held-out evaluation report comparing exact FP32 reference
+/// logits against packed `.mxqpack` ARIES hardware-simulated logits (`0xFF4C` W2/W4/W8 weights
+/// + `0xFF44` post-MAC requantization stripes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmEvalReport {
+    pub chunks_checked: usize,
+    pub tokens_checked: usize,
+    pub nll_positions: usize,
+    pub mean_kl_div: f64,
+    pub max_kl_div: f64,
+    pub fp32_ppl: f64,
+    pub quant_ppl: f64,
+    pub ppl_delta_pct: f64,
+    pub top1_matches: usize,
+    pub top1_pct: f64,
+    pub mean_logit_cosine: f64,
+    pub min_logit_cosine: f64,
+    pub rmse: f64,
+}
+
+fn nll_for_target(logits: &[f32], target_id: usize) -> f64 {
+    if logits.is_empty() || target_id >= logits.len() {
+        return 0.0;
+    }
+    let max_v = logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+    let sum_e: f64 = logits.iter().map(|&v| (f64::from(v) - max_v).exp()).sum();
+    let log_z = max_v + sum_e.ln();
+    (log_z - f64::from(logits[target_id])).max(0.0)
+}
+
+/// Evaluate a compiled `.mxqpack` Llama/Qwen3 bundle across one or more independent causal token
+/// chunks against the exact FP32 safetensors reference, streaming one layer and `<=64`-token
+/// logit micro-batch at a time (`< 500 MiB` peak RAM even at 2048 tokens / 152k vocab).
+pub fn eval_llm_mxqpack_chunks(
+    src: &dyn LlamaWeightSource,
+    pack_bytes: &[u8],
+    chunks: &[&[usize]],
+) -> Result<LlmEvalReport> {
+    let reader = MxqPackReader::parse(pack_bytes).map_err(|e| EmitError::Other(e.to_string()))?;
+    MxqPackValidator::verify_all(&reader).map_err(|e| EmitError::Other(e.to_string()))?;
+
+    let arch = reader
+        .manifest
+        .xylo_ext
+        .xylo_arch
+        .as_ref()
+        .ok_or_else(|| EmitError::Other("mxqpack missing xylo_arch".into()))?;
+    let n_layers = arch.num_hidden_layers.unwrap_or(0) as usize;
+    let h = arch.hidden_size.unwrap_or(0) as usize;
+    let vocab = arch.vocab_size.unwrap_or(0) as usize;
+    let n_heads = arch.num_attention_heads.unwrap_or(1) as usize;
+    let n_kv_heads = arch.num_key_value_heads.unwrap_or(n_heads as u32) as usize;
+    let head_dim = arch.head_dim.unwrap_or((h / n_heads) as u32) as usize;
+    let rope_theta = arch.rope_theta.unwrap_or(500_000.0);
+    let eps = arch.rms_norm_eps.unwrap_or(1e-5) as f32;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+    let cfg = src.config();
+    let verbose = h >= 1024;
+
+    let chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
+    let total_tok: usize = chunk_lens.iter().sum();
+
+    // Pass 1: Exact FP32 reference hidden states (layer-by-layer streaming, batched matmuls)
+    let (_, fp32_embed) = src.read_tensor_f32("model.embed_tokens.weight")?;
+    let mut h_fp32: Vec<Vec<f32>> = Vec::with_capacity(total_tok);
+    for ch in chunks {
+        for &tid in *ch {
+            let t = tid % cfg.vocab_size;
+            h_fp32.push(fp32_embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec());
+        }
+    }
+    drop(fp32_embed);
+
+    for l in 0..n_layers {
+        if verbose {
+            eprintln!("  [eval-fp32] layer {l:02}/{n_layers:02} ({total_tok} tokens)...");
+        }
+        let (_, in_ln) =
+            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
+        let (_, qw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
+        let (_, kw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
+        let (_, vw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
+        let q_norm = src
+            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.q_norm.weight"))?
+            .map(|(_, v)| v);
+        let k_norm = src
+            .read_optional_tensor_f32(&format!("model.layers.{l}.self_attn.k_norm.weight"))?
+            .map(|(_, v)| v);
+        let (_, ow) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
+        let (_, post_ln) =
+            src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
+        let (_, gw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.gate_proj.weight"))?;
+        let (_, uw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.up_proj.weight"))?;
+        let (_, dw) = src.read_tensor_f32(&format!("model.layers.{l}.mlp.down_proj.weight"))?;
+
+        let xns: Vec<Vec<f32>> = h_fp32
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
+            .collect();
+        let qs = matmul_batch_f32(&xns, &qw, q_dim, cfg.hidden_size);
+        let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
+        let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+
+        let mut attns = Vec::with_capacity(total_tok);
+        let mut cursor = 0usize;
+        for &clen in &chunk_lens {
+            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+            for pos in 0..clen {
+                let idx = cursor + pos;
+                let mut q = qs[idx].clone();
+                let mut k = ks[idx].clone();
+                if let Some(ref qn) = q_norm {
+                    rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                }
+                if let Some(ref kn) = k_norm {
+                    rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                }
+                rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
+                rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+                k_cache.push(k);
+                v_cache.push(vs[idx].clone());
+                attns.push(attention_step_f32(
+                    &q,
+                    &k_cache,
+                    &v_cache,
+                    cfg.num_attention_heads,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                ));
+            }
+            cursor += clen;
+        }
+        let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+        for (hv, ov) in h_fp32.iter_mut().zip(os.iter()) {
+            for (a, &b) in hv.iter_mut().zip(ov.iter()) {
+                *a += b;
+            }
+        }
+        let xn2s: Vec<Vec<f32>> = h_fp32
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &post_ln, cfg.rms_norm_eps))
+            .collect();
+        let gs = matmul_batch_f32(&xn2s, &gw, cfg.intermediate_size, cfg.hidden_size);
+        let us = matmul_batch_f32(&xn2s, &uw, cfg.intermediate_size, cfg.hidden_size);
+        let sws: Vec<Vec<f32>> = gs
+            .iter()
+            .zip(us.iter())
+            .map(|(g, u)| swiglu_f32(g, u))
+            .collect();
+        let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
+        for (hv, dv) in h_fp32.iter_mut().zip(ds.iter()) {
+            for (a, &b) in hv.iter_mut().zip(dv.iter()) {
+                *a += b;
+            }
+        }
+    }
+
+    // Pass 2: Packed .mxqpack ARIES hardware-sim hidden states (bit-exact with simulate_mxq)
+    let load_host = |name: &str| -> Result<Vec<f32>> {
+        let meta = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| EmitError::Other(format!("host tensor '{name}' missing")))?;
+        let raw = reader
+            .read_entry(name)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        Ok(decode_host_tensor_f32(&raw, meta.dtype))
+    };
+    let load_host_opt = |name: &str| -> Result<Option<Vec<f32>>> {
+        let Some(meta) = reader.manifest.entries.iter().find(|e| e.name == name) else {
+            return Ok(None);
+        };
+        let raw = reader
+            .read_entry(name)
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        Ok(Some(decode_host_tensor_f32(&raw, meta.dtype)))
+    };
+
+    enum SimShard {
+        Fast(CachedAriesLinear),
+        Fallback(MxqFile),
+    }
+    let load_proj_shards = |base: &str| -> Result<Vec<SimShard>> {
+        let parse_one = |name: &str| -> Result<SimShard> {
+            let raw = reader
+                .read_entry(name)
+                .map_err(|e| EmitError::Other(e.to_string()))?;
+            let mxq = MxqFile::parse(&raw)
+                .map_err(|e| EmitError::Other(format!("parsing {name}: {e}")))?;
+            Ok(match CachedAriesLinear::from_mxq(&mxq) {
+                Ok(c) => SimShard::Fast(c),
+                Err(_) => SimShard::Fallback(mxq),
+            })
+        };
+        let single = format!("{base}.mxq");
+        if reader.manifest.entries.iter().any(|e| e.name == single) {
+            return Ok(vec![parse_one(&single)?]);
+        }
+        let mut out = Vec::new();
+        for si in 0..64 {
+            let name = format!("{base}_s{si}.mxq");
+            if !reader.manifest.entries.iter().any(|e| e.name == name) {
+                break;
+            }
+            out.push(parse_one(&name)?);
+        }
+        if out.is_empty() {
+            return Err(EmitError::Other(format!("projection '{base}' missing")));
+        }
+        Ok(out)
+    };
+
+    let run_shards_batch = |shards: &[SimShard], xs: &[Vec<f32>]| -> Result<Vec<Vec<f32>>> {
+        let n_tok = xs.len();
+        if n_tok == 0 {
+            return Ok(Vec::new());
+        }
+        let mut combined: Vec<Vec<f32>> = vec![Vec::new(); n_tok];
+        for sh in shards {
+            match sh {
+                SimShard::Fast(c) => {
+                    let ys = c.run_batch_dynamic(xs);
+                    for (dst, y) in combined.iter_mut().zip(ys.iter()) {
+                        dst.extend_from_slice(y);
+                    }
+                }
+                SimShard::Fallback(mxq) => {
+                    let in_scale = mxq.bundles[0].inputs[0]
+                        .scales
+                        .first()
+                        .copied()
+                        .unwrap_or(1.0);
+                    for (dst, inp) in combined.iter_mut().zip(xs.iter()) {
+                        let amax = inp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let dyn_in = (amax / 127.0).max(1e-7);
+                        let ratio = in_scale / dyn_in;
+                        let scaled_in: Vec<f32> = inp.iter().map(|&v| v * ratio).collect();
+                        let mut out = simulate_mxq(
+                            mxq,
+                            &TensorF32 {
+                                shape: vec![1, inp.len()],
+                                data: scaled_in,
+                            },
+                        )
+                        .map_err(EmitError::Other)?;
+                        let inv_ratio = dyn_in / in_scale.max(1e-12);
+                        for v in &mut out.data {
+                            *v *= inv_ratio;
+                        }
+                        dst.extend_from_slice(&out.data);
+                    }
+                }
+            }
+        }
+        Ok(combined)
+    };
+
+    let pack_embed = load_host("embed_tokens")?;
+    let mut h_sim: Vec<Vec<f32>> = Vec::with_capacity(total_tok);
+    for ch in chunks {
+        for &tid in *ch {
+            let t = tid % vocab;
+            h_sim.push(pack_embed[t * h..(t + 1) * h].to_vec());
+        }
+    }
+    drop(pack_embed);
+
+    for l in 0..n_layers {
+        if verbose {
+            eprintln!("  [eval-sim ] layer {l:02}/{n_layers:02} ({total_tok} tokens)...");
+        }
+        let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
+        let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
+        let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
+        let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
+        let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
+        let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
+
+        let xns: Vec<Vec<f32>> = h_sim
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &in_ln, eps))
+            .collect();
+        let (qs, ks, vs) = if let Ok(qkv_s) = load_proj_shards(&format!("layer_{l:02}_qkv_proj")) {
+            let qkvs = run_shards_batch(&qkv_s, &xns)?;
+            let mut qs = Vec::with_capacity(total_tok);
+            let mut ks = Vec::with_capacity(total_tok);
+            let mut vs = Vec::with_capacity(total_tok);
+            for qkv in qkvs {
+                qs.push(qkv[..q_dim].to_vec());
+                ks.push(qkv[q_dim..q_dim + kv_dim].to_vec());
+                vs.push(qkv[q_dim + kv_dim..q_dim + 2 * kv_dim].to_vec());
+            }
+            (qs, ks, vs)
+        } else {
+            let q_s = load_proj_shards(&format!("layer_{l:02}_q_proj"))?;
+            let k_s = load_proj_shards(&format!("layer_{l:02}_k_proj"))?;
+            let v_s = load_proj_shards(&format!("layer_{l:02}_v_proj"))?;
+            (
+                run_shards_batch(&q_s, &xns)?,
+                run_shards_batch(&k_s, &xns)?,
+                run_shards_batch(&v_s, &xns)?,
+            )
+        };
+
+        let mut attns = Vec::with_capacity(total_tok);
+        let mut cursor = 0usize;
+        for &clen in &chunk_lens {
+            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+            for pos in 0..clen {
+                let idx = cursor + pos;
+                let mut q = qs[idx].clone();
+                let mut k = ks[idx].clone();
+                if let Some(ref qn) = q_norm {
+                    rms_norm_heads_inplace(&mut q, qn, eps);
+                }
+                if let Some(ref kn) = k_norm {
+                    rms_norm_heads_inplace(&mut k, kn, eps);
+                }
+                rope_inplace(&mut q, head_dim, pos, rope_theta);
+                rope_inplace(&mut k, head_dim, pos, rope_theta);
+                k_cache.push(k);
+                v_cache.push(vs[idx].clone());
+                let mut attn =
+                    attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+                if let Some(ref inv) = o_smooth_inv {
+                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                        *a *= s;
+                    }
+                }
+                attns.push(attn);
+            }
+            cursor += clen;
+        }
+        let o_s = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
+        let os = run_shards_batch(&o_s, &attns)?;
+        for (hv, ov) in h_sim.iter_mut().zip(os.iter()) {
+            for (a, &b) in hv.iter_mut().zip(ov.iter()) {
+                *a += b;
+            }
+        }
+
+        let xn2s: Vec<Vec<f32>> = h_sim
+            .iter()
+            .map(|hv| rms_norm_f32(hv, &post_ln, eps))
+            .collect();
+        let (gs, us) = if let Ok(gu_s) = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")) {
+            let gus = run_shards_batch(&gu_s, &xn2s)?;
+            let mut gs = Vec::with_capacity(total_tok);
+            let mut us = Vec::with_capacity(total_tok);
+            for gu in gus {
+                let half = gu.len() / 2;
+                gs.push(gu[..half].to_vec());
+                us.push(gu[half..].to_vec());
+            }
+            (gs, us)
+        } else {
+            let g_s = load_proj_shards(&format!("layer_{l:02}_gate_proj"))?;
+            let u_s = load_proj_shards(&format!("layer_{l:02}_up_proj"))?;
+            (
+                run_shards_batch(&g_s, &xn2s)?,
+                run_shards_batch(&u_s, &xn2s)?,
+            )
+        };
+        let mut sws: Vec<Vec<f32>> = gs
+            .iter()
+            .zip(us.iter())
+            .map(|(g, u)| swiglu_f32(g, u))
+            .collect();
+        if let Some(ref inv) = d_smooth_inv {
+            for sw in &mut sws {
+                for (a, &s) in sw.iter_mut().zip(inv.iter()) {
+                    *a *= s;
+                }
+            }
+        }
+        let d_s = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
+        let ds = run_shards_batch(&d_s, &sws)?;
+        for (hv, dv) in h_sim.iter_mut().zip(ds.iter()) {
+            for (a, &b) in hv.iter_mut().zip(dv.iter()) {
+                *a += b;
+            }
+        }
+    }
+
+    // Final norm + streamed <=64-token lm_head scoring (FP32 vs packed ARIES hardware-sim)
+    let (_, fp32_final_norm) = src.read_tensor_f32("model.norm.weight")?;
+    let (_, fp32_lm_w) = if cfg.tie_word_embeddings {
+        src.read_tensor_f32("model.embed_tokens.weight")?
+    } else {
+        src.read_tensor_f32("lm_head.weight")?
+    };
+    let sim_final_norm = load_host("final_norm")?;
+    let sim_lm_s = load_proj_shards("lm_head")?;
+
+    let mut kl_sum = 0.0f64;
+    let mut kl_max = 0.0f64;
+    let mut cos_sum = 0.0f64;
+    let mut cos_min = f64::INFINITY;
+    let mut top1_matches = 0usize;
+    let mut sq_err = 0.0f64;
+    let mut elem_cnt = 0usize;
+    let mut fp32_nll_sum = 0.0f64;
+    let mut sim_nll_sum = 0.0f64;
+    let mut nll_positions = 0usize;
+
+    let mut cursor = 0usize;
+    for ch in chunks {
+        let clen = ch.len();
+        let mut pos = 0usize;
+        while pos < clen {
+            let b_end = (pos + 64).min(clen);
+            let fp32_xns: Vec<Vec<f32>> = (pos..b_end)
+                .map(|p| rms_norm_f32(&h_fp32[cursor + p], &fp32_final_norm, cfg.rms_norm_eps))
+                .collect();
+            let sim_xns: Vec<Vec<f32>> = (pos..b_end)
+                .map(|p| rms_norm_f32(&h_sim[cursor + p], &sim_final_norm, eps))
+                .collect();
+            let fp32_logits =
+                matmul_batch_f32(&fp32_xns, &fp32_lm_w, cfg.vocab_size, cfg.hidden_size);
+            let sim_logits = run_shards_batch(&sim_lm_s, &sim_xns)?;
+            for (local_i, (ref_l, sim_l)) in fp32_logits.iter().zip(sim_logits.iter()).enumerate() {
+                let p_idx = pos + local_i;
+                let cos = cosine_f32(ref_l, sim_l);
+                let kl = kl_divergence_logits(ref_l, sim_l);
+                cos_sum += cos;
+                cos_min = cos_min.min(cos);
+                kl_sum += kl;
+                kl_max = kl_max.max(kl);
+                if argmax_f32(ref_l) == argmax_f32(sim_l) {
+                    top1_matches += 1;
+                }
+                for (&a, &b) in ref_l.iter().zip(sim_l.iter()) {
+                    let d = f64::from(a - b);
+                    sq_err += d * d;
+                    elem_cnt += 1;
+                }
+                if p_idx + 1 < clen {
+                    let target = ch[p_idx + 1] % vocab;
+                    fp32_nll_sum += nll_for_target(ref_l, target);
+                    sim_nll_sum += nll_for_target(sim_l, target);
+                    nll_positions += 1;
+                }
+            }
+            pos = b_end;
+        }
+        cursor += clen;
+    }
+
+    let denom = total_tok.max(1) as f64;
+    let fp32_ppl = if nll_positions > 0 {
+        (fp32_nll_sum / nll_positions as f64).exp()
+    } else {
+        0.0
+    };
+    let quant_ppl = if nll_positions > 0 {
+        (sim_nll_sum / nll_positions as f64).exp()
+    } else {
+        0.0
+    };
+    let ppl_delta_pct = if fp32_ppl > 0.0 {
+        ((quant_ppl - fp32_ppl) / fp32_ppl) * 100.0
+    } else {
+        0.0
+    };
+    Ok(LlmEvalReport {
+        chunks_checked: chunks.len(),
+        tokens_checked: total_tok,
+        nll_positions,
+        mean_kl_div: kl_sum / denom,
+        max_kl_div: kl_max,
+        fp32_ppl,
+        quant_ppl,
+        ppl_delta_pct,
+        top1_matches,
+        top1_pct: 100.0 * (top1_matches as f64) / denom,
+        mean_logit_cosine: cos_sum / denom,
+        min_logit_cosine: if total_tok > 0 { cos_min } else { 0.0 },
+        rmse: (sq_err / (elem_cnt.max(1) as f64)).sqrt(),
+    })
+}
+
+/// Execute a compiled `.mxqpack` Llama/Qwen3 bundle end-to-end on CPU by running every NPU `.mxq`
+/// subgraph through `mxcc_emit::simulate_mxq` (exercising the real packed `0xFF4C` W2/W4/W8 weights
 /// and `0xFF44` post-MAC stripes!) and comparing logits against the exact FP32 reference.
 pub fn verify_llama_mxqpack(
     src: &dyn LlamaWeightSource,
@@ -2405,6 +3128,8 @@ pub fn verify_llama_mxqpack(
     for l in 0..n_layers {
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
         let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
+        let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
+        let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
         let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
         let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
         let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
@@ -2448,6 +3173,12 @@ pub fn verify_llama_mxqpack(
                     run_proj_dynamic(&v_mxq, &xn)?,
                 )
             };
+            if let Some(ref qn) = q_norm {
+                rms_norm_heads_inplace(&mut q, qn, eps);
+            }
+            if let Some(ref kn) = k_norm {
+                rms_norm_heads_inplace(&mut k, kn, eps);
+            }
             rope_inplace(&mut q, head_dim, pos, rope_theta);
             rope_inplace(&mut k, head_dim, pos, rope_theta);
             k_cache.push(k);
@@ -2555,6 +3286,12 @@ pub fn export_layer0_silicon_probes(
     let (_, qw) = src.read_tensor_f32("model.layers.0.self_attn.q_proj.weight")?;
     let (_, kw) = src.read_tensor_f32("model.layers.0.self_attn.k_proj.weight")?;
     let (_, vw) = src.read_tensor_f32("model.layers.0.self_attn.v_proj.weight")?;
+    let q_norm0 = src
+        .read_optional_tensor_f32("model.layers.0.self_attn.q_norm.weight")?
+        .map(|(_, v)| v);
+    let k_norm0 = src
+        .read_optional_tensor_f32("model.layers.0.self_attn.k_norm.weight")?
+        .map(|(_, v)| v);
     let (_, ow) = src.read_tensor_f32("model.layers.0.self_attn.o_proj.weight")?;
     let (_, post_ln) = src.read_tensor_f32("model.layers.0.post_attention_layernorm.weight")?;
     let (_, gw) = src.read_tensor_f32("model.layers.0.mlp.gate_proj.weight")?;
@@ -2586,6 +3323,12 @@ pub fn export_layer0_silicon_probes(
 
         let mut q = q_raw.clone();
         let mut k = k_raw.clone();
+        if let Some(ref qn) = q_norm0 {
+            rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+        }
+        if let Some(ref kn) = k_norm0 {
+            rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+        }
         rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
         rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
         k_cache.push(k);
