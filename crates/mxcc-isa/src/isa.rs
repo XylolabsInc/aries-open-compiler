@@ -43,6 +43,9 @@ pub const DEP_SRAM_REGION: u16 = 0xc000; // SRAM_08 region hazard/coherency trac
 pub const DEP_CH3_COMMIT_FLAG: u32 = 0x04_0000;
 /// `MAC_EXEC reg6` bit-14 flag selecting W4xA8 weight unpacking (2048B per 64x64 tile).
 pub const MAC_WEIGHT_W4_FLAG: u32 = 0x4000;
+/// `MAC_EXEC reg6` bit-15 flag selecting W2xA8 weight unpacking (1024B per 64x64 tile:
+/// 4 signed 2-bit two's-complement weights `{-2,-1,0,+1}` per byte LSB->MSB across 4 OCs).
+pub const MAC_WEIGHT_W2_FLAG: u32 = 0x8000;
 
 /// Raw 64-bit little-endian ARIES instruction word `(lo, hi)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
