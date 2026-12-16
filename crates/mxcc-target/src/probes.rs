@@ -11,8 +11,9 @@ use mxcc_container::*;
 use mxcc_isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
-    MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_DUMMY_SCRATCH,
-    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
+    MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
+    SRAM_DUMMY_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap,
+    encode_stream,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_HW_Q7_OFFSET, align_up, decode_post_mac_params, encode_post_mac_params_direct,
@@ -417,10 +418,11 @@ fn emit_single_tile_gemm_body(
 }
 
 /// Emit a verified multi-tile `1 x K x N` GEMM (`K >= 128` even multiple of 128, `N` multiple of 64)
-/// using 2-pass Bank-A (even K-tiles) + Bank-B (odd K-tiles) on-chip K-accumulation and double-
-/// buffered weight & output SRAM banks (`0x00b0_0000`/`0x00b2_0000` and `0x0000_0000`/`0x0030_0000`).
+/// Emit multi-tile `M = 1, K >= 128, N >= 64` GEMM body supporting native W8 (`8`), W4 (`4`), and
+/// W2 (`2`) weight modes using 2-pass Bank-A (even K-tiles) + Bank-B (odd K-tiles) on-chip
+/// K-accumulation and double-buffered weight & output SRAM banks.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_multitile_gemm_m1_body(
+pub(crate) fn emit_multitile_gemm_m1_body_bits(
     insts: &mut Vec<Instruction>,
     patches: &mut PatchBuilder,
     in_addr: u64,
@@ -428,17 +430,23 @@ pub(crate) fn emit_multitile_gemm_m1_body(
     w_addr: u64,
     k_dim: usize,
     n_dim: usize,
-    is_w4: bool,
+    weight_bits: u8,
     param_base_line: u16,
 ) {
     assert!(k_dim >= 128 && k_dim.is_multiple_of(128));
     assert!(n_dim >= 64 && n_dim.is_multiple_of(64));
+    assert!(matches!(weight_bits, 2 | 4 | 8));
 
     let k_tiles = (k_dim / 64) as u32;
     let half_k = k_tiles / 2;
     let oc_tiles = (n_dim / 64) as u32;
     let bank_act_bytes = half_k * 64;
-    let tile_bytes: u32 = if is_w4 { 2048 } else { 4096 };
+    let (tile_bytes, reg6_shift, reg6_flag): (u32, u32, u32) = match weight_bits {
+        2 => (1024, 12, MAC_WEIGHT_W2_FLAG),
+        4 => (2048, 11, MAC_WEIGHT_W4_FLAG),
+        8 => (4096, 10, 0),
+        _ => unreachable!(),
+    };
     let oc_w_bytes = k_tiles * tile_bytes;
     let half_w_bytes = half_k * tile_bytes;
 
@@ -590,11 +598,7 @@ pub(crate) fn emit_multitile_gemm_m1_body(
         insts.push(Instruction::dep_first(0x3, 0, DEP_MAC_OUT, ch3_p1_wait));
         insts.push(Instruction::dep_last(0x3, 0, DEP_MAC_OUT, DEP_MAC_OUT));
 
-        let w_reg6_p1 = if is_w4 {
-            (w_bank_off << 11) | MAC_WEIGHT_W4_FLAG
-        } else {
-            w_bank_off << 10
-        };
+        let w_reg6_p1 = (w_bank_off << reg6_shift) | reg6_flag;
         insts.push(Instruction::movi(26, w_reg6_p1));
         insts.push(Instruction::mac_exec_10(
             [31, 1, 23, 0, 5, 24, 26, 0, 25, 0],
@@ -646,11 +650,7 @@ pub(crate) fn emit_multitile_gemm_m1_body(
             DEP_MAC_OUT,
         ));
 
-        let w_reg6_p2 = if is_w4 {
-            ((w_bank_off + half_w_bytes) << 11) | MAC_WEIGHT_W4_FLAG
-        } else {
-            (w_bank_off + half_w_bytes) << 10
-        };
+        let w_reg6_p2 = ((w_bank_off + half_w_bytes) << reg6_shift) | reg6_flag;
         insts.push(Instruction::movi(26, w_reg6_p2));
         insts.push(Instruction::mac_exec_10(
             [31, 1, 23, 30, 5, 24, 26, 0, 25, 0],
@@ -688,10 +688,36 @@ pub(crate) fn emit_multitile_gemm_m1_body(
     }
 }
 
+/// Emit multi-tile `M = 1, K >= 128, N >= 64` GEMM body (W4 or INT8 wrapper).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_multitile_gemm_m1_body(
+    insts: &mut Vec<Instruction>,
+    patches: &mut PatchBuilder,
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    k_dim: usize,
+    n_dim: usize,
+    is_w4: bool,
+    param_base_line: u16,
+) {
+    emit_multitile_gemm_m1_body_bits(
+        insts,
+        patches,
+        in_addr,
+        out_addr,
+        w_addr,
+        k_dim,
+        n_dim,
+        if is_w4 { 4 } else { 8 },
+        param_base_line,
+    );
+}
+
 /// Exact ARIES fixed-point GEMM reference matching `0xFF44` hardware post-MAC formula:
 /// `y_i8 = clamp(round((sum_k x[r,k]*w[o,k] + bias_i24[o]) * mult[o] * 2^-(base_shift_hw + nib[o] - 7)), -128, 127)`.
 #[allow(clippy::too_many_arguments)]
-fn cpu_ref_gemm_i8(
+pub(crate) fn cpu_ref_gemm_i8(
     x: &[i8],
     w: &[i8], // [N, K] row-major
     bias_i24: &[i32],
