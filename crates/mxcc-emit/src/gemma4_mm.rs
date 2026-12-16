@@ -3333,6 +3333,204 @@ pub fn compile_gemma4_mm_dir(
     Ok((bytes, summary))
 }
 
+pub(crate) type MmCalibChunk = (Vec<Vec<f32>>, Option<(usize, usize)>);
+
+/// Build diverse multimodal calibration chunks (vision + audio) for encoder-free unified Gemma 4
+/// models (`gemma4_unified`, e.g., 12B) where early decoder MLP layers act directly on raw pixel
+/// and waveform embeddings (`img_y/x` can be 10x–53x higher than text-only channels in layers 0–5).
+///
+/// Returns `Vec<(embeds [len, H], optional bidirectional (start, end) span)>`.
+pub(crate) fn build_unified_mm_calib_chunks(
+    src: &dyn Gemma4WeightSource,
+    cfg: &crate::gemma4::Gemma4Config,
+) -> Result<Vec<MmCalibChunk>> {
+    if cfg.has_ple() || !src.has_tensor("model.vision_embedder.patch_dense.weight") {
+        return Ok(Vec::new());
+    }
+    let (pd_shape, _) = src.read_tensor_f32("model.vision_embedder.patch_dense.weight")?;
+    let (pe_shape, _) = src.read_tensor_f32("model.vision_embedder.pos_embedding")?;
+    if pd_shape.len() != 2 || pe_shape.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let d_mm = pd_shape[0];
+    let p_dim = pd_shape[1];
+    let model_patch_size = ((p_dim / 3) as f64).sqrt().round() as usize;
+    let mm_posemb_size = pe_shape[0];
+    let audio_samples = if src.has_tensor("model.embed_audio.embedding_projection.weight") {
+        src.read_tensor_f32("model.embed_audio.embedding_projection.weight")?
+            .0
+            .get(1)
+            .copied()
+            .unwrap_or(640)
+    } else {
+        640
+    };
+    let ucfg = Gemma4UnifiedMmConfig {
+        mm_kind: Gemma4MmKind::Gemma4UnifiedMm,
+        model_name: cfg.model_name.clone(),
+        patch_size: model_patch_size / 3,
+        pooling_kernel_size: 3,
+        model_patch_size,
+        mm_embed_dim: d_mm,
+        mm_posemb_size,
+        num_soft_tokens: 280,
+        audio_samples_per_token: audio_samples,
+        text_hidden_size: cfg.hidden_size,
+        rms_norm_eps: cfg.rms_norm_eps,
+        layer_norm_eps: 1e-5,
+        image_token_id: 258_880,
+        boi_token_id: 255_999,
+        eoi_token_id: 258_882,
+        audio_token_id: 258_881,
+        boa_token_id: 256_000,
+        eoa_token_id: 258_883,
+    };
+
+    let emb_scale = cfg.embed_scale();
+    let embed_text_ids = |ids: &[usize]| -> Result<Vec<Vec<f32>>> {
+        let (_, mut rows) = src.read_rows_f32("embed_tokens.weight", ids)?;
+        for r in &mut rows {
+            for v in r.iter_mut() {
+                *v *= emb_scale;
+            }
+        }
+        Ok(rows)
+    };
+
+    // 1. Diverse 8x8 = 64 vision patches: solid flat colors, sharp edges/stripes/circles,
+    // gradients, and textured patches so both flat backgrounds and complex images stay unclipped.
+    let ps = model_patch_size;
+    let mut patches = Vec::with_capacity(64);
+    let mut positions = Vec::with_capacity(64);
+    let solid_rgb: [(f32, f32, f32); 16] = [
+        (0.16, 0.47, 0.90), // blue background
+        (0.98, 0.86, 0.12), // bright yellow
+        (0.86, 0.08, 0.08), // red
+        (0.10, 0.72, 0.22), // green
+        (1.00, 1.00, 1.00), // white
+        (0.04, 0.04, 0.04), // black
+        (0.50, 0.50, 0.50), // mid gray
+        (0.95, 0.50, 0.10), // orange
+        (0.60, 0.15, 0.85), // purple
+        (0.10, 0.80, 0.85), // cyan
+        (0.90, 0.75, 0.62), // skin tone
+        (0.35, 0.22, 0.12), // brown
+        (0.12, 0.20, 0.35), // navy
+        (0.85, 0.88, 0.92), // sky
+        (0.25, 0.40, 0.20), // foliage
+        (0.75, 0.18, 0.45), // magenta
+    ];
+    let mut rng = 0x51a7_9b3c_1d2e_4f61u64;
+    let mut next_u = || -> f32 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+    };
+    for py in 0..8usize {
+        for px in 0..8usize {
+            let idx = py * 8 + px;
+            let mut p = Vec::with_capacity(p_dim);
+            if idx < 16 {
+                let (r, g, b) = solid_rgb[idx];
+                for _ in 0..(ps * ps) {
+                    p.push(r);
+                    p.push(g);
+                    p.push(b);
+                }
+            } else if idx < 32 {
+                // High-contrast stripes, edges, and circular shapes
+                let (r0, g0, b0) = solid_rgb[idx % 16];
+                let (r1, g1, b1) = solid_rgb[(idx * 5 + 3) % 16];
+                let mode = idx % 4;
+                for y in 0..ps {
+                    for x in 0..ps {
+                        let fg = match mode {
+                            0 => y >= ps / 3 && y < (2 * ps) / 3,
+                            1 => x >= ps / 2,
+                            2 => ((x / 8) + (y / 8)) % 2 == 0,
+                            _ => {
+                                let dx = x as isize - (ps / 2) as isize;
+                                let dy = y as isize - (ps / 2) as isize;
+                                dx * dx + dy * dy <= ((ps / 3) as isize).pow(2)
+                            }
+                        };
+                        if fg {
+                            p.extend_from_slice(&[r1, g1, b1]);
+                        } else {
+                            p.extend_from_slice(&[r0, g0, b0]);
+                        }
+                    }
+                }
+            } else if idx < 48 {
+                // Smooth RGB gradients
+                let f = (idx - 32) as f32 * 0.15 + 0.5;
+                for y in 0..ps {
+                    let yf = y as f32 / (ps as f32);
+                    for x in 0..ps {
+                        let xf = x as f32 / (ps as f32);
+                        p.push((xf * f).clamp(0.0, 1.0));
+                        p.push((yf * f).clamp(0.0, 1.0));
+                        p.push(((1.0 - 0.5 * (xf + yf)) * f).clamp(0.0, 1.0));
+                    }
+                }
+            } else {
+                // Multi-frequency textures + natural-like noise
+                let fx = ((idx % 5) + 1) as f32 * 0.25;
+                let fy = (((idx / 3) % 4) + 1) as f32 * 0.25;
+                for y in 0..ps {
+                    for x in 0..ps {
+                        let s = 0.5 + 0.35 * (x as f32 * fx + y as f32 * fy).sin();
+                        let n = (next_u() - 0.5) * 0.25;
+                        p.push((s + n).clamp(0.0, 1.0));
+                        p.push((1.0 - s * 0.7 + n).clamp(0.0, 1.0));
+                        p.push((0.5 * s + 0.25 + n).clamp(0.0, 1.0));
+                    }
+                }
+            }
+            patches.push(p);
+            positions.push((px as i32, py as i32));
+        }
+    }
+    let vis_embs = forward_gemma4_unified_vision_fp32(src, &ucfg, &patches, &positions)?;
+    let mut v_chunk = embed_text_ids(&[2, 105, 2364, 107, 255_999])?;
+    let v_start = v_chunk.len();
+    v_chunk.extend(vis_embs);
+    let v_end = v_chunk.len();
+    v_chunk.extend(embed_text_ids(&[
+        258_882, 82858, 1144, 611, 1460, 528, 672, 2471, 106, 107, 105,
+    ])?);
+    let mut out = vec![(v_chunk, Some((v_start, v_end)))];
+
+    // 2. Diverse 16-frame raw waveform audio calibration chunk if unified audio embedder is present
+    if src.has_tensor("model.embed_audio.embedding_projection.weight") {
+        let mut frames = Vec::with_capacity(16);
+        for t in 0..16usize {
+            let mut fr = Vec::with_capacity(audio_samples);
+            let freq = 150.0 + (t as f32) * 180.0;
+            let amp = if t == 0 { 0.001 } else { 0.35 };
+            for s in 0..audio_samples {
+                let tm = (s as f32) / 16_000.0;
+                let sig = amp
+                    * (0.6 * (2.0 * std::f32::consts::PI * freq * tm).sin()
+                        + 0.25 * (2.0 * std::f32::consts::PI * freq * 2.0 * tm).sin()
+                        + 0.15 * (next_u() * 2.0 - 1.0));
+                fr.push(sig);
+            }
+            frames.push(fr);
+        }
+        let aud_embs = forward_gemma4_unified_audio_fp32(src, &ucfg, &frames)?;
+        let mut a_chunk = embed_text_ids(&[2, 105, 2364, 107, 256_000])?;
+        a_chunk.extend(aud_embs);
+        a_chunk.extend(embed_text_ids(&[
+            258_883, 106, 107, 105, 4368, 107, 100, 45518, 107, 101,
+        ])?);
+        out.push((a_chunk, None));
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
