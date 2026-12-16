@@ -13,10 +13,10 @@ use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f3
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     CompileLlmOptions, LlamaConfig, LlamaWeightSource, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_llama_smooth_fp32_chunks, calibrate_llama_smooth_fp32_with_opts, check_accuracy,
-    compile_file_with_outputs, compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks,
-    export_layer0_silicon_probes, load_sim_plan, parse_layer_spec, parse_proj_spec, runtime_order,
-    simulate_outputs, verify_llama_mxqpack,
+    calibrate_llama_smooth_fp32_chunks_rot, check_accuracy, compile_file_with_outputs,
+    compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks, export_layer0_silicon_probes,
+    load_sim_plan, parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs,
+    verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -336,9 +336,15 @@ enum Command {
         /// Causal chunk length when reading --calib-tokens-file (default 256).
         #[arg(long, default_value_t = 256)]
         calib_seq_len: usize,
-        /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4; 0.0 disables).
+        /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4, 0.0 with --hadamard).
         #[arg(long)]
         smooth_alpha: Option<f32>,
+        /// Enable orthogonal block Walsh-Hadamard weight+activation rotation (`H^2 = I`, default max block 2048).
+        #[arg(long)]
+        hadamard: bool,
+        /// Override max power-of-2 Walsh-Hadamard block size (implies --hadamard when > 1, default 2048).
+        #[arg(long)]
+        hadamard_block: Option<usize>,
         /// Output-channel shard count per projection for multi-core parallel dispatch (1, 2, 4, or 8).
         #[arg(long, default_value_t = 1)]
         oc_shards: usize,
@@ -1631,6 +1637,8 @@ fn main() -> Result<()> {
             calib_tokens_file,
             calib_seq_len,
             smooth_alpha,
+            hadamard,
+            hadamard_block,
             oc_shards,
             fuse_qkv_mlp,
             export_layer0_probes,
@@ -1689,6 +1697,11 @@ fn main() -> Result<()> {
                 None => Default::default(),
             };
             let collect_gptq_inputs = matches!(weight_method, WeightQuantMethod::Gptq { .. });
+            let hadamard_max_block = match hadamard_block {
+                Some(b) => b,
+                None if hadamard => 2048,
+                None => 0,
+            };
             let mut opts = CompileLlmOptions {
                 bits,
                 lm_head_bits,
@@ -1702,6 +1715,7 @@ fn main() -> Result<()> {
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
                 mixed_w8_projs: parsed_w8_projs,
+                hadamard_max_block,
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
@@ -1715,13 +1729,14 @@ fn main() -> Result<()> {
                     opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
                 }
                 let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
-                let (_, calib_data) = calibrate_llama_smooth_fp32_with_opts(
+                let (_, calib_data) = calibrate_llama_smooth_fp32_chunks_rot(
                     &model,
-                    &calib_toks,
+                    &[calib_toks.as_slice()],
                     max_layers,
                     eff_alpha,
                     opts.effective_bits_for(None, "lm_head"),
                     collect_gptq_inputs,
+                    opts.hadamard_max_block,
                 )?;
                 let (bytes, sum) =
                     compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib_data))?;
@@ -1759,13 +1774,14 @@ fn main() -> Result<()> {
                 let calib_toks_ref = parsed_calib_tokens.clone();
                 let calib_data = if let Some(ref toks) = calib_toks_ref {
                     let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
-                    let (_, cd) = calibrate_llama_smooth_fp32_chunks(
+                    let (_, cd) = calibrate_llama_smooth_fp32_chunks_rot(
                         &src,
                         &chunk_slices,
                         max_layers,
                         eff_alpha,
                         opts.effective_bits_for(None, "lm_head"),
                         collect_gptq_inputs,
+                        opts.hadamard_max_block,
                     )?;
                     Some(cd)
                 } else {
