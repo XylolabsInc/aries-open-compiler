@@ -992,6 +992,12 @@ pub fn compile_gemma4_vision_to_mxqpack(
         .map_err(|e| EmitError::Other(e.to_string()))?;
 
     if hblk > 1 {
+        if !hblk.is_power_of_two() {
+            return Err(EmitError::Other(format!(
+                "invalid hadamard_max_block {hblk}: must be 0 or a power of 2 >= 2"
+            )));
+        }
+        builder.require_hadamard_rotation();
         builder
             .add_host_tensor(
                 "hadamard_max_block",
@@ -2103,6 +2109,12 @@ pub fn compile_gemma4_audio_to_mxqpack(
         .add_config("gemma4_mm_config.json", &cfg_bytes)
         .map_err(|e| EmitError::Other(e.to_string()))?;
     if hblk > 1 {
+        if !hblk.is_power_of_two() {
+            return Err(EmitError::Other(format!(
+                "invalid hadamard_max_block {hblk}: must be 0 or a power of 2 >= 2"
+            )));
+        }
+        builder.require_hadamard_rotation();
         builder
             .add_host_tensor(
                 "hadamard_max_block",
@@ -3044,6 +3056,12 @@ pub fn compile_gemma4_unified_mm_to_mxqpack(
         .add_config("gemma4_mm_config.json", &cfg_bytes)
         .map_err(|e| EmitError::Other(e.to_string()))?;
     if hblk > 1 {
+        if !hblk.is_power_of_two() {
+            return Err(EmitError::Other(format!(
+                "invalid hadamard_max_block {hblk}: must be 0 or a power of 2 >= 2"
+            )));
+        }
+        builder.require_hadamard_rotation();
         builder
             .add_host_tensor(
                 "hadamard_max_block",
@@ -3689,6 +3707,22 @@ mod tests {
             "vision cos={}",
             vsum.sim_vs_fp32_cosine
         );
+        {
+            let vrdr = mxcc_ext::MxqPackReader::parse_v1_only(&vbytes).unwrap();
+            for ent in &vrdr.manifest.entries {
+                if ent.name.ends_with(".mxq") {
+                    let raw = vrdr.read_entry(&ent.name).unwrap();
+                    let mxq = mxcc_container::MxqFile::parse(&raw).unwrap();
+                    let rep = mxcc_isa::validate_container(&mxq);
+                    assert!(
+                        rep.is_ok() && rep.warnings().next().is_none(),
+                        "vision/{} failed validate_container: {:?}",
+                        ent.name,
+                        rep.findings
+                    );
+                }
+            }
+        }
 
         // 2. Synthetic Unified 12B MM (patch=8 -> 192 dim, d_mm=128, audio=64)
         let ucfg = Gemma4UnifiedMmConfig {
@@ -3766,6 +3800,369 @@ mod tests {
             usum.sim_vs_fp32_cosine > 0.99,
             "unified cos={}",
             usum.sim_vs_fp32_cosine
+        );
+        {
+            let urdr = mxcc_ext::MxqPackReader::parse_v1_only(&ubytes).unwrap();
+            for ent in &urdr.manifest.entries {
+                if ent.name.ends_with(".mxq") {
+                    let raw = urdr.read_entry(&ent.name).unwrap();
+                    let mxq = mxcc_container::MxqFile::parse(&raw).unwrap();
+                    let rep = mxcc_isa::validate_container(&mxq);
+                    assert!(
+                        rep.is_ok() && rep.warnings().next().is_none(),
+                        "unified/{} failed validate_container: {:?}",
+                        ent.name,
+                        rep.findings
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gemma4_mm_config_parsers_cover_vision_audio_unified_and_reject_invalid() {
+        let dir = std::env::temp_dir().join(format!("mxcc_gemma4_mm_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let e2b_path = dir.join("e2b_mm.json");
+        std::fs::write(
+            &e2b_path,
+            r#"{
+                "model_type": "gemma4",
+                "image_token_id": 258880,
+                "boi_token_id": 255999,
+                "eoi_token_id": 258882,
+                "audio_token_id": 258881,
+                "boa_token_id": 256000,
+                "eoa_token_id": 258883,
+                "text_config": {"hidden_size": 1536},
+                "vision_config": {
+                    "hidden_size": 768,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 16,
+                    "num_attention_heads": 12,
+                    "num_key_value_heads": 12,
+                    "head_dim": 64,
+                    "patch_size": 16,
+                    "pooling_kernel_size": 3,
+                    "position_embedding_size": 10240,
+                    "default_output_length": 280,
+                    "rms_norm_eps": 1e-6,
+                    "use_clipped_linears": true
+                },
+                "audio_config": {
+                    "hidden_size": 1024,
+                    "num_hidden_layers": 12,
+                    "num_attention_heads": 8,
+                    "conv_kernel_size": 5,
+                    "attention_chunk_size": 12,
+                    "attention_context_left": 13,
+                    "attention_context_right": 0,
+                    "output_proj_dims": 1536,
+                    "subsampling_conv_channels": [128, 32],
+                    "rms_norm_eps": 1e-6,
+                    "use_clipped_linears": true
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let vcfg = Gemma4VisionConfig::from_hf_config_json(&e2b_path, "e2b").unwrap();
+        assert_eq!(vcfg.hidden_size, 768);
+        assert_eq!(vcfg.patch_size, 16);
+        assert_eq!(vcfg.text_hidden_size, 1536);
+        assert!(vcfg.use_clipped_linears);
+
+        let acfg = Gemma4AudioConfig::from_hf_config_json(&e2b_path, "e2b").unwrap();
+        assert_eq!(acfg.hidden_size, 1024);
+        assert_eq!(acfg.num_hidden_layers, 12);
+        assert_eq!(acfg.context_size(), 24);
+        assert_eq!(acfg.text_hidden_size, 1536);
+
+        let g12_path = dir.join("12b_mm.json");
+        std::fs::write(
+            &g12_path,
+            r#"{
+                "model_type": "gemma4",
+                "text_config": {"hidden_size": 3840},
+                "vision_config": {
+                    "patch_size": 16,
+                    "pooling_kernel_size": 2,
+                    "hidden_size": 3840,
+                    "position_embedding_size": 10240
+                }
+            }"#,
+        )
+        .unwrap();
+        let ucfg = Gemma4UnifiedMmConfig::from_hf_config_json(&g12_path, "12b").unwrap();
+        assert_eq!(ucfg.text_hidden_size, 3840);
+        assert_eq!(ucfg.mm_embed_dim, 3840);
+
+        // Missing sections / invalid JSON must fail cleanly.
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, r#"{"model_type": "gemma4"}"#).unwrap();
+        assert!(Gemma4VisionConfig::from_hf_config_json(&empty, "x").is_err());
+        assert!(Gemma4AudioConfig::from_hf_config_json(&empty, "x").is_err());
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "not-json").unwrap();
+        assert!(Gemma4UnifiedMmConfig::from_hf_config_json(&bad, "x").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemma4_mm_audio_conformer_vision_and_unified_validate_and_12b_mmcal_works() {
+        use mxcc_container::MxqFile;
+        use mxcc_ext::{
+            ExtError, FEATURE_HADAMARD_BLOCK_V1, FLAG_HAS_HADAMARD_ROTATION, MXQP_VERSION_EXTENDED,
+            MxqPackReader,
+        };
+        use mxcc_isa::validate_container;
+
+        // 1. Calib generators produce finite tensors with expected shapes.
+        let (patches, pos) = synthetic_vision_calib_patches(6, 6, 8);
+        assert_eq!(patches.len(), 36);
+        assert_eq!(pos.len(), 36);
+        for row in &patches {
+            assert_eq!(row.len(), 3 * 8 * 8);
+            assert!(row.iter().all(|v| v.is_finite()));
+        }
+
+        let (mel, mask) = synthetic_audio_calib_mel(64);
+        assert_eq!(mel.len(), 64 * 128);
+        assert_eq!(mask.len(), 64);
+        assert!(mel.iter().all(|v| v.is_finite()));
+
+        // 2. Synthetic Audio USM Conformer (1 layer, H=128, heads=2, subsampling [4, 4] -> proj_in=128)
+        let mut st = 0xA0D1_0001u64;
+        let acfg = Gemma4AudioConfig {
+            mm_kind: Gemma4MmKind::Gemma4Audio,
+            model_name: "synth-e2b-audio".into(),
+            hidden_size: 128,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            head_dim: 64,
+            conv_kernel_size: 5,
+            attention_chunk_size: 12,
+            attention_context_left: 13,
+            attention_context_right: 0,
+            attention_logit_cap: 50.0,
+            attention_invalid_logits_value: -1e9,
+            gradient_clipping: 1e10,
+            residual_weight: 0.5,
+            output_proj_dims: 128,
+            subsampling_conv_channels: [4, 4],
+            rms_norm_eps: 1e-6,
+            use_clipped_linears: false,
+            text_hidden_size: 128,
+            audio_token_id: 258881,
+            boa_token_id: 256000,
+            eoa_token_id: 258883,
+        };
+        let mut at = HashMap::new();
+        at.insert(
+            "model.audio_tower.subsample_conv_projection.layer0.conv.weight".into(),
+            make_mat(&mut st, 4, 9, 0.08),
+        );
+        at.insert(
+            "model.audio_tower.subsample_conv_projection.layer0.norm.weight".into(),
+            (vec![4], vec![1.0; 4]),
+        );
+        at.insert(
+            "model.audio_tower.subsample_conv_projection.layer1.conv.weight".into(),
+            make_mat(&mut st, 4, 4 * 9, 0.08),
+        );
+        at.insert(
+            "model.audio_tower.subsample_conv_projection.layer1.norm.weight".into(),
+            (vec![4], vec![1.0; 4]),
+        );
+        at.insert(
+            "model.audio_tower.subsample_conv_projection.input_proj_linear.weight".into(),
+            make_mat(&mut st, 128, 128, 0.08),
+        );
+        for k in [
+            "feed_forward1.pre_layer_norm.weight",
+            "feed_forward1.post_layer_norm.weight",
+            "norm_pre_attn.weight",
+            "norm_post_attn.weight",
+            "lconv1d.pre_layer_norm.weight",
+            "lconv1d.conv_norm.weight",
+            "feed_forward2.pre_layer_norm.weight",
+            "feed_forward2.post_layer_norm.weight",
+            "norm_out.weight",
+        ] {
+            at.insert(
+                format!("model.audio_tower.layers.0.{k}"),
+                (vec![128], vec![1.0; 128]),
+            );
+        }
+        at.insert(
+            "model.audio_tower.layers.0.self_attn.per_dim_scale".into(),
+            (vec![64], vec![0.5; 64]),
+        );
+        at.insert(
+            "model.audio_tower.layers.0.lconv1d.depthwise_conv1d.weight".into(),
+            make_mat(&mut st, 128, 5, 0.08),
+        );
+        for (sub, r, c) in [
+            ("feed_forward1.ffw_layer_1.weight", 512, 128),
+            ("feed_forward1.ffw_layer_2.weight", 128, 512),
+            ("self_attn.q_proj.weight", 128, 128),
+            ("self_attn.k_proj.weight", 128, 128),
+            ("self_attn.v_proj.weight", 128, 128),
+            ("self_attn.post.weight", 128, 128),
+            ("self_attn.relative_k_proj.weight", 128, 128),
+            ("lconv1d.linear_start.weight", 256, 128),
+            ("lconv1d.linear_end.weight", 128, 128),
+            ("feed_forward2.ffw_layer_1.weight", 512, 128),
+            ("feed_forward2.ffw_layer_2.weight", 128, 512),
+        ] {
+            at.insert(
+                format!("model.audio_tower.layers.0.{sub}"),
+                make_mat(&mut st, r, c, 0.06),
+            );
+        }
+        at.insert(
+            "model.audio_tower.output_proj.weight".into(),
+            make_mat(&mut st, 128, 128, 0.08),
+        );
+        at.insert(
+            "model.audio_tower.output_proj.bias".into(),
+            (vec![128], vec![0.0; 128]),
+        );
+        at.insert(
+            "model.embed_audio.embedding_projection.weight".into(),
+            make_mat(&mut st, 128, 128, 0.08),
+        );
+        let asrc = SyntheticMmSource {
+            text_cfg: dummy_text_cfg(128),
+            tensors: at,
+        };
+
+        // Compile non-Hadamard (MXQP v1) and verify EVERY emitted .mxq passes validate_container (0 errors, 0 warnings).
+        let opts_v1 = CompileGemma4MmOptions {
+            oc_shards: 2,
+            hadamard_max_block: 0,
+            core_mode: CoreMode::Single,
+        };
+        let (abytes_v1, asum_v1) = compile_gemma4_audio_to_mxqpack(&asrc, &acfg, &opts_v1).unwrap();
+        assert!(asum_v1.sim_vs_fp32_cosine > 0.99);
+        let ardr_v1 = MxqPackReader::parse_v1_only(&abytes_v1).expect("audio v1");
+        let mut aud_mxqs = 0usize;
+        for ent in &ardr_v1.manifest.entries {
+            if ent.name.ends_with(".mxq") {
+                let raw = ardr_v1.read_entry(&ent.name).unwrap();
+                let mxq = MxqFile::parse(&raw).unwrap();
+                let rep = validate_container(&mxq);
+                assert!(
+                    rep.is_ok() && rep.warnings().next().is_none(),
+                    "audio/{} failed validate_container: {:?}",
+                    ent.name,
+                    rep.findings
+                );
+                aud_mxqs += 1;
+            }
+        }
+        assert_eq!(aud_mxqs, asum_v1.subgraphs);
+
+        // Compile with --hadamard -> MXQP v2 rejected by v1-only parser!
+        let opts_v2 = CompileGemma4MmOptions {
+            oc_shards: 2,
+            hadamard_max_block: 128,
+            core_mode: CoreMode::Single,
+        };
+        let (abytes_v2, _) = compile_gemma4_audio_to_mxqpack(&asrc, &acfg, &opts_v2).unwrap();
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&abytes_v2),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let ardr_v2 = MxqPackReader::parse(&abytes_v2).expect("audio v2");
+        assert_ne!(ardr_v2.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert_eq!(
+            ardr_v2.manifest.required_features,
+            vec![FEATURE_HADAMARD_BLOCK_V1.to_string()]
+        );
+
+        // 3. 12B unified mmcal calibration chunks cover both vision (bidirectional span) & audio,
+        //    and return empty on PLE E2B models.
+        let mut ut = HashMap::new();
+        ut.insert(
+            "model.vision_embedder.patch_ln1.weight".into(),
+            (vec![192], vec![1.0; 192]),
+        );
+        ut.insert(
+            "model.vision_embedder.patch_ln1.bias".into(),
+            (vec![192], vec![0.0; 192]),
+        );
+        ut.insert(
+            "model.vision_embedder.patch_dense.weight".into(),
+            make_mat(&mut st, 128, 192, 0.08),
+        );
+        ut.insert(
+            "model.vision_embedder.patch_dense.bias".into(),
+            (vec![128], vec![0.0; 128]),
+        );
+        ut.insert(
+            "model.vision_embedder.patch_ln2.weight".into(),
+            (vec![128], vec![1.0; 128]),
+        );
+        ut.insert(
+            "model.vision_embedder.patch_ln2.bias".into(),
+            (vec![128], vec![0.0; 128]),
+        );
+        ut.insert(
+            "model.vision_embedder.pos_embedding".into(),
+            make_mat(&mut st, 32, 128, 0.05),
+        );
+        ut.insert(
+            "model.vision_embedder.pos_norm.weight".into(),
+            (vec![128], vec![1.0; 128]),
+        );
+        ut.insert(
+            "model.vision_embedder.pos_norm.bias".into(),
+            (vec![128], vec![0.0; 128]),
+        );
+        ut.insert(
+            "model.embed_vision.embedding_projection.weight".into(),
+            make_mat(&mut st, 128, 128, 0.08),
+        );
+        ut.insert(
+            "model.embed_audio.embedding_projection.weight".into(),
+            make_mat(&mut st, 128, 64, 0.08),
+        );
+        ut.insert(
+            "embed_tokens.weight".into(),
+            make_mat(&mut st, 64, 128, 0.1),
+        );
+        let cfg12 = dummy_text_cfg(128);
+        let usrc = SyntheticMmSource {
+            text_cfg: cfg12.clone(),
+            tensors: ut,
+        };
+        let chunks = build_unified_mm_calib_chunks(&usrc, &cfg12).expect("12b mmcal chunks");
+        assert!(
+            chunks.len() >= 2,
+            "expected vision + audio calibration chunks, got {}",
+            chunks.len()
+        );
+        assert!(
+            chunks.iter().any(|(_, bidir)| bidir.is_some()),
+            "expected at least one bidirectional vision span chunk"
+        );
+        for (seq, _) in &chunks {
+            assert!(!seq.is_empty());
+            for row in seq {
+                assert_eq!(row.len(), 128);
+                assert!(row.iter().all(|v| v.is_finite()));
+            }
+        }
+        // PLE E2B model must return empty unified mmcal chunks.
+        let e2b_cfg = Gemma4Config::synthetic_e2b_tiny();
+        assert!(
+            build_unified_mm_calib_chunks(&usrc, &e2b_cfg)
+                .unwrap()
+                .is_empty()
         );
     }
 }

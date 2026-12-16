@@ -1989,6 +1989,13 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
     host_tensors_emitted += 2;
 
     if opts.hadamard_max_block > 1 {
+        if !opts.hadamard_max_block.is_power_of_two() {
+            return Err(EmitError::Other(format!(
+                "invalid hadamard_max_block {}: must be 0 or a power of 2 >= 2",
+                opts.hadamard_max_block
+            )));
+        }
+        builder.require_hadamard_rotation();
         let blk_f = opts.hadamard_max_block as f32;
         builder
             .add_host_tensor(
@@ -4143,5 +4150,319 @@ mod tests {
             eval_12b.mean_logit_cosine,
             eval_12b.mean_kl_div
         );
+    }
+
+    #[test]
+    fn gemma4_config_parses_e2b_e4b_12b_and_rejects_invalid_json() {
+        let dir = std::env::temp_dir().join(format!("mxcc_gemma4_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let e2b_path = dir.join("e2b.json");
+        let e2b_layers: Vec<&str> = (0..35)
+            .map(|i| {
+                if i % 5 == 4 {
+                    "full_attention"
+                } else {
+                    "sliding_attention"
+                }
+            })
+            .collect();
+        std::fs::write(
+            &e2b_path,
+            serde_json::json!({
+                "model_type": "gemma4",
+                "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": 1536,
+                    "intermediate_size": 6144,
+                    "num_hidden_layers": 35,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 1,
+                    "head_dim": 256,
+                    "global_head_dim": 512,
+                    "vocab_size": 262144,
+                    "vocab_size_per_layer_input": 262144,
+                    "hidden_size_per_layer_input": 256,
+                    "num_kv_shared_layers": 20,
+                    "use_double_wide_mlp": true,
+                    "sliding_window": 512,
+                    "rms_norm_eps": 1e-6,
+                    "final_logit_softcapping": 30.0,
+                    "tie_word_embeddings": true,
+                    "layer_types": e2b_layers,
+                    "rope_parameters": {
+                        "sliding_attention": {"rope_theta": 10000.0, "partial_rotary_factor": 1.0},
+                        "full_attention": {"rope_theta": 1000000.0, "partial_rotary_factor": 0.25}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(is_gemma4_config_json(&e2b_path));
+        let e2b = Gemma4Config::from_hf_config_json(&e2b_path, "e2b").unwrap();
+        assert!(e2b.has_ple());
+        assert_eq!(e2b.first_kv_shared_layer(), 15);
+        assert!(e2b.is_kv_shared_layer(15));
+        assert!(!e2b.is_kv_shared_layer(14));
+        assert_eq!(e2b.layer_intermediate_size(0), 6144);
+        assert_eq!(e2b.layer_intermediate_size(15), 12288);
+        assert_eq!(e2b.layer_head_dim(0), 256);
+        assert_eq!(e2b.layer_head_dim(4), 512);
+        assert!((e2b.full_partial_rotary_factor - 0.25).abs() < 1e-6);
+
+        let e4b_path = dir.join("e4b.json");
+        let e4b_layers: Vec<&str> = (0..42)
+            .map(|i| {
+                if i % 6 == 5 {
+                    "full_attention"
+                } else {
+                    "sliding_attention"
+                }
+            })
+            .collect();
+        std::fs::write(
+            &e4b_path,
+            serde_json::json!({
+                "model_type": "gemma4",
+                "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": 2560,
+                    "intermediate_size": 10240,
+                    "num_hidden_layers": 42,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "global_head_dim": 512,
+                    "vocab_size": 262144,
+                    "vocab_size_per_layer_input": 262144,
+                    "hidden_size_per_layer_input": 256,
+                    "num_kv_shared_layers": 18,
+                    "use_double_wide_mlp": false,
+                    "sliding_window": 512,
+                    "rms_norm_eps": 1e-6,
+                    "layer_types": e4b_layers
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let e4b = Gemma4Config::from_hf_config_json(&e4b_path, "e4b").unwrap();
+        assert!(e4b.has_ple());
+        assert_eq!(e4b.first_kv_shared_layer(), 24);
+        assert_eq!(e4b.layer_intermediate_size(30), 10240);
+
+        let g12_path = dir.join("12b.json");
+        let g12_layers: Vec<&str> = (0..48)
+            .map(|i| {
+                if i % 6 == 5 {
+                    "full_attention"
+                } else {
+                    "sliding_attention"
+                }
+            })
+            .collect();
+        std::fs::write(
+            &g12_path,
+            serde_json::json!({
+                "model_type": "gemma4",
+                "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": 3840,
+                    "intermediate_size": 15360,
+                    "num_hidden_layers": 48,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 8,
+                    "num_global_key_value_heads": 2,
+                    "head_dim": 256,
+                    "global_head_dim": 512,
+                    "vocab_size": 262144,
+                    "hidden_size_per_layer_input": 0,
+                    "attention_k_eq_v": true,
+                    "layer_types": g12_layers
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let g12 = Gemma4Config::from_hf_config_json(&g12_path, "12b").unwrap();
+        assert!(!g12.has_ple());
+        assert!(!g12.layer_k_eq_v(0));
+        assert!(g12.layer_k_eq_v(5));
+        assert_eq!(g12.layer_kv_heads(0), 8);
+        assert_eq!(g12.layer_kv_heads(5), 2);
+
+        // Mismatched layer_types length must return Err cleanly.
+        let mismatch_path = dir.join("mismatch.json");
+        std::fs::write(
+            &mismatch_path,
+            r#"{"model_type":"gemma4","text_config":{"hidden_size":1536,"intermediate_size":6144,"num_hidden_layers":4,"num_attention_heads":8,"num_key_value_heads":1,"head_dim":256,"vocab_size":262144,"layer_types":["sliding_attention","full_attention"]}}"#,
+        )
+        .unwrap();
+        assert!(Gemma4Config::from_hf_config_json(&mismatch_path, "mm").is_err());
+
+        // Non-Gemma4, malformed, and missing files must fail cleanly.
+        let llama_path = dir.join("llama.json");
+        std::fs::write(
+            &llama_path,
+            r#"{"model_type": "llama", "hidden_size": 4096}"#,
+        )
+        .unwrap();
+        assert!(!is_gemma4_config_json(&llama_path));
+
+        let bad_path = dir.join("bad.json");
+        std::fs::write(&bad_path, "{not valid json").unwrap();
+        assert!(!is_gemma4_config_json(&bad_path));
+        assert!(Gemma4Config::from_hf_config_json(&bad_path, "bad").is_err());
+
+        let missing_fields = dir.join("missing.json");
+        std::fs::write(&missing_fields, r#"{"model_type": "gemma4"}"#).unwrap();
+        assert!(Gemma4Config::from_hf_config_json(&missing_fields, "m").is_err());
+        assert!(Gemma4Config::from_hf_config_json(&dir.join("nope.json"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gemma4_ple_kv_sharing_rope_norm_geglu_and_softcap_invariants() {
+        let e2b = Gemma4Config::synthetic_e2b_tiny();
+        assert!(e2b.has_ple());
+        assert!((e2b.embed_scale() - (e2b.hidden_size as f32).sqrt()).abs() < 1e-6);
+        assert!(!e2b.is_full_layer(0));
+        assert!(e2b.is_full_layer(1));
+        assert!(!e2b.is_kv_shared_layer(0));
+        assert!(!e2b.is_kv_shared_layer(1));
+        assert!(e2b.is_kv_shared_layer(2));
+        assert!(e2b.is_kv_shared_layer(3));
+        assert_eq!(e2b.kv_source_layer(2), 0);
+        assert_eq!(e2b.kv_source_layer(3), 1);
+
+        // Proportional RoPE preserves per-head L2 norm and leaves unrotated tail intact.
+        let mut q = vec![0.0f32; 256];
+        for (i, slot) in q.iter_mut().enumerate() {
+            *slot = ((i as f32 * 0.17).sin()) * 1.5;
+        }
+        let orig = q.clone();
+        let norm_before: f64 = orig.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        gemma4_rope_inplace(&mut q, 128, 7, 1_000_000.0, Some(0.25));
+        let norm_after: f64 = q.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        assert!((norm_before - norm_after).abs() / norm_before < 1e-5);
+        // Unrotated middle lanes of head 0 ([16..64] and [80..128] for head_dim=128, rot=32) unchanged.
+        for i in 16..64 {
+            assert_eq!(q[i].to_bits(), orig[i].to_bits());
+        }
+
+        // V-norm normalizes each head to unit RMS.
+        let mut v = vec![3.0f32; 128];
+        gemma4_v_norm_heads_inplace(&mut v, 64, 1e-6);
+        assert!((v[0] - 1.0).abs() < 1e-4);
+
+        // GeGLU & logit softcapping bounds.
+        let g = geglu_f32(&[0.0, 2.0, -2.0], &[1.0, 3.0, 3.0]);
+        assert!(g[0].abs() < 1e-6);
+        assert!(g[1] > 5.0);
+        assert!(g[2].abs() < 0.2);
+
+        let mut logits = vec![-1000.0f32, 0.0, 30.0, 1000.0];
+        softcap_logits_inplace(&mut logits, 30.0);
+        assert!(logits[0] > -30.001 && logits[0] < -29.99);
+        assert!(logits[1].abs() < 1e-6);
+        assert!(logits[3] < 30.001 && logits[3] > 29.99);
+    }
+
+    #[test]
+    fn gemma4_emitted_subgraphs_pass_mxcc_validate_and_mxqp_v2_hadamard_guard() {
+        use mxcc_ext::{
+            ExtError, FEATURE_HADAMARD_BLOCK_V1, FLAG_HAS_HADAMARD_ROTATION, MXQP_VERSION,
+            MXQP_VERSION_EXTENDED,
+        };
+
+        let e2b = SyntheticGemma4Model::generate(Gemma4Config::synthetic_e2b_tiny(), 0x6E_04_01);
+        let m12 = SyntheticGemma4Model::generate(Gemma4Config::synthetic_12b_tiny(), 0x6E_04_12);
+
+        // 1. Non-Hadamard Single E2B -> MXQP v1 + every emitted .mxq passes validate_container (0 errors, 0 warnings).
+        let opts_v1 = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            oc_shards: 2,
+            fuse_qkv_mlp: true,
+            hadamard_max_block: 0,
+            ..Default::default()
+        };
+        let (pack_e2b_v1, sum_e2b) =
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_v1, None).expect("compile e2b v1");
+        let rdr_v1 = MxqPackReader::parse_v1_only(&pack_e2b_v1).expect("non-hadamard is MXQP v1");
+        assert_eq!(rdr_v1.header.version, MXQP_VERSION);
+        let mut validated = 0usize;
+        for ent in &rdr_v1.manifest.entries {
+            if ent.name.ends_with(".mxq") {
+                let raw = rdr_v1.read_entry(&ent.name).unwrap();
+                let mxq = MxqFile::parse(&raw).unwrap();
+                let rep = validate_container(&mxq);
+                assert!(
+                    rep.is_ok() && rep.warnings().next().is_none(),
+                    "E2B/{} failed validate_container: {:?}",
+                    ent.name,
+                    rep.findings
+                );
+                validated += 1;
+            }
+        }
+        assert_eq!(validated, sum_e2b.subgraphs_emitted);
+
+        // 2. Hadamard 12B -> MXQP v2 rejected by v1-only parser + every emitted .mxq valid.
+        let opts_v2 = CompileLlmOptions {
+            hadamard_max_block: 2048,
+            ..opts_v1.clone()
+        };
+        let (pack_12b_v2, sum_12b) =
+            compile_gemma4_to_mxqpack_calibrated(&m12, &opts_v2, None).expect("compile 12b v2");
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&pack_12b_v2),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let rdr_v2 = MxqPackReader::parse(&pack_12b_v2).expect("v2 parse");
+        assert_eq!(rdr_v2.header.version, MXQP_VERSION_EXTENDED);
+        assert_ne!(rdr_v2.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert_eq!(
+            rdr_v2.manifest.required_features,
+            vec![FEATURE_HADAMARD_BLOCK_V1.to_string()]
+        );
+        let mut validated_12 = 0usize;
+        for ent in &rdr_v2.manifest.entries {
+            if ent.name.ends_with(".mxq") {
+                let raw = rdr_v2.read_entry(&ent.name).unwrap();
+                let mxq = MxqFile::parse(&raw).unwrap();
+                let rep = validate_container(&mxq);
+                assert!(
+                    rep.is_ok() && rep.warnings().next().is_none(),
+                    "12B/{} failed validate_container: {:?}",
+                    ent.name,
+                    rep.findings
+                );
+                validated_12 += 1;
+            }
+        }
+        assert_eq!(validated_12, sum_12b.subgraphs_emitted);
+
+        // 3. Invalid non-power-of-two hadamard_max_block returns Err.
+        let bad_opts = CompileLlmOptions {
+            hadamard_max_block: 96,
+            ..opts_v1
+        };
+        assert!(compile_gemma4_to_mxqpack_calibrated(&m12, &bad_opts, None).is_err());
+
+        // 4. Layer-0 probe export produces valid .mxq files with high FP32-vs-sim cosine.
+        let pdir = std::env::temp_dir().join(format!("mxcc_gemma4_l0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pdir);
+        let cosines = export_gemma4_layer0_probes(&e2b, &pack_e2b_v1, &[3, 17, 42], &pdir)
+            .expect("export layer0 probes");
+        assert!(!cosines.is_empty());
+        for (name, cos) in &cosines {
+            assert!(*cos > 0.95, "Layer-0 probe {name} low cosine={cos}");
+        }
+        assert!(pdir.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&pdir);
     }
 }
