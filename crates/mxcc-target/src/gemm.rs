@@ -514,6 +514,7 @@ fn emit_one_oc_tile_step(
     is_first_global: bool,
     wait_param_reload: bool,
     is_last_global: bool,
+    is_global: bool,
 ) {
     let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(bits, knobs);
     let out_sram = if bank_parity == 0 {
@@ -552,7 +553,9 @@ fn emit_one_oc_tile_step(
             SRAM_WEIGHT_B1
         };
 
-        // 1. Load this K-chunk's weights via 2D u=1 DMA (line len = 2048B W4 / 4096B INT8 <= AXI4 4 KiB)
+        // 1. Load this K-chunk's weights via 2D u=1 DMA (line len = 2048B W4 / 4096B INT8 <= AXI4 4 KiB).
+        // In Global4/Global8 local streams, every u=1 Weight SRAM load must fence through local
+        // CTRL_70 (0x0840/0x0840) + DMA_SYNC(u=1) before releasing MAC_W (0x0042).
         insts.push(Instruction::movi_pair(
             41,
             42,
@@ -560,15 +563,35 @@ fn emit_one_oc_tile_step(
             tile_bytes as u16,
         ));
         insts.push(Instruction::movi(43, w_sram_dst));
-        insts.push(Instruction::dep_first(
-            0x0,
-            0,
-            DEP_DMA_SYS_LOAD | DEP_MAC1,
-            DEP_DMA_SYS_LOAD | DEP_MAC1,
-        ));
-        let w_dma = insts.len();
-        insts.push(Instruction::dma_load_1d(34, 43, 41, 42));
-        patches.dma_load(w_addr, w_dma);
+        if is_global {
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                0x0800 | DEP_DMA_SYS_LOAD,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+            ));
+            let w_dma = insts.len();
+            insts.push(Instruction::dma_load_1d(34, 43, 41, 42));
+            patches.dma_load(w_addr, w_dma);
+            insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                0x0800 | DEP_DMA_SYS_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(1));
+        } else {
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+            ));
+            let w_dma = insts.len();
+            insts.push(Instruction::dma_load_1d(34, 43, 41, 42));
+            patches.dma_load(w_addr, w_dma);
+        }
         insts.push(Instruction::alu_add_imm(34, 34, chunk_w_bytes));
 
         // 2. Pass A (Bank A: even K-tiles of this chunk)
@@ -794,6 +817,7 @@ fn emit_general_gemm_m1_body(
     oc_tiles: usize,
     bits: u8,
     knobs: AriesGemmIsaKnobs,
+    is_global: bool,
 ) {
     let k_tiles = (k_pad / 64) as u32;
     let total_even_k = k_tiles.div_ceil(2);
@@ -923,19 +947,15 @@ fn emit_general_gemm_m1_body(
             insts.push(Instruction::dma_sync(4));
         }
 
-        // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB).
+        // Reload this chunk's 0xFF44 params into 0x0090_0000 via 2D u=1 DMA (512B/line <= AXI4 4 KiB),
+        // then drain u=1 into u=3 via DMA_SYNC(u=1) (04000000_01400040 -> 0c200000_00010000).
         let p_wait = if global_done > 0 {
             DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD
         } else {
             DEP_DMA_SYS_LOAD
         };
         insts.push(Instruction::movi_pair(41, 42, chunk_oc as u16, 512));
-        insts.push(Instruction::dep_first(
-            0x0,
-            0,
-            DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
-            p_wait,
-        ));
+        insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, p_wait));
         let p_dma = insts.len();
         insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
         patches.dma_load(p_addr, p_dma);
@@ -943,6 +963,15 @@ fn emit_general_gemm_m1_body(
         insts.push(Instruction::movi(31, 0)); // reset param 64B-line ptr to 0 for this chunk
 
         insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+        insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+        insts.push(Instruction::dep_first(
+            0x0,
+            0,
+            DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+            DEP_DMA_SYS_LOAD,
+        ));
+        insts.push(Instruction::dma_sync(1));
+
         insts.push(Instruction::movi(62, 0));
         let p_sync_sig = if global_done > 0 {
             DEP_SYNC_ACT_MAC | DEP_MAC_OUT
@@ -965,7 +994,7 @@ fn emit_general_gemm_m1_body(
             let is_last = oc_tiles == 1;
             emit_one_oc_tile_step(
                 insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 0, true, false,
-                is_last,
+                is_last, is_global,
             );
             cur += 1;
         } else {
@@ -983,6 +1012,7 @@ fn emit_general_gemm_m1_body(
                 false,
                 true,
                 is_last,
+                is_global,
             );
             cur += 1;
         }
@@ -992,7 +1022,7 @@ fn emit_general_gemm_m1_body(
         if cur < loop_end_raw && (cur % 2 == 1) {
             emit_one_oc_tile_step(
                 insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 1, false, false,
-                false,
+                false, is_global,
             );
             cur += 1;
         }
@@ -1004,11 +1034,11 @@ fn emit_general_gemm_m1_body(
             let loop_pc = (insts.len() * 8) as u32;
             emit_one_oc_tile_step(
                 insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 0, false, false,
-                false,
+                false, is_global,
             );
             emit_one_oc_tile_step(
                 insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 1, false, false,
-                false,
+                false, is_global,
             );
             insts.push(Instruction::branch_lt(5, 45, loop_pc));
             cur += pairs * 2;
@@ -1029,6 +1059,7 @@ fn emit_general_gemm_m1_body(
                 false,
                 false,
                 is_last,
+                is_global,
             );
             cur += 1;
         }
@@ -1066,6 +1097,7 @@ fn emit_general_gemm_m1_stream(
         n_pad / 64,
         bits,
         knobs,
+        false,
     );
     emit_epilogue(&mut insts);
     (insts, patches.finish())
@@ -1452,6 +1484,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                             tile_count,
                             spec.bits,
                             spec.knobs,
+                            true,
                         );
                         emit_global_local_epilogue(&mut linsts, true);
                         raw_locals.push((linsts, lpatches.finish()));
@@ -2238,6 +2271,7 @@ mod tests {
             ("g4_256x10880_w4", 256, 10880, 4, CoreMode::Global4, 5, 5),
             ("g8_64x512_w2", 64, 512, 2, CoreMode::Global8, 10, 10),
             ("g8_256x512_w4", 256, 512, 4, CoreMode::Global8, 10, 10),
+            ("g8_4096x512_w4", 4096, 512, 4, CoreMode::Global8, 10, 10),
             ("g8_256x10880_w4", 256, 10880, 4, CoreMode::Global8, 10, 10),
         ];
 
