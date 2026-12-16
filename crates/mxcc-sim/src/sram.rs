@@ -32,6 +32,8 @@ pub const GLOBAL_SCRATCH_START: u32 = 0x08c0_0000;
 pub const GLOBAL_SCRATCH_END: u32 = 0x08c2_0000;
 pub const CLUSTER_L2_START: u32 = 0x0900_0000;
 pub const CLUSTER_L2_END: u32 = 0x0a00_0000;
+pub const BCAST_PARAM_START: u32 = 0x0b90_0000;
+pub const BCAST_PARAM_END: u32 = 0x0b92_0000;
 pub const BCAST_SCRATCH_START: u32 = 0x0bc0_0000;
 pub const BCAST_SCRATCH_END: u32 = 0x0bc2_0000;
 
@@ -239,6 +241,19 @@ impl ClusterSram {
         let end = local_addr.checked_add(len_u32)?;
         if local_addr >= LOCAL_IMEM_START && end <= LOCAL_IMEM_END {
             Some((core_idx, local_addr))
+        } else {
+            None
+        }
+    }
+
+    /// If `addr` targets the cluster Param SRAM broadcast aperture
+    /// (`0x0b90_0000..0x0b92_0000`), returns the corresponding local Param SRAM address
+    /// (`0x0090_0000 + offset`) written simultaneously to all 4 local cores in the cluster.
+    pub fn decode_bcast_param_aperture(addr: u32, len: usize) -> Option<u32> {
+        let len_u32 = u32::try_from(len).ok()?;
+        let end = addr.checked_add(len_u32)?;
+        if addr >= BCAST_PARAM_START && end <= BCAST_PARAM_END {
+            Some(LOCAL_PARAM_START + (addr - BCAST_PARAM_START))
         } else {
             None
         }

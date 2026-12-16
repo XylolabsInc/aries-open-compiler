@@ -1310,6 +1310,13 @@ impl AriesVm {
                             .timeline
                             .record_scalar(cal);
                     }
+                    // Local u=1 (DMA_SYS_LOAD) Weight SRAM fence inside Global4/Global8 local core
+                    (0, 0x0840, 0x0840) => {
+                        self.clusters[cl].local_cores[lc].timeline.record_fence();
+                        self.clusters[cl].local_cores[lc]
+                            .timeline
+                            .record_scalar(cal);
+                    }
                     _ => {
                         return Err(SimError::UnsupportedSubOp {
                             core: core_name,

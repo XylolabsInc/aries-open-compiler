@@ -204,6 +204,120 @@ pub fn unpack_weights_aries_int4(
     unpack_weights_aries_int4_with_interleave(packed, oc, ic, kh, kw, false)
 }
 
+/// Pack signed INT2 weights (`[-2, 1]`) into ARIES native `0xFF4C` 64x64 W2 layout (`1024` bytes/tile).
+///
+/// Verified on live MLA100 silicon (`p2_03b_mac_r6_bit15_8000`, `regs[6] = 0x8000`): within each
+/// `ic` row (`0..64`), 4 consecutive output channels pack into `byte[ic * 16 + c]` (`c = 0..16`)
+/// from LSB to MSB in 2-bit two's complement (`0b00=0, 0b01=+1, 0b10=-2, 0b11=-1`).
+pub fn pack_weights_aries_int2_with_interleave(
+    q: &[i8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<u8> {
+    let i8_tiled = pack_weights_aries_int8(q, oc, ic, kh, kw, bank_interleave_fc);
+    let mut out = Vec::with_capacity(i8_tiled.len() / 4);
+    for row64 in i8_tiled.as_chunks::<64>().0 {
+        for c in 0..16 {
+            let w0 = (row64[4 * c] as i8).clamp(-2, 1) as u8 & 0x03;
+            let w1 = (row64[4 * c + 1] as i8).clamp(-2, 1) as u8 & 0x03;
+            let w2 = (row64[4 * c + 2] as i8).clamp(-2, 1) as u8 & 0x03;
+            let w3 = (row64[4 * c + 3] as i8).clamp(-2, 1) as u8 & 0x03;
+            out.push(w0 | (w1 << 2) | (w2 << 4) | (w3 << 6));
+        }
+    }
+    out
+}
+
+/// Pack signed INT2 weights (`[-2, 1]`) into ARIES native `0xFF4C` W2 layout without bank interleave.
+pub fn pack_weights_aries_int2(q: &[i8], oc: usize, ic: usize, kh: usize, kw: usize) -> Vec<u8> {
+    pack_weights_aries_int2_with_interleave(q, oc, ic, kh, kw, false)
+}
+
+/// Unpack ARIES `0xFF4C` W2 tiled weights back into `[OC, IC, KH, KW]` signed `i8` in `[-2, 1]`.
+pub fn unpack_weights_aries_int2_with_interleave(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<i8> {
+    let mut i8_tiled = vec![0u8; packed.len() * 4];
+    for (row_idx, row16) in packed.as_chunks::<16>().0.iter().enumerate() {
+        let base = row_idx * 64;
+        for c in 0..16 {
+            let b = row16[c];
+            for k in 0..4 {
+                let bits = (b >> (2 * k)) & 0x03;
+                let signed = ((bits << 6) as i8) >> 6;
+                i8_tiled[base + 4 * c + k] = signed as u8;
+            }
+        }
+    }
+    unpack_weights_aries_int8(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc)
+}
+
+/// Unpack INT2 tiled weights back into `[OC, IC, KH, KW]` signed `i8` values in `[-2, 1]`.
+pub fn unpack_weights_aries_int2(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+) -> Vec<i8> {
+    unpack_weights_aries_int2_with_interleave(packed, oc, ic, kh, kw, false)
+}
+
+/// Encode a 640-byte (10-line) `0xFF44` post-MAC parameter record with an inline 128-byte
+/// piecewise-linear activation LUT (`MAC_EXEC fl=0x03`).
+///
+/// Layout observed in public `YOLOv10s` (SiLU) and `ConvNeXt-Tiny` (GELU) `0xFF44` blobs:
+/// - Lines `0..7` (512B): standard post-MAC bias/mult/shift header, with:
+///   - `byte[480..496]` (16B): per-channel 2-bit LUT table selector (`0..3`) for 64 channels.
+///   - `byte[496]`: `0x80 | base_shift_hw` (bit 7 enables the inline activation LUT).
+/// - Lines `8..9` (128B): 4 tables of 16 signed 16-bit entries `(y0_q2 << 6) | (slope & 0x3f)`,
+///   indexed by `idx = ((x_i8 as u8) >> 4) & 0xf` (`0..7` positive, `8..15` negative).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_post_mac_params_with_lut_64(
+    bias_i24: &[i32; 64],
+    mult_pos: &[u16; 64],
+    mult_neg: &[u16; 64],
+    shift_nibs: &[u8; 64],
+    base_shift_hw: u8,
+    lut_sel: &[u8; 64],
+    tables: &[[(i16, i8); 16]; 4],
+) -> Vec<u8> {
+    let mut rec = encode_post_mac_params_direct(
+        bias_i24,
+        mult_pos,
+        mult_neg,
+        shift_nibs,
+        base_shift_hw | 0x80,
+    );
+    // Pack 64 x 2-bit LUT selectors into Stripe-7 bytes 32..48 (offsets 480..496)
+    for (byte_idx, sel_chunk) in lut_sel.as_chunks::<4>().0.iter().enumerate() {
+        rec[480 + byte_idx] = (sel_chunk[0] & 0x03)
+            | ((sel_chunk[1] & 0x03) << 2)
+            | ((sel_chunk[2] & 0x03) << 4)
+            | ((sel_chunk[3] & 0x03) << 6);
+    }
+    // Append lines +8..+9 (128B = 4 tables x 16 entries x 2B)
+    rec.reserve(128);
+    for tbl in tables {
+        for &(y0_q2, slope) in tbl {
+            let y_field = ((y0_q2.clamp(-512, 511) as i32) << 6) as u16;
+            let s_field = (slope.clamp(-32, 31) as u8 & 0x3f) as u16;
+            let entry = (y_field & !0x003fu16) | s_field;
+            rec.extend_from_slice(&entry.to_le_bytes());
+        }
+    }
+    debug_assert_eq!(rec.len(), 640);
+    rec
+}
+
 /// INT8 multiplier-one depthwise records inside `0xFF48`. Each 64-channel record starts with
 /// 512 bytes of post-MAC parameters, optionally followed by a 128-byte SiLU coefficient reserve,
 /// then `KH * KW` tap-major rows of 64 signed weight bytes.

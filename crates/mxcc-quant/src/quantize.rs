@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Per-channel INT8 and INT4 weight quantization (MinMax, MSE clip, SmoothQuant, GPTQ).
+//! Per-channel INT8, INT4, and INT2 weight quantization (MinMax, MSE clip, SmoothQuant, GPTQ).
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ pub enum ActQuantMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct QuantConfig {
     pub weight_method: WeightQuantMethod,
-    /// `8` for INT8 or `4` for INT4.
+    /// `8` for INT8, `4` for INT4, or `2` for INT2 (`W2xA8`).
     pub bits: u8,
     pub act_method: ActQuantMethod,
     pub bias_correction: bool,
@@ -57,32 +57,69 @@ pub struct QuantizedWeight {
 #[inline]
 pub fn qmax_for_bits(bits: u8) -> f32 {
     match bits {
+        2 => 1.0,
         4 => 7.0,
         _ => 127.0,
     }
 }
 
+/// Hardware signed integer quantization bounds `(qmin, qmax)` for ARIES `bits` (`2`, `4`, or `8`).
+///
+/// Native `W2xA8` (`regs[6] = 0x8000`) unpacks 2-bit two's complement values `{-2, -1, 0, +1}`,
+/// so `bits == 2` uses asymmetric bounds `(-2.0, 1.0)` for 4 distinct levels instead of 3.
 #[inline]
-fn quantize_scalar(val: f32, inv_scale: f32, qmax: f32) -> i8 {
-    (val * inv_scale).round().clamp(-qmax, qmax) as i8
+pub fn qbounds_for_bits(bits: u8) -> (f32, f32) {
+    match bits {
+        2 => (-2.0, 1.0),
+        4 => (-7.0, 7.0),
+        _ => (-127.0, 127.0),
+    }
 }
 
-/// Per-channel symmetric min-max quantization over `[OC, K]`.
+#[inline]
+fn quantize_scalar_bounds(val: f32, inv_scale: f32, qmin: f32, qmax: f32) -> i8 {
+    (val * inv_scale).round().clamp(qmin, qmax) as i8
+}
+
+#[inline]
+fn base_scale_for_row(row: &[f32], qmin: f32, qmax: f32) -> f32 {
+    let mut pos_max = 0.0f32;
+    let mut neg_max = 0.0f32;
+    for &v in row {
+        if v > pos_max {
+            pos_max = v;
+        } else if -v > neg_max {
+            neg_max = -v;
+        }
+    }
+    let s_pos = pos_max / qmax.max(1.0);
+    let s_neg = neg_max / (-qmin).max(1.0);
+    s_pos.max(s_neg)
+}
+
+/// Per-channel min-max quantization over `[OC, K]` (supports 2, 4, and 8 bits).
 pub fn quantize_per_channel_minmax(
     weights: &[f32],
     oc: usize,
     k: usize,
     bits: u8,
 ) -> QuantizedWeight {
-    let qmax = qmax_for_bits(bits);
+    let (qmin, qmax) = qbounds_for_bits(bits);
     let results: Vec<(f32, Vec<i8>)> = (0..oc)
         .into_par_iter()
         .map(|c| {
             let row = &weights[c * k..(c + 1) * k];
-            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            let scale = (amax / qmax).max(1e-8);
+            let scale = if bits <= 2 {
+                base_scale_for_row(row, qmin, qmax).max(1e-8)
+            } else {
+                let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                (amax / qmax).max(1e-8)
+            };
             let inv = 1.0 / scale;
-            let qrow: Vec<i8> = row.iter().map(|&v| quantize_scalar(v, inv, qmax)).collect();
+            let qrow: Vec<i8> = row
+                .iter()
+                .map(|&v| quantize_scalar_bounds(v, inv, qmin, qmax))
+                .collect();
             (scale, qrow)
         })
         .collect();
@@ -100,29 +137,63 @@ pub fn quantize_per_channel_minmax(
     }
 }
 
-/// Per-channel symmetric MSE clip search (`clip_ratio in [0.55..=1.00]`).
-pub fn quantize_per_channel_mse(weights: &[f32], oc: usize, k: usize, bits: u8) -> QuantizedWeight {
-    let qmax = qmax_for_bits(bits);
+/// Per-channel MSE clip search (`clip_ratio in [0.55..=1.00]` for W4/W8, `[0.30..=1.00]` for W2,
+/// optional per-column activation energy weights `col_weights[k]`).
+pub fn quantize_per_channel_weighted_mse(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    col_weights: Option<&[f64]>,
+    bits: u8,
+) -> QuantizedWeight {
+    let (qmin, qmax) = qbounds_for_bits(bits);
+    let cw = col_weights.filter(|w| w.len() == k);
+    let (r_lo, r_span, steps) = if bits <= 2 {
+        (0.30f32, 0.70f32, 28usize)
+    } else {
+        (0.55f32, 0.45f32, 18usize)
+    };
     let results: Vec<(f32, Vec<i8>)> = (0..oc)
         .into_par_iter()
         .map(|c| {
             let row = &weights[c * k..(c + 1) * k];
-            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            if amax <= 1e-8 {
-                return (1e-8, vec![0i8; k]);
-            }
-            let mut best_scale = amax / qmax;
+            let (base_num, base_s) = if bits <= 2 {
+                let s = base_scale_for_row(row, qmin, qmax);
+                if s <= 1e-8 {
+                    return (1e-8, vec![0i8; k]);
+                }
+                (s, s)
+            } else {
+                // Keep exact `(amax * ratio / qmax)` f32 rounding order for symmetric INT4/INT8.
+                let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                if amax <= 1e-8 {
+                    return (1e-8, vec![0i8; k]);
+                }
+                (amax, amax / qmax)
+            };
+            let mut best_scale = base_s;
             let mut best_err = f64::INFINITY;
-            // Coarse-to-fine 18-step grid search over clip ratio
-            for step in 0..=18 {
-                let ratio = 0.55 + 0.45 * (step as f32 / 18.0);
-                let scale = (amax * ratio / qmax).max(1e-8);
+            for step in 0..=steps {
+                let ratio = r_lo + r_span * (step as f32 / steps as f32);
+                let scale = if bits <= 2 {
+                    (base_num * ratio).max(1e-8)
+                } else {
+                    (base_num * ratio / qmax).max(1e-8)
+                };
                 let inv = 1.0 / scale;
                 let mut err = 0.0f64;
-                for &v in row {
-                    let q = (v * inv).round().clamp(-qmax, qmax);
-                    let diff = f64::from(v - q * scale);
-                    err += diff * diff;
+                if let Some(wcol) = cw {
+                    for (&v, &w) in row.iter().zip(wcol.iter()) {
+                        let q = (v * inv).round().clamp(qmin, qmax);
+                        let diff = f64::from(v - q * scale);
+                        err += w * diff * diff;
+                    }
+                } else {
+                    for &v in row {
+                        let q = (v * inv).round().clamp(qmin, qmax);
+                        let diff = f64::from(v - q * scale);
+                        err += diff * diff;
+                    }
                 }
                 if err < best_err {
                     best_err = err;
@@ -130,7 +201,10 @@ pub fn quantize_per_channel_mse(weights: &[f32], oc: usize, k: usize, bits: u8) 
                 }
             }
             let inv = 1.0 / best_scale;
-            let qrow: Vec<i8> = row.iter().map(|&v| quantize_scalar(v, inv, qmax)).collect();
+            let qrow: Vec<i8> = row
+                .iter()
+                .map(|&v| quantize_scalar_bounds(v, inv, qmin, qmax))
+                .collect();
             (best_scale, qrow)
         })
         .collect();
@@ -146,6 +220,11 @@ pub fn quantize_per_channel_mse(weights: &[f32], oc: usize, k: usize, bits: u8) 
         scales,
         bits,
     }
+}
+
+/// Per-channel MSE clip search (`clip_ratio in [0.55..=1.00]` for W4/W8, `[0.30..=1.00]` for W2).
+pub fn quantize_per_channel_mse(weights: &[f32], oc: usize, k: usize, bits: u8) -> QuantizedWeight {
+    quantize_per_channel_weighted_mse(weights, oc, k, None, bits)
 }
 
 /// Compute SmoothQuant per-input-channel migration scales `s_j = act_max[j]^alpha / w_max[j]^(1-alpha)`.
@@ -285,9 +364,11 @@ pub fn quantize_gptq(
         return quantize_per_channel_mse(weights, oc, k, bits);
     }
 
-    let qmax = f64::from(qmax_for_bits(bits));
-    // Initial per-channel scales from MSE clip
-    let init = quantize_per_channel_mse(weights, oc, k, bits);
+    let (qmin_f, qmax_f) = qbounds_for_bits(bits);
+    let (qmin, qmax) = (f64::from(qmin_f), f64::from(qmax_f));
+    let diag: Vec<f64> = (0..k).map(|i| hessian[i * k + i].max(1e-12)).collect();
+    // Initial per-channel scales from activation-weighted MSE clip
+    let init = quantize_per_channel_weighted_mse(weights, oc, k, Some(&diag), bits);
     let scales: Vec<f64> = init.scales.iter().map(|&s| f64::from(s)).collect();
 
     // Optional activation ordering by descending diag(H)
@@ -335,7 +416,7 @@ pub fn quantize_gptq(
             for c in 0..oc {
                 let s = scales[c].max(1e-12);
                 let w = w_work[c * k + i];
-                let q = (w / s).round().clamp(-qmax, qmax);
+                let q = (w / s).round().clamp(qmin, qmax);
                 q_perm[c * k + i] = q as i8;
                 let e = (w - q * s) / d;
                 err[c * count + local] = e;
@@ -369,6 +450,136 @@ pub fn quantize_gptq(
             qdata[c * k + perm[j]] = q_perm[c * k + j];
         }
     }
+
+    QuantizedWeight {
+        qdata,
+        scales: init.scales,
+        bits,
+    }
+}
+
+/// Scalable activation-aware block-diagonal Hessian GPTQ over arbitrary input dimension `K`
+/// (handles `K = 4096` / `10880` / `16384+` in `O(K * chunk^2)` RAM and time without falling back).
+///
+/// When `actorder` is enabled, input columns are globally ordered by descending activation energy
+/// `diag_j = sum_t x_{t,j}^2` BEFORE partitioning into `<= chunk_cols` Cholesky blocks so high-energy
+/// correlated channels compensate each other's quantization error inside the same OBS block.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_gptq_from_activations(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    activations: &[Vec<f32>],
+    bits: u8,
+    damp_percent: f32,
+    actorder: bool,
+    block_size: usize,
+) -> QuantizedWeight {
+    if k == 0 || oc == 0 || activations.is_empty() || activations.iter().any(|x| x.len() != k) {
+        return quantize_per_channel_mse(weights, oc, k, bits);
+    }
+
+    let (qmin_f, qmax_f) = qbounds_for_bits(bits);
+    let (qmin, qmax) = (f64::from(qmin_f), f64::from(qmax_f));
+    let inv_n = 1.0 / (activations.len() as f64);
+
+    // 1. Compute per-column activation energy diag(H) = (1/N) * sum_t x_{t,j}^2
+    let mut diag = vec![0.0f64; k];
+    for x in activations {
+        for (d, &xv) in diag.iter_mut().zip(x.iter()) {
+            let v = f64::from(xv);
+            *d += v * v * inv_n;
+        }
+    }
+    let diag_mean = (diag.iter().sum::<f64>() / (k as f64)).max(1e-12);
+    let floor = diag_mean * 1e-4;
+    let col_w: Vec<f64> = diag.iter().map(|&d| d.max(floor)).collect();
+
+    // 2. Activation-weighted per-channel MSE scale search (cuts outlier KL before OBS updates)
+    let init = quantize_per_channel_weighted_mse(weights, oc, k, Some(&col_w), bits);
+    let scales: Vec<f64> = init.scales.iter().map(|&s| f64::from(s)).collect();
+
+    // 3. Global activation ordering so top-energy channels share OBS Cholesky blocks
+    let mut perm: Vec<usize> = (0..k).collect();
+    if actorder {
+        perm.sort_by(|&a, &b| {
+            diag[b]
+                .partial_cmp(&diag[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    // Chunk width balances cross-column OBS compensation against O(chunk^3) Cholesky cost
+    let chunk_cols = block_size.clamp(64, 256);
+    let n_chunks = k.div_ceil(chunk_cols);
+
+    // 4. Compute Cholesky upper factor of H_b^-1 for each block in parallel
+    let chunk_hinv: Vec<(usize, usize, Option<Vec<f64>>)> = (0..n_chunks)
+        .into_par_iter()
+        .map(|ci| {
+            let c0 = ci * chunk_cols;
+            let c1 = (c0 + chunk_cols).min(k);
+            let m = c1 - c0;
+            let cols = &perm[c0..c1];
+            let mut h_blk = vec![0.0f64; m * m];
+            for x in activations {
+                let mut xb = vec![0.0f64; m];
+                for (li, &col) in cols.iter().enumerate() {
+                    xb[li] = f64::from(x[col]);
+                }
+                for i in 0..m {
+                    let xi = xb[i] * inv_n;
+                    let row = &mut h_blk[i * m..(i + 1) * m];
+                    for j in i..m {
+                        row[j] += xi * xb[j];
+                    }
+                }
+            }
+            for i in 0..m {
+                for j in 0..i {
+                    h_blk[i * m + j] = h_blk[j * m + i];
+                }
+            }
+            let u = cholesky_inv_upper(m, &h_blk, damp_percent);
+            (c0, c1, u)
+        })
+        .collect();
+
+    // 5. Run exact intra-chunk OBS error propagation in parallel across all output channels
+    let mut qdata = vec![0i8; oc * k];
+    qdata.par_chunks_mut(k).enumerate().for_each(|(c, q_row)| {
+        let w_row = &weights[c * k..(c + 1) * k];
+        let s = scales[c].max(1e-12);
+        let inv_s = 1.0 / s;
+        let mut w_blk = Vec::with_capacity(chunk_cols);
+
+        for (c0, c1, hinv_opt) in &chunk_hinv {
+            let m = c1 - c0;
+            let cols = &perm[*c0..*c1];
+            if let Some(hinv_u) = hinv_opt {
+                w_blk.clear();
+                for &col in cols {
+                    w_blk.push(f64::from(w_row[col]));
+                }
+                for i in 0..m {
+                    let w = w_blk[i];
+                    let q = (w * inv_s).round().clamp(qmin, qmax);
+                    q_row[cols[i]] = q as i8;
+                    let d = hinv_u[i * m + i].max(1e-12);
+                    let e = (w - q * s) / d;
+                    let u_row = &hinv_u[i * m..(i + 1) * m];
+                    for j in (i + 1)..m {
+                        w_blk[j] -= e * u_row[j];
+                    }
+                }
+            } else {
+                for &col in cols {
+                    let q = (f64::from(w_row[col]) * inv_s).round().clamp(qmin, qmax);
+                    q_row[col] = q as i8;
+                }
+            }
+        }
+    });
 
     QuantizedWeight {
         qdata,

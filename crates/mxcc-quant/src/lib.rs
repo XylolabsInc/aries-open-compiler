@@ -231,4 +231,131 @@ mod tests {
         assert_eq!(decode_post_mac_params(&b, 65)[63].shift_lo, 1);
         assert!((decode_post_mac_params(&b, 65)[64].eff_scale_pos() - 0.03125).abs() < 1e-6);
     }
+
+    #[test]
+    fn pack_unpack_int2_matches_live_silicon_byte_order() {
+        // Exact live MLA100 silicon proof from p2_03b_mac_r6_bit15_8000:
+        // raw bytes [0x11, 0x22, 0x33, 0x44] unpack LSB->MSB across 4 consecutive OCs as:
+        // [1, 0, 1, 0, -2, 0, -2, 0, -1, 0, -1, 0, 0, 1, 0, 1].
+        let mut raw = vec![0u8; 1024];
+        raw[0] = 0x11;
+        raw[1] = 0x22;
+        raw[2] = 0x33;
+        raw[3] = 0x44;
+        let unpacked = unpack_weights_aries_int2(&raw, 64, 64, 1, 1);
+        let ic0_first16: Vec<i8> = (0..16).map(|oc| unpacked[oc * 64]).collect();
+        assert_eq!(
+            ic0_first16,
+            vec![1, 0, 1, 0, -2, 0, -2, 0, -1, 0, -1, 0, 0, 1, 0, 1]
+        );
+        assert_eq!(pack_weights_aries_int2(&unpacked, 64, 64, 1, 1), raw);
+
+        // Interleaved multi-tile W2 roundtrip (256x128 -> 8 * 1024B = 8192B)
+        let vals = [-2i8, -1, 0, 1];
+        let q: Vec<i8> = (0..128 * 256).map(|i| vals[(i * 7 + 3) % 4]).collect();
+        let p = pack_weights_aries_int2_with_interleave(&q, 128, 256, 1, 1, true);
+        assert_eq!(p.len(), 128 * 256 / 4);
+        assert_eq!(
+            unpack_weights_aries_int2_with_interleave(&p, 128, 256, 1, 1, true),
+            q
+        );
+    }
+
+    #[test]
+    fn post_mac_lut_record_sets_bit7_and_128b_piecewise_table() {
+        let mut tables = [[(0i16, 0i8); 16]; 4];
+        tables[0][0] = (0, 16);
+        tables[0][1] = (64, 16);
+        tables[0][15] = (32, -8);
+        let mut sel = [0u8; 64];
+        sel[0] = 0;
+        sel[1] = 1;
+        sel[2] = 2;
+        sel[3] = 3;
+        let rec = encode_post_mac_params_with_lut_64(
+            &[0i32; 64],
+            &[32768u16; 64],
+            &[32768u16; 64],
+            &[0u8; 64],
+            24,
+            &sel,
+            &tables,
+        );
+        assert_eq!(rec.len(), 640);
+        assert_eq!(rec[480], 0b11_10_01_00);
+        assert_eq!(rec[496], 0x80 | 24);
+        // bin 0: y0=0, slope=+16 -> 0x0010; bin 1: y0=64, slope=+16 -> 0x1010
+        assert_eq!(u16::from_le_bytes([rec[512], rec[513]]), 0x0010);
+        assert_eq!(u16::from_le_bytes([rec[514], rec[515]]), 0x1010);
+        // bin 15: y0=32 (0x0800), slope=-8 (0x38) -> 0x0838
+        assert_eq!(u16::from_le_bytes([rec[542], rec[543]]), 0x0838);
+    }
+
+    #[test]
+    fn chunked_activation_gptq_beats_rtn_on_wide_k2048_in_w4_and_w2() {
+        let (oc, k, n_tok) = (32usize, 2048usize, 48usize);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 33) as f64) / ((1u64 << 31) as f64) * 2.0 - 1.0) as f32
+        };
+
+        // Correlated activations with 8x outlier channels (realistic LLM hidden-state geometry)
+        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(n_tok);
+        for _ in 0..n_tok {
+            let mut row = vec![0.0f32; k];
+            let mut z = [0.0f32; 8];
+            for slot in &mut z {
+                *slot = next_f();
+            }
+            for j in 0..k {
+                let amp = if j % 32 == 0 { 8.0 } else { 1.0 };
+                row[j] = amp * (0.75 * z[j % 8] + 0.25 * next_f());
+            }
+            acts.push(row);
+        }
+        let mut w = vec![0.0f32; oc * k];
+        for v in &mut w {
+            *v = next_f() * 0.4;
+        }
+
+        let eval_mse = |qw: &QuantizedWeight| -> f64 {
+            let mut err = 0.0f64;
+            for x in &acts {
+                for c in 0..oc {
+                    let mut y_ref = 0.0f64;
+                    let mut y_q = 0.0f64;
+                    let s = f64::from(qw.scales[c]);
+                    for j in 0..k {
+                        let xv = f64::from(x[j]);
+                        y_ref += xv * f64::from(w[c * k + j]);
+                        y_q += xv * (f64::from(qw.qdata[c * k + j]) * s);
+                    }
+                    let d = y_ref - y_q;
+                    err += d * d;
+                }
+            }
+            err / ((n_tok * oc) as f64)
+        };
+
+        for bits in [4u8, 2u8] {
+            let rtn = quantize_per_channel_mse(&w, oc, k, bits);
+            let gptq = quantize_gptq_from_activations(&w, oc, k, &acts, bits, 0.01, true, 128);
+            let (qmin, qmax) = qbounds_for_bits(bits);
+            assert!(
+                gptq.qdata
+                    .iter()
+                    .all(|&q| f32::from(q) >= qmin && f32::from(q) <= qmax),
+                "W{bits} GPTQ qdata out of hardware bounds [{qmin}, {qmax}]"
+            );
+            let mse_rtn = eval_mse(&rtn);
+            let mse_gptq = eval_mse(&gptq);
+            assert!(
+                mse_gptq < mse_rtn * 0.85,
+                "W{bits} chunked GPTQ did not beat RTN on k={k}: gptq={mse_gptq:.6} vs rtn={mse_rtn:.6}"
+            );
+        }
+    }
 }

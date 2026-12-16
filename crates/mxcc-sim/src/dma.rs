@@ -259,6 +259,12 @@ pub fn execute_global_dma_2d(
             ClusterSram::decode_local_imem_aperture(d_off, chunk_len)
         {
             local_srams[c].write(&local_core_names[c], local_addr, &line_buf)?;
+        } else if let Some(local_param_addr) =
+            ClusterSram::decode_bcast_param_aperture(d_off, chunk_len)
+        {
+            for c in 0..4 {
+                local_srams[c].write(&local_core_names[c], local_param_addr, &line_buf)?;
+            }
         } else {
             cluster_sram.write(core_name, d_off, &line_buf)?;
         }

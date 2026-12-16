@@ -3025,3 +3025,52 @@ fn single_mxqv7_compliance_6061089_all_17_probes_and_gemm_relocated() {
         })
     ));
 }
+
+#[test]
+fn phase2_emitted_probes_including_global4_and_global8_match_vm_bit_exact() {
+    use mxcc_target::generate_phase2_wave1_probes;
+
+    let probes = generate_phase2_wave1_probes();
+    assert_eq!(probes.len(), 30);
+
+    let mut checked = 0usize;
+    let mut saw_global = Vec::new();
+    for p2 in &probes {
+        if p2.diagnostic {
+            continue;
+        }
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut prog = vm.load_mxq(&p2.probe.mxq).unwrap();
+        let cold = vm
+            .execute_loaded(&mut prog, &[&p2.probe.input_i8])
+            .unwrap_or_else(|e| panic!("{} cold VM failed: {e}", p2.probe.name));
+        let warm = vm
+            .execute_loaded(&mut prog, &[&p2.probe.input_i8])
+            .unwrap_or_else(|e| panic!("{} warm VM failed: {e}", p2.probe.name));
+        if p2.probe.check_output {
+            assert_eq!(
+                cold.outputs[0].data_i8, p2.probe.expected_i8,
+                "{} cold output mismatch",
+                p2.probe.name
+            );
+            assert_eq!(
+                warm.outputs[0].data_i8, p2.probe.expected_i8,
+                "{} warm output mismatch",
+                p2.probe.name
+            );
+        }
+        if matches!(p2.core_mode, "global4" | "global8") {
+            saw_global.push(p2.probe.name.as_str());
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 16);
+    assert_eq!(
+        saw_global,
+        vec![
+            "p2_18_global4_4core_gang",
+            "p2_19_global4_4core_gemm_w4",
+            "p2_20_global8_8core_gemm_w2",
+        ]
+    );
+}
