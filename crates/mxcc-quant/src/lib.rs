@@ -290,4 +290,72 @@ mod tests {
         // bin 15: y0=32 (0x0800), slope=-8 (0x38) -> 0x0838
         assert_eq!(u16::from_le_bytes([rec[542], rec[543]]), 0x0838);
     }
+
+    #[test]
+    fn chunked_activation_gptq_beats_rtn_on_wide_k2048_in_w4_and_w2() {
+        let (oc, k, n_tok) = (32usize, 2048usize, 48usize);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 33) as f64) / ((1u64 << 31) as f64) * 2.0 - 1.0) as f32
+        };
+
+        // Correlated activations with 8x outlier channels (realistic LLM hidden-state geometry)
+        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(n_tok);
+        for _ in 0..n_tok {
+            let mut row = vec![0.0f32; k];
+            let mut z = [0.0f32; 8];
+            for slot in &mut z {
+                *slot = next_f();
+            }
+            for j in 0..k {
+                let amp = if j % 32 == 0 { 8.0 } else { 1.0 };
+                row[j] = amp * (0.75 * z[j % 8] + 0.25 * next_f());
+            }
+            acts.push(row);
+        }
+        let mut w = vec![0.0f32; oc * k];
+        for v in &mut w {
+            *v = next_f() * 0.4;
+        }
+
+        let eval_mse = |qw: &QuantizedWeight| -> f64 {
+            let mut err = 0.0f64;
+            for x in &acts {
+                for c in 0..oc {
+                    let mut y_ref = 0.0f64;
+                    let mut y_q = 0.0f64;
+                    let s = f64::from(qw.scales[c]);
+                    for j in 0..k {
+                        let xv = f64::from(x[j]);
+                        y_ref += xv * f64::from(w[c * k + j]);
+                        y_q += xv * (f64::from(qw.qdata[c * k + j]) * s);
+                    }
+                    let d = y_ref - y_q;
+                    err += d * d;
+                }
+            }
+            err / ((n_tok * oc) as f64)
+        };
+
+        for bits in [4u8, 2u8] {
+            let rtn = quantize_per_channel_mse(&w, oc, k, bits);
+            let gptq = quantize_gptq_from_activations(&w, oc, k, &acts, bits, 0.01, true, 128);
+            let (qmin, qmax) = qbounds_for_bits(bits);
+            assert!(
+                gptq.qdata
+                    .iter()
+                    .all(|&q| f32::from(q) >= qmin && f32::from(q) <= qmax),
+                "W{bits} GPTQ qdata out of hardware bounds [{qmin}, {qmax}]"
+            );
+            let mse_rtn = eval_mse(&rtn);
+            let mse_gptq = eval_mse(&gptq);
+            assert!(
+                mse_gptq < mse_rtn * 0.85,
+                "W{bits} chunked GPTQ did not beat RTN on k={k}: gptq={mse_gptq:.6} vs rtn={mse_rtn:.6}"
+            );
+        }
+    }
 }

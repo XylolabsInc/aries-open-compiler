@@ -12,10 +12,10 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_llama_smooth_fp32, check_accuracy, compile_file_with_outputs,
+    CompileLlmOptions, LlamaConfig, LlamaWeightSource, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_llama_smooth_fp32_with_opts, check_accuracy, compile_file_with_outputs,
     compile_llama_to_mxqpack_calibrated, export_layer0_silicon_probes, load_sim_plan,
-    runtime_order, simulate_outputs, verify_llama_mxqpack,
+    parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs, verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -263,15 +263,24 @@ enum Command {
         /// Output .mxqpack bundle path.
         #[arg(short, long)]
         output: PathBuf,
-        /// Weight bitwidth for transformer projections: 4 (W4xA8 OC_pair_B32) or 8 (W8xA8).
+        /// Weight bitwidth for transformer projections: 2 (W2xA8), 4 (W4xA8 OC_pair_B32), or 8 (W8xA8).
         #[arg(long, default_value_t = 4)]
         bits: u8,
-        /// Weight bitwidth for lm_head: 4 or 8.
+        /// Weight bitwidth for lm_head: 2, 4, or 8.
         #[arg(long, default_value_t = 4)]
         lm_head_bits: u8,
-        /// Weight quantization method: mse or minmax.
+        /// Weight quantization method: mse, minmax, smoothquant, or gptq (chunked activation Hessian).
         #[arg(long, default_value = "mse")]
         weights: String,
+        /// Core dispatch mode: single, global4 (1-doorbell 4-core), or global8 (2-doorbell 8-core).
+        #[arg(long, default_value = "single")]
+        core_mode: String,
+        /// Promote selected layers to W8xA8 (e.g., `edges`, `first2`, `last2`, `0,1,-1`, `0..2`).
+        #[arg(long)]
+        mixed_w8_layers: Option<String>,
+        /// Promote selected projections to W8xA8 across all layers (e.g., `down_proj,o_proj,lm_head`).
+        #[arg(long)]
+        mixed_w8_projs: Option<String>,
         /// MXQ container version for each projection subgraph: 7 or 8.
         #[arg(long, default_value_t = 7)]
         mxq_version: u16,
@@ -1193,6 +1202,9 @@ fn main() -> Result<()> {
             bits,
             lm_head_bits,
             weights,
+            core_mode,
+            mixed_w8_layers,
+            mixed_w8_projs,
             mxq_version,
             chunk_mib,
             compress,
@@ -1204,11 +1216,11 @@ fn main() -> Result<()> {
             export_layer0_probes,
             verify,
         } => {
-            if bits != 4 && bits != 8 {
-                bail!("unsupported --bits {bits}; expected 4 or 8");
+            if !matches!(bits, 2 | 4 | 8) {
+                bail!("unsupported --bits {bits}; expected 2, 4, or 8");
             }
-            if lm_head_bits != 4 && lm_head_bits != 8 {
-                bail!("unsupported --lm-head-bits {lm_head_bits}; expected 4 or 8");
+            if !matches!(lm_head_bits, 2 | 4 | 8) {
+                bail!("unsupported --lm-head-bits {lm_head_bits}; expected 2, 4, or 8");
             }
             if mxq_version != 7 && mxq_version != 8 {
                 bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
@@ -1229,31 +1241,46 @@ fn main() -> Result<()> {
                 }
                 _ => None,
             };
-            let opts = CompileLlmOptions {
+            let weight_method = parse_weight_method(&weights)?;
+            let parsed_core_mode = parse_core_mode(&core_mode)?;
+            let parsed_w8_projs = match mixed_w8_projs {
+                Some(ref s) => parse_proj_spec(s)?,
+                None => Default::default(),
+            };
+            let collect_gptq_inputs = matches!(weight_method, WeightQuantMethod::Gptq { .. });
+            let mut opts = CompileLlmOptions {
                 bits,
                 lm_head_bits,
-                weight_method: parse_weight_method(&weights)?,
+                weight_method,
                 mxq_version,
-                core_mode: CoreMode::Single,
+                core_mode: parsed_core_mode,
                 chunk_bytes: parse_chunk_mib(chunk_mib)?,
                 compression: CompressionKind::from_str_name(&compress)?,
                 max_layers,
                 smooth_alpha,
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
+                mixed_w8_projs: parsed_w8_projs,
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
 
             let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
                 let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
+                let n_layers_eff = max_layers
+                    .unwrap_or(model.config.num_hidden_layers)
+                    .min(model.config.num_hidden_layers);
+                if let Some(ref spec) = mixed_w8_layers {
+                    opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                }
                 let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
-                let (_, calib_data) = calibrate_llama_smooth_fp32(
+                let (_, calib_data) = calibrate_llama_smooth_fp32_with_opts(
                     &model,
                     &calib_toks,
                     max_layers,
                     eff_alpha,
-                    opts.lm_head_bits,
+                    opts.effective_bits_for(None, "lm_head"),
+                    collect_gptq_inputs,
                 )?;
                 let (bytes, sum) =
                     compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib_data))?;
@@ -1282,14 +1309,21 @@ fn main() -> Result<()> {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
                 let src = SafetensorsDir::open(&dir)?;
+                let n_layers_eff = max_layers
+                    .unwrap_or(src.config().num_hidden_layers)
+                    .min(src.config().num_hidden_layers);
+                if let Some(ref spec) = mixed_w8_layers {
+                    opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                }
                 let calib_toks_ref = parsed_calib_tokens.clone();
                 let calib_data = if let Some(ref toks) = calib_toks_ref {
-                    let (_, cd) = calibrate_llama_smooth_fp32(
+                    let (_, cd) = calibrate_llama_smooth_fp32_with_opts(
                         &src,
                         toks,
                         max_layers,
                         eff_alpha,
-                        opts.lm_head_bits,
+                        opts.effective_bits_for(None, "lm_head"),
+                        collect_gptq_inputs,
                     )?;
                     Some(cd)
                 } else {
@@ -1321,7 +1355,7 @@ fn main() -> Result<()> {
             std::fs::write(&output, &pack_bytes)
                 .with_context(|| format!("writing {}", output.display()))?;
             println!(
-                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8)",
+                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8, mode={:?}, w8_layers={}, w8_projs={})",
                 summary.model_name,
                 output.display(),
                 summary.mxqpack_bytes,
@@ -1331,6 +1365,9 @@ fn main() -> Result<()> {
                 summary.total_npu_weight_bytes as f64 / (1024.0 * 1024.0),
                 summary.bits,
                 summary.lm_head_bits,
+                opts.core_mode,
+                opts.mixed_w8_layers.len(),
+                opts.mixed_w8_projs.len(),
             );
             if let Some(cos_list) = layer0_cos {
                 println!("  Exported Layer-0 silicon probes:");
@@ -1340,10 +1377,11 @@ fn main() -> Result<()> {
             }
             if let Some(vr) = verify_rep {
                 println!(
-                    "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, top1={}/{}, rmse={:.5}",
+                    "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, mean_kl={:.6}, top1={}/{}, rmse={:.5}",
                     vr.tokens_checked,
                     vr.mean_logit_cosine,
                     vr.min_logit_cosine,
+                    vr.mean_kl_div,
                     vr.top1_matches,
                     vr.tokens_checked,
                     vr.rmse,
