@@ -13,9 +13,10 @@ use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f3
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     CompileLlmOptions, LlamaConfig, LlamaWeightSource, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_llama_smooth_fp32_with_opts, check_accuracy, compile_file_with_outputs,
-    compile_llama_to_mxqpack_calibrated, export_layer0_silicon_probes, load_sim_plan,
-    parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs, verify_llama_mxqpack,
+    calibrate_llama_smooth_fp32_chunks, calibrate_llama_smooth_fp32_with_opts, check_accuracy,
+    compile_file_with_outputs, compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks,
+    export_layer0_silicon_probes, load_sim_plan, parse_layer_spec, parse_proj_spec, runtime_order,
+    simulate_outputs, verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -329,6 +330,12 @@ enum Command {
         /// Optional comma-separated calibration token IDs (runs exact FP32 SmoothQuant + per-channel calibration).
         #[arg(long)]
         calib_tokens: Option<String>,
+        /// Optional file of whitespace/comma-separated calibration token IDs (chunked by --calib-seq-len).
+        #[arg(long)]
+        calib_tokens_file: Option<PathBuf>,
+        /// Causal chunk length when reading --calib-tokens-file (default 256).
+        #[arg(long, default_value_t = 256)]
+        calib_seq_len: usize,
         /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4; 0.0 disables).
         #[arg(long)]
         smooth_alpha: Option<f32>,
@@ -345,6 +352,31 @@ enum Command {
         #[arg(long)]
         verify: bool,
     },
+
+    /// Evaluate packed ARIES hardware-sim WikiText/held-out KL and PPL of a .mxqpack LLM vs FP32 safetensors.
+    EvalLlmKl {
+        /// Local Hugging Face model directory (config.json + *.safetensors).
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Hugging Face repo ID in local HF cache (e.g., Qwen/Qwen3-1.7B).
+        #[arg(long)]
+        hf: Option<String>,
+        /// Compiled .mxqpack bundle to evaluate.
+        #[arg(long)]
+        pack: PathBuf,
+        /// File of whitespace/comma-separated held-out token IDs.
+        #[arg(long)]
+        tokens_file: PathBuf,
+        /// Independent causal sequence length per chunk (default 512).
+        #[arg(long, default_value_t = 512)]
+        seq_len: usize,
+        /// Maximum number of chunks to evaluate (default 4 -> 2048 tokens).
+        #[arg(long, default_value_t = 4)]
+        max_chunks: usize,
+        /// Optional JSON summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
@@ -355,7 +387,7 @@ fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
         "gptq" => Ok(WeightQuantMethod::Gptq {
             damp_percent: 0.01,
             actorder: true,
-            block_size: 128,
+            block_size: 256,
         }),
         other => {
             bail!("unknown --weights method {other:?} (expected: minmax, mse, smoothquant, gptq)")
@@ -1596,6 +1628,8 @@ fn main() -> Result<()> {
             compress,
             max_layers,
             calib_tokens,
+            calib_tokens_file,
+            calib_seq_len,
             smooth_alpha,
             oc_shards,
             fuse_qkv_mlp,
@@ -1611,21 +1645,42 @@ fn main() -> Result<()> {
             if mxq_version != 7 && mxq_version != 8 {
                 bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
             }
-            let parsed_calib_tokens: Option<Vec<usize>> = match calib_tokens {
-                Some(ref s) if !s.trim().is_empty() => {
-                    let mut out = Vec::new();
-                    for tok in s.split(',') {
-                        let t = tok.trim();
-                        if !t.is_empty() {
-                            out.push(
-                                t.parse::<usize>()
-                                    .with_context(|| format!("invalid token id {t:?}"))?,
-                            );
-                        }
+            let parsed_calib_tokens: Option<Vec<usize>> = if let Some(ref path) = calib_tokens_file
+            {
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading calib tokens {}", path.display()))?;
+                let mut out = Vec::new();
+                for tok in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                    if !tok.is_empty() {
+                        out.push(
+                            tok.parse::<usize>()
+                                .with_context(|| format!("invalid token id {tok:?}"))?,
+                        );
                     }
-                    if out.is_empty() { None } else { Some(out) }
                 }
-                _ => None,
+                if out.is_empty() { None } else { Some(out) }
+            } else {
+                match calib_tokens {
+                    Some(ref s) if !s.trim().is_empty() => {
+                        let mut out = Vec::new();
+                        for tok in s.split(',') {
+                            let t = tok.trim();
+                            if !t.is_empty() {
+                                out.push(
+                                    t.parse::<usize>()
+                                        .with_context(|| format!("invalid token id {t:?}"))?,
+                                );
+                            }
+                        }
+                        if out.is_empty() { None } else { Some(out) }
+                    }
+                    _ => None,
+                }
+            };
+            let calib_chunk_len = if calib_tokens_file.is_some() {
+                calib_seq_len.max(1)
+            } else {
+                usize::MAX
             };
             let weight_method = parse_weight_method(&weights)?;
             let parsed_core_mode = parse_core_mode(&core_mode)?;
@@ -1703,9 +1758,10 @@ fn main() -> Result<()> {
                 }
                 let calib_toks_ref = parsed_calib_tokens.clone();
                 let calib_data = if let Some(ref toks) = calib_toks_ref {
-                    let (_, cd) = calibrate_llama_smooth_fp32_with_opts(
+                    let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                    let (_, cd) = calibrate_llama_smooth_fp32_chunks(
                         &src,
-                        toks,
+                        &chunk_slices,
                         max_layers,
                         eff_alpha,
                         opts.effective_bits_for(None, "lm_head"),
@@ -1772,6 +1828,74 @@ fn main() -> Result<()> {
                     vr.tokens_checked,
                     vr.rmse,
                 );
+            }
+        }
+
+        Command::EvalLlmKl {
+            model_dir,
+            hf,
+            pack,
+            tokens_file,
+            seq_len,
+            max_chunks,
+            json_out,
+        } => {
+            let dir = if let Some(d) = model_dir {
+                d
+            } else if let Some(repo) = hf {
+                SafetensorsDir::resolve_hf_cache_dir(&repo)?
+            } else {
+                bail!("specify one of --model-dir <dir> or --hf <repo>");
+            };
+            let src = SafetensorsDir::open(&dir)?;
+            let pack_bytes =
+                std::fs::read(&pack).with_context(|| format!("reading {}", pack.display()))?;
+            let raw_toks = std::fs::read_to_string(&tokens_file)
+                .with_context(|| format!("reading {}", tokens_file.display()))?;
+            let mut toks = Vec::new();
+            for tok in raw_toks.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                if !tok.is_empty() {
+                    toks.push(
+                        tok.parse::<usize>()
+                            .with_context(|| format!("invalid token id {tok:?}"))?,
+                    );
+                }
+            }
+            if toks.len() < 2 {
+                bail!("tokens file needs at least 2 token IDs");
+            }
+            let clen = seq_len.max(2);
+            let chunks_owned: Vec<&[usize]> = toks
+                .chunks(clen)
+                .filter(|c| c.len() >= 2)
+                .take(max_chunks.max(1))
+                .collect();
+            let rep = eval_llm_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+            println!(
+                "Eval {} vs {} ({} chunks x {} = {} tokens, {} NLL pos):",
+                pack.display(),
+                src.config().model_name,
+                rep.chunks_checked,
+                clen,
+                rep.tokens_checked,
+                rep.nll_positions,
+            );
+            println!(
+                "  mean_kl={:.6}  max_kl={:.6}  fp32_ppl={:.4}  quant_ppl={:.4} ({:+.2}%)  top1={:.2}% ({}/{})  mean_cos={:.6}  min_cos={:.6}  rmse={:.5}",
+                rep.mean_kl_div,
+                rep.max_kl_div,
+                rep.fp32_ppl,
+                rep.quant_ppl,
+                rep.ppl_delta_pct,
+                rep.top1_pct,
+                rep.top1_matches,
+                rep.tokens_checked,
+                rep.mean_logit_cosine,
+                rep.min_logit_cosine,
+                rep.rmse,
+            );
+            if let Some(jpath) = json_out {
+                std::fs::write(&jpath, serde_json::to_string_pretty(&rep)?)?;
             }
         }
     }

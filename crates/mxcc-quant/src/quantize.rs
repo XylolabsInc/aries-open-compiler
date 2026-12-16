@@ -260,25 +260,67 @@ pub fn apply_smoothquant_to_weights(weights: &[f32], oc: usize, ic: usize, s: &[
 }
 
 /// Compute Cholesky factor `L` (lower triangular, `H = L L^T`) in-place; returns `false` if not SPD.
+///
+/// Uses column-major right-looking panel updates so large matrices (`n >= 512`) parallelize
+/// cleanly across trailing rows with Rayon while staying exact in `f64`.
 fn cholesky_lower(n: usize, a: &mut [f64]) -> bool {
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum -= a[i * n + k] * a[j * n + k];
-            }
-            if i == j {
-                if sum <= 1e-12 || !sum.is_finite() {
-                    return false;
+    if n < 256 {
+        for i in 0..n {
+            for j in 0..=i {
+                let mut sum = a[i * n + j];
+                for k in 0..j {
+                    sum -= a[i * n + k] * a[j * n + k];
                 }
-                a[i * n + j] = sum.sqrt();
-            } else {
-                a[i * n + j] = sum / a[j * n + j];
+                if i == j {
+                    if sum <= 1e-12 || !sum.is_finite() {
+                        return false;
+                    }
+                    a[i * n + j] = sum.sqrt();
+                } else {
+                    a[i * n + j] = sum / a[j * n + j];
+                }
+            }
+            for j in (i + 1)..n {
+                a[i * n + j] = 0.0;
             }
         }
-        for j in (i + 1)..n {
-            a[i * n + j] = 0.0;
+        return true;
+    }
+
+    // Right-looking Cholesky for large n (e.g., Full-Hessian K=2048):
+    // Step j computes pivot L[j,j], scales column j below diagonal, then rank-1 updates
+    // the lower triangle a[i, k] -= L[i, j] * L[k, j] for i > j, k in (j+1)..=i in parallel.
+    for j in 0..n {
+        let diag = a[j * n + j];
+        if diag <= 1e-12 || !diag.is_finite() {
+            return false;
         }
+        let ljj = diag.sqrt();
+        a[j * n + j] = ljj;
+        let inv_ljj = 1.0 / ljj;
+        for c in (j + 1)..n {
+            a[j * n + c] = 0.0;
+        }
+        if j + 1 >= n {
+            break;
+        }
+        let mut col_j = vec![0.0f64; n - (j + 1)];
+        for i in (j + 1)..n {
+            let v = a[i * n + j] * inv_ljj;
+            a[i * n + j] = v;
+            col_j[i - (j + 1)] = v;
+        }
+        let tail = &mut a[(j + 1) * n..];
+        tail.par_chunks_mut(n).enumerate().for_each(|(off, row)| {
+            let lij = col_j[off];
+            if lij == 0.0 {
+                return;
+            }
+            let end = j + 1 + off;
+            for k in (j + 1)..=end {
+                row[k] -= lij * col_j[k - (j + 1)];
+            }
+        });
     }
     true
 }
@@ -305,17 +347,62 @@ fn cholesky_inv_upper(n: usize, h: &[f64], damp_percent: f32) -> Option<Vec<f64>
         return None;
     }
 
-    // Invert lower-triangular L -> Linv
+    // Invert lower-triangular L -> Linv (parallel across columns when n >= 256)
     let mut linv = vec![0.0f64; n * n];
-    for i in 0..n {
-        linv[i * n + i] = 1.0 / l[i * n + i];
-        for j in 0..i {
-            let mut s = 0.0f64;
-            for k in j..i {
-                s += l[i * n + k] * linv[k * n + j];
+    if n < 256 {
+        for i in 0..n {
+            linv[i * n + i] = 1.0 / l[i * n + i];
+            for j in 0..i {
+                let mut s = 0.0f64;
+                for k in j..i {
+                    s += l[i * n + k] * linv[k * n + j];
+                }
+                linv[i * n + j] = -s / l[i * n + i];
             }
-            linv[i * n + j] = -s / l[i * n + i];
         }
+    } else {
+        // Store Linv^T row-major so each column j of Linv is a contiguous row solved independently
+        let mut linv_t = vec![0.0f64; n * n];
+        linv_t.par_chunks_mut(n).enumerate().for_each(|(j, col_j)| {
+            col_j[j] = 1.0 / l[j * n + j];
+            for i in (j + 1)..n {
+                let l_row = &l[i * n..];
+                let mut s = 0.0f64;
+                for k in j..i {
+                    s += l_row[k] * col_j[k];
+                }
+                col_j[i] = -s / l_row[i];
+            }
+        });
+        // H_inv = Linv^T * Linv -> H_inv[i, j] = sum_{k >= max(i,j)} linv_t[i, k] * linv_t[j, k]
+        let mut hinv = vec![0.0f64; n * n];
+        hinv.par_chunks_mut(n).enumerate().for_each(|(i, out_row)| {
+            let row_i = &linv_t[i * n..];
+            for j in 0..=i {
+                let row_j = &linv_t[j * n..];
+                let mut s = 0.0f64;
+                for k in i..n {
+                    s += row_i[k] * row_j[k];
+                }
+                out_row[j] = s;
+            }
+        });
+        for i in 0..n {
+            for j in 0..i {
+                hinv[j * n + i] = hinv[i * n + j];
+            }
+        }
+        let mut u_lower = hinv;
+        if !cholesky_lower(n, &mut u_lower) {
+            return None;
+        }
+        let mut u = vec![0.0f64; n * n];
+        for i in 0..n {
+            for j in i..n {
+                u[i * n + j] = u_lower[j * n + i];
+            }
+        }
+        return Some(u);
     }
 
     // H_inv = Linv^T * Linv
@@ -458,12 +545,15 @@ pub fn quantize_gptq(
     }
 }
 
-/// Scalable activation-aware block-diagonal Hessian GPTQ over arbitrary input dimension `K`
-/// (handles `K = 4096` / `10880` / `16384+` in `O(K * chunk^2)` RAM and time without falling back).
+/// Scalable activation-aware Hessian GPTQ over arbitrary input dimension `K`.
 ///
-/// When `actorder` is enabled, input columns are globally ordered by descending activation energy
-/// `diag_j = sum_t x_{t,j}^2` BEFORE partitioning into `<= chunk_cols` Cholesky blocks so high-energy
-/// correlated channels compensate each other's quantization error inside the same OBS block.
+/// - For `K <= 2048` (e.g., `Qwen3-1.7B` attention/MLP/LM projections), computes the exact full
+///   `K x K` Hessian `H = (1/N) X^T X` with global activation ordering (`actorder`) so every
+///   column's quantization error propagates across all remaining columns.
+/// - For `K > 2048` (`K = 4096 / 6144 / 10880+`), partitions globally energy-ordered columns into
+///   Cholesky blocks of width `block_size.clamp(128, 512)` for `O(K * chunk^2)` time and RAM.
+/// - For `bits <= 4`, applies an exact activation-space closed-form per-channel scale refit
+///   `s* = (X w) . (X q) / ||X q||^2` (monotonic safeguard) to remove W4/W2 clipping shrinkage.
 #[allow(clippy::too_many_arguments)]
 pub fn quantize_gptq_from_activations(
     weights: &[f32],
@@ -481,7 +571,8 @@ pub fn quantize_gptq_from_activations(
 
     let (qmin_f, qmax_f) = qbounds_for_bits(bits);
     let (qmin, qmax) = (f64::from(qmin_f), f64::from(qmax_f));
-    let inv_n = 1.0 / (activations.len() as f64);
+    let n_act = activations.len();
+    let inv_n = 1.0 / (n_act as f64);
 
     // 1. Compute per-column activation energy diag(H) = (1/N) * sum_t x_{t,j}^2
     let mut diag = vec![0.0f64; k];
@@ -497,7 +588,8 @@ pub fn quantize_gptq_from_activations(
 
     // 2. Activation-weighted per-channel MSE scale search (cuts outlier KL before OBS updates)
     let init = quantize_per_channel_weighted_mse(weights, oc, k, Some(&col_w), bits);
-    let scales: Vec<f64> = init.scales.iter().map(|&s| f64::from(s)).collect();
+    let mut out_scales = init.scales;
+    let scales: Vec<f64> = out_scales.iter().map(|&s| f64::from(s)).collect();
 
     // 3. Global activation ordering so top-energy channels share OBS Cholesky blocks
     let mut perm: Vec<usize> = (0..k).collect();
@@ -509,81 +601,182 @@ pub fn quantize_gptq_from_activations(
         });
     }
 
-    // Chunk width balances cross-column OBS compensation against O(chunk^3) Cholesky cost
-    let chunk_cols = block_size.clamp(64, 256);
-    let n_chunks = k.div_ceil(chunk_cols);
-
-    // 4. Compute Cholesky upper factor of H_b^-1 for each block in parallel
-    let chunk_hinv: Vec<(usize, usize, Option<Vec<f64>>)> = (0..n_chunks)
-        .into_par_iter()
-        .map(|ci| {
-            let c0 = ci * chunk_cols;
-            let c1 = (c0 + chunk_cols).min(k);
-            let m = c1 - c0;
-            let cols = &perm[c0..c1];
-            let mut h_blk = vec![0.0f64; m * m];
-            for x in activations {
-                let mut xb = vec![0.0f64; m];
-                for (li, &col) in cols.iter().enumerate() {
-                    xb[li] = f64::from(x[col]);
-                }
-                for i in 0..m {
-                    let xi = xb[i] * inv_n;
-                    let row = &mut h_blk[i * m..(i + 1) * m];
-                    for j in i..m {
-                        row[j] += xi * xb[j];
-                    }
-                }
+    // Build contiguous transposed activation matrix X_t[j][t] in permuted column order for
+    // cache-friendly SIMD Gram matrix construction H = (1/N) X^T X.
+    let mut x_perm_t = vec![0.0f64; k * n_act];
+    x_perm_t
+        .par_chunks_mut(n_act)
+        .enumerate()
+        .for_each(|(pi, col_dst)| {
+            let orig_col = perm[pi];
+            for (t, x) in activations.iter().enumerate() {
+                col_dst[t] = f64::from(x[orig_col]);
             }
-            for i in 0..m {
-                for j in 0..i {
-                    h_blk[i * m + j] = h_blk[j * m + i];
-                }
-            }
-            let u = cholesky_inv_upper(m, &h_blk, damp_percent);
-            (c0, c1, u)
-        })
-        .collect();
+        });
 
-    // 5. Run exact intra-chunk OBS error propagation in parallel across all output channels
     let mut qdata = vec![0i8; oc * k];
-    qdata.par_chunks_mut(k).enumerate().for_each(|(c, q_row)| {
-        let w_row = &weights[c * k..(c + 1) * k];
-        let s = scales[c].max(1e-12);
-        let inv_s = 1.0 / s;
-        let mut w_blk = Vec::with_capacity(chunk_cols);
 
-        for (c0, c1, hinv_opt) in &chunk_hinv {
-            let m = c1 - c0;
-            let cols = &perm[*c0..*c1];
-            if let Some(hinv_u) = hinv_opt {
-                w_blk.clear();
-                for &col in cols {
-                    w_blk.push(f64::from(w_row[col]));
+    if k <= 2048 {
+        // Exact Full-Hessian GPTQ (all K columns coupled in one H^-1 Cholesky)
+        let mut h_full = vec![0.0f64; k * k];
+        h_full.par_chunks_mut(k).enumerate().for_each(|(i, h_row)| {
+            let xi = &x_perm_t[i * n_act..(i + 1) * n_act];
+            for j in i..k {
+                let xj = &x_perm_t[j * n_act..(j + 1) * n_act];
+                let mut s = 0.0f64;
+                for t in 0..n_act {
+                    s += xi[t] * xj[t];
                 }
-                for i in 0..m {
-                    let w = w_blk[i];
-                    let q = (w * inv_s).round().clamp(qmin, qmax);
-                    q_row[cols[i]] = q as i8;
-                    let d = hinv_u[i * m + i].max(1e-12);
-                    let e = (w - q * s) / d;
-                    let u_row = &hinv_u[i * m..(i + 1) * m];
-                    for j in (i + 1)..m {
-                        w_blk[j] -= e * u_row[j];
-                    }
-                }
-            } else {
-                for &col in cols {
-                    let q = (f64::from(w_row[col]) * inv_s).round().clamp(qmin, qmax);
-                    q_row[col] = q as i8;
-                }
+                h_row[j] = s * inv_n;
+            }
+        });
+        for i in 0..k {
+            for j in 0..i {
+                h_full[i * k + j] = h_full[j * k + i];
             }
         }
-    });
+        if let Some(hinv_u) = cholesky_inv_upper(k, &h_full, damp_percent) {
+            qdata.par_chunks_mut(k).enumerate().for_each(|(c, q_row)| {
+                let w_row = &weights[c * k..(c + 1) * k];
+                let s = scales[c].max(1e-12);
+                let inv_s = 1.0 / s;
+                let mut w_work = Vec::with_capacity(k);
+                for &col in &perm {
+                    w_work.push(f64::from(w_row[col]));
+                }
+                for i in 0..k {
+                    let w = w_work[i];
+                    let q = (w * inv_s).round().clamp(qmin, qmax);
+                    q_row[perm[i]] = q as i8;
+                    let d = hinv_u[i * k + i].max(1e-12);
+                    let e = (w - q * s) / d;
+                    if e != 0.0 {
+                        let u_row = &hinv_u[i * k..(i + 1) * k];
+                        for j in (i + 1)..k {
+                            w_work[j] -= e * u_row[j];
+                        }
+                    }
+                }
+            });
+        } else {
+            qdata.copy_from_slice(&init.qdata);
+        }
+    } else {
+        // Chunked block-diagonal Hessian GPTQ for wide K (4096 / 6144 / 10880+)
+        let chunk_cols = block_size.clamp(128, 512);
+        let n_chunks = k.div_ceil(chunk_cols);
+        let chunk_hinv: Vec<(usize, usize, Option<Vec<f64>>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let c0 = ci * chunk_cols;
+                let c1 = (c0 + chunk_cols).min(k);
+                let m = c1 - c0;
+                let mut h_blk = vec![0.0f64; m * m];
+                for i in 0..m {
+                    let xi = &x_perm_t[(c0 + i) * n_act..(c0 + i + 1) * n_act];
+                    for j in i..m {
+                        let xj = &x_perm_t[(c0 + j) * n_act..(c0 + j + 1) * n_act];
+                        let mut s = 0.0f64;
+                        for t in 0..n_act {
+                            s += xi[t] * xj[t];
+                        }
+                        let v = s * inv_n;
+                        h_blk[i * m + j] = v;
+                        h_blk[j * m + i] = v;
+                    }
+                }
+                let u = cholesky_inv_upper(m, &h_blk, damp_percent);
+                (c0, c1, u)
+            })
+            .collect();
+
+        qdata.par_chunks_mut(k).enumerate().for_each(|(c, q_row)| {
+            let w_row = &weights[c * k..(c + 1) * k];
+            let s = scales[c].max(1e-12);
+            let inv_s = 1.0 / s;
+            let mut w_blk = Vec::with_capacity(chunk_cols);
+
+            for (c0, c1, hinv_opt) in &chunk_hinv {
+                let m = c1 - c0;
+                let cols = &perm[*c0..*c1];
+                if let Some(hinv_u) = hinv_opt {
+                    w_blk.clear();
+                    for &col in cols {
+                        w_blk.push(f64::from(w_row[col]));
+                    }
+                    for i in 0..m {
+                        let w = w_blk[i];
+                        let q = (w * inv_s).round().clamp(qmin, qmax);
+                        q_row[cols[i]] = q as i8;
+                        let d = hinv_u[i * m + i].max(1e-12);
+                        let e = (w - q * s) / d;
+                        if e != 0.0 {
+                            let u_row = &hinv_u[i * m..(i + 1) * m];
+                            for j in (i + 1)..m {
+                                w_blk[j] -= e * u_row[j];
+                            }
+                        }
+                    }
+                } else {
+                    for &col in cols {
+                        let q = (f64::from(w_row[col]) * inv_s).round().clamp(qmin, qmax);
+                        q_row[col] = q as i8;
+                    }
+                }
+            }
+        });
+    }
+
+    // 4. Exact activation-space closed-form per-channel scale refit for low-bit (W4/W2):
+    //    s* = (X w_c) . (X q_c) / ||X q_c||^2, accepted only when it strictly lowers MSE.
+    if bits <= 4 {
+        let max_ref = 256usize;
+        let stride = (n_act / max_ref).max(1);
+        let ref_rows: Vec<&[f32]> = activations
+            .iter()
+            .step_by(stride)
+            .take(max_ref)
+            .map(Vec::as_slice)
+            .collect();
+        out_scales
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(c, s_dst)| {
+                let s0 = f64::from(*s_dst);
+                if s0 <= 1e-12 {
+                    return;
+                }
+                let w_row = &weights[c * k..(c + 1) * k];
+                let q_row = &qdata[c * k..(c + 1) * k];
+                let mut dot_rr = 0.0f64;
+                let mut dot_rq = 0.0f64;
+                let mut dot_qq = 0.0f64;
+                for x in &ref_rows {
+                    let mut yr = 0.0f64;
+                    let mut yq = 0.0f64;
+                    for j in 0..k {
+                        let xv = f64::from(x[j]);
+                        yr += xv * f64::from(w_row[j]);
+                        yq += xv * f64::from(q_row[j]);
+                    }
+                    dot_rr += yr * yr;
+                    dot_rq += yr * yq;
+                    dot_qq += yq * yq;
+                }
+                if dot_qq > 1e-12 && dot_rq > 0.0 {
+                    let s_opt = (dot_rq / dot_qq).clamp(s0 * 0.65, s0 * 1.35);
+                    let err0 = dot_rr - 2.0 * s0 * dot_rq + s0 * s0 * dot_qq;
+                    let err1 = dot_rr - 2.0 * s_opt * dot_rq + s_opt * s_opt * dot_qq;
+                    if err1 < err0 && s_opt.is_finite() {
+                        *s_dst = s_opt as f32;
+                    }
+                }
+            });
+    }
 
     QuantizedWeight {
         qdata,
-        scales: init.scales,
+        scales: out_scales,
         bits,
     }
 }
