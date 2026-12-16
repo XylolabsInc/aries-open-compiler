@@ -223,6 +223,9 @@ fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
 
     if use_engine_init {
         insts.extend(Instruction::single_core_engine_init());
+        insts.push(Instruction::ctrl_77(45, 0));
+        insts.push(Instruction::ctrl_77(44, 1));
+        insts.push(Instruction::movi(5, 0));
     }
 }
 
@@ -858,14 +861,15 @@ fn emit_single_tile_stream(
     let w_bytes: u32 = if is_w4 { 2048 } else { 4096 };
     let w_reg6: u32 = if is_w4 { knobs.w4_reg6_flag } else { 0 };
 
-    // Load 512B 0xFF44 into Param SRAM 0x0090_0000 via u=1 (consumes & restores 0x40 only)
+    // Load 4096B page of 0xFF44 into Param SRAM 0x0090_0000 via u=1 (r54=0x0060_0040)
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     let p_movi = insts.len();
     insts.push(Instruction::movi(
         44,
         (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::movi(42, 512));
+    insts.push(Instruction::movi_pair(7, 6, 1, 4096));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -873,15 +877,11 @@ fn emit_single_tile_stream(
         DEP_DMA_SYS_LOAD,
     ));
     let p_dma = insts.len();
-    insts.push(Instruction::dma_load_1d_contig(1, 44, 42, 22));
+    insts.push(Instruction::dma_load_1d(44, 22, 7, 6));
     patches.movi(p_addr, p_movi);
     patches.dma_load(p_addr, p_dma);
 
-    insts.push(Instruction::movi(36, SRAM_ACT_0A));
-    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(29, act_bytes));
-    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
-
+    // Load input activations first (SRAM_08 order: 9, a, d, e)
     insts.push(Instruction::movi(43, SRAM_ACT_1A));
     insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
     insts.push(Instruction::movi(38, act_bytes));
@@ -914,6 +914,7 @@ fn emit_single_tile_stream(
     ));
     insts.push(Instruction::dma_sync(3));
 
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     let w_movi = insts.len();
     insts.push(Instruction::movi(
         46,
@@ -939,6 +940,11 @@ fn emit_single_tile_stream(
         DEP_SYNC_ACT_MAC,
     ));
     insts.push(Instruction::dma_sync(3));
+
+    insts.push(Instruction::movi(36, SRAM_ACT_0A));
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(29, act_bytes));
+    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
 
     insts.push(Instruction::movi(51, 1));
     insts.push(Instruction::movi(48, SRAM_ACT_1A));
@@ -1083,6 +1089,9 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             blk[496] = (i32::from(blk[496]) + delta).clamp(0, 255) as u8;
         }
     }
+
+    let padded_p = align_up(p_bytes.len().max(4096), 4096);
+    p_bytes.resize(padded_p, 0);
 
     let mut arena = GemmArena::new();
     let in_addr = arena.alloc(spec.m * k_pad, 4096, 1);
@@ -1289,8 +1298,13 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             "layerOrder": ["sg1"],
             "modelInputList": ["input"],
             "modelOutputList": ["output"],
-            "opset": 17,
-            "source": "mxcc-llm",
+            "opset": 16,
+            "recurrentStates": {},
+            "source": "onnx",
+            "srcShapeMap": {
+                "input": [1, in_hwc[0], in_hwc[1], in_hwc[2]],
+                "output": [1, out_hwc[0], out_hwc[1], out_hwc[2]],
+            },
             "projectionName": spec.name,
         },
         "provenance": {
@@ -1796,9 +1810,13 @@ mod tests {
                     "{label} ({mode}): u=1 line len {}B > 4096B AXI4 limit",
                     st.u1_max_line
                 );
+                let expected_param_bytes = if k_pad == 64 && n_pad == 64 {
+                    4096
+                } else {
+                    (oc_tiles as u64) * 512
+                };
                 assert_eq!(
-                    st.param_bytes,
-                    (oc_tiles as u64) * 512,
+                    st.param_bytes, expected_param_bytes,
                     "{label} ({mode}): param DMA bytes mismatch"
                 );
                 assert_eq!(
@@ -1822,6 +1840,62 @@ mod tests {
                     "{label} ({mode}): DDR output store coverage mismatch"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compile_aries_gemm_single_tile_and_multitile_pass_mxqv7_validation() {
+        use mxcc_isa::validate_container;
+        for &(name, k, n, bits) in &[
+            ("single_tile_64x64_i8", 64usize, 64usize, 8u8),
+            ("single_tile_64x64_w4", 64usize, 64usize, 4u8),
+            ("multitile_256x256_w4", 256usize, 256usize, 4u8),
+        ] {
+            let weights_q = vec![1i8; n * k];
+            let w_scales = vec![0.05f32; n];
+            let bias = vec![0.0f32; n];
+            let spec = AriesGemmSpec {
+                name,
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &weights_q,
+                w_scales: &w_scales,
+                bias: Some(&bias),
+                in_scale: 0.05,
+                out_scale: 0.05,
+                out_scales: None,
+                core_mode: CoreMode::Single,
+                mxq_version: 7,
+                knobs: AriesGemmIsaKnobs::default(),
+            };
+            let mxq = compile_aries_gemm(&spec).expect("compile_aries_gemm");
+            let rep = validate_container(&mxq);
+            assert!(
+                rep.is_ok() && rep.warnings().next().is_none(),
+                "{name} failed validation: {:?}",
+                rep.findings
+            );
+            let mma = mxq.mma[0].decode_json().expect("decode @MMA");
+            assert!(mma["info"]["recurrentStates"].is_object());
+            assert!(mma["info"]["srcShapeMap"].is_object());
+            let isa_blob = mxq.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Instructions)
+                .expect("ISA blob");
+            let insts = mxcc_isa::decode_stream(&isa_blob.data).expect("decode_stream");
+            let ei_idx = insts
+                .iter()
+                .position(|w| w.hi == 0x0400_0000 && w.lo == 0x0020_0278)
+                .expect("engine_init");
+            assert!(
+                insts[ei_idx + 1..]
+                    .iter()
+                    .any(|w| *w == Instruction::movi(5, 0)),
+                "{name} missing post-init movi(r5, 0)"
+            );
         }
     }
 }
