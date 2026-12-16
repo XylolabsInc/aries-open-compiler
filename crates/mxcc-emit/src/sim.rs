@@ -187,10 +187,19 @@ impl CachedAriesLinear {
                 };
                 for t in 0..n_tok {
                     let x_row = &x_q_all[t * ic..(t + 1) * ic];
-                    let mut acc = i64::from(p.bias_i24);
-                    for k in 0..ic {
-                        acc += i64::from(x_row[k]) * i64::from(w_row[k]);
-                    }
+                    let acc = if ic <= 65_536 {
+                        let mut sum_i32 = 0i32;
+                        for (&xi, &wi) in x_row.iter().zip(w_row.iter()) {
+                            sum_i32 += i32::from(xi) * i32::from(wi);
+                        }
+                        i64::from(p.bias_i24) + i64::from(sum_i32)
+                    } else {
+                        let mut sum_i64 = i64::from(p.bias_i24);
+                        for (&xi, &wi) in x_row.iter().zip(w_row.iter()) {
+                            sum_i64 += i64::from(xi) * i64::from(wi);
+                        }
+                        sum_i64
+                    };
                     let mut qv = requant_post_mac_with_legacy(acc, p, base_shift, paired_shifts);
                     if let Some(l) = lut {
                         qv = l[qv as u8 as usize] as i8;

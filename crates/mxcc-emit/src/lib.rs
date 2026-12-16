@@ -3,6 +3,7 @@
 
 //! End-to-end compilation pipeline (`ONNX -> IR -> Calib -> Quant -> ARIES -> .MXQ`) and accuracy checker.
 
+pub mod gemma4;
 pub mod llm;
 pub mod sim;
 pub mod yolo;
@@ -19,6 +20,12 @@ use mxcc_quant::{QuantConfig, WeightQuantMethod};
 use mxcc_target::{AriesMla100, CompileTargetOptions, Target};
 use thiserror::Error;
 
+pub use gemma4::{
+    Gemma4Config, Gemma4ForwardOutput, Gemma4SafetensorsDir, Gemma4WeightSource,
+    SyntheticGemma4Model, calibrate_gemma4_fp32_chunks_rot, compile_gemma4_to_mxqpack_calibrated,
+    eval_gemma4_mxqpack_chunks, export_gemma4_layer0_probes, forward_gemma4_fp32_with_hooks,
+    is_gemma4_config_json,
+};
 pub use llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,
     LlamaWeightSource, LlmEvalReport, LlmVerifyReport, SafetensorsDir, SyntheticLlamaModel,
