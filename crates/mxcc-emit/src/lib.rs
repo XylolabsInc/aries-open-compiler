@@ -22,8 +22,9 @@ use thiserror::Error;
 pub use llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,
     LlamaWeightSource, LlmVerifyReport, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_llama_smooth_fp32, compile_llama_to_mxqpack, compile_llama_to_mxqpack_calibrated,
-    export_layer0_silicon_probes, forward_llama_fp32_with_calib, verify_llama_mxqpack,
+    calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_with_opts, compile_llama_to_mxqpack,
+    compile_llama_to_mxqpack_calibrated, export_layer0_silicon_probes,
+    forward_llama_fp32_with_calib, parse_layer_spec, parse_proj_spec, verify_llama_mxqpack,
 };
 pub use sim::{load_sim_plan, runtime_order, simulate_mxq, simulate_outputs};
 
@@ -812,5 +813,171 @@ mod tests {
             ver_fused.mean_logit_cosine
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_gptq_mixed_w2_and_global4_global8_gang_dispatch_end_to_end() {
+        use mxcc_ext::MxqPackReader;
+        use mxcc_target::CoreMode;
+
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261216);
+        let tokens = [3usize, 17, 42, 101, 211, 307];
+
+        // 1. Layer / projection mixed-precision spec parsers
+        let edges = parse_layer_spec("edges", 32).expect("edges");
+        assert_eq!(edges.into_iter().collect::<Vec<_>>(), vec![0, 1, 30, 31]);
+        let custom = parse_layer_spec("0, -1, 2..4", 8).expect("custom");
+        assert_eq!(custom.into_iter().collect::<Vec<_>>(), vec![0, 2, 3, 7]);
+        let projs = parse_proj_spec("down_proj, o, lm_head").expect("projs");
+        assert!(
+            projs.contains("down_proj") && projs.contains("o_proj") && projs.contains("lm_head")
+        );
+
+        // 2. Calibrate with activation capture enabled for chunked Hessian GPTQ
+        let (_, calib_gptq) =
+            calibrate_llama_smooth_fp32_with_opts(&model, &tokens, None, 0.50, 8, true)
+                .expect("calib with inputs");
+        assert!(calib_gptq.calib_inputs.contains_key("layer_00_qkv"));
+        assert!(calib_gptq.calib_inputs.contains_key("lm_head"));
+
+        // 3. Activation-aware chunked Hessian GPTQ W4A8 + Global4 1-doorbell gang-dispatch
+        let gptq_g4_opts = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 128,
+            },
+            core_mode: CoreMode::Global4,
+            ..Default::default()
+        };
+        let (pack_g4, sum_g4) =
+            compile_llama_to_mxqpack_calibrated(&model, &gptq_g4_opts, Some(&calib_gptq))
+                .expect("compile GPTQ Global4");
+        assert_eq!(sum_g4.subgraphs_emitted, 15);
+        let reader_g4 = MxqPackReader::parse(&pack_g4).expect("parse g4 pack");
+        let q0_mxq = MxqFile::parse(&reader_g4.read_entry("layer_00_q_proj.mxq").expect("q0"))
+            .expect("parse q0");
+        assert_eq!(q0_mxq.bundles[0].cores.len(), 5);
+        assert_eq!(q0_mxq.bundles[0].cores[0].core_id, 1);
+        assert_eq!(q0_mxq.bundles[0].cores[0].mode_mask, 0x23);
+        assert_eq!(q0_mxq.bundles[0].cores[4].core_id, -2);
+        assert_eq!(q0_mxq.bundles[0].cores[4].mode_mask, 0x03);
+        let ver_g4 = verify_llama_mxqpack(&model, &pack_g4, &tokens).expect("verify GPTQ Global4");
+        assert!(
+            ver_g4.mean_logit_cosine >= 0.98 && ver_g4.mean_kl_div < 0.05,
+            "GPTQ W4 Global4 accuracy regression: cos={:.6} kl={:.6}",
+            ver_g4.mean_logit_cosine,
+            ver_g4.mean_kl_div
+        );
+
+        // 4. Mixed-precision W8 (layer 0 + down_proj/o_proj/lm_head) + W4 + Global8 (2-doorbell)
+        let mixed_opts = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 4,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 128,
+            },
+            core_mode: CoreMode::Global8,
+            mixed_w8_layers: parse_layer_spec("0", 2).unwrap(),
+            mixed_w8_projs: parse_proj_spec("down_proj,o_proj,lm_head").unwrap(),
+            ..Default::default()
+        };
+        let (pack_mix, sum_mix) =
+            compile_llama_to_mxqpack_calibrated(&model, &mixed_opts, Some(&calib_gptq))
+                .expect("compile mixed W8+W4 Global8");
+        assert_eq!(sum_mix.subgraphs_emitted, 15);
+        let reader_mix = MxqPackReader::parse(&pack_mix).expect("parse mix pack");
+        let qmeta = reader_mix
+            .manifest
+            .xylo_ext
+            .xylo_quant
+            .as_ref()
+            .expect("xylo_quant");
+        assert_eq!(
+            qmeta
+                .layers
+                .iter()
+                .find(|l| l.name == "layer_00_q_proj")
+                .unwrap()
+                .weight_bits,
+            8
+        );
+        assert_eq!(
+            qmeta
+                .layers
+                .iter()
+                .find(|l| l.name == "layer_01_q_proj")
+                .unwrap()
+                .weight_bits,
+            4
+        );
+        assert_eq!(
+            qmeta
+                .layers
+                .iter()
+                .find(|l| l.name == "layer_01_down_proj")
+                .unwrap()
+                .weight_bits,
+            8
+        );
+        assert_eq!(
+            qmeta
+                .layers
+                .iter()
+                .find(|l| l.name == "lm_head")
+                .unwrap()
+                .weight_bits,
+            8
+        );
+        // gate_proj has N=512 >= 512 so Global8 emits 2 cluster Global cores!
+        let gate0 = MxqFile::parse(
+            &reader_mix
+                .read_entry("layer_00_gate_proj.mxq")
+                .expect("gate0"),
+        )
+        .expect("parse gate0");
+        assert_eq!(gate0.bundles[0].cores.len(), 10);
+        assert_eq!(gate0.bundles[0].cores[4].core_id, -2);
+        assert_eq!(gate0.bundles[0].cores[4].cluster_id, 1);
+        assert_eq!(gate0.bundles[0].cores[4].mode_mask, 0x04);
+        assert_eq!(gate0.bundles[0].cores[9].core_id, -2);
+        assert_eq!(gate0.bundles[0].cores[9].cluster_id, 2);
+        assert_eq!(gate0.bundles[0].cores[9].mode_mask, 0x04);
+        let ver_mix = verify_llama_mxqpack(&model, &pack_mix, &tokens).expect("verify mixed");
+        assert!(
+            ver_mix.mean_logit_cosine >= 0.99 && ver_mix.mean_kl_div < ver_g4.mean_kl_div + 1e-4,
+            "Mixed W8+W4 did not improve over uniform W4: mix(cos={:.6}, kl={:.6}) vs w4(cos={:.6}, kl={:.6})",
+            ver_mix.mean_logit_cosine,
+            ver_mix.mean_kl_div,
+            ver_g4.mean_logit_cosine,
+            ver_g4.mean_kl_div
+        );
+
+        // 5. Native W2xA8 end-to-end compilation & packed 0xFF4C simulation verification
+        let w2_opts = CompileLlmOptions {
+            bits: 2,
+            lm_head_bits: 8,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 128,
+            },
+            core_mode: CoreMode::Global4,
+            ..Default::default()
+        };
+        let (pack_w2, sum_w2) =
+            compile_llama_to_mxqpack_calibrated(&model, &w2_opts, Some(&calib_gptq))
+                .expect("compile W2xA8 Global4");
+        assert!(sum_w2.total_npu_weight_bytes < sum_g4.total_npu_weight_bytes);
+        let ver_w2 = verify_llama_mxqpack(&model, &pack_w2, &tokens).expect("verify W2xA8");
+        assert!(
+            ver_w2.mean_logit_cosine > 0.70 && ver_w2.mean_logit_cosine.is_finite(),
+            "W2xA8 end-to-end simulation cosine unexpectedly low: {:.6}",
+            ver_w2.mean_logit_cosine
+        );
     }
 }

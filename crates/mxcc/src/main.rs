@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `mxcc`: Clean-room Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
+//! `mxcc`: Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
 
 mod coco;
 
@@ -12,10 +12,10 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileLlmOptions, LlamaConfig, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_llama_smooth_fp32, check_accuracy, compile_file_with_outputs,
+    CompileLlmOptions, LlamaConfig, LlamaWeightSource, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_llama_smooth_fp32_with_opts, check_accuracy, compile_file_with_outputs,
     compile_llama_to_mxqpack_calibrated, export_layer0_silicon_probes, load_sim_plan,
-    runtime_order, simulate_outputs, verify_llama_mxqpack,
+    parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs, verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -26,7 +26,9 @@ use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
 use mxcc_target::{
-    CompileTargetOptions, CoreMode, ProbeManifestEntry, generate_silicon_probe_suite,
+    CompileTargetOptions, CoreMode, Phase2ManifestEntry, ProbeManifestEntry,
+    generate_phase2_wave1_probes, generate_silicon_probe_suite, verify_global_cluster_contract,
+    verify_probe_scoreboard,
 };
 
 #[derive(Parser)]
@@ -231,7 +233,7 @@ enum Command {
         verify: bool,
     },
 
-    /// Generate the clean-room ARIES MLA100 silicon micro-probe suite (.mxq + reference vectors).
+    /// Generate the ARIES MLA100 silicon micro-probe suite (.mxq + reference vectors).
     ProbeSuite {
         /// Output directory for generated .mxq probes, .i8/.f32 vectors, and manifest.json.
         #[arg(short, long)]
@@ -239,6 +241,13 @@ enum Command {
         /// Also emit full-scale skt/A.X-3.1-Light projection shape probes (08..11: 4096x4096, 10880x4096, 4096x10880).
         #[arg(long)]
         ax31: bool,
+    },
+
+    /// Generate the Phase-2 (Wave 1+2) ARIES ISA truth micro-probe suite (all < 32 KiB, risk-ordered).
+    ProbeSuiteP2 {
+        /// Output directory for generated Phase-2 .mxq probes, vectors, and manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
     },
 
     /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
@@ -255,15 +264,24 @@ enum Command {
         /// Output .mxqpack bundle path.
         #[arg(short, long)]
         output: PathBuf,
-        /// Weight bitwidth for transformer projections: 4 (W4xA8 OC_pair_B32) or 8 (W8xA8).
+        /// Weight bitwidth for transformer projections: 2 (W2xA8), 4 (W4xA8 OC_pair_B32), or 8 (W8xA8).
         #[arg(long, default_value_t = 4)]
         bits: u8,
-        /// Weight bitwidth for lm_head: 4 or 8.
+        /// Weight bitwidth for lm_head: 2, 4, or 8.
         #[arg(long, default_value_t = 4)]
         lm_head_bits: u8,
-        /// Weight quantization method: mse or minmax.
+        /// Weight quantization method: mse, minmax, smoothquant, or gptq (chunked activation Hessian).
         #[arg(long, default_value = "mse")]
         weights: String,
+        /// Core dispatch mode: single, global4 (1-doorbell 4-core), or global8 (2-doorbell 8-core).
+        #[arg(long, default_value = "single")]
+        core_mode: String,
+        /// Promote selected layers to W8xA8 (e.g., `edges`, `first2`, `last2`, `0,1,-1`, `0..2`).
+        #[arg(long)]
+        mixed_w8_layers: Option<String>,
+        /// Promote selected projections to W8xA8 across all layers (e.g., `down_proj,o_proj,lm_head`).
+        #[arg(long)]
+        mixed_w8_projs: Option<String>,
         /// MXQ container version for each projection subgraph: 7 or 8.
         #[arg(long, default_value_t = 7)]
         mxq_version: u16,
@@ -1071,6 +1089,121 @@ fn main() -> Result<()> {
             );
         }
 
+        Command::ProbeSuiteP2 { out } => {
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("creating Phase-2 probe dir {}", out.display()))?;
+            let probes = generate_phase2_wave1_probes();
+            let mut manifest = Vec::with_capacity(probes.len());
+            for item in &probes {
+                let p = &item.probe;
+                let mxq_bytes = p.mxq.to_bytes();
+                let size_cap = if item.core_mode == "global4" || item.core_mode == "global8" {
+                    64 * 1024
+                } else {
+                    32 * 1024
+                };
+                if mxq_bytes.len() >= size_cap {
+                    bail!(
+                        "Phase-2 probe {} is {} bytes (>= {} B cap)",
+                        p.name,
+                        mxq_bytes.len(),
+                        size_cap
+                    );
+                }
+                let rep = validate_container(&p.mxq);
+                if !rep.is_ok() {
+                    bail!(
+                        "Phase-2 probe {} failed static validation: {:?}",
+                        p.name,
+                        rep.errors().collect::<Vec<_>>()
+                    );
+                }
+                verify_global_cluster_contract(&p.mxq).map_err(|e| {
+                    anyhow::anyhow!("Phase-2 probe {} global cluster contract: {e}", p.name)
+                })?;
+                let isa_blobs: Vec<_> = p.mxq.bundles[0]
+                    .blobs
+                    .iter()
+                    .filter(|b| b.kind == BlobKind::Instructions)
+                    .collect();
+                if isa_blobs.is_empty() {
+                    bail!("{} missing instructions blob", p.name);
+                }
+                for (bi, isa_blob) in isa_blobs.iter().enumerate() {
+                    let insts = decode_stream(&isa_blob.data).map_err(anyhow::Error::msg)?;
+                    let is_global = insts
+                        .iter()
+                        .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
+                    verify_probe_scoreboard(&insts, 8, false, is_global).map_err(|e| {
+                        anyhow::anyhow!("{} blob#{bi} cold-start scoreboard: {e}", p.name)
+                    })?;
+                    verify_probe_scoreboard(&insts, 0, true, is_global).map_err(|e| {
+                        anyhow::anyhow!("{} blob#{bi} re-entry scoreboard: {e}", p.name)
+                    })?;
+                }
+
+                let mxq_file = format!("{}.mxq", p.name);
+                let input_i8_file = format!("{}.input.i8", p.name);
+                let input_f32_file = format!("{}.input.f32", p.name);
+                let expected_i8_file = format!("{}.expected.i8", p.name);
+                let expected_f32_file = format!("{}.expected.f32", p.name);
+
+                std::fs::write(out.join(&mxq_file), &mxq_bytes)?;
+                let in_u8: Vec<u8> = p.input_i8.iter().map(|&v| v as u8).collect();
+                let exp_u8: Vec<u8> = p.expected_i8.iter().map(|&v| v as u8).collect();
+                std::fs::write(out.join(&input_i8_file), &in_u8)?;
+                std::fs::write(out.join(&expected_i8_file), &exp_u8)?;
+
+                let mut in_f32_bytes = Vec::with_capacity(p.input_i8.len() * 4);
+                for &v in &p.input_i8 {
+                    in_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&input_f32_file), &in_f32_bytes)?;
+
+                let mut exp_f32_bytes = Vec::with_capacity(p.expected_i8.len() * 4);
+                for &v in &p.expected_i8 {
+                    exp_f32_bytes.extend_from_slice(&f32::from(v).to_le_bytes());
+                }
+                std::fs::write(out.join(&expected_f32_file), &exp_f32_bytes)?;
+
+                println!(
+                    "  [{}] {:<32} {:>6} B  mode={:<7} diag={:<5} in={:?} out={:?}",
+                    item.batch,
+                    mxq_file,
+                    mxq_bytes.len(),
+                    item.core_mode,
+                    item.diagnostic,
+                    p.input_shape,
+                    p.output_shape,
+                );
+                manifest.push(Phase2ManifestEntry {
+                    name: p.name.clone(),
+                    description: p.description.clone(),
+                    batch: item.batch.to_string(),
+                    core_mode: item.core_mode.to_string(),
+                    diagnostic: item.diagnostic,
+                    timeout_ms: item.timeout_ms,
+                    mxq_file,
+                    input_i8_file,
+                    input_f32_file,
+                    expected_i8_file,
+                    expected_f32_file,
+                    input_shape: p.input_shape.clone(),
+                    output_shape: p.output_shape.clone(),
+                    mxq_bytes: mxq_bytes.len(),
+                    check_output: p.check_output,
+                });
+            }
+            let manifest_path = out.join("manifest.json");
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            println!(
+                "Generated {} Phase-2 (Wave 1+2) ARIES ISA probes in {} (manifest: {})",
+                manifest.len(),
+                out.display(),
+                manifest_path.display()
+            );
+        }
+
         Command::CompileLlm {
             model_dir,
             hf,
@@ -1079,6 +1212,9 @@ fn main() -> Result<()> {
             bits,
             lm_head_bits,
             weights,
+            core_mode,
+            mixed_w8_layers,
+            mixed_w8_projs,
             mxq_version,
             chunk_mib,
             compress,
@@ -1090,11 +1226,11 @@ fn main() -> Result<()> {
             export_layer0_probes,
             verify,
         } => {
-            if bits != 4 && bits != 8 {
-                bail!("unsupported --bits {bits}; expected 4 or 8");
+            if !matches!(bits, 2 | 4 | 8) {
+                bail!("unsupported --bits {bits}; expected 2, 4, or 8");
             }
-            if lm_head_bits != 4 && lm_head_bits != 8 {
-                bail!("unsupported --lm-head-bits {lm_head_bits}; expected 4 or 8");
+            if !matches!(lm_head_bits, 2 | 4 | 8) {
+                bail!("unsupported --lm-head-bits {lm_head_bits}; expected 2, 4, or 8");
             }
             if mxq_version != 7 && mxq_version != 8 {
                 bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
@@ -1115,31 +1251,46 @@ fn main() -> Result<()> {
                 }
                 _ => None,
             };
-            let opts = CompileLlmOptions {
+            let weight_method = parse_weight_method(&weights)?;
+            let parsed_core_mode = parse_core_mode(&core_mode)?;
+            let parsed_w8_projs = match mixed_w8_projs {
+                Some(ref s) => parse_proj_spec(s)?,
+                None => Default::default(),
+            };
+            let collect_gptq_inputs = matches!(weight_method, WeightQuantMethod::Gptq { .. });
+            let mut opts = CompileLlmOptions {
                 bits,
                 lm_head_bits,
-                weight_method: parse_weight_method(&weights)?,
+                weight_method,
                 mxq_version,
-                core_mode: CoreMode::Single,
+                core_mode: parsed_core_mode,
                 chunk_bytes: parse_chunk_mib(chunk_mib)?,
                 compression: CompressionKind::from_str_name(&compress)?,
                 max_layers,
                 smooth_alpha,
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
+                mixed_w8_projs: parsed_w8_projs,
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
 
             let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
                 let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
+                let n_layers_eff = max_layers
+                    .unwrap_or(model.config.num_hidden_layers)
+                    .min(model.config.num_hidden_layers);
+                if let Some(ref spec) = mixed_w8_layers {
+                    opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                }
                 let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
-                let (_, calib_data) = calibrate_llama_smooth_fp32(
+                let (_, calib_data) = calibrate_llama_smooth_fp32_with_opts(
                     &model,
                     &calib_toks,
                     max_layers,
                     eff_alpha,
-                    opts.lm_head_bits,
+                    opts.effective_bits_for(None, "lm_head"),
+                    collect_gptq_inputs,
                 )?;
                 let (bytes, sum) =
                     compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib_data))?;
@@ -1168,14 +1319,21 @@ fn main() -> Result<()> {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
                 let src = SafetensorsDir::open(&dir)?;
+                let n_layers_eff = max_layers
+                    .unwrap_or(src.config().num_hidden_layers)
+                    .min(src.config().num_hidden_layers);
+                if let Some(ref spec) = mixed_w8_layers {
+                    opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                }
                 let calib_toks_ref = parsed_calib_tokens.clone();
                 let calib_data = if let Some(ref toks) = calib_toks_ref {
-                    let (_, cd) = calibrate_llama_smooth_fp32(
+                    let (_, cd) = calibrate_llama_smooth_fp32_with_opts(
                         &src,
                         toks,
                         max_layers,
                         eff_alpha,
-                        opts.lm_head_bits,
+                        opts.effective_bits_for(None, "lm_head"),
+                        collect_gptq_inputs,
                     )?;
                     Some(cd)
                 } else {
@@ -1207,7 +1365,7 @@ fn main() -> Result<()> {
             std::fs::write(&output, &pack_bytes)
                 .with_context(|| format!("writing {}", output.display()))?;
             println!(
-                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8)",
+                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8, mode={:?}, w8_layers={}, w8_projs={})",
                 summary.model_name,
                 output.display(),
                 summary.mxqpack_bytes,
@@ -1217,6 +1375,9 @@ fn main() -> Result<()> {
                 summary.total_npu_weight_bytes as f64 / (1024.0 * 1024.0),
                 summary.bits,
                 summary.lm_head_bits,
+                opts.core_mode,
+                opts.mixed_w8_layers.len(),
+                opts.mixed_w8_projs.len(),
             );
             if let Some(cos_list) = layer0_cos {
                 println!("  Exported Layer-0 silicon probes:");
@@ -1226,10 +1387,11 @@ fn main() -> Result<()> {
             }
             if let Some(vr) = verify_rep {
                 println!(
-                    "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, top1={}/{}, rmse={:.5}",
+                    "  Verify ({} tokens): mean_logit_cos={:.6}, min_logit_cos={:.6}, mean_kl={:.6}, top1={}/{}, rmse={:.5}",
                     vr.tokens_checked,
                     vr.mean_logit_cosine,
                     vr.min_logit_cosine,
+                    vr.mean_kl_div,
                     vr.top1_matches,
                     vr.tokens_checked,
                     vr.rmse,

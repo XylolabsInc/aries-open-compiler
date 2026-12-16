@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room ARIES MLA100 silicon micro-probe suite generator (`< 64 KiB` self-verifying `.mxq`
+//! ARIES MLA100 silicon micro-probe suite generator (`< 64 KiB` self-verifying `.mxq`
 //! test containers covering pure halt, DMA loopback, single-tile INT8/W4 GEMM, and multi-tile
 //! K-accumulated GEMM).
 
@@ -11,8 +11,9 @@ use mxcc_container::*;
 use mxcc_isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
-    MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_DUMMY_SCRATCH,
-    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
+    MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
+    SRAM_DUMMY_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap,
+    encode_stream,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_HW_Q7_OFFSET, align_up, decode_post_mac_params, encode_post_mac_params_direct,
@@ -53,20 +54,20 @@ pub struct ProbeManifestEntry {
     pub check_output: bool,
 }
 
-struct ProbeArena {
-    cursor: u64,
-    regions: Vec<RlcRegion>,
+pub(crate) struct ProbeArena {
+    pub(crate) cursor: u64,
+    pub(crate) regions: Vec<RlcRegion>,
 }
 
 impl ProbeArena {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cursor: 0,
             regions: Vec::new(),
         }
     }
 
-    fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
+    pub(crate) fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
         let a = align.max(64) as u64;
         let off = self.cursor.div_ceil(a) * a;
         let sz = (size.max(64) as u64).div_ceil(64) * 64;
@@ -81,7 +82,7 @@ impl ProbeArena {
     }
 }
 
-fn single_core() -> CoreConfig {
+pub(crate) fn single_core() -> CoreConfig {
     CoreConfig {
         core_id: 1,
         cluster_id: 1,
@@ -89,7 +90,7 @@ fn single_core() -> CoreConfig {
     }
 }
 
-fn single_loc(npu_addr: u64) -> TargetLoc {
+pub(crate) fn single_loc(npu_addr: u64) -> TargetLoc {
     let c = single_core();
     TargetLoc {
         core_id: c.core_id,
@@ -109,7 +110,7 @@ pub(crate) struct PatchBuilder {
 }
 
 impl PatchBuilder {
-    fn movi(&mut self, base_addr: u64, word_idx: usize) {
+    pub(crate) fn movi(&mut self, base_addr: u64, word_idx: usize) {
         self.map
             .entry(base_addr)
             .or_default()
@@ -117,7 +118,7 @@ impl PatchBuilder {
             .push(word_idx as u32);
     }
 
-    fn dma_load(&mut self, base_addr: u64, word_idx: usize) {
+    pub(crate) fn dma_load(&mut self, base_addr: u64, word_idx: usize) {
         self.map
             .entry(base_addr)
             .or_default()
@@ -125,7 +126,7 @@ impl PatchBuilder {
             .push(word_idx as u32);
     }
 
-    fn dma_store(&mut self, base_addr: u64, word_idx: usize) {
+    pub(crate) fn dma_store(&mut self, base_addr: u64, word_idx: usize) {
         self.map
             .entry(base_addr)
             .or_default()
@@ -133,7 +134,7 @@ impl PatchBuilder {
             .push(word_idx as u32);
     }
 
-    fn finish(self) -> Vec<RlcPatch> {
+    pub(crate) fn finish(self) -> Vec<RlcPatch> {
         let mut patches: Vec<RlcPatch> = self
             .map
             .into_iter()
@@ -152,7 +153,7 @@ impl PatchBuilder {
 /// Emit standard single-core ARIES prologue + optional `0xFF44` param load + re-entry + optional
 /// 48-word engine init. Leaves `u=0` (`0x20`), `u=1` (`0x40`), `u=5` (`0x400`) ready (and all
 /// engine units primed when `with_engine_init` is true).
-fn emit_probe_prologue(
+pub(crate) fn emit_probe_prologue(
     insts: &mut Vec<Instruction>,
     patches: &mut PatchBuilder,
     params_ref: Option<(u64, usize)>,
@@ -220,7 +221,7 @@ fn emit_probe_prologue(
     }
 }
 
-fn emit_probe_epilogue(insts: &mut Vec<Instruction>) {
+pub(crate) fn emit_probe_epilogue(insts: &mut Vec<Instruction>) {
     insts.extend_from_slice(&Instruction::single_core_done_epilogue());
     insts.push(Instruction::fence());
     for _ in 0..7 {
@@ -421,10 +422,11 @@ fn emit_single_tile_gemm_body(
 }
 
 /// Emit a verified multi-tile `1 x K x N` GEMM (`K >= 128` even multiple of 128, `N` multiple of 64)
-/// using 2-pass Bank-A (even K-tiles) + Bank-B (odd K-tiles) on-chip K-accumulation and double-
-/// buffered weight & output SRAM banks (`0x00b0_0000`/`0x00b2_0000` and `0x0000_0000`/`0x0030_0000`).
+/// Emit multi-tile `M = 1, K >= 128, N >= 64` GEMM body supporting native W8 (`8`), W4 (`4`), and
+/// W2 (`2`) weight modes using 2-pass Bank-A (even K-tiles) + Bank-B (odd K-tiles) on-chip
+/// K-accumulation and double-buffered weight & output SRAM banks.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_multitile_gemm_m1_body(
+pub(crate) fn emit_multitile_gemm_m1_body_bits(
     insts: &mut Vec<Instruction>,
     patches: &mut PatchBuilder,
     in_addr: u64,
@@ -432,17 +434,23 @@ pub(crate) fn emit_multitile_gemm_m1_body(
     w_addr: u64,
     k_dim: usize,
     n_dim: usize,
-    is_w4: bool,
+    weight_bits: u8,
     param_base_line: u16,
 ) {
     assert!(k_dim >= 128 && k_dim.is_multiple_of(128));
     assert!(n_dim >= 64 && n_dim.is_multiple_of(64));
+    assert!(matches!(weight_bits, 2 | 4 | 8));
 
     let k_tiles = (k_dim / 64) as u32;
     let half_k = k_tiles / 2;
     let oc_tiles = (n_dim / 64) as u32;
     let bank_act_bytes = half_k * 64;
-    let tile_bytes: u32 = if is_w4 { 2048 } else { 4096 };
+    let (tile_bytes, reg6_shift, reg6_flag): (u32, u32, u32) = match weight_bits {
+        2 => (1024, 12, MAC_WEIGHT_W2_FLAG),
+        4 => (2048, 11, MAC_WEIGHT_W4_FLAG),
+        8 => (4096, 10, 0),
+        _ => unreachable!(),
+    };
     let oc_w_bytes = k_tiles * tile_bytes;
     let half_w_bytes = half_k * tile_bytes;
 
@@ -594,11 +602,7 @@ pub(crate) fn emit_multitile_gemm_m1_body(
         insts.push(Instruction::dep_first(0x3, 0, DEP_MAC_OUT, ch3_p1_wait));
         insts.push(Instruction::dep_last(0x3, 0, DEP_MAC_OUT, DEP_MAC_OUT));
 
-        let w_reg6_p1 = if is_w4 {
-            (w_bank_off << 11) | MAC_WEIGHT_W4_FLAG
-        } else {
-            w_bank_off << 10
-        };
+        let w_reg6_p1 = (w_bank_off << reg6_shift) | reg6_flag;
         insts.push(Instruction::movi(26, w_reg6_p1));
         insts.push(Instruction::mac_exec_10(
             [31, 1, 23, 0, 5, 24, 26, 0, 25, 0],
@@ -650,11 +654,7 @@ pub(crate) fn emit_multitile_gemm_m1_body(
             DEP_MAC_OUT,
         ));
 
-        let w_reg6_p2 = if is_w4 {
-            ((w_bank_off + half_w_bytes) << 11) | MAC_WEIGHT_W4_FLAG
-        } else {
-            (w_bank_off + half_w_bytes) << 10
-        };
+        let w_reg6_p2 = ((w_bank_off + half_w_bytes) << reg6_shift) | reg6_flag;
         insts.push(Instruction::movi(26, w_reg6_p2));
         insts.push(Instruction::mac_exec_10(
             [31, 1, 23, 30, 5, 24, 26, 0, 25, 0],
@@ -692,10 +692,36 @@ pub(crate) fn emit_multitile_gemm_m1_body(
     }
 }
 
+/// Emit multi-tile `M = 1, K >= 128, N >= 64` GEMM body (W4 or INT8 wrapper).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_multitile_gemm_m1_body(
+    insts: &mut Vec<Instruction>,
+    patches: &mut PatchBuilder,
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    k_dim: usize,
+    n_dim: usize,
+    is_w4: bool,
+    param_base_line: u16,
+) {
+    emit_multitile_gemm_m1_body_bits(
+        insts,
+        patches,
+        in_addr,
+        out_addr,
+        w_addr,
+        k_dim,
+        n_dim,
+        if is_w4 { 4 } else { 8 },
+        param_base_line,
+    );
+}
+
 /// Exact ARIES fixed-point GEMM reference matching `0xFF44` hardware post-MAC formula:
 /// `y_i8 = clamp(round((sum_k x[r,k]*w[o,k] + bias_i24[o]) * mult[o] * 2^-(base_shift_hw + nib[o] - 7)), -128, 127)`.
 #[allow(clippy::too_many_arguments)]
-fn cpu_ref_gemm_i8(
+pub(crate) fn cpu_ref_gemm_i8(
     x: &[i8],
     w: &[i8], // [N, K] row-major
     bias_i24: &[i32],
@@ -723,7 +749,7 @@ fn cpu_ref_gemm_i8(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_probe_mxq(
+pub(crate) fn build_probe_mxq(
     name: &str,
     in_hwc: [u32; 3],
     out_hwc: [u32; 3],
@@ -910,7 +936,7 @@ fn build_probe_mxq(
     file
 }
 
-fn identity_sim_plan(len: usize) -> SimPlan {
+pub(crate) fn identity_sim_plan(len: usize) -> SimPlan {
     SimPlan {
         paired_shifts: true,
         input_vid: 0,
@@ -982,7 +1008,7 @@ fn linear_sim_plan(
     }
 }
 
-/// Generate the full clean-room silicon micro-probe suite (all single-core MXQv7, tiny `< 80 KiB`).
+/// Generate the full silicon micro-probe suite (all single-core MXQv7, tiny `< 80 KiB`).
 pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
     let mut probes = Vec::new();
 

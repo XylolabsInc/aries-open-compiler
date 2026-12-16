@@ -9,8 +9,9 @@ use mxcc_calib::{TensorF32, apply_fused_act};
 use mxcc_container::{BlobKind, MxqFile};
 use mxcc_ir::FusedAct;
 use mxcc_quant::{
-    ARIES_POST_MAC_SHIFT_OFFSET, decode_post_mac_params, unpack_weights_aries_int4,
-    unpack_weights_aries_int4_with_interleave, unpack_weights_aries_int8,
+    ARIES_POST_MAC_SHIFT_OFFSET, decode_post_mac_params, unpack_weights_aries_int2_with_interleave,
+    unpack_weights_aries_int4, unpack_weights_aries_int4_with_interleave,
+    unpack_weights_aries_int8,
 };
 use mxcc_target::{SimOpKind, SimPlan};
 use rayon::prelude::*;
@@ -277,16 +278,16 @@ pub fn simulate_outputs(mxq: &MxqFile, input: &TensorF32) -> Result<Vec<SimOutpu
     let weights =
         |idx: usize, oc: usize, ic: usize, kh: usize, kw: usize, bits: u8, interleave: bool| {
             let data = blob(idx, BlobKind::Weights)?;
-            if !matches!(bits, 4 | 8)
+            if !matches!(bits, 2 | 4 | 8)
                 || data.len()
                     != oc.div_ceil(64) * ic.div_ceil(64) * kh * kw * 512 * usize::from(bits)
             {
                 return Err(format!("incorrect weight size in blob {idx}"));
             }
-            Ok(if bits == 4 {
-                unpack_weights_aries_int4_with_interleave(data, oc, ic, kh, kw, interleave)
-            } else {
-                unpack_weights_aries_int8(data, oc, ic, kh, kw, interleave)
+            Ok(match bits {
+                2 => unpack_weights_aries_int2_with_interleave(data, oc, ic, kh, kw, interleave),
+                4 => unpack_weights_aries_int4_with_interleave(data, oc, ic, kh, kw, interleave),
+                _ => unpack_weights_aries_int8(data, oc, ic, kh, kw, interleave),
             })
         };
 

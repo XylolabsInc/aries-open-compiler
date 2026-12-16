@@ -1,14 +1,16 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room Llama-family LLM compiler (`mxcc compile-llm`) emitting native ARIES MLA100
-//! W4xA8 (`OC_pair_B32`) / W8xA8 GEMM `.mxq` subgraphs packaged into a `.mxqpack` (`MXQP` v1)
-//! bundle with `xylo_ext` metadata for `aries-ext::HybridGraphExecutor`.
+//! Llama-family LLM compiler (`mxcc compile-llm`) emitting native ARIES MLA100
+//! W2xA8 (`0x8000`) / W4xA8 (`OC_pair_B32`) / W8xA8 GEMM `.mxq` subgraphs (including `Global4`
+//! 1-doorbell 4-core and `Global8` 2-doorbell 8-core gang-dispatch, mixed-precision per-layer /
+//! per-projection W8+W4+W2, and chunked activation-aware Hessian GPTQ) packaged into a `.mxqpack`
+//! (`MXQP` v1) bundle with `xylo_ext` metadata for `aries-ext::HybridGraphExecutor`.
 //!
 //! Primary flagship target: `skt/A.X-3.1-Light` (`LlamaForCausalLM`, Apache-2.0:
 //! `h=4096, int=10880, L=32, heads=32, kv_heads=32, head_dim=128, vocab=102400, rope_theta=500000`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -22,7 +24,10 @@ use mxcc_ext::{
     XyloHybridGraph, XyloIoHints, XyloQuant,
 };
 use mxcc_isa::validate_container;
-use mxcc_quant::{WeightQuantMethod, quantize_per_channel_minmax, quantize_per_channel_mse};
+use mxcc_quant::{
+    WeightQuantMethod, quantize_gptq_from_activations, quantize_per_channel_minmax,
+    quantize_per_channel_mse,
+};
 use mxcc_target::{
     AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, ProbeManifestEntry, compile_aries_gemm,
 };
@@ -178,18 +183,120 @@ impl LlamaConfig {
     }
 }
 
+/// Parse a mixed-precision layer selector spec into concrete layer indices in `0..n_layers`.
+///
+/// Supported tokens (comma-separated):
+/// - Presets: `edges` (first 2 + last 2), `first2`, `last2`, `all`, `none`
+/// - Indices (negative counts from end): `0`, `1`, `-1`, `-2`
+/// - Ranges: `0..2`, `0..=1`, `28..32`
+pub fn parse_layer_spec(spec: &str, n_layers: usize) -> Result<BTreeSet<usize>> {
+    let mut out = BTreeSet::new();
+    for raw in spec.split(',') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() || tok == "none" {
+            continue;
+        }
+        match tok.as_str() {
+            "all" => out.extend(0..n_layers),
+            "first2" => out.extend(0..n_layers.min(2)),
+            "last2" => out.extend(n_layers.saturating_sub(2)..n_layers),
+            "edges" => {
+                out.extend(0..n_layers.min(2));
+                out.extend(n_layers.saturating_sub(2)..n_layers);
+            }
+            _ => {
+                if let Some((a, b)) = tok.split_once("..=") {
+                    let lo = parse_layer_idx(a.trim(), n_layers)?;
+                    let hi = parse_layer_idx(b.trim(), n_layers)?;
+                    if lo > hi {
+                        return Err(EmitError::Other(format!("invalid layer range '{tok}'")));
+                    }
+                    out.extend(lo..=hi);
+                } else if let Some((a, b)) = tok.split_once("..") {
+                    let lo = parse_layer_idx(a.trim(), n_layers)?;
+                    let hi_raw: isize = b
+                        .trim()
+                        .parse()
+                        .map_err(|_| EmitError::Other(format!("invalid layer index '{b}'")))?;
+                    let hi = if hi_raw < 0 {
+                        (n_layers as isize + hi_raw).clamp(0, n_layers as isize) as usize
+                    } else {
+                        (hi_raw as usize).min(n_layers)
+                    };
+                    out.extend(lo..hi);
+                } else {
+                    out.insert(parse_layer_idx(&tok, n_layers)?);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_layer_idx(s: &str, n_layers: usize) -> Result<usize> {
+    if n_layers == 0 {
+        return Err(EmitError::Other(
+            "cannot index layers when n_layers == 0".into(),
+        ));
+    }
+    let idx: isize = s
+        .parse()
+        .map_err(|_| EmitError::Other(format!("invalid layer index '{s}'")))?;
+    let resolved = if idx < 0 {
+        n_layers as isize + idx
+    } else {
+        idx
+    };
+    if resolved < 0 || resolved >= n_layers as isize {
+        return Err(EmitError::Other(format!(
+            "layer index '{s}' out of bounds for {n_layers} layers"
+        )));
+    }
+    Ok(resolved as usize)
+}
+
+/// Parse a comma-separated mixed-precision W8 projection list (e.g., `down_proj,o_proj,lm_head`).
+pub fn parse_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for raw in spec.split(',') {
+        let tok = raw.trim().to_ascii_lowercase();
+        if tok.is_empty() || tok == "none" {
+            continue;
+        }
+        let canon = match tok.as_str() {
+            "q" | "q_proj" => "q_proj",
+            "k" | "k_proj" => "k_proj",
+            "v" | "v_proj" => "v_proj",
+            "o" | "o_proj" => "o_proj",
+            "qkv" | "qkv_proj" => "qkv_proj",
+            "gate" | "gate_proj" => "gate_proj",
+            "up" | "up_proj" => "up_proj",
+            "gate_up" | "gate_up_proj" => "gate_up_proj",
+            "down" | "down_proj" => "down_proj",
+            "lm" | "lm_head" => "lm_head",
+            other => {
+                return Err(EmitError::Other(format!(
+                    "unknown projection '{other}' in --mixed-w8-projs (expected q_proj, k_proj, v_proj, o_proj, qkv_proj, gate_proj, up_proj, gate_up_proj, down_proj, lm_head)"
+                )));
+            }
+        };
+        out.insert(canon.to_string());
+    }
+    Ok(out)
+}
+
 /// Options controlling `compile_llama_to_mxqpack`.
 #[derive(Debug, Clone)]
 pub struct CompileLlmOptions {
-    /// Weight bitwidth for transformer projections (`4` = W4xA8 `OC_pair_B32`, `8` = W8xA8).
+    /// Default weight bitwidth for transformer projections (`2` = W2xA8, `4` = W4xA8, `8` = W8xA8).
     pub bits: u8,
-    /// Weight bitwidth for `lm_head` (`8` or `4`).
+    /// Weight bitwidth for `lm_head` (`2`, `4`, or `8`).
     pub lm_head_bits: u8,
-    /// Per-channel weight quantization method (`MseClip` or `MinMax`).
+    /// Per-channel weight quantization method (`MseClip`, `MinMax`, `SmoothQuant`, or `Gptq`).
     pub weight_method: WeightQuantMethod,
     /// MXQ container version for each projection subgraph (`7` or `8`).
     pub mxq_version: u16,
-    /// Target core allocation mode (`Single` in Stage 2).
+    /// Target core allocation mode (`Single`, `Global4` 1-doorbell 4-core, `Global8` 2-doorbell 8-core).
     pub core_mode: CoreMode,
     /// `.mxqpack` streaming chunk ceiling (`<= 64 MiB`).
     pub chunk_bytes: u64,
@@ -197,12 +304,16 @@ pub struct CompileLlmOptions {
     pub compression: CompressionKind,
     /// Optional cap on compiled transformer layers (e.g., `Some(2)` for rapid validation).
     pub max_layers: Option<usize>,
-    /// Optional SmoothQuant migration exponent (`None` -> auto `0.85` for W8 / `0.50` for W4; `Some(0.0)` disables).
+    /// Optional SmoothQuant migration exponent (`None` -> auto `0.85` W8 / `0.50` W4 / `0.40` W2; `Some(0.0)` disables).
     pub smooth_alpha: Option<f32>,
-    /// Number of 64-aligned output-channel shards per projection (`1` = single-core, `2`/`4`/`8` = multi-core parallel).
+    /// Number of 64-aligned output-channel shards per projection (`1` = unsharded, `2`/`4`/`8` = multi-subgraph).
     pub oc_shards: usize,
     /// Vertically fuse `q/k/v` (`qkv_proj`) and `gate/up` (`gate_up_proj`) per layer to cut host-NPU sync waves by 43%.
     pub fuse_qkv_mlp: bool,
+    /// Transformer layer indices promoted to `W8xA8` (mixed precision for outlier-sensitive edge layers).
+    pub mixed_w8_layers: BTreeSet<usize>,
+    /// Projection roles promoted to `W8xA8` across all layers (e.g., `down_proj`, `o_proj`, `v_proj`, `lm_head`).
+    pub mixed_w8_projs: BTreeSet<String>,
     /// Parameterized ARIES GEMM ISA knobs (single place to update after silicon confirmation).
     pub knobs: AriesGemmIsaKnobs,
 }
@@ -221,6 +332,8 @@ impl Default for CompileLlmOptions {
             smooth_alpha: None,
             oc_shards: 1,
             fuse_qkv_mlp: false,
+            mixed_w8_layers: BTreeSet::new(),
+            mixed_w8_projs: BTreeSet::new(),
             knobs: AriesGemmIsaKnobs::default(),
         }
     }
@@ -229,8 +342,45 @@ impl Default for CompileLlmOptions {
 impl CompileLlmOptions {
     /// Resolve effective SmoothQuant migration exponent.
     pub fn effective_smooth_alpha(&self) -> f32 {
-        self.smooth_alpha
-            .unwrap_or(if self.bits >= 8 { 0.85 } else { 0.50 })
+        self.smooth_alpha.unwrap_or(match self.bits {
+            8.. => 0.85,
+            4..=7 => 0.50,
+            _ => 0.40,
+        })
+    }
+
+    /// Resolve effective weight bitwidth (`2`, `4`, or `8`) for `(layer, role)` honoring
+    /// `mixed_w8_layers` and `mixed_w8_projs`.
+    pub fn effective_bits_for(&self, layer: Option<usize>, role: &str) -> u8 {
+        if role == "lm_head" {
+            return if self.mixed_w8_projs.contains("lm_head") {
+                8
+            } else {
+                self.lm_head_bits
+            };
+        }
+        if let Some(l) = layer
+            && self.mixed_w8_layers.contains(&l)
+        {
+            return 8;
+        }
+        if self.mixed_w8_projs.contains(role) {
+            return 8;
+        }
+        if role == "qkv_proj"
+            && (self.mixed_w8_projs.contains("q_proj")
+                || self.mixed_w8_projs.contains("k_proj")
+                || self.mixed_w8_projs.contains("v_proj"))
+        {
+            return 8;
+        }
+        if role == "gate_up_proj"
+            && (self.mixed_w8_projs.contains("gate_proj")
+                || self.mixed_w8_projs.contains("up_proj"))
+        {
+            return 8;
+        }
+        self.bits
     }
 }
 
@@ -790,7 +940,8 @@ fn decode_host_tensor_f32(raw: &[u8], dtype: Option<HostTensorDtype>) -> Vec<f32
 /// Per-token logits and per-projection `(in_scale, out_scale)` calibration bounds.
 pub type LlamaCalibResult = (Vec<Vec<f32>>, BTreeMap<String, (f32, f32)>);
 
-/// Full per-layer SmoothQuant migration vectors and per-output-channel `0xFF44` output scales.
+/// Full per-layer SmoothQuant migration vectors, per-output-channel `0xFF44` output scales,
+/// and optional calibration activation matrices for chunked Hessian GPTQ.
 #[derive(Debug, Clone, Default)]
 pub struct LlamaCalibData {
     /// Per-input-group SmoothQuant migration scales (`layer_{l:02}_qkv`, `layer_{l:02}_o`,
@@ -798,6 +949,9 @@ pub struct LlamaCalibData {
     pub smooth_scales: BTreeMap<String, Vec<f32>>,
     /// Per-output-channel hardware `0xFF44` output scales (`layer_{l:02}_q_proj`, ..., `lm_head`).
     pub out_scales: BTreeMap<String, Vec<f32>>,
+    /// Optional per-input-group calibration activation rows `[n_tokens][ic]` (populated when
+    /// `collect_inputs == true` for activation-aware chunked Hessian GPTQ).
+    pub calib_inputs: BTreeMap<String, Vec<Vec<f32>>>,
 }
 
 fn compute_smooth_group(
@@ -883,13 +1037,15 @@ fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
 }
 
 /// Run an exact FP32 forward pass over `token_ids` to calibrate per-input-group SmoothQuant
-/// migration scales (`smooth_alpha`) and per-output-channel hardware `0xFF44` `out_scales`.
-pub fn calibrate_llama_smooth_fp32(
+/// migration scales (`smooth_alpha`), per-output-channel hardware `0xFF44` `out_scales`, and
+/// optionally capture calibration activation rows for activation-aware Hessian GPTQ.
+pub fn calibrate_llama_smooth_fp32_with_opts(
     src: &dyn LlamaWeightSource,
     token_ids: &[usize],
     max_layers: Option<usize>,
     smooth_alpha: f32,
     lm_head_bits: u8,
+    collect_inputs: bool,
 ) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
     let cfg = src.config();
     let n_layers = max_layers
@@ -1055,6 +1211,12 @@ pub fn calibrate_llama_smooth_fp32(
         calib
             .smooth_scales
             .insert(format!("layer_{l:02}_down"), s_d);
+        if collect_inputs {
+            calib.calib_inputs.insert(format!("layer_{l:02}_qkv"), xns);
+            calib.calib_inputs.insert(format!("layer_{l:02}_o"), attns);
+            calib.calib_inputs.insert(format!("layer_{l:02}_gu"), xn2s);
+            calib.calib_inputs.insert(format!("layer_{l:02}_down"), sws);
+        }
     }
 
     let (_, final_norm) = src.read_tensor_f32("model.norm.weight")?;
@@ -1101,8 +1263,30 @@ pub fn calibrate_llama_smooth_fp32(
         .out_scales
         .insert("lm_head".to_string(), vec![lm_uniform]);
     calib.smooth_scales.insert("lm_head".to_string(), s_lm);
+    if collect_inputs {
+        calib.calib_inputs.insert("lm_head".to_string(), lm_xns);
+    }
 
     Ok((all_logits, calib))
+}
+
+/// Run an exact FP32 forward pass over `token_ids` to calibrate per-input-group SmoothQuant
+/// migration scales (`smooth_alpha`) and per-output-channel hardware `0xFF44` `out_scales`.
+pub fn calibrate_llama_smooth_fp32(
+    src: &dyn LlamaWeightSource,
+    token_ids: &[usize],
+    max_layers: Option<usize>,
+    smooth_alpha: f32,
+    lm_head_bits: u8,
+) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
+    calibrate_llama_smooth_fp32_with_opts(
+        src,
+        token_ids,
+        max_layers,
+        smooth_alpha,
+        lm_head_bits,
+        false,
+    )
 }
 
 /// Run an exact FP32 reference forward pass on a `LlamaWeightSource` over `token_ids` and
@@ -1296,6 +1480,16 @@ pub fn compile_llama_to_mxqpack_calibrated(
         Fused(Vec<f32>, Option<&'a [f32]>),
     }
 
+    let core_mode_tag = match opts.core_mode {
+        CoreMode::Global8 => "global8",
+        CoreMode::Global4 => "global4",
+        CoreMode::Multi => "multi",
+        CoreMode::All => "all",
+        CoreMode::Single => "single",
+    };
+    let mut observed_bits: BTreeSet<u8> = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
     let mut compile_proj = |builder: &mut MxqPackBuilder,
                             proj_name: &str,
                             role: &str,
@@ -1304,8 +1498,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                             ic: usize,
                             bits: u8,
                             in_rms_hint: f32,
-                            smooth_vec: Option<&[f32]>|
+                            smooth_vec: Option<&[f32]>,
+                            calib_acts: Option<&[Vec<f32>]>|
      -> Result<f32> {
+        observed_bits.insert(bits);
         let (mut w_f32, per_ch_out, fallback_out_override) = match weights_src {
             ProjWeights::Tensor(tensor_name) => {
                 let (shape, w) = src.read_tensor_f32(tensor_name)?;
@@ -1345,6 +1541,41 @@ pub fn compile_llama_to_mxqpack_calibrated(
 
         let qw = match opts.weight_method {
             WeightQuantMethod::MinMax => quantize_per_channel_minmax(&w_f32, oc, ic, bits),
+            WeightQuantMethod::Gptq {
+                damp_percent,
+                actorder,
+                block_size,
+            } => {
+                if let Some(raw_xs) = calib_acts
+                    && !raw_xs.is_empty()
+                    && raw_xs[0].len() == ic
+                {
+                    // Apply matching inverse SmoothQuant transform X_eff[:, j] = X[:, j] / s[j]
+                    // so H = X_eff^T X_eff matches the folded weights W_eff.
+                    let eff_xs: Vec<Vec<f32>> = if let Some(sv) = smooth_vec
+                        && sv.len() == ic
+                    {
+                        raw_xs
+                            .iter()
+                            .map(|row| row.iter().zip(sv.iter()).map(|(&xv, &s)| xv / s).collect())
+                            .collect()
+                    } else {
+                        raw_xs.to_vec()
+                    };
+                    quantize_gptq_from_activations(
+                        &w_f32,
+                        oc,
+                        ic,
+                        &eff_xs,
+                        bits,
+                        damp_percent,
+                        actorder,
+                        block_size,
+                    )
+                } else {
+                    quantize_per_channel_mse(&w_f32, oc, ic, bits)
+                }
+            }
             _ => quantize_per_channel_mse(&w_f32, oc, ic, bits),
         };
         drop(w_f32);
@@ -1446,6 +1677,18 @@ pub fn compile_llama_to_mxqpack_calibrated(
         let s_down = calib
             .and_then(|c| c.smooth_scales.get(&format!("layer_{l:02}_down")))
             .map(Vec::as_slice);
+        let acts_qkv = calib
+            .and_then(|c| c.calib_inputs.get(&format!("layer_{l:02}_qkv")))
+            .map(Vec::as_slice);
+        let acts_o = calib
+            .and_then(|c| c.calib_inputs.get(&format!("layer_{l:02}_o")))
+            .map(Vec::as_slice);
+        let acts_gu = calib
+            .and_then(|c| c.calib_inputs.get(&format!("layer_{l:02}_gu")))
+            .map(Vec::as_slice);
+        let acts_down = calib
+            .and_then(|c| c.calib_inputs.get(&format!("layer_{l:02}_down")))
+            .map(Vec::as_slice);
 
         // Zero-cost SmoothQuant fold into input_layernorm: gamma_eff[c] = gamma[c] / s_qkv[c]
         let (_, mut in_ln) =
@@ -1508,9 +1751,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Fused(w_qkv, fused_out.as_deref()),
                 q_dim + 2 * kv_dim,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "qkv_proj"),
                 in_ln_rms,
                 s_qkv,
+                acts_qkv,
             )?
         } else {
             let _q_rms = compile_proj(
@@ -1520,9 +1764,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.q_proj.weight")),
                 q_dim,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "q_proj"),
                 in_ln_rms,
                 s_qkv,
+                acts_qkv,
             )?;
             let _k_rms = compile_proj(
                 &mut builder,
@@ -1531,9 +1776,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.k_proj.weight")),
                 kv_dim,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "k_proj"),
                 in_ln_rms,
                 s_qkv,
+                acts_qkv,
             )?;
             compile_proj(
                 &mut builder,
@@ -1542,9 +1788,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.v_proj.weight")),
                 kv_dim,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "v_proj"),
                 in_ln_rms,
                 s_qkv,
+                acts_qkv,
             )?
         };
         if let Some(sv) = s_o {
@@ -1566,9 +1813,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
             ProjWeights::Tensor(&format!("model.layers.{l}.self_attn.o_proj.weight")),
             cfg.hidden_size,
             q_dim,
-            opts.bits,
+            opts.effective_bits_for(Some(l), "o_proj"),
             v_rms,
             s_o,
+            acts_o,
         )?;
 
         // Zero-cost SmoothQuant fold into post_attention_layernorm: gamma_eff[c] = gamma[c] / s_gu[c]
@@ -1625,9 +1873,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Fused(w_gu, fused_out.as_deref()),
                 2 * cfg.intermediate_size,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "gate_up_proj"),
                 post_ln_rms,
                 s_gu,
+                acts_gu,
             )?;
             (0.5 * gu_rms * gu_rms).max(1e-3)
         } else {
@@ -1638,9 +1887,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Tensor(&format!("model.layers.{l}.mlp.gate_proj.weight")),
                 cfg.intermediate_size,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "gate_proj"),
                 post_ln_rms,
                 s_gu,
+                acts_gu,
             )?;
             let up_rms = compile_proj(
                 &mut builder,
@@ -1649,9 +1899,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 ProjWeights::Tensor(&format!("model.layers.{l}.mlp.up_proj.weight")),
                 cfg.intermediate_size,
                 cfg.hidden_size,
-                opts.bits,
+                opts.effective_bits_for(Some(l), "up_proj"),
                 post_ln_rms,
                 s_gu,
+                acts_gu,
             )?;
             (0.5 * gate_rms * up_rms).max(1e-3)
         };
@@ -1674,9 +1925,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
             ProjWeights::Tensor(&format!("model.layers.{l}.mlp.down_proj.weight")),
             cfg.hidden_size,
             cfg.intermediate_size,
-            opts.bits,
+            opts.effective_bits_for(Some(l), "down_proj"),
             swiglu_rms,
             s_down,
+            acts_down,
         )?;
 
         // Record declarative hybrid DAG nodes for this transformer block
@@ -1702,7 +1954,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 node: HybridNodeKind::NpuSubgraph {
                     component: format!("layer_{l:02}_{proj}.mxq"),
                     entry_point: None,
-                    core_mode: Some("single".to_string()),
+                    core_mode: Some(core_mode_tag.to_string()),
                 },
                 inputs: vec![format!("l{l:02}_xn1")],
                 outputs: vec![format!("l{l:02}_{proj}_out")],
@@ -1734,7 +1986,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             node: HybridNodeKind::NpuSubgraph {
                 component: format!("layer_{l:02}_o_proj.mxq"),
                 entry_point: None,
-                core_mode: Some("single".to_string()),
+                core_mode: Some(core_mode_tag.to_string()),
             },
             inputs: vec![format!("l{l:02}_q_rope_out")],
             outputs: vec![format!("l{l:02}_o_out")],
@@ -1753,7 +2005,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             node: HybridNodeKind::NpuSubgraph {
                 component: format!("layer_{l:02}_gate_proj.mxq"),
                 entry_point: None,
-                core_mode: Some("single".to_string()),
+                core_mode: Some(core_mode_tag.to_string()),
             },
             inputs: vec![format!("l{l:02}_xn2")],
             outputs: vec![format!("l{l:02}_gate_out")],
@@ -1763,7 +2015,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             node: HybridNodeKind::NpuSubgraph {
                 component: format!("layer_{l:02}_up_proj.mxq"),
                 entry_point: None,
-                core_mode: Some("single".to_string()),
+                core_mode: Some(core_mode_tag.to_string()),
             },
             inputs: vec![format!("l{l:02}_xn2")],
             outputs: vec![format!("l{l:02}_up_out")],
@@ -1782,7 +2034,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             node: HybridNodeKind::NpuSubgraph {
                 component: format!("layer_{l:02}_down_proj.mxq"),
                 entry_point: None,
-                core_mode: Some("single".to_string()),
+                core_mode: Some(core_mode_tag.to_string()),
             },
             inputs: vec![format!("l{l:02}_swiglu_out")],
             outputs: vec![format!("layer_{l:02}_out")],
@@ -1792,6 +2044,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
     // Final RMSNorm (with zero-cost SmoothQuant fold for lm_head) + LM head
     let s_lm = calib
         .and_then(|c| c.smooth_scales.get("lm_head"))
+        .map(Vec::as_slice);
+    let acts_lm = calib
+        .and_then(|c| c.calib_inputs.get("lm_head"))
         .map(Vec::as_slice);
     let (_, mut final_norm) = src.read_tensor_f32("model.norm.weight")?;
     if let Some(sv) = s_lm {
@@ -1815,6 +2070,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
     } else {
         "lm_head.weight"
     };
+    let lm_eff_bits = opts.effective_bits_for(None, "lm_head");
     let _lm_rms = compile_proj(
         &mut builder,
         "lm_head",
@@ -1822,9 +2078,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
         ProjWeights::Tensor(lm_tensor),
         cfg.vocab_size,
         cfg.hidden_size,
-        opts.lm_head_bits,
+        lm_eff_bits,
         final_norm_rms,
         s_lm,
+        acts_lm,
     )?;
 
     let mut fn_attrs = BTreeMap::new();
@@ -1848,7 +2105,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         node: HybridNodeKind::NpuSubgraph {
             component: "lm_head.mxq".to_string(),
             entry_point: None,
-            core_mode: Some("single".to_string()),
+            core_mode: Some(core_mode_tag.to_string()),
         },
         inputs: vec!["final_xn".to_string()],
         outputs: vec!["logits".to_string()],
@@ -1889,10 +2146,14 @@ pub fn compile_llama_to_mxqpack_calibrated(
     arch.tie_word_embeddings = cfg.tie_word_embeddings;
     arch.components = components;
 
-    let scheme = match (opts.bits, opts.lm_head_bits) {
-        (4, 4) => QuantScheme::W4A8,
-        (8, 8) => QuantScheme::W8A8,
-        _ => QuantScheme::MixedBit,
+    let scheme = if observed_bits.len() == 1 {
+        match observed_bits.iter().next().copied() {
+            Some(4) => QuantScheme::W4A8,
+            Some(8) => QuantScheme::W8A8,
+            _ => QuantScheme::MixedBit,
+        }
+    } else {
+        QuantScheme::MixedBit
     };
 
     let xylo_ext = XyloExt {
@@ -1954,6 +2215,7 @@ pub fn compile_llama_to_mxqpack(
         LlamaCalibData {
             smooth_scales: BTreeMap::new(),
             out_scales,
+            calib_inputs: BTreeMap::new(),
         }
     });
     compile_llama_to_mxqpack_calibrated(src, opts, calib.as_ref())
@@ -1966,8 +2228,37 @@ pub struct LlmVerifyReport {
     pub tokens_checked: usize,
     pub mean_logit_cosine: f64,
     pub min_logit_cosine: f64,
+    pub mean_kl_div: f64,
     pub top1_matches: usize,
     pub rmse: f64,
+}
+
+fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
+    if p_logits.is_empty() || p_logits.len() != q_logits.len() {
+        return 0.0;
+    }
+    let max_p = p_logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+    let max_q = q_logits
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
+    let sum_p: f64 = p_logits.iter().map(|&v| (f64::from(v) - max_p).exp()).sum();
+    let sum_q: f64 = q_logits.iter().map(|&v| (f64::from(v) - max_q).exp()).sum();
+    let log_zp = max_p + sum_p.ln();
+    let log_zq = max_q + sum_q.ln();
+    let mut kl = 0.0f64;
+    for (&pl, &ql) in p_logits.iter().zip(q_logits.iter()) {
+        let lp = f64::from(pl) - log_zp;
+        let lq = f64::from(ql) - log_zq;
+        let p = lp.exp();
+        if p > 1e-18 {
+            kl += p * (lp - lq);
+        }
+    }
+    kl.max(0.0)
 }
 
 fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
@@ -2201,6 +2492,7 @@ pub fn verify_llama_mxqpack(
     let final_norm = load_host("final_norm")?;
     let lm_mxq = load_proj_shards("lm_head")?;
     let mut cosines = Vec::with_capacity(token_ids.len());
+    let mut kls = Vec::with_capacity(token_ids.len());
     let mut top1_matches = 0usize;
     let mut sq_err = 0.0f64;
     let mut elem_cnt = 0usize;
@@ -2210,6 +2502,7 @@ pub fn verify_llama_mxqpack(
         let sim_logits = run_proj_dynamic(&lm_mxq, &xn)?;
         let ref_l = &ref_logits[tok_i];
         cosines.push(cosine_f32(ref_l, &sim_logits));
+        kls.push(kl_divergence_logits(ref_l, &sim_logits));
         if argmax_f32(ref_l) == argmax_f32(&sim_logits) {
             top1_matches += 1;
         }
@@ -2222,12 +2515,14 @@ pub fn verify_llama_mxqpack(
 
     let mean_cos = cosines.iter().sum::<f64>() / (cosines.len().max(1) as f64);
     let min_cos = cosines.iter().copied().fold(f64::INFINITY, f64::min);
+    let mean_kl_div = kls.iter().sum::<f64>() / (kls.len().max(1) as f64);
     let rmse = (sq_err / (elem_cnt.max(1) as f64)).sqrt();
 
     Ok(LlmVerifyReport {
         tokens_checked: token_ids.len(),
         mean_logit_cosine: mean_cos,
         min_logit_cosine: min_cos,
+        mean_kl_div,
         top1_matches,
         rmse,
     })
