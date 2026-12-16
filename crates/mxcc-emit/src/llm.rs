@@ -371,6 +371,10 @@ pub struct CompileLlmOptions {
     pub mixed_w8_layers: BTreeSet<usize>,
     /// Projection roles promoted to `W8xA8` across all layers (e.g., `down_proj`, `o_proj`, `v_proj`, `lm_head`).
     pub mixed_w8_projs: BTreeSet<String>,
+    /// Maximum power-of-2 block size for orthogonal Walsh-Hadamard rotation (`0` = disabled, e.g. `2048`).
+    /// Rotates weights (`W_rot = W H`) at compile time and activations (`X_rot = H X`) on host
+    /// (`H^T = H, H^2 = I`) to crush activation/weight outlier crest factors with zero NPU overhead.
+    pub hadamard_max_block: usize,
     /// Parameterized ARIES GEMM ISA knobs (single place to update after silicon confirmation).
     pub knobs: AriesGemmIsaKnobs,
 }
@@ -391,19 +395,27 @@ impl Default for CompileLlmOptions {
             fuse_qkv_mlp: false,
             mixed_w8_layers: BTreeSet::new(),
             mixed_w8_projs: BTreeSet::new(),
+            hadamard_max_block: 0,
             knobs: AriesGemmIsaKnobs::default(),
         }
     }
 }
 
 impl CompileLlmOptions {
-    /// Resolve effective SmoothQuant migration exponent.
+    /// Resolve effective SmoothQuant migration exponent (defaults to `0.0` when Hadamard rotation
+    /// is enabled so orthogonal rotation is not distorted by asymmetric column scaling).
     pub fn effective_smooth_alpha(&self) -> f32 {
-        self.smooth_alpha.unwrap_or(match self.bits {
+        if let Some(a) = self.smooth_alpha {
+            return a;
+        }
+        if self.hadamard_max_block > 1 {
+            return 0.0;
+        }
+        match self.bits {
             8.. => 0.85,
             4..=7 => 0.50,
             _ => 0.40,
-        })
+        }
     }
 
     /// Resolve effective weight bitwidth (`2`, `4`, or `8`) for `(layer, role)` honoring
@@ -857,6 +869,63 @@ impl LlamaWeightSource for SyntheticLlamaModel {
 // Pure-Rust Llama math primitives (matches aries-ext::PrePostProcessor exactly)
 // ---------------------------------------------------------------------------
 
+/// Largest power-of-2 block size dividing `dim`, capped at `max_block` (`1` when disabled).
+#[inline]
+pub fn hadamard_block_for_dim(dim: usize, max_block: usize) -> usize {
+    if max_block <= 1 || dim == 0 {
+        return 1;
+    }
+    let pow2_div = 1usize << dim.trailing_zeros();
+    let cap = if max_block.is_power_of_two() {
+        max_block
+    } else {
+        max_block.next_power_of_two() >> 1
+    };
+    pow2_div.min(cap).max(1)
+}
+
+/// In-place orthonormal block Walsh-Hadamard transform (`H = H^T, H^2 = I`) over `x`.
+pub fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
+    let blk = hadamard_block_for_dim(x.len(), max_block);
+    if blk <= 1 {
+        return;
+    }
+    let inv_sqrt = (blk as f64).sqrt().recip() as f32;
+    for seg in x.chunks_exact_mut(blk) {
+        let mut h = 1usize;
+        while h < blk {
+            let step = h << 1;
+            let mut i = 0usize;
+            while i < blk {
+                for j in 0..h {
+                    let a = seg[i + j];
+                    let b = seg[i + j + h];
+                    seg[i + j] = a + b;
+                    seg[i + j + h] = a - b;
+                }
+                i += step;
+            }
+            h = step;
+        }
+        for v in seg.iter_mut() {
+            *v *= inv_sqrt;
+        }
+    }
+}
+
+fn fwht_vecs(xs: &[Vec<f32>], max_block: usize) -> Vec<Vec<f32>> {
+    if max_block <= 1 {
+        return xs.to_vec();
+    }
+    xs.par_iter()
+        .map(|row| {
+            let mut r = row.clone();
+            fwht_blocks_inplace(&mut r, max_block);
+            r
+        })
+        .collect()
+}
+
 fn rms_norm_f32(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
     let d = gamma.len();
     let mean_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (d as f64);
@@ -1186,14 +1255,17 @@ fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
 
 /// Run an exact batched FP32 forward pass over independent causal chunks `chunks` to calibrate
 /// per-input-group SmoothQuant migration scales (`smooth_alpha`), per-output-channel hardware
-/// `0xFF44` `out_scales`, and optionally capture calibration activation rows for Hessian GPTQ.
-pub fn calibrate_llama_smooth_fp32_chunks(
+/// `0xFF44` `out_scales`, and optionally capture calibration activation rows (optionally rotated
+/// by orthonormal block Walsh-Hadamard `hadamard_max_block`) for Hessian GPTQ.
+#[allow(clippy::too_many_arguments)]
+pub fn calibrate_llama_smooth_fp32_chunks_rot(
     src: &dyn LlamaWeightSource,
     chunks: &[&[usize]],
     max_layers: Option<usize>,
     smooth_alpha: f32,
     lm_head_bits: u8,
     collect_inputs: bool,
+    hadamard_max_block: usize,
 ) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
     let cfg = src.config();
     let n_layers = max_layers
@@ -1308,8 +1380,29 @@ pub fn calibrate_llama_smooth_fp32_chunks(
             }
         }
 
+        let xns_cal = if hadamard_max_block > 1 {
+            fwht_vecs(&xns, hadamard_max_block)
+        } else {
+            xns
+        };
+        let attns_cal = if hadamard_max_block > 1 {
+            fwht_vecs(&attns, hadamard_max_block)
+        } else {
+            attns
+        };
+        let xn2s_cal = if hadamard_max_block > 1 {
+            fwht_vecs(&xn2s, hadamard_max_block)
+        } else {
+            xn2s
+        };
+        let sws_cal = if hadamard_max_block > 1 {
+            fwht_vecs(&sws, hadamard_max_block)
+        } else {
+            sws
+        };
+
         let s_qkv = compute_smooth_group(
-            &xns,
+            &xns_cal,
             &[
                 (&qw, q_dim, cfg.hidden_size),
                 (&kw, kv_dim, cfg.hidden_size),
@@ -1317,9 +1410,9 @@ pub fn calibrate_llama_smooth_fp32_chunks(
             ],
             smooth_alpha,
         );
-        let s_o = compute_smooth_group(&attns, &[(&ow, cfg.hidden_size, q_dim)], smooth_alpha);
+        let s_o = compute_smooth_group(&attns_cal, &[(&ow, cfg.hidden_size, q_dim)], smooth_alpha);
         let s_gu = compute_smooth_group(
-            &xn2s,
+            &xn2s_cal,
             &[
                 (&gw, cfg.intermediate_size, cfg.hidden_size),
                 (&uw, cfg.intermediate_size, cfg.hidden_size),
@@ -1327,38 +1420,38 @@ pub fn calibrate_llama_smooth_fp32_chunks(
             smooth_alpha,
         );
         let s_d = compute_smooth_group(
-            &sws,
+            &sws_cal,
             &[(&dw, cfg.hidden_size, cfg.intermediate_size)],
             smooth_alpha,
         );
 
         calib.out_scales.insert(
             format!("layer_{l:02}_q_proj"),
-            compute_per_channel_out_scales(&xns, &qs, &s_qkv, q_dim),
+            compute_per_channel_out_scales(&xns_cal, &qs, &s_qkv, q_dim),
         );
         calib.out_scales.insert(
             format!("layer_{l:02}_k_proj"),
-            compute_per_channel_out_scales(&xns, &ks, &s_qkv, kv_dim),
+            compute_per_channel_out_scales(&xns_cal, &ks, &s_qkv, kv_dim),
         );
         calib.out_scales.insert(
             format!("layer_{l:02}_v_proj"),
-            compute_per_channel_out_scales(&xns, &vs, &s_qkv, kv_dim),
+            compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
         );
         calib.out_scales.insert(
             format!("layer_{l:02}_o_proj"),
-            compute_per_channel_out_scales(&attns, &os, &s_o, cfg.hidden_size),
+            compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
         );
         calib.out_scales.insert(
             format!("layer_{l:02}_gate_proj"),
-            compute_per_channel_out_scales(&xn2s, &gs, &s_gu, cfg.intermediate_size),
+            compute_per_channel_out_scales(&xn2s_cal, &gs, &s_gu, cfg.intermediate_size),
         );
         calib.out_scales.insert(
             format!("layer_{l:02}_up_proj"),
-            compute_per_channel_out_scales(&xn2s, &us, &s_gu, cfg.intermediate_size),
+            compute_per_channel_out_scales(&xn2s_cal, &us, &s_gu, cfg.intermediate_size),
         );
         calib.out_scales.insert(
             format!("layer_{l:02}_down_proj"),
-            compute_per_channel_out_scales(&sws, &ds, &s_d, cfg.hidden_size),
+            compute_per_channel_out_scales(&sws_cal, &ds, &s_d, cfg.hidden_size),
         );
 
         calib
@@ -1370,10 +1463,18 @@ pub fn calibrate_llama_smooth_fp32_chunks(
             .smooth_scales
             .insert(format!("layer_{l:02}_down"), s_d);
         if collect_inputs {
-            calib.calib_inputs.insert(format!("layer_{l:02}_qkv"), xns);
-            calib.calib_inputs.insert(format!("layer_{l:02}_o"), attns);
-            calib.calib_inputs.insert(format!("layer_{l:02}_gu"), xn2s);
-            calib.calib_inputs.insert(format!("layer_{l:02}_down"), sws);
+            calib
+                .calib_inputs
+                .insert(format!("layer_{l:02}_qkv"), xns_cal);
+            calib
+                .calib_inputs
+                .insert(format!("layer_{l:02}_o"), attns_cal);
+            calib
+                .calib_inputs
+                .insert(format!("layer_{l:02}_gu"), xn2s_cal);
+            calib
+                .calib_inputs
+                .insert(format!("layer_{l:02}_down"), sws_cal);
         }
     }
 
@@ -1388,6 +1489,11 @@ pub fn calibrate_llama_smooth_fp32_chunks(
         .iter()
         .map(|hv| rms_norm_f32(hv, &final_norm, cfg.rms_norm_eps))
         .collect();
+    let lm_xns_cal = if hadamard_max_block > 1 {
+        fwht_vecs(&lm_xns, hadamard_max_block)
+    } else {
+        lm_xns.clone()
+    };
     let lm_alpha = if smooth_alpha <= 0.0 {
         0.0
     } else if lm_head_bits >= 8 {
@@ -1396,7 +1502,7 @@ pub fn calibrate_llama_smooth_fp32_chunks(
         smooth_alpha
     };
     let s_lm = compute_smooth_group(
-        &lm_xns,
+        &lm_xns_cal,
         &[(&lm_head_w, cfg.vocab_size, cfg.hidden_size)],
         lm_alpha,
     );
@@ -1409,9 +1515,9 @@ pub fn calibrate_llama_smooth_fp32_chunks(
         Vec::new()
     };
     let mut lm_gmax = 1e-6f32;
-    for batch in lm_xns.chunks(64) {
-        let ys = matmul_batch_f32(batch, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
-        for (x, y) in batch.iter().zip(ys) {
+    for (batch_raw, batch_cal) in lm_xns.chunks(64).zip(lm_xns_cal.chunks(64)) {
+        let ys = matmul_batch_f32(batch_raw, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
+        for (x, y) in batch_cal.iter().zip(ys) {
             let sm_peak = x
                 .iter()
                 .zip(s_lm.iter())
@@ -1429,10 +1535,32 @@ pub fn calibrate_llama_smooth_fp32_chunks(
         .insert("lm_head".to_string(), vec![lm_uniform]);
     calib.smooth_scales.insert("lm_head".to_string(), s_lm);
     if collect_inputs {
-        calib.calib_inputs.insert("lm_head".to_string(), lm_xns);
+        calib.calib_inputs.insert("lm_head".to_string(), lm_xns_cal);
     }
 
     Ok((all_logits, calib))
+}
+
+/// Run an exact batched FP32 forward pass over independent causal chunks `chunks` to calibrate
+/// per-input-group SmoothQuant migration scales (`smooth_alpha`), per-output-channel hardware
+/// `0xFF44` `out_scales`, and optionally capture calibration activation rows for Hessian GPTQ.
+pub fn calibrate_llama_smooth_fp32_chunks(
+    src: &dyn LlamaWeightSource,
+    chunks: &[&[usize]],
+    max_layers: Option<usize>,
+    smooth_alpha: f32,
+    lm_head_bits: u8,
+    collect_inputs: bool,
+) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
+    calibrate_llama_smooth_fp32_chunks_rot(
+        src,
+        chunks,
+        max_layers,
+        smooth_alpha,
+        lm_head_bits,
+        collect_inputs,
+        0,
+    )
 }
 
 /// Run an exact FP32 forward pass over `token_ids` to calibrate per-input-group SmoothQuant
@@ -1660,6 +1788,28 @@ pub fn compile_llama_to_mxqpack_calibrated(
     drop(embed_bytes);
 
     let mut host_tensors_emitted = 1usize;
+    if opts.hadamard_max_block > 1 {
+        if !opts.hadamard_max_block.is_power_of_two() {
+            return Err(EmitError::Other(format!(
+                "invalid hadamard_max_block {}: must be 0 or a power of 2 >= 2",
+                opts.hadamard_max_block
+            )));
+        }
+        // Upgrade bundle to MXQP v2 (`required_features = ["hadamard_block_v1"]`,
+        // `FLAG_HAS_HADAMARD_ROTATION`) so MXQP v1-only runtimes reject it loudly instead of
+        // running rotated weights with unrotated activations.
+        builder.require_hadamard_rotation();
+        let blk_f = opts.hadamard_max_block as f32;
+        builder
+            .add_host_tensor(
+                "hadamard_max_block",
+                HostTensorDtype::Fp32,
+                vec![1],
+                &blk_f.to_le_bytes(),
+            )
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        host_tensors_emitted += 1;
+    }
     let mut subgraphs_emitted = 0usize;
     let mut total_npu_weight_bytes = 0u64;
     let mut components: Vec<ArchComponentRef> = Vec::new();
@@ -1719,9 +1869,17 @@ pub fn compile_llama_to_mxqpack_calibrated(
             }
             ProjWeights::Fused(w, pco) => (w, pco, None),
         };
+        // Optional orthogonal block Walsh-Hadamard rotation on weight columns: W_rot = W * H
+        if opts.hadamard_max_block > 1 {
+            let hblk = opts.hadamard_max_block;
+            w_f32.par_chunks_mut(ic).for_each(|row| {
+                fwht_blocks_inplace(row, hblk);
+            });
+        }
         // Fold SmoothQuant migration scale into weight columns before quantization: W_eff[:, c] = W[:, c] * s[c]
         if let Some(sv) = smooth_vec
             && sv.len() == ic
+            && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
         {
             w_f32.par_chunks_mut(ic).for_each(|row| {
                 for (w, &s) in row.iter_mut().zip(sv.iter()) {
@@ -2020,7 +2178,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
             host_tensors_emitted += 1;
         }
 
-        if let Some(sv) = s_o {
+        if let Some(sv) = s_o
+            && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
+        {
             let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
             builder
                 .add_host_tensor(
@@ -2132,7 +2292,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
             )?;
             (0.5 * gate_rms * up_rms).max(1e-3)
         };
-        if let Some(sv) = s_down {
+        if let Some(sv) = s_down
+            && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
+        {
             let inv: Vec<f32> = sv.iter().map(|&v| 1.0 / v).collect();
             builder
                 .add_host_tensor(
@@ -2780,6 +2942,10 @@ pub fn eval_llm_mxqpack_chunks(
     };
 
     let pack_embed = load_host("embed_tokens")?;
+    let hadamard_blk = load_host_opt("hadamard_max_block")?
+        .and_then(|v| v.first().copied())
+        .map(|v| v.round() as usize)
+        .unwrap_or(0);
     let mut h_sim: Vec<Vec<f32>> = Vec::with_capacity(total_tok);
     for ch in chunks {
         for &tid in *ch {
@@ -2800,10 +2966,15 @@ pub fn eval_llm_mxqpack_chunks(
         let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
         let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
 
-        let xns: Vec<Vec<f32>> = h_sim
+        let mut xns: Vec<Vec<f32>> = h_sim
             .iter()
             .map(|hv| rms_norm_f32(hv, &in_ln, eps))
             .collect();
+        if hadamard_blk > 1 {
+            for x in &mut xns {
+                fwht_blocks_inplace(x, hadamard_blk);
+            }
+        }
         let (qs, ks, vs) = if let Ok(qkv_s) = load_proj_shards(&format!("layer_{l:02}_qkv_proj")) {
             let qkvs = run_shards_batch(&qkv_s, &xns)?;
             let mut qs = Vec::with_capacity(total_tok);
@@ -2847,6 +3018,9 @@ pub fn eval_llm_mxqpack_chunks(
                 v_cache.push(vs[idx].clone());
                 let mut attn =
                     attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+                if hadamard_blk > 1 {
+                    fwht_blocks_inplace(&mut attn, hadamard_blk);
+                }
                 if let Some(ref inv) = o_smooth_inv {
                     for (a, &s) in attn.iter_mut().zip(inv.iter()) {
                         *a *= s;
@@ -2864,10 +3038,15 @@ pub fn eval_llm_mxqpack_chunks(
             }
         }
 
-        let xn2s: Vec<Vec<f32>> = h_sim
+        let mut xn2s: Vec<Vec<f32>> = h_sim
             .iter()
             .map(|hv| rms_norm_f32(hv, &post_ln, eps))
             .collect();
+        if hadamard_blk > 1 {
+            for x in &mut xn2s {
+                fwht_blocks_inplace(x, hadamard_blk);
+            }
+        }
         let (gs, us) = if let Ok(gu_s) = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")) {
             let gus = run_shards_batch(&gu_s, &xn2s)?;
             let mut gs = Vec::with_capacity(total_tok);
@@ -2891,6 +3070,11 @@ pub fn eval_llm_mxqpack_chunks(
             .zip(us.iter())
             .map(|(g, u)| swiglu_f32(g, u))
             .collect();
+        if hadamard_blk > 1 {
+            for sw in &mut sws {
+                fwht_blocks_inplace(sw, hadamard_blk);
+            }
+        }
         if let Some(ref inv) = d_smooth_inv {
             for sw in &mut sws {
                 for (a, &s) in sw.iter_mut().zip(inv.iter()) {
@@ -2937,9 +3121,14 @@ pub fn eval_llm_mxqpack_chunks(
             let fp32_xns: Vec<Vec<f32>> = (pos..b_end)
                 .map(|p| rms_norm_f32(&h_fp32[cursor + p], &fp32_final_norm, cfg.rms_norm_eps))
                 .collect();
-            let sim_xns: Vec<Vec<f32>> = (pos..b_end)
+            let mut sim_xns: Vec<Vec<f32>> = (pos..b_end)
                 .map(|p| rms_norm_f32(&h_sim[cursor + p], &sim_final_norm, eps))
                 .collect();
+            if hadamard_blk > 1 {
+                for x in &mut sim_xns {
+                    fwht_blocks_inplace(x, hadamard_blk);
+                }
+            }
             let fp32_logits =
                 matmul_batch_f32(&fp32_xns, &fp32_lm_w, cfg.vocab_size, cfg.hidden_size);
             let sim_logits = run_shards_batch(&sim_lm_s, &sim_xns)?;
@@ -3112,6 +3301,10 @@ pub fn verify_llama_mxqpack(
     };
 
     let embed = load_host("embed_tokens")?;
+    let hadamard_blk = load_host_opt("hadamard_max_block")?
+        .and_then(|v| v.first().copied())
+        .map(|v| v.round() as usize)
+        .unwrap_or(0);
     let mut h_states: Vec<Vec<f32>> = token_ids
         .iter()
         .map(|&tid| {
@@ -3155,7 +3348,10 @@ pub fn verify_llama_mxqpack(
         let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
 
         for (pos, h_vec) in h_states.iter_mut().enumerate() {
-            let xn = rms_norm_f32(h_vec, &in_ln, eps);
+            let mut xn = rms_norm_f32(h_vec, &in_ln, eps);
+            if hadamard_blk > 1 {
+                fwht_blocks_inplace(&mut xn, hadamard_blk);
+            }
             let (mut q, mut k, v) = if let Some(ref qkv_s) = qkv_mxq {
                 let qkv = run_proj_dynamic(qkv_s, &xn)?;
                 (
@@ -3183,6 +3379,9 @@ pub fn verify_llama_mxqpack(
 
             let mut attn =
                 attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+            if hadamard_blk > 1 {
+                fwht_blocks_inplace(&mut attn, hadamard_blk);
+            }
             if let Some(ref inv) = o_smooth_inv {
                 for (a, &s) in attn.iter_mut().zip(inv.iter()) {
                     *a *= s;
@@ -3193,7 +3392,10 @@ pub fn verify_llama_mxqpack(
                 h_vec[i] += o_out[i];
             }
 
-            let xn2 = rms_norm_f32(h_vec, &post_ln, eps);
+            let mut xn2 = rms_norm_f32(h_vec, &post_ln, eps);
+            if hadamard_blk > 1 {
+                fwht_blocks_inplace(&mut xn2, hadamard_blk);
+            }
             let (gate, up) = if let Some(ref gu_s) = gu_mxq {
                 let gu = run_proj_dynamic(gu_s, &xn2)?;
                 let half = gu.len() / 2;
@@ -3205,6 +3407,9 @@ pub fn verify_llama_mxqpack(
                 )
             };
             let mut sw = swiglu_f32(&gate, &up);
+            if hadamard_blk > 1 {
+                fwht_blocks_inplace(&mut sw, hadamard_blk);
+            }
             if let Some(ref inv) = d_smooth_inv {
                 for (a, &s) in sw.iter_mut().zip(inv.iter()) {
                     *a *= s;
@@ -3226,7 +3431,10 @@ pub fn verify_llama_mxqpack(
     let mut elem_cnt = 0usize;
 
     for (tok_i, h_vec) in h_states.iter().enumerate() {
-        let xn = rms_norm_f32(h_vec, &final_norm, eps);
+        let mut xn = rms_norm_f32(h_vec, &final_norm, eps);
+        if hadamard_blk > 1 {
+            fwht_blocks_inplace(&mut xn, hadamard_blk);
+        }
         let sim_logits = run_proj_dynamic(&lm_mxq, &xn)?;
         let ref_l = &ref_logits[tok_i];
         cosines.push(cosine_f32(ref_l, &sim_logits));
@@ -3379,8 +3587,12 @@ pub fn export_layer0_silicon_probes(
     let pack_post_ln = load_pack_host_opt("layer_00_post_attention_layernorm")?;
     let pack_o_sinv = load_pack_host_opt("layer_00_o_in_smooth_inv")?;
     let pack_d_sinv = load_pack_host_opt("layer_00_down_in_smooth_inv")?;
+    let pack_hblk = load_pack_host_opt("hadamard_max_block")?
+        .and_then(|v| v.first().copied())
+        .map(|v| v.round() as usize)
+        .unwrap_or(0);
 
-    let probe_xn1: Vec<f32> = if let Some(ref pln) = pack_in_ln {
+    let mut probe_xn1: Vec<f32> = if let Some(ref pln) = pack_in_ln {
         last_xn1
             .iter()
             .zip(in_ln.iter().zip(pln.iter()))
@@ -3395,7 +3607,7 @@ pub fn export_layer0_silicon_probes(
     } else {
         last_xn1.clone()
     };
-    let probe_attn: Vec<f32> = if let Some(ref inv) = pack_o_sinv {
+    let mut probe_attn: Vec<f32> = if let Some(ref inv) = pack_o_sinv {
         last_attn
             .iter()
             .zip(inv.iter())
@@ -3404,7 +3616,7 @@ pub fn export_layer0_silicon_probes(
     } else {
         last_attn.clone()
     };
-    let probe_xn2: Vec<f32> = if let Some(ref pln) = pack_post_ln {
+    let mut probe_xn2: Vec<f32> = if let Some(ref pln) = pack_post_ln {
         last_xn2
             .iter()
             .zip(post_ln.iter().zip(pln.iter()))
@@ -3419,7 +3631,7 @@ pub fn export_layer0_silicon_probes(
     } else {
         last_xn2.clone()
     };
-    let probe_sw: Vec<f32> = if let Some(ref inv) = pack_d_sinv {
+    let mut probe_sw: Vec<f32> = if let Some(ref inv) = pack_d_sinv {
         last_sw
             .iter()
             .zip(inv.iter())
@@ -3428,6 +3640,12 @@ pub fn export_layer0_silicon_probes(
     } else {
         last_sw.clone()
     };
+    if pack_hblk > 1 {
+        fwht_blocks_inplace(&mut probe_xn1, pack_hblk);
+        fwht_blocks_inplace(&mut probe_attn, pack_hblk);
+        fwht_blocks_inplace(&mut probe_xn2, pack_hblk);
+        fwht_blocks_inplace(&mut probe_sw, pack_hblk);
+    }
 
     let specs: [(&str, &str, &[f32], &[f32]); 7] = [
         (

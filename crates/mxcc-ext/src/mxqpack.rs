@@ -15,6 +15,9 @@ use crate::schema::XyloExt;
 
 pub const MXQP_MAGIC: [u8; 4] = *b"MXQP";
 pub const MXQP_VERSION: u16 = 1;
+/// `.mxqpack` version emitted when a bundle requires runtime feature extensions
+/// (e.g. `hadamard_block_v1` online activation rotation) so MXQP v1-only runtimes reject it loudly.
+pub const MXQP_VERSION_EXTENDED: u16 = 2;
 pub const MXQP_HEADER_SIZE: usize = 64;
 pub const TOC_ENTRY_SIZE: usize = 72;
 pub const PAYLOAD_ALIGN: u64 = 4096;
@@ -29,6 +32,11 @@ pub const FLAG_HAS_STREAM_CHUNKS: u16 = 1 << 0;
 pub const FLAG_HAS_EXPERT_TABLE: u16 = 1 << 1;
 pub const FLAG_HAS_XYLO_EXT: u16 = 1 << 2;
 pub const FLAG_COMPRESSED_CHUNKS: u16 = 1 << 3;
+/// Header flag set on MXQP v2 bundles requiring online block Walsh-Hadamard activation rotation.
+pub const FLAG_HAS_HADAMARD_ROTATION: u16 = 1 << 4;
+
+/// Manifest `required_features` tag for orthogonal block Walsh-Hadamard rotation.
+pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
 
 /// Per-chunk or per-entry compression algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -160,6 +168,16 @@ impl MxqPackHeader {
     }
 
     pub fn parse(buf: &[u8]) -> Result<Self> {
+        Self::parse_with_max_version(buf, MXQP_VERSION_EXTENDED)
+    }
+
+    /// Strict MXQP v1 header parser matching non-extended runtimes (rejects v2+ with
+    /// `ExtError::UnsupportedVersion`).
+    pub fn parse_v1_strict(buf: &[u8]) -> Result<Self> {
+        Self::parse_with_max_version(buf, MXQP_VERSION)
+    }
+
+    fn parse_with_max_version(buf: &[u8], max_version: u16) -> Result<Self> {
         if buf.len() < MXQP_HEADER_SIZE {
             return Err(ExtError::Truncated {
                 offset: 0,
@@ -172,7 +190,7 @@ impl MxqPackHeader {
             return Err(ExtError::InvalidMagic(magic));
         }
         let version = u16::from_le_bytes([buf[4], buf[5]]);
-        if version != MXQP_VERSION {
+        if version < MXQP_VERSION || version > max_version {
             return Err(ExtError::UnsupportedVersion(version));
         }
         let header_crc32 = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]);
@@ -334,6 +352,9 @@ pub struct MxqPackManifest {
     pub stream_chunks: StreamChunkTable,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_table: Option<ExpertTable>,
+    /// Mandatory runtime capabilities required to execute this bundle (non-empty only on MXQP v2+).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
 }
 
 impl MxqPackManifest {
@@ -622,6 +643,7 @@ pub struct MxqPackBuilder {
     entry_names: BTreeSet<String>,
     entries: Vec<PendingEntry>,
     experts: Option<ExpertTableBuilder>,
+    required_features: BTreeSet<String>,
 }
 
 impl MxqPackBuilder {
@@ -634,7 +656,21 @@ impl MxqPackBuilder {
             entry_names: BTreeSet::new(),
             entries: Vec::new(),
             experts: None,
+            required_features: BTreeSet::new(),
         }
+    }
+
+    /// Declare a mandatory runtime capability, upgrading the bundle to MXQP v2 so older v1-only
+    /// runtimes reject it loudly instead of executing rotated weights incorrectly.
+    pub fn require_feature(&mut self, feature: impl Into<String>) -> &mut Self {
+        self.required_features.insert(feature.into());
+        self
+    }
+
+    /// Require `hadamard_block_v1` online activation rotation (upgrades header to MXQP v2 and sets
+    /// `FLAG_HAS_HADAMARD_ROTATION`).
+    pub fn require_hadamard_rotation(&mut self) -> &mut Self {
+        self.require_feature(FEATURE_HADAMARD_BLOCK_V1)
     }
 
     pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Result<Self> {
@@ -905,9 +941,18 @@ impl MxqPackBuilder {
         if any_compressed {
             flags |= FLAG_COMPRESSED_CHUNKS;
         }
+        let has_hadamard = self.required_features.contains(FEATURE_HADAMARD_BLOCK_V1);
+        if has_hadamard {
+            flags |= FLAG_HAS_HADAMARD_ROTATION;
+        }
+        let format_version = if self.required_features.is_empty() {
+            MXQP_VERSION
+        } else {
+            MXQP_VERSION_EXTENDED
+        };
 
         let mut manifest = MxqPackManifest {
-            format_version: MXQP_VERSION,
+            format_version,
             bundle_name: self.bundle_name,
             default_chunk_bytes: self.chunk_bytes,
             xylo_ext: self.xylo_ext,
@@ -917,6 +962,7 @@ impl MxqPackBuilder {
                 chunks: stream_chunk_descs,
             },
             expert_table,
+            required_features: self.required_features.into_iter().collect(),
         };
 
         let manifest_offset = MXQP_HEADER_SIZE as u64;
@@ -956,7 +1002,7 @@ impl MxqPackBuilder {
         let mut out = Vec::with_capacity(total_size as usize);
         let header = MxqPackHeader {
             magic: MXQP_MAGIC,
-            version: MXQP_VERSION,
+            version: format_version,
             flags,
             manifest_offset,
             manifest_size: manifest_bytes.len() as u64,
@@ -1009,6 +1055,17 @@ pub struct MxqPackReader<'a> {
 impl<'a> MxqPackReader<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self> {
         let header = MxqPackHeader::parse(raw)?;
+        Self::parse_with_header(raw, header)
+    }
+
+    /// Parse only MXQP v1 bundles (mirrors MXQP v1-only runtimes that reject extended v2 features
+    /// such as `hadamard_block_v1` with `ExtError::UnsupportedVersion(2)`).
+    pub fn parse_v1_only(raw: &'a [u8]) -> Result<Self> {
+        let header = MxqPackHeader::parse_v1_strict(raw)?;
+        Self::parse_with_header(raw, header)
+    }
+
+    fn parse_with_header(raw: &'a [u8], header: MxqPackHeader) -> Result<Self> {
         if header.total_size != raw.len() as u64 {
             return Err(ExtError::TotalSizeMismatch {
                 header: header.total_size,
@@ -1048,6 +1105,47 @@ impl<'a> MxqPackReader<'a> {
             });
         }
         let manifest: MxqPackManifest = serde_json::from_slice(manifest_slice)?;
+        if manifest.format_version != header.version {
+            return Err(ExtError::Validation(format!(
+                "MXQP manifest format_version {} does not match header version {}",
+                manifest.format_version, header.version
+            )));
+        }
+        if header.version == MXQP_VERSION {
+            if (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0
+                || !manifest.required_features.is_empty()
+            {
+                return Err(ExtError::Validation(
+                    "MXQP v1 bundle must not declare extended required_features or Hadamard flags"
+                        .into(),
+                ));
+            }
+        } else {
+            if manifest.required_features.is_empty() {
+                return Err(ExtError::Validation(format!(
+                    "MXQP v{} bundle must declare non-empty required_features",
+                    header.version
+                )));
+            }
+            for feat in &manifest.required_features {
+                if feat != FEATURE_HADAMARD_BLOCK_V1 {
+                    return Err(ExtError::Validation(format!(
+                        "unsupported MXQP required_feature '{feat}'"
+                    )));
+                }
+            }
+            if manifest
+                .required_features
+                .iter()
+                .any(|f| f == FEATURE_HADAMARD_BLOCK_V1)
+                && (header.flags & FLAG_HAS_HADAMARD_ROTATION) == 0
+            {
+                return Err(ExtError::Validation(
+                    "MXQP bundle declares hadamard_block_v1 without FLAG_HAS_HADAMARD_ROTATION"
+                        .into(),
+                ));
+            }
+        }
 
         let toc_total = (header.toc_count as u64) * (TOC_ENTRY_SIZE as u64);
         let t_start = header.toc_offset as usize;
