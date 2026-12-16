@@ -12,12 +12,15 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileLlmOptions, Gemma4SafetensorsDir, Gemma4WeightSource, LlamaConfig, LlamaWeightSource,
+    CompileGemma4MmOptions, CompileLlmOptions, Gemma4AudioConfig, Gemma4SafetensorsDir,
+    Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, LlamaConfig, LlamaWeightSource,
     SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
     calibrate_llama_smooth_fp32_chunks_rot, check_accuracy, compile_file_with_outputs,
-    compile_gemma4_to_mxqpack_calibrated, compile_llama_to_mxqpack_calibrated,
-    eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks, export_gemma4_layer0_probes,
-    export_layer0_silicon_probes, forward_gemma4_fp32_with_hooks, is_gemma4_config_json,
+    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    compile_llama_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
+    export_gemma4_layer0_probes, export_layer0_silicon_probes, forward_gemma4_audio_fp32,
+    forward_gemma4_fp32_with_hooks, forward_gemma4_unified_audio_fp32,
+    forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32, is_gemma4_config_json,
     load_sim_plan, parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs,
     verify_llama_mxqpack,
 };
@@ -394,6 +397,41 @@ enum Command {
         /// Local Hugging Face Gemma 4 model directory.
         #[arg(long)]
         model_dir: PathBuf,
+        /// Golden JSON file produced by Hugging Face transformers FP32 reference.
+        #[arg(long)]
+        golden_json: PathBuf,
+    },
+
+    /// Compile a Gemma 4 multimodal encoder sidecar (`vision`, `audio`, or `unified`) to .mxqpack.
+    CompileGemma4Mm {
+        /// Local Hugging Face Gemma 4 model directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Modality to compile: `vision` (E2B/E4B), `audio` (E2B/E4B), or `unified` (12B).
+        #[arg(long)]
+        modality: String,
+        /// Output .mxqpack bundle path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// OC shards per projection (default 4 for 4-core gang dispatch).
+        #[arg(long, default_value_t = 4)]
+        oc_shards: usize,
+        /// Enable orthogonal block Walsh-Hadamard rotation on inputs and weights.
+        #[arg(long)]
+        hadamard: bool,
+        /// Core dispatch mode: single, global4, or global8.
+        #[arg(long, default_value = "single")]
+        core_mode: String,
+    },
+
+    /// Verify exact FP32 Gemma 4 multimodal encoder output against a PyTorch golden JSON.
+    CheckGemma4MmGolden {
+        /// Local Hugging Face Gemma 4 model directory.
+        #[arg(long)]
+        model_dir: PathBuf,
+        /// Modality: `vision`, `audio`, `unified_vision`, or `unified_audio`.
+        #[arg(long)]
+        modality: String,
         /// Golden JSON file produced by Hugging Face transformers FP32 reference.
         #[arg(long)]
         golden_json: PathBuf,
@@ -2084,6 +2122,139 @@ fn main() -> Result<()> {
                 let ctop5: Vec<(usize, f32)> = cranked.into_iter().take(5).collect();
                 println!("  chat top5 got: {ctop5:?}");
             }
+        }
+
+        Command::CompileGemma4Mm {
+            model_dir,
+            modality,
+            output,
+            oc_shards,
+            hadamard,
+            core_mode,
+        } => {
+            let opts = CompileGemma4MmOptions {
+                oc_shards: oc_shards.max(1),
+                hadamard_max_block: if hadamard { 2048 } else { 0 },
+                core_mode: parse_core_mode(&core_mode)?,
+            };
+            let (bytes, summary) = compile_gemma4_mm_dir(&model_dir, &modality, &opts)?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!(
+                "Compiled Gemma4 MM ({:?}) -> {} ({} bytes, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, sim_vs_fp32_cos={:.6})",
+                summary.kind,
+                output.display(),
+                summary.bundle_bytes,
+                summary.subgraphs,
+                summary.host_tensors,
+                (summary.npu_weight_bytes as f64) / (1024.0 * 1024.0),
+                summary.sim_vs_fp32_cosine,
+            );
+        }
+
+        Command::CheckGemma4MmGolden {
+            model_dir,
+            modality,
+            golden_json,
+        } => {
+            let src = Gemma4SafetensorsDir::open(&model_dir)?;
+            let raw = std::fs::read_to_string(&golden_json)
+                .with_context(|| format!("reading {}", golden_json.display()))?;
+            let g: serde_json::Value = serde_json::from_str(&raw)?;
+            let cfg_path = model_dir.join("config.json");
+            let fallback = model_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gemma4");
+            let parse_2d = |val: &serde_json::Value| -> Result<Vec<Vec<f32>>> {
+                val.as_array()
+                    .context("expected 2D array")?
+                    .iter()
+                    .map(|row| {
+                        Ok(row
+                            .as_array()
+                            .context("expected inner array")?
+                            .iter()
+                            .filter_map(|x| x.as_f64().map(|f| f as f32))
+                            .collect())
+                    })
+                    .collect()
+            };
+            let parse_pos = |val: &serde_json::Value| -> Result<Vec<(i32, i32)>> {
+                val.as_array()
+                    .context("expected positions array")?
+                    .iter()
+                    .map(|pair| {
+                        let a = pair.as_array().context("expected [x,y]")?;
+                        Ok((
+                            a[0].as_i64().unwrap_or(-1) as i32,
+                            a[1].as_i64().unwrap_or(-1) as i32,
+                        ))
+                    })
+                    .collect()
+            };
+            let got: Vec<Vec<f32>> = match modality.as_str() {
+                "vision" => {
+                    let vcfg = Gemma4VisionConfig::from_hf_config_json(&cfg_path, fallback)?;
+                    let px = parse_2d(&g["pixel_values"])?;
+                    let pos = parse_pos(&g["positions"])?;
+                    forward_gemma4_vision_fp32(&src, &vcfg, &px, &pos)?
+                }
+                "audio" => {
+                    let acfg = Gemma4AudioConfig::from_hf_config_json(&cfg_path, fallback)?;
+                    let mel_rows = parse_2d(&g["mel"])?;
+                    let t_frames = mel_rows.len();
+                    let mask: Vec<bool> = g["mask"]
+                        .as_array()
+                        .context("mask array")?
+                        .iter()
+                        .map(|v| v.as_bool().unwrap_or(true))
+                        .collect();
+                    let mel_flat: Vec<f32> = mel_rows.into_iter().flatten().collect();
+                    let (out, _om) =
+                        forward_gemma4_audio_fp32(&src, &acfg, &mel_flat, t_frames, &mask)?;
+                    out
+                }
+                "unified_vision" => {
+                    let ucfg = Gemma4UnifiedMmConfig::from_hf_config_json(&cfg_path, fallback)?;
+                    let px = parse_2d(&g["pixel_values"])?;
+                    let pos = parse_pos(&g["positions"])?;
+                    forward_gemma4_unified_vision_fp32(&src, &ucfg, &px, &pos)?
+                }
+                "unified_audio" => {
+                    let ucfg = Gemma4UnifiedMmConfig::from_hf_config_json(&cfg_path, fallback)?;
+                    let frames = parse_2d(&g["audio_frames"])?;
+                    forward_gemma4_unified_audio_fp32(&src, &ucfg, &frames)?
+                }
+                other => bail!("unknown modality {other:?}"),
+            };
+            let ref_out = parse_2d(&g["ref_out"])?;
+            let flat_got: Vec<f32> = got.into_iter().flatten().collect();
+            let flat_ref: Vec<f32> = ref_out.into_iter().flatten().collect();
+            let n = flat_got.len().min(flat_ref.len());
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut max_d = 0.0f32;
+            for i in 0..n {
+                let a = flat_got[i];
+                let b = flat_ref[i];
+                dot += f64::from(a) * f64::from(b);
+                na += f64::from(a) * f64::from(a);
+                nb += f64::from(b) * f64::from(b);
+                max_d = max_d.max((a - b).abs());
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+            println!(
+                "Gemma4 MM Golden ({modality}): len={n} (got={} ref={}) cos={cos:.8} max_abs_diff={max_d:.6e}",
+                flat_got.len(),
+                flat_ref.len()
+            );
         }
     }
     Ok(())
