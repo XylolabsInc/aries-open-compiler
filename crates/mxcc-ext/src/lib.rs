@@ -832,4 +832,58 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn mxqpack_v2_hadamard_guard_rejected_by_v1_parser() {
+        let mut v1_builder = MxqPackBuilder::new("plain-v1");
+        v1_builder
+            .add_host_tensor("embed_tokens", HostTensorDtype::Fp32, vec![4], &[0u8; 16])
+            .expect("add v1");
+        let v1_bytes = v1_builder.build_bytes().expect("build v1");
+        let v1_strict = MxqPackReader::parse_v1_only(&v1_bytes).expect("v1 strict accepts v1");
+        assert_eq!(v1_strict.header.version, MXQP_VERSION);
+        assert_eq!(v1_strict.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert!(v1_strict.manifest.required_features.is_empty());
+
+        let mut v2_builder = MxqPackBuilder::new("rotated-v2");
+        v2_builder.require_hadamard_rotation();
+        v2_builder
+            .add_host_tensor("embed_tokens", HostTensorDtype::Fp32, vec![4], &[0u8; 16])
+            .expect("add v2");
+        let v2_bytes = v2_builder.build_bytes().expect("build v2");
+
+        // Strict MXQP v1 parser (modeling aries-open-runtime@main) must refuse loudly.
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&v2_bytes),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+
+        // Feature-aware parser accepts and validates v2.
+        let v2_reader = MxqPackReader::parse(&v2_bytes).expect("v2 parse ok");
+        assert_eq!(v2_reader.header.version, MXQP_VERSION_EXTENDED);
+        assert_ne!(v2_reader.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert_eq!(
+            v2_reader.manifest.required_features,
+            vec![FEATURE_HADAMARD_BLOCK_V1.to_string()]
+        );
+        MxqPackValidator::verify_all(&v2_reader).expect("verify v2");
+    }
+
+    #[test]
+    fn mxqpack_v2_rejects_unknown_required_features() {
+        let mut builder = MxqPackBuilder::new("unknown-feat");
+        builder.require_feature("unknown_future_rot_v9");
+        builder
+            .add_host_tensor("w", HostTensorDtype::Fp32, vec![1], &[0u8; 4])
+            .expect("add");
+        let bytes = builder.build_bytes().expect("build");
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&bytes),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        assert!(matches!(
+            MxqPackReader::parse(&bytes),
+            Err(ExtError::Validation(_))
+        ));
+    }
 }

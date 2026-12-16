@@ -358,4 +358,88 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn full_hessian_parallel_cholesky_gptq_beats_rtn_for_k512() {
+        // Exercises the n >= 256 right-looking parallel Cholesky + parallel Linv path in quantize.rs.
+        let (oc, k, n_tok) = (32usize, 512usize, 256usize);
+        let mut st = 0x5120_9911u64;
+        let mut next_f = || -> f32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((st >> 40) as i32 - 8_388_608) as f32) / 8_388_608.0
+        };
+        let mut acts = Vec::with_capacity(n_tok);
+        for _ in 0..n_tok {
+            let mut z = [0.0f32; 16];
+            for slot in &mut z {
+                *slot = next_f();
+            }
+            let mut row = vec![0.0f32; k];
+            for j in 0..k {
+                let amp = if j % 32 == 0 { 10.0 } else { 1.0 };
+                row[j] = amp * (0.8 * z[j % 16] + 0.2 * next_f());
+            }
+            acts.push(row);
+        }
+        let w: Vec<f32> = (0..oc * k).map(|_| next_f() * 0.35).collect();
+
+        let eval_mse = |qw: &QuantizedWeight| -> f64 {
+            let mut err = 0.0f64;
+            for x in &acts {
+                for c in 0..oc {
+                    let mut y_ref = 0.0f64;
+                    let mut y_q = 0.0f64;
+                    let s = f64::from(qw.scales[c]);
+                    for j in 0..k {
+                        let xv = f64::from(x[j]);
+                        y_ref += xv * f64::from(w[c * k + j]);
+                        y_q += xv * (f64::from(qw.qdata[c * k + j]) * s);
+                    }
+                    let d = y_ref - y_q;
+                    err += d * d;
+                }
+            }
+            err / ((n_tok * oc) as f64)
+        };
+
+        for bits in [4u8, 2u8] {
+            let rtn = quantize_per_channel_mse(&w, oc, k, bits);
+            let gptq = quantize_gptq_from_activations(&w, oc, k, &acts, bits, 0.01, true, 128);
+            let mse_rtn = eval_mse(&rtn);
+            let mse_gptq = eval_mse(&gptq);
+            assert!(
+                mse_gptq < mse_rtn * 0.80,
+                "Full-Hessian parallel Cholesky W{bits} GPTQ did not beat RTN on k={k}: gptq={mse_gptq:.6} vs rtn={mse_rtn:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn symmetric_w4_w8_mse_preserves_exact_f32_scale_rounding() {
+        let row: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.3) * 0.037).collect();
+        let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        for (bits, qmax) in [(4u8, 7.0f32), (8u8, 127.0f32)] {
+            let qw = quantize_per_channel_mse(&row, 1, 64, bits);
+            let mut best_s = amax / qmax;
+            let mut best_e = f64::INFINITY;
+            for step in 0..=18 {
+                let ratio = 0.55f32 + 0.45f32 * (step as f32 / 18.0f32);
+                let scale = (amax * ratio / qmax).max(1e-8);
+                let inv = 1.0 / scale;
+                let mut err = 0.0f64;
+                for &v in &row {
+                    let q = (v * inv).round().clamp(-qmax, qmax);
+                    let d = f64::from(v - q * scale);
+                    err += d * d;
+                }
+                if err < best_e {
+                    best_e = err;
+                    best_s = scale;
+                }
+            }
+            assert_eq!(qw.scales[0].to_bits(), best_s.to_bits());
+        }
+    }
 }

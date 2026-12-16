@@ -1285,4 +1285,119 @@ mod tests {
             q25_eval.mean_kl_div
         );
     }
+
+    #[test]
+    fn hadamard_llm_bundle_upgrades_to_mxqp_v2_and_rejects_invalid_block_size() {
+        use mxcc_ext::{
+            ExtError, FEATURE_HADAMARD_BLOCK_V1, FLAG_HAS_HADAMARD_ROTATION, MXQP_VERSION,
+            MXQP_VERSION_EXTENDED, MxqPackReader,
+        };
+        use mxcc_target::CoreMode;
+
+        let cfg = LlamaConfig::synthetic_qwen3_tiny();
+        let model = SyntheticLlamaModel::generate(cfg, 0x48_41_44_01);
+        let tokens = [3usize, 11, 27, 5, 61];
+
+        // Non-Hadamard pack must stay MXQP v1 and parse under strict v1 reader.
+        let opts_v1 = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            hadamard_max_block: 0,
+            ..Default::default()
+        };
+        let (pack_v1, _) = compile_llama_to_mxqpack(&model, &opts_v1, None).expect("compile v1");
+        let r_v1 = MxqPackReader::parse_v1_only(&pack_v1).expect("v1 strict accepts plain pack");
+        assert_eq!(r_v1.header.version, MXQP_VERSION);
+        assert!(r_v1.manifest.required_features.is_empty());
+
+        // Hadamard pack must emit MXQP v2 with required_features=["hadamard_block_v1"] so
+        // non-Hadamard runtimes (parse_v1_only) reject it loudly with UnsupportedVersion(2).
+        let opts_v2 = CompileLlmOptions {
+            hadamard_max_block: 2048,
+            ..opts_v1.clone()
+        };
+        let (pack_v2, _) = compile_llama_to_mxqpack(&model, &opts_v2, None).expect("compile v2");
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&pack_v2),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let r_v2 = MxqPackReader::parse(&pack_v2).expect("v2 parse ok");
+        assert_eq!(r_v2.header.version, MXQP_VERSION_EXTENDED);
+        assert_ne!(r_v2.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert_eq!(
+            r_v2.manifest.required_features,
+            vec![FEATURE_HADAMARD_BLOCK_V1.to_string()]
+        );
+
+        // Non-power-of-two hadamard_max_block must fail cleanly instead of silently misbehaving.
+        for bad in [3usize, 100, 192] {
+            let bad_opts = CompileLlmOptions {
+                hadamard_max_block: bad,
+                ..opts_v1.clone()
+            };
+            assert!(
+                compile_llama_to_mxqpack(&model, &bad_opts, None).is_err(),
+                "expected error for invalid hadamard_max_block={bad}"
+            );
+        }
+        let ver = verify_llama_mxqpack(&model, &pack_v2, &tokens).expect("verify v2");
+        assert!(ver.mean_logit_cosine > 0.95);
+    }
+
+    #[test]
+    fn qwen3_qwen35_and_qwen25_single_mode_subgraphs_pass_mxcc_validate_zero_warnings() {
+        use mxcc_container::MxqFile;
+        use mxcc_ext::MxqPackReader;
+        use mxcc_isa::validate_container;
+        use mxcc_target::CoreMode;
+
+        let mut q25_cfg = LlamaConfig::synthetic_tiny();
+        q25_cfg.model_name = "synthetic-qwen25-single".to_string();
+        q25_cfg.model_type = "qwen2".to_string();
+        q25_cfg.num_key_value_heads = 2;
+        q25_cfg.tie_word_embeddings = true;
+
+        let cases = [
+            ("qwen3", LlamaConfig::synthetic_qwen3_tiny(), 0x30_00_01u64),
+            (
+                "qwen35",
+                LlamaConfig::synthetic_qwen35_tiny(),
+                0x35_00_01u64,
+            ),
+            ("qwen25", q25_cfg, 0x25_00_01u64),
+        ];
+
+        for (tag, cfg, seed) in cases {
+            let model = SyntheticLlamaModel::generate(cfg, seed);
+            let opts = CompileLlmOptions {
+                bits: 4,
+                lm_head_bits: 8,
+                core_mode: CoreMode::Single,
+                fuse_qkv_mlp: false,
+                ..Default::default()
+            };
+            let (pack, sum) = compile_llama_to_mxqpack(&model, &opts, None)
+                .unwrap_or_else(|e| panic!("{tag} compile failed: {e}"));
+            assert!(sum.subgraphs_emitted > 0);
+            let reader = MxqPackReader::parse_v1_only(&pack)
+                .unwrap_or_else(|e| panic!("{tag} non-hadamard pack must be MXQP v1: {e}"));
+            let mut mxq_checked = 0usize;
+            for ent in &reader.manifest.entries {
+                if ent.name.ends_with(".mxq") {
+                    let raw = reader.read_entry(&ent.name).expect("read mxq");
+                    let mxq = MxqFile::parse(&raw).expect("parse mxq");
+                    let rep = validate_container(&mxq);
+                    assert!(
+                        rep.is_ok() && rep.warnings().next().is_none(),
+                        "{tag}/{} failed validate_container: {:?}",
+                        ent.name,
+                        rep.findings
+                    );
+                    mxq_checked += 1;
+                }
+            }
+            assert_eq!(mxq_checked, sum.subgraphs_emitted);
+        }
+    }
 }

@@ -5177,3 +5177,185 @@ pub fn export_layer0_silicon_probes(
         .map_err(|e| EmitError::Other(e.to_string()))?;
     Ok(cosines)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fwht_involution_l2_norm_orthogonality_and_weight_activation_equivalence() {
+        // 1. Block-size selection edge cases
+        assert_eq!(hadamard_block_for_dim(0, 2048), 1);
+        assert_eq!(hadamard_block_for_dim(64, 0), 1);
+        assert_eq!(hadamard_block_for_dim(64, 1), 1);
+        assert_eq!(hadamard_block_for_dim(64, 2048), 64);
+        assert_eq!(hadamard_block_for_dim(384, 2048), 128);
+        assert_eq!(hadamard_block_for_dim(768, 2048), 256);
+        assert_eq!(hadamard_block_for_dim(2048, 2048), 2048);
+        assert_eq!(hadamard_block_for_dim(6144, 2048), 2048);
+        assert_eq!(hadamard_block_for_dim(6144, 512), 512);
+
+        // 2. Involution H(H(x)) == x and exact L2-norm preservation across diverse dims
+        for &dim in &[64usize, 128, 256, 384, 512, 1024, 2048] {
+            let orig: Vec<f32> = (0..dim)
+                .map(|i| (((i as i32 * 37 + 11) % 97) - 48) as f32 * 0.125)
+                .collect();
+            let norm_orig: f64 = orig.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+
+            let mut rot = orig.clone();
+            fwht_blocks_inplace(&mut rot, 2048);
+            let norm_rot: f64 = rot.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            assert!(
+                (norm_rot - norm_orig).abs() / norm_orig.max(1e-9) < 1e-5,
+                "L2 norm drift at dim={dim}: orig={norm_orig} rot={norm_rot}"
+            );
+
+            let mut back = rot.clone();
+            fwht_blocks_inplace(&mut back, 2048);
+            for (i, (&a, &b)) in orig.iter().zip(back.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "FWHT involution drift at dim={dim}[{i}]: {a} vs {b}"
+                );
+            }
+        }
+
+        // 3. Explicit 64x64 matrix orthogonality H^T H == I and symmetry H^T == H
+        let n = 64usize;
+        let mut h_cols = vec![vec![0.0f32; n]; n];
+        for (j, col) in h_cols.iter_mut().enumerate() {
+            col[j] = 1.0;
+            fwht_blocks_inplace(col, n);
+        }
+        for i in 0..n {
+            for j in 0..n {
+                assert!((h_cols[i][j] - h_cols[j][i]).abs() < 1e-5);
+                let dot: f64 = (0..n)
+                    .map(|k| f64::from(h_cols[i][k]) * f64::from(h_cols[j][k]))
+                    .sum();
+                let exp = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (dot - exp).abs() < 1e-4,
+                    "H^T H[{i},{j}] = {dot}, expected {exp}"
+                );
+            }
+        }
+
+        // 4. Weight-activation invariance: (x H^T) (W H^T)^T == x W^T
+        let (oc, k) = (32usize, 384usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32 * 0.13).sin()) * 2.5).collect();
+        let w: Vec<f32> = (0..oc * k)
+            .map(|i| ((i as f32 * 0.07 + 0.3).cos()) * 0.5)
+            .collect();
+        let mut x_rot = x.clone();
+        fwht_blocks_inplace(&mut x_rot, 2048);
+        let mut w_rot = w.clone();
+        for row in w_rot.chunks_exact_mut(k) {
+            fwht_blocks_inplace(row, 2048);
+        }
+        for o in 0..oc {
+            let y_orig: f64 = (0..k)
+                .map(|j| f64::from(x[j]) * f64::from(w[o * k + j]))
+                .sum();
+            let y_rot: f64 = (0..k)
+                .map(|j| f64::from(x_rot[j]) * f64::from(w_rot[o * k + j]))
+                .sum();
+            assert!(
+                (y_orig - y_rot).abs() < 1e-3,
+                "rotated matmul mismatch row {o}: orig={y_orig} rot={y_rot}"
+            );
+        }
+    }
+
+    #[test]
+    fn kl_divergence_logits_zero_on_identical_and_positive_on_shift() {
+        let p = vec![1.5f32, -0.7, 2.3, 0.1, -1.9, 3.0, 0.4, -0.2];
+        let self_kl = kl_divergence_logits(&p, &p);
+        assert!(self_kl.abs() < 1e-12, "self-KL must be 0.0, got {self_kl}");
+
+        let mut q = p.clone();
+        q[5] -= 1.25;
+        q[0] += 0.9;
+        let shifted_kl = kl_divergence_logits(&p, &q);
+        assert!(
+            shifted_kl > 0.05,
+            "perturbed logits must have strictly positive KL, got {shifted_kl}"
+        );
+    }
+
+    #[test]
+    fn default_llama_out_scales_preserve_main_headroom_and_floor_on_128plus_tokens() {
+        // Verify compute_per_channel_out_scales keeps main's exact 1.85x headroom and tmax/256
+        // floor even when calibrated on >= 128 tokens (no 1.25/1.60 headroom or 0.35x median floor).
+        let oc = 64usize;
+        let n_tok = 140usize;
+        let smooth = vec![1.0f32; 8];
+        let xs = vec![vec![1.0f32; 8]; n_tok];
+        let mut y_row = vec![0.01f32; oc];
+        y_row[0] = 10.0; // tmax = 10.0
+        y_row[1] = 2.0; // tile median ~ 0.01; channel 2 sits below tmax/256
+        y_row[2] = 0.001;
+        let ys = vec![y_row; n_tok];
+
+        let scales = compute_per_channel_out_scales(&xs, &ys, &smooth, oc);
+        let exp0 = (10.0f32 * 1.85f32 / 127.0f32).max(1e-7);
+        let exp1 = (2.0f32 * 1.85f32 / 127.0f32).max(1e-7);
+        let exp2 = ((10.0f32 / 256.0f32) * 1.85f32 / 127.0f32).max(1e-7);
+        assert_eq!(scales[0].to_bits(), exp0.to_bits());
+        assert_eq!(scales[1].to_bits(), exp1.to_bits());
+        assert_eq!(scales[2].to_bits(), exp2.to_bits());
+    }
+
+    #[test]
+    fn hf_config_parses_qwen25_qwen3_and_nested_qwen35() {
+        let q3_json = r#"{
+            "model_type": "qwen3",
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "tie_word_embeddings": true
+        }"#;
+        let q3 = LlamaConfig::from_hf_config_str(q3_json, "q3").expect("parse qwen3");
+        assert!(q3.is_qwen3());
+        assert!(!q3.is_qwen3_5());
+        assert!(q3.tie_word_embeddings);
+        assert_eq!(q3.q_proj_out_dim(), 16 * 128);
+
+        let q35_json = r#"{
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 1024,
+                "intermediate_size": 3584,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "partial_rotary_factor": 0.25,
+                "linear_num_key_heads": 4,
+                "linear_key_head_dim": 64,
+                "linear_num_value_heads": 8,
+                "linear_value_head_dim": 64,
+                "linear_conv_kernel_dim": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+            }
+        }"#;
+        let q35 = LlamaConfig::from_hf_config_str(q35_json, "q35").expect("parse qwen3.5");
+        assert!(q35.is_qwen3_5());
+        assert!(q35.zero_centered_norm);
+        assert!(q35.attn_output_gate);
+        assert_eq!(q35.rotary_dim(), 64);
+        assert_eq!(q35.q_proj_out_dim(), 2 * 8 * 256);
+        assert!(q35.is_linear_attn_layer(0));
+        assert!(q35.is_linear_attn_layer(2));
+        assert!(!q35.is_linear_attn_layer(3));
+        assert_eq!(q35.gdn_qkv_dim(), 2 * 256 + 512);
+    }
+}
