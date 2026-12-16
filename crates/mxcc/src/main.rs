@@ -25,6 +25,10 @@ use mxcc_ext::{
 use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
+use mxcc_sim::{
+    APPROXIMATE_LATENCY_NOTICE, AriesVm, VmConfig, VmMode, load_input_for_desc, write_chrome_trace,
+    write_npy_i8,
+};
 use mxcc_target::{
     CompileTargetOptions, CoreMode, ProbeManifestEntry, generate_silicon_probe_suite,
 };
@@ -114,12 +118,19 @@ enum Command {
         isa: bool,
     },
 
-    /// Execute an mxcc-compiled .mxq model on the host using ARIES INT8/INT4 arithmetic.
+    /// Execute an .mxq container on the host using the ARIES MLA100 functional simulator.
     Sim {
+        /// Compiled .mxq model file.
         file: PathBuf,
-        /// Optional float32 .npy input tensor.
+        /// Input tensor file(s): comma-separated or repeatable (.npy, raw .bin/.i8/.f32, or `-` for stdin).
+        #[arg(long = "inputs", value_delimiter = ',')]
+        inputs: Vec<String>,
+        /// Optional float32 .npy input tensor (legacy alias for --inputs).
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Output directory (writes `<name>.npy`, `<name>.i8.npy`, and `<name>.bin` per @OPT tensor).
+        #[arg(long = "outputs")]
+        outputs_dir: Option<PathBuf>,
         /// Write the input in runtime logical order (unpacked little-endian f32).
         #[arg(long)]
         runtime_input: Option<PathBuf>,
@@ -129,6 +140,27 @@ enum Command {
         /// Optional output .npy path (one tensor, in ONNX order).
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Interpret raw .bin / stdin inputs as quantized INT8 bytes.
+        #[arg(long)]
+        raw_i8: bool,
+        /// Core execution mode: auto, single, global4, global8.
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        /// Simulation engine: auto (ISA VM for runnable streams, SimPlan for host-reference-only), vm, or plan.
+        #[arg(long, default_value = "auto")]
+        engine: String,
+        /// Print calibrated approximate latency breakdown (not cycle-accurate).
+        #[arg(long)]
+        latency: bool,
+        /// Emit structured JSON summary on stdout.
+        #[arg(long)]
+        json: bool,
+        /// Export approximate per-engine timeline in Chrome Trace / Perfetto JSON format.
+        #[arg(long)]
+        trace: Option<PathBuf>,
+        /// Also execute a second warm re-entry pass after cold boot (VM mode only).
+        #[arg(long)]
+        warm: bool,
     },
 
     /// Compare FP32 ONNX output against mxcc INT8/INT4 simulation on the compiled .mxq file.
@@ -347,6 +379,24 @@ fn load_mxq(path: &Path) -> Result<(Vec<u8>, MxqFile)> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mxq = MxqFile::parse(&raw).with_context(|| format!("parsing {}", path.display()))?;
     Ok((raw, mxq))
+}
+
+fn sanitize_tensor_filename(name: &str, idx: usize) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        format!("output_{idx}")
+    } else {
+        clean
+    }
 }
 
 fn main() -> Result<()> {
@@ -671,54 +721,380 @@ fn main() -> Result<()> {
 
         Command::Sim {
             file,
+            inputs,
             input,
+            outputs_dir,
             runtime_input,
             raw_output,
             output,
+            raw_i8,
+            mode,
+            engine,
+            latency,
+            json,
+            trace,
+            warm,
         } => {
             let (_, mxq) = load_mxq(&file)?;
-            let plan = load_sim_plan(&mxq).map_err(anyhow::Error::msg)?;
-            let inp = if let Some(p) = input {
-                let arr = read_npy_f32(&p)?;
-                TensorF32 {
-                    shape: arr.shape,
-                    data: arr.data,
+            let vm_mode = match mode.to_ascii_lowercase().as_str() {
+                "auto" => VmMode::Auto,
+                "single" => VmMode::Single,
+                "global4" => VmMode::Global4,
+                "global8" => VmMode::Global8,
+                other => {
+                    bail!("unknown --mode {other:?} (expected: auto, single, global4, global8)")
+                }
+            };
+            let use_vm = match engine.to_ascii_lowercase().as_str() {
+                "vm" => true,
+                "plan" => false,
+                "auto" => !AriesVm::is_host_reference_only(&mxq),
+                other => bail!("unknown --engine {other:?} (expected: auto, vm, plan)"),
+            };
+
+            let mut input_specs = inputs;
+            if input_specs.is_empty()
+                && let Some(p) = &input
+            {
+                input_specs.push(p.to_string_lossy().into_owned());
+            }
+
+            if use_vm {
+                let bundle = mxq
+                    .bundles
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("MXQ has no @BDY bundles"))?;
+                if !input_specs.is_empty() && input_specs.len() != bundle.inputs.len() {
+                    bail!(
+                        "expected {} input(s) matching @IPT, got {}",
+                        bundle.inputs.len(),
+                        input_specs.len()
+                    );
+                }
+
+                let mut owned_i8: Vec<Vec<i8>> = Vec::with_capacity(bundle.inputs.len());
+                let mut first_f32_for_dump: Option<(Vec<usize>, Vec<f32>)> = None;
+
+                for (idx, desc) in bundle.inputs.iter().enumerate() {
+                    let scale = desc.scales.first().copied().unwrap_or(1.0);
+                    let logical_shape = vec![
+                        desc.logical_shape[0] as usize,
+                        desc.logical_shape[1] as usize,
+                        desc.logical_shape[2] as usize,
+                    ];
+                    if let Some(spec) = input_specs.get(idx) {
+                        let loaded = load_input_for_desc(spec, desc, raw_i8)?;
+                        if idx == 0 && runtime_input.is_some() {
+                            first_f32_for_dump =
+                                Some((loaded.shape().to_vec(), loaded.to_f32(scale)));
+                        }
+                        owned_i8.push(loaded.to_i8(scale));
+                    } else {
+                        let syn = generate_synthetic_calib(&logical_shape, 1, 101 + idx as u64)
+                            .pop()
+                            .expect("sample");
+                        if idx == 0 && runtime_input.is_some() {
+                            first_f32_for_dump = Some((syn.shape.clone(), syn.data.clone()));
+                        }
+                        let q: Vec<i8> = syn
+                            .data
+                            .iter()
+                            .map(|&v| (v / scale.max(1e-8)).round().clamp(-128.0, 127.0) as i8)
+                            .collect();
+                        owned_i8.push(q);
+                    }
+                }
+
+                if let (Some(p), Some((sh, f32s))) = (&runtime_input, &first_f32_for_dump) {
+                    let bytes: Vec<u8> = runtime_order(sh, f32s)
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect();
+                    std::fs::write(p, bytes)?;
+                }
+
+                let cfg = VmConfig {
+                    mode: vm_mode,
+                    record_trace: trace.is_some(),
+                    ..VmConfig::default()
+                };
+                let mut vm = AriesVm::new(cfg)?;
+                let mut prog = vm.load_mxq(&mxq)?;
+                let in_refs: Vec<&[i8]> = owned_i8.iter().map(Vec::as_slice).collect();
+                let cold_res = vm.execute_loaded(&mut prog, &in_refs)?;
+                let warm_res = if warm {
+                    Some(vm.execute_loaded(&mut prog, &in_refs)?)
+                } else {
+                    None
+                };
+                let active_res = warm_res.as_ref().unwrap_or(&cold_res);
+
+                if let Some(tpath) = &trace {
+                    if let Some(parent) = tpath.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    write_chrome_trace(
+                        tpath,
+                        &active_res.timelines,
+                        &active_res.trace_events,
+                        &active_res.latency,
+                    )?;
+                }
+
+                if let Some(dir) = &outputs_dir {
+                    std::fs::create_dir_all(dir)?;
+                    for (i, out_t) in active_res.outputs.iter().enumerate() {
+                        let safe_name = sanitize_tensor_filename(&out_t.name, i);
+                        let shape = vec![
+                            out_t.logical_shape[0] as usize,
+                            out_t.logical_shape[1] as usize,
+                            out_t.logical_shape[2] as usize,
+                        ];
+                        write_npy_f32(
+                            dir.join(format!("{safe_name}.npy")),
+                            &shape,
+                            &out_t.to_f32(),
+                        )?;
+                        write_npy_i8(
+                            dir.join(format!("{safe_name}.i8.npy")),
+                            &shape,
+                            &out_t.data_i8,
+                        )?;
+                        let raw_bytes: Vec<u8> = out_t.data_i8.iter().map(|&v| v as u8).collect();
+                        std::fs::write(dir.join(format!("{safe_name}.bin")), raw_bytes)?;
+                    }
+                }
+
+                let mut raw = Vec::new();
+                for out_t in &active_res.outputs {
+                    raw.extend(out_t.data_i8.iter().map(|&v| v as u8));
+                }
+                if let Some(p) = &raw_output {
+                    std::fs::write(p, &raw)?;
+                }
+                if let Some(p) = &output {
+                    let [single] = active_res.outputs.as_slice() else {
+                        bail!("use --outputs DIR or --raw-output for multiple outputs");
+                    };
+                    let shape = vec![
+                        single.logical_shape[0] as usize,
+                        single.logical_shape[1] as usize,
+                        single.logical_shape[2] as usize,
+                    ];
+                    write_npy_f32(p, &shape, &single.to_f32())?;
+                }
+
+                if json {
+                    let outs_json: Vec<serde_json::Value> = active_res
+                        .outputs
+                        .iter()
+                        .map(|o| {
+                            serde_json::json!({
+                                "name": o.name,
+                                "logical_shape": o.logical_shape,
+                                "padded_shape": o.padded_shape,
+                                "scales_len": o.scales.len(),
+                                "first_scale": o.scales.first().copied().unwrap_or(1.0),
+                                "min_i8": o.data_i8.iter().copied().min(),
+                                "max_i8": o.data_i8.iter().copied().max(),
+                                "first_16_i8": &o.data_i8[..o.data_i8.len().min(16)],
+                            })
+                        })
+                        .collect();
+                    let mut obj = serde_json::json!({
+                        "file": file.display().to_string(),
+                        "engine": "aries-isa-vm",
+                        "mode": format!("{:?}", active_res.mode),
+                        "ddr_allocated_pages": active_res.ddr_allocated_pages,
+                        "ddr_resident_bytes": active_res.ddr_resident_bytes,
+                        "outputs": outs_json,
+                    });
+                    if latency || warm {
+                        obj["approximate_latency"] = serde_json::to_value(&cold_res.latency)?;
+                        if let Some(wr) = &warm_res {
+                            obj["approximate_latency_warm"] = serde_json::to_value(&wr.latency)?;
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&obj)?);
+                } else {
+                    for (i, t) in active_res.outputs.iter().enumerate() {
+                        println!(
+                            "Output[{i}] ({:?}) logical={:?} scales={} first_scale={} first 8 i8 {:?}",
+                            t.name,
+                            t.logical_shape,
+                            t.scales.len(),
+                            t.scales.first().copied().unwrap_or(1.0),
+                            &t.data_i8[..t.data_i8.len().min(8)]
+                        );
+                    }
+                    if let Some(p) = &output {
+                        println!("Wrote {}", p.display());
+                    }
+                    if let Some(dir) = &outputs_dir {
+                        println!(
+                            "Wrote {} output(s) to {}",
+                            active_res.outputs.len(),
+                            dir.display()
+                        );
+                    }
+                    if let Some(tpath) = &trace {
+                        println!(
+                            "Wrote approximate Chrome Trace ({} events) to {}",
+                            active_res.trace_events.len(),
+                            tpath.display()
+                        );
+                    }
+                    if latency {
+                        let est = &cold_res.latency;
+                        println!("\nApproximate latency estimate (not cycle-accurate):");
+                        println!("  Notice:           {APPROXIMATE_LATENCY_NOTICE}");
+                        println!("  Mode:             {:?}", est.mode);
+                        println!(
+                            "  Cold total:       {:.2} us (launch {:.2} us + active {:.2} us)",
+                            est.total_us, est.launch_overhead_us, est.device_active_us
+                        );
+                        if let Some(wr) = &warm_res {
+                            println!(
+                                "  Warm total:       {:.2} us (launch {:.2} us + active {:.2} us)",
+                                wr.latency.total_us,
+                                wr.latency.launch_overhead_us,
+                                wr.latency.device_active_us
+                            );
+                        }
+                        println!(
+                            "  Engine sums:      DMA_load={:.2} us, DMA_store={:.2} us, MAC={:.2} us, VEC={:.2} us, SFU={:.2} us, scalar+barrier={:.2} us",
+                            est.dma_load_us,
+                            est.dma_store_us,
+                            est.mac_compute_us,
+                            est.vec_compute_us,
+                            est.sfu_compute_us,
+                            est.scalar_and_barrier_us
+                        );
+                        println!(
+                            "  Traffic & ops:    DDR_read={} B, DDR_write={} B, MAC_tiles_64x64={}, insts={}",
+                            est.ddr_read_bytes,
+                            est.ddr_write_bytes,
+                            est.mac_tile_ops,
+                            est.instructions_retired
+                        );
+                    }
                 }
             } else {
-                generate_synthetic_calib(&plan.input_shape, 1, 101)
-                    .pop()
-                    .expect("sample")
-            };
-            let results = simulate_outputs(&mxq, &inp).map_err(anyhow::Error::msg)?;
-            if let Some(p) = runtime_input {
-                let bytes: Vec<_> = runtime_order(&inp.shape, &inp.data)
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect();
-                std::fs::write(p, bytes)?;
-            }
-            let mut raw = Vec::new();
-            for (i, t) in results.iter().enumerate() {
-                let q = runtime_order(&t.shape, &t.q);
-                println!(
-                    "Output[{i}] {:?} scales={} first_scale={} first 8 logical i8 {:?}",
-                    t.shape,
-                    t.scales.len(),
-                    t.scales[0],
-                    &q[..q.len().min(8)]
-                );
-                raw.extend(q.into_iter().map(|v| v as u8));
-            }
-            if let Some(p) = raw_output {
-                std::fs::write(p, raw)?;
-            }
-            if let Some(p) = output {
-                let [single] = results.as_slice() else {
-                    bail!("use --raw-output for multiple outputs");
+                // Graph-level SimPlan fallback for host-reference-only containers or --engine plan
+                let plan = load_sim_plan(&mxq).map_err(anyhow::Error::msg)?;
+                let inp = if let Some(spec) = input_specs.first() {
+                    let bundle = mxq
+                        .bundles
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("MXQ has no bundles"))?;
+                    if let Some(desc) = bundle.inputs.first() {
+                        let loaded = load_input_for_desc(spec, desc, raw_i8)?;
+                        let scale = desc.scales.first().copied().unwrap_or(plan.input_scale);
+                        TensorF32 {
+                            shape: plan.input_shape.clone(),
+                            data: loaded.to_f32(scale),
+                        }
+                    } else {
+                        let arr = read_npy_f32(spec)?;
+                        TensorF32 {
+                            shape: arr.shape,
+                            data: arr.data,
+                        }
+                    }
+                } else {
+                    generate_synthetic_calib(&plan.input_shape, 1, 101)
+                        .pop()
+                        .expect("sample")
                 };
-                let out = single.to_f32();
-                write_npy_f32(&p, &out.shape, &out.data)?;
-                println!("Wrote {}", p.display());
+                let results = simulate_outputs(&mxq, &inp).map_err(anyhow::Error::msg)?;
+                if let Some(p) = &runtime_input {
+                    let bytes: Vec<_> = runtime_order(&inp.shape, &inp.data)
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect();
+                    std::fs::write(p, bytes)?;
+                }
+                if let Some(dir) = &outputs_dir {
+                    std::fs::create_dir_all(dir)?;
+                    let bundle = &mxq.bundles[0];
+                    for (i, t) in results.iter().enumerate() {
+                        let name = bundle
+                            .outputs
+                            .get(i)
+                            .map(|d| d.name.as_str())
+                            .unwrap_or("output");
+                        let safe = sanitize_tensor_filename(name, i);
+                        let out_f32 = t.to_f32();
+                        write_npy_f32(
+                            dir.join(format!("{safe}.npy")),
+                            &out_f32.shape,
+                            &out_f32.data,
+                        )?;
+                        let q_rt = runtime_order(&t.shape, &t.q);
+                        write_npy_i8(dir.join(format!("{safe}.i8.npy")), &t.shape, &t.q)?;
+                        let raw_b: Vec<u8> = q_rt.into_iter().map(|v| v as u8).collect();
+                        std::fs::write(dir.join(format!("{safe}.bin")), raw_b)?;
+                    }
+                }
+                let mut raw = Vec::new();
+                for t in &results {
+                    let q = runtime_order(&t.shape, &t.q);
+                    raw.extend(q.into_iter().map(|v| v as u8));
+                }
+                if let Some(p) = &raw_output {
+                    std::fs::write(p, &raw)?;
+                }
+                if let Some(p) = &output {
+                    let [single] = results.as_slice() else {
+                        bail!("use --outputs DIR or --raw-output for multiple outputs");
+                    };
+                    let out = single.to_f32();
+                    write_npy_f32(p, &out.shape, &out.data)?;
+                }
+                if json {
+                    let outs_json: Vec<serde_json::Value> = results
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let q = runtime_order(&t.shape, &t.q);
+                            serde_json::json!({
+                                "index": i,
+                                "shape": t.shape,
+                                "scales_len": t.scales.len(),
+                                "first_scale": t.scales.first().copied().unwrap_or(1.0),
+                                "first_16_i8": &q[..q.len().min(16)],
+                            })
+                        })
+                        .collect();
+                    let obj = serde_json::json!({
+                        "file": file.display().to_string(),
+                        "engine": "sim-plan (host-reference-only)",
+                        "outputs": outs_json,
+                        "approximate_latency": serde_json::Value::Null,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&obj)?);
+                } else {
+                    for (i, t) in results.iter().enumerate() {
+                        let q = runtime_order(&t.shape, &t.q);
+                        println!(
+                            "Output[{i}] {:?} scales={} first_scale={} first 8 logical i8 {:?}",
+                            t.shape,
+                            t.scales.len(),
+                            t.scales[0],
+                            &q[..q.len().min(8)]
+                        );
+                    }
+                    if let Some(p) = &output {
+                        println!("Wrote {}", p.display());
+                    }
+                    if latency {
+                        println!(
+                            "Note: --latency requires a runnable ISA stream (this container is host-reference-only; pass --engine vm to inspect ISA failures)."
+                        );
+                    }
+                }
             }
         }
 

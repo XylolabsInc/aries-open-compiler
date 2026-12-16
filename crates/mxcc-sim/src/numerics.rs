@@ -1,0 +1,503 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Exact Mobilint ARIES (MLA100) device arithmetic and native payload decoders.
+//!
+//! Covers the silicon-confirmed MAC post-processor (`i64` wide accumulator, `i24` bias,
+//! sign-selected Q0.16 multiplier and paired-nibble shifts), native `0xFF4C` `W8`/`W4`/`W2`
+//! 64x64 tile unpacking, inline 640 B `0xFF44` 4x16 piecewise-linear activation LUTs
+//! (round-half-up), and `VEC_EXEC` spatial MaxPool / Depthwise Conv2D / AvgPool arithmetic.
+
+use mxcc_quant::{
+    ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET, PostMacChannelParam,
+    pack_weights_aries_int8, unpack_weights_aries_int8,
+};
+
+/// Weight precision mode decoded from `MAC_EXEC regs[6] bits[15:14]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MacWeightFormat {
+    /// `bits[15:14] == 0b00`: W8xA8 (`4,096 B` per `64x64` tile).
+    W8,
+    /// `bits[15:14] == 0b01`: W4xA8 (`2,048 B` per `64x64` tile, `OC_pair_B32`).
+    W4,
+    /// `bits[15:14] == 0b10`: W2xA8 (`1,024 B` per `64x64` tile, 4 signed 2-bit weights/byte).
+    W2,
+}
+
+impl MacWeightFormat {
+    /// Bytes occupied by a single `64_ic x 64_oc` tile in Weight SRAM / `0xFF4C`.
+    #[inline]
+    pub const fn tile_bytes(self) -> usize {
+        match self {
+            Self::W8 => 4096,
+            Self::W4 => 2048,
+            Self::W2 => 1024,
+        }
+    }
+
+    /// Bit shift applied to the Weight SRAM byte offset inside `MAC_EXEC regs[6]`.
+    #[inline]
+    pub const fn reg6_offset_shift(self) -> u32 {
+        match self {
+            Self::W8 => 10,
+            Self::W4 => 11,
+            Self::W2 => 12,
+        }
+    }
+
+    /// Decode `MAC_EXEC regs[6]` into `(format, weight_sram_byte_offset)`.
+    ///
+    /// Returns `None` for `bits[15:14] == 0b11` (`0xC000`), whose hardware unpacking
+    /// contract is not yet finalized, so callers fail loudly rather than guessing.
+    #[inline]
+    pub const fn decode_reg6(reg6: u32) -> Option<(Self, u32)> {
+        let mode = (reg6 >> 14) & 0x3;
+        let fmt = match mode {
+            0 => Self::W8,
+            1 => Self::W4,
+            2 => Self::W2,
+            _ => return None,
+        };
+        // Weight tile offsets are multiples of 1024/2048/4096 B, so shifting left by 12/11/10
+        // always places offset bits at bit 22 and above; bits [15:0] carry mode/control flags
+        // (bit 13 = 0x2000 is a silicon-confirmed no-op on W8/W4).
+        let byte_off = (reg6 & 0xffff_0000) >> fmt.reg6_offset_shift();
+        Some((fmt, byte_off))
+    }
+}
+
+/// Decoded 64-channel `0xFF44` post-MAC parameter tile (512 B standard, or 640 B with inline LUT).
+#[derive(Debug, Clone)]
+pub struct DecodedParamTile64 {
+    pub channels: [PostMacChannelParam; 64],
+    /// True when bit 7 (`0x80`) of `byte[496]` enables the 128 B inline 4x16 PWL activation LUT.
+    pub inline_lut_enabled: bool,
+    /// Per-channel 2-bit LUT table selector (`0..=3`) decoded from `bytes[480..496]`.
+    pub lut_sel: [u8; 64],
+    /// Four 16-entry piecewise-linear tables `(y0_q2, slope)` from `+0x200..+0x280`, if present.
+    pub lut_tables: Option<[[(i16, i8); 16]; 4]>,
+}
+
+/// Decode a single 64-channel `0xFF44` post-MAC parameter record (512 B header + optional 128 B LUT).
+pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
+    if bytes.len() < 512 {
+        return None;
+    }
+    let raw_b496 = bytes[496];
+    let inline_lut_enabled = (raw_b496 & 0x80) != 0;
+    let base_shift_hw = raw_b496 & 0x7f;
+
+    let mut channels = [PostMacChannelParam {
+        bias_i24: 0,
+        mult_pos: 0,
+        mult_neg: 0,
+        shift_lo: 0,
+        shift_hi: 0,
+        base_shift_hw,
+    }; 64];
+
+    for (lane, ch) in channels.iter_mut().enumerate() {
+        let b0 = i32::from(bytes[lane]);
+        let b1 = i32::from(bytes[64 + lane]);
+        let b2 = i32::from(bytes[128 + lane] as i8);
+        let bias_i24 = b0 | (b1 << 8) | (b2 << 16);
+        let mult_pos = u16::from(bytes[192 + lane]) | (u16::from(bytes[256 + lane]) << 8);
+        let mult_neg = u16::from(bytes[320 + lane]) | (u16::from(bytes[384 + lane]) << 8);
+        let nib_byte = bytes[448 + lane / 2];
+        let shift_lo = if lane % 2 == 0 {
+            nib_byte & 0x0f
+        } else {
+            (nib_byte >> 4) & 0x0f
+        };
+        *ch = PostMacChannelParam {
+            bias_i24,
+            mult_pos,
+            mult_neg,
+            shift_lo,
+            shift_hi: shift_lo,
+            base_shift_hw,
+        };
+    }
+
+    let mut lut_sel = [0u8; 64];
+    for (byte_idx, &b) in bytes[480..496].iter().enumerate() {
+        lut_sel[byte_idx * 4] = b & 0x03;
+        lut_sel[byte_idx * 4 + 1] = (b >> 2) & 0x03;
+        lut_sel[byte_idx * 4 + 2] = (b >> 4) & 0x03;
+        lut_sel[byte_idx * 4 + 3] = (b >> 6) & 0x03;
+    }
+
+    let lut_tables = if inline_lut_enabled {
+        if bytes.len() < 640 {
+            return None;
+        }
+        let mut tables = [[(0i16, 0i8); 16]; 4];
+        for (ti, tbl) in tables.iter_mut().enumerate() {
+            for (ei, slot) in tbl.iter_mut().enumerate() {
+                let off = 512 + (ti * 16 + ei) * 2;
+                let entry = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                let y0_q2 = (entry as i16) >> 6;
+                let slope = (((entry & 0x3f) as i8) << 2) >> 2;
+                *slot = (y0_q2, slope);
+            }
+        }
+        Some(tables)
+    } else {
+        None
+    };
+
+    Some(DecodedParamTile64 {
+        channels,
+        inline_lut_enabled,
+        lut_sel,
+        lut_tables,
+    })
+}
+
+/// Encode a 640-byte (10-line) `0xFF44` post-MAC parameter record with inline 4x16 PWL LUT.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_param_tile_64_with_lut(
+    bias_i24: &[i32; 64],
+    mult_pos: &[u16; 64],
+    mult_neg: &[u16; 64],
+    shift_nibs: &[u8; 64],
+    base_shift_hw: u8,
+    lut_sel: &[u8; 64],
+    tables: &[[(i16, i8); 16]; 4],
+) -> Vec<u8> {
+    let mut rec = mxcc_quant::encode_post_mac_params_direct(
+        bias_i24,
+        mult_pos,
+        mult_neg,
+        shift_nibs,
+        base_shift_hw | 0x80,
+    );
+    for (byte_idx, sel_chunk) in lut_sel.as_chunks::<4>().0.iter().enumerate() {
+        rec[480 + byte_idx] = (sel_chunk[0] & 0x03)
+            | ((sel_chunk[1] & 0x03) << 2)
+            | ((sel_chunk[2] & 0x03) << 4)
+            | ((sel_chunk[3] & 0x03) << 6);
+    }
+    rec.reserve(128);
+    for tbl in tables {
+        for &(y0_q2, slope) in tbl {
+            let y_field = ((y0_q2.clamp(-512, 511) as i32) << 6) as u16;
+            let s_field = (slope.clamp(-32, 31) as u8 & 0x3f) as u16;
+            let entry = (y_field & !0x003fu16) | s_field;
+            rec.extend_from_slice(&entry.to_le_bytes());
+        }
+    }
+    rec
+}
+
+/// Round `n / d` to nearest integer, ties away from zero, saturating to signed `i8`.
+#[inline]
+pub fn rounded_div_i8(n: i128, d: i128) -> i8 {
+    let mag = (n.abs() + d / 2) / d;
+    (n.signum() * mag).clamp(-128, 127) as i8
+}
+
+/// Exact ARIES post-MAC fixed-point requantization:
+/// `clamp(round(acc * mult * 2^-(base_shift_hw + shift_nib - 7)), -128, 127)`.
+///
+/// Uses `mult_pos` for `acc >= 0` and `mult_neg` for `acc < 0`, matching the MLA100
+/// post-MAC hardware pipeline bit-for-bit across all 17 Phase-1 probes and 14 Layer-0 projections.
+#[inline]
+pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
+    let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
+    let exp =
+        i32::from(p.base_shift_hw & 0x7f) + i32::from(p.shift_lo) - ARIES_POST_MAC_HW_Q7_OFFSET;
+    let n = i128::from(acc) * i128::from(mult);
+    if exp > 0 {
+        if exp >= 126 {
+            return 0;
+        }
+        rounded_div_i8(n, 1i128 << exp)
+    } else if exp == 0 {
+        n.clamp(-128, 127) as i8
+    } else {
+        let sh = (-exp).min(62);
+        (n << sh).clamp(-128, 127) as i8
+    }
+}
+
+/// Compatibility helper matching legacy `SimPlan` requantization when `paired_shifts` may be false.
+#[inline]
+pub fn requant_post_mac_with_legacy(
+    acc: i64,
+    p: PostMacChannelParam,
+    base: i32,
+    paired: bool,
+) -> i8 {
+    let (mult, shift) = if acc < 0 {
+        (p.mult_neg, p.shift_hi)
+    } else {
+        (p.mult_pos, p.shift_lo)
+    };
+    let eff_base = if paired || (p.base_shift_hw & 0x7f) > 0 {
+        i32::from(p.base_shift_hw & 0x7f) - ARIES_POST_MAC_SHIFT_OFFSET
+    } else {
+        base
+    };
+    let bits = 16 + eff_base + i32::from(shift);
+    let n = i128::from(acc) * i128::from(mult);
+    if bits > 0 {
+        if bits >= 126 {
+            return 0;
+        }
+        rounded_div_i8(n, 1i128 << bits)
+    } else {
+        let sh = (-bits).min(62);
+        (n << sh).clamp(-128, 127) as i8
+    }
+}
+
+/// Evaluate the silicon-confirmed 4x16 inline `0xFF44` piecewise-linear activation LUT
+/// (`MAC_EXEC fl=0x03`, `byte[496] | 0x80`) using Q2 knots and round-half-up interpolation.
+///
+/// Confirmed 64/64 bit-exact on MLA100 silicon (`p2_02_mac_lut_fl03`):
+/// `bin = (x_u8 >> 4) & 0xF`, `dx = x_u8 & 0xF`, `y = ((y0_q2 << 2) + slope * dx + 8) >> 4`.
+#[inline]
+pub fn eval_inline_pwl_lut(x: i8, table: &[(i16, i8); 16]) -> i8 {
+    let raw = x as u8;
+    let bin = ((raw >> 4) & 0x0f) as usize;
+    let dx = i32::from(raw & 0x0f);
+    let (y0_q2, slope) = table[bin];
+    let y_q4 = (i32::from(y0_q2) << 2) + i32::from(slope) * dx;
+    ((y_q4 + 8) >> 4).clamp(-128, 127) as i8
+}
+
+/// Accumulate one `64_ic x 64_oc` weight tile from packed SRAM bytes into `acc[64]`.
+///
+/// `act_64` holds 64 signed INT8 input activations (`x[0..64]`), and `tile_bytes` holds
+/// `4096 B` (W8), `2048 B` (W4 `OC_pair_B32`), or `1024 B` (W2 4-per-byte LSB->MSB).
+pub fn mac_accumulate_tile_64x64(
+    act_64: &[u8; 64],
+    tile_bytes: &[u8],
+    fmt: MacWeightFormat,
+    acc: &mut [i64; 64],
+) {
+    debug_assert_eq!(tile_bytes.len(), fmt.tile_bytes());
+    match fmt {
+        MacWeightFormat::W8 => {
+            for (ic, &x_u8) in act_64.iter().enumerate() {
+                let x = i64::from(x_u8 as i8);
+                if x == 0 {
+                    continue;
+                }
+                let row = &tile_bytes[ic * 64..(ic + 1) * 64];
+                for (oc, &w_u8) in row.iter().enumerate() {
+                    acc[oc] += x * i64::from(w_u8 as i8);
+                }
+            }
+        }
+        MacWeightFormat::W4 => {
+            for (ic, &x_u8) in act_64.iter().enumerate() {
+                let x = i64::from(x_u8 as i8);
+                if x == 0 {
+                    continue;
+                }
+                let row = &tile_bytes[ic * 32..(ic + 1) * 32];
+                for (pair, &b) in row.iter().enumerate() {
+                    let w_lo = (((b & 0x0f) << 4) as i8) >> 4;
+                    let w_hi = ((b & 0xf0) as i8) >> 4;
+                    acc[pair * 2] += x * i64::from(w_lo);
+                    acc[pair * 2 + 1] += x * i64::from(w_hi);
+                }
+            }
+        }
+        MacWeightFormat::W2 => {
+            for (ic, &x_u8) in act_64.iter().enumerate() {
+                let x = i64::from(x_u8 as i8);
+                if x == 0 {
+                    continue;
+                }
+                let row = &tile_bytes[ic * 16..(ic + 1) * 16];
+                for (quad, &b) in row.iter().enumerate() {
+                    let w0 = (((b & 0x03) << 6) as i8) >> 6;
+                    let w1 = ((((b >> 2) & 0x03) << 6) as i8) >> 6;
+                    let w2 = ((((b >> 4) & 0x03) << 6) as i8) >> 6;
+                    let w3 = ((((b >> 6) & 0x03) << 6) as i8) >> 6;
+                    let base = quad * 4;
+                    acc[base] += x * i64::from(w0);
+                    acc[base + 1] += x * i64::from(w1);
+                    acc[base + 2] += x * i64::from(w2);
+                    acc[base + 3] += x * i64::from(w3);
+                }
+            }
+        }
+    }
+}
+
+/// Apply bias addition, post-MAC fixed-point requantization, and fused activation (`fl=0x00/0x01/0x03`)
+/// to 64 accumulated channels, returning 64 signed INT8 output bytes.
+pub fn mac_finalize_64(
+    acc: &[i64; 64],
+    params: &DecodedParamTile64,
+    mac_flags: u8,
+) -> Result<[u8; 64], String> {
+    let mut out = [0u8; 64];
+    for lane in 0..64 {
+        let p = params.channels[lane];
+        let total = acc[lane] + i64::from(p.bias_i24);
+        let mut q = requant_post_mac(total, p);
+        match mac_flags {
+            0x00 => {}
+            0x01 => q = q.max(0),
+            0x03 => {
+                if params.inline_lut_enabled {
+                    let tables = params
+                        .lut_tables
+                        .as_ref()
+                        .ok_or_else(|| "MAC fl=0x03 inline LUT truncated (< 640 B)".to_string())?;
+                    let sel = usize::from(params.lut_sel[lane] & 0x03);
+                    q = eval_inline_pwl_lut(q, &tables[sel]);
+                } else {
+                    return Err(
+                        "MAC fl=0x03 requires 640 B 0xFF44 record with byte[496] bit 7 (0x80) set"
+                            .to_string(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!("unsupported MAC_EXEC flags 0x{other:02x}"));
+            }
+        }
+        out[lane] = q as u8;
+    }
+    Ok(out)
+}
+
+/// Pack signed INT2 weights (`[-2, 1]`) into native `0xFF4C` 64x64 W2 layout (`1,024 B/tile`).
+pub fn pack_weights_aries_int2_with_interleave(
+    q: &[i8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<u8> {
+    let i8_tiled = pack_weights_aries_int8(q, oc, ic, kh, kw, bank_interleave_fc);
+    let mut out = Vec::with_capacity(i8_tiled.len() / 4);
+    for row64 in i8_tiled.as_chunks::<64>().0 {
+        for c in 0..16 {
+            let w0 = (row64[4 * c] as i8).clamp(-2, 1) as u8 & 0x03;
+            let w1 = (row64[4 * c + 1] as i8).clamp(-2, 1) as u8 & 0x03;
+            let w2 = (row64[4 * c + 2] as i8).clamp(-2, 1) as u8 & 0x03;
+            let w3 = (row64[4 * c + 3] as i8).clamp(-2, 1) as u8 & 0x03;
+            out.push(w0 | (w1 << 2) | (w2 << 4) | (w3 << 6));
+        }
+    }
+    out
+}
+
+/// Pack signed INT2 weights (`[-2, 1]`) into native `0xFF4C` W2 layout without bank interleave.
+pub fn pack_weights_aries_int2(q: &[i8], oc: usize, ic: usize, kh: usize, kw: usize) -> Vec<u8> {
+    pack_weights_aries_int2_with_interleave(q, oc, ic, kh, kw, false)
+}
+
+/// Unpack native `0xFF4C` W2 tiled weights back into `[OC, IC, KH, KW]` signed `i8` in `[-2, 1]`.
+pub fn unpack_weights_aries_int2_with_interleave(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    kh: usize,
+    kw: usize,
+    bank_interleave_fc: bool,
+) -> Vec<i8> {
+    let mut i8_tiled = vec![0u8; packed.len() * 4];
+    for (row_idx, row16) in packed.as_chunks::<16>().0.iter().enumerate() {
+        let base = row_idx * 64;
+        for (c, &b) in row16.iter().enumerate() {
+            for k in 0..4 {
+                let bits = (b >> (2 * k)) & 0x03;
+                let signed = ((bits << 6) as i8) >> 6;
+                i8_tiled[base + 4 * c + k] = signed as u8;
+            }
+        }
+    }
+    unpack_weights_aries_int8(&i8_tiled, oc, ic, kh, kw, bank_interleave_fc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_pwl_lut_matches_silicon_p2_02_exact() {
+        let mut tables = [[(0i16, 0i8); 16]; 4];
+        for tbl in &mut tables {
+            for (idx, slot) in tbl.iter_mut().enumerate() {
+                if idx < 8 {
+                    *slot = ((idx as i16) * 64, 16);
+                } else {
+                    let s = idx as i16 - 16;
+                    *slot = (-32 * s, -8);
+                }
+            }
+        }
+        // Exact MLA100 silicon outputs for signed_ramp [-32..=-17]:
+        let silicon_first16: [i8; 16] =
+            [16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 11, 11, 10, 10, 9, 9];
+        for (i, &exp) in silicon_first16.iter().enumerate() {
+            let x = (i as i8) - 32;
+            assert_eq!(eval_inline_pwl_lut(x, &tables[0]), exp, "x={x}");
+        }
+        for x in -32i8..=31 {
+            let expected = if x >= 0 {
+                x
+            } else {
+                ((-i32::from(x) + 1) / 2) as i8
+            };
+            assert_eq!(eval_inline_pwl_lut(x, &tables[0]), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn w2_pack_unpack_and_mac_tile_exact() {
+        let mut w = vec![0i8; 64 * 64];
+        let codes = [-2i8, -1, 0, 1];
+        for oc in 0..64 {
+            for ic in 0..64 {
+                w[oc * 64 + ic] = codes[(oc * 7 + ic * 11 + (oc ^ ic)) % 4];
+            }
+        }
+        let packed = pack_weights_aries_int2(&w, 64, 64, 1, 1);
+        assert_eq!(packed.len(), 1024);
+        assert_eq!(
+            unpack_weights_aries_int2_with_interleave(&packed, 64, 64, 1, 1, false),
+            w
+        );
+
+        let mut x = [0u8; 64];
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = (((i as i32 * 13 + 7) % 61) - 30) as i8 as u8;
+        }
+        let mut acc = [0i64; 64];
+        mac_accumulate_tile_64x64(&x, &packed, MacWeightFormat::W2, &mut acc);
+        for oc in 0..64 {
+            let mut ref_acc = 0i64;
+            for ic in 0..64 {
+                ref_acc += i64::from(x[ic] as i8) * i64::from(w[oc * 64 + ic]);
+            }
+            assert_eq!(acc[oc], ref_acc, "oc={oc}");
+        }
+    }
+
+    #[test]
+    fn reg6_decode_rejects_0xc000_and_masks_bit13() {
+        assert_eq!(
+            MacWeightFormat::decode_reg6(0x2000),
+            Some((MacWeightFormat::W8, 0))
+        );
+        assert_eq!(
+            MacWeightFormat::decode_reg6(0x6000),
+            Some((MacWeightFormat::W4, 0))
+        );
+        assert_eq!(
+            MacWeightFormat::decode_reg6((0x0002_0000 << 12) | 0x8000),
+            Some((MacWeightFormat::W2, 0x0002_0000))
+        );
+        assert_eq!(MacWeightFormat::decode_reg6(0xC000), None);
+    }
+}
