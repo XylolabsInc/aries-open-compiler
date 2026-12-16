@@ -360,7 +360,8 @@ enum Command {
         verify: bool,
     },
 
-    /// Evaluate packed ARIES hardware-sim WikiText/held-out KL and PPL of a .mxqpack LLM vs FP32 safetensors.
+    /// Evaluate host-simulated WikiText/held-out KL and PPL of a .mxqpack LLM vs FP32 safetensors
+    /// (does not execute on MLA100 silicon; mxcc-built Global8 LLM/GDN packs are untested on silicon).
     EvalLlmKl {
         /// Local Hugging Face model directory (config.json + *.safetensors).
         #[arg(long)]
