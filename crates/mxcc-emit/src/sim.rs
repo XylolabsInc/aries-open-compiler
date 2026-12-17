@@ -275,7 +275,7 @@ impl CachedAriesLinear {
                             if act == FusedAct::Relu {
                                 qv = qv.max(0);
                             }
-                            row_out[t] = ((qv as f32) * os) * inv_ratios[t];
+                            row_out[t] = (qv as f32) * (os * inv_ratios[t]);
                         } else {
                             let mut qv =
                                 requant_post_mac_with_legacy(acc, p, base_shift, paired_shifts);
@@ -284,7 +284,7 @@ impl CachedAriesLinear {
                             } else if act == FusedAct::Relu {
                                 qv = qv.max(0);
                             }
-                            row_out[t] = (f32::from(qv) * os) * inv_ratios[t];
+                            row_out[t] = f32::from(qv) * (os * inv_ratios[t]);
                         }
                     }
                 });
@@ -493,6 +493,82 @@ mod tests {
         let ys = run_shards_batch(&shards, &xs).unwrap();
         assert_eq!(&ys[0][..6], &[guarded; 6]);
         assert_eq!(&ys[0][6..], &[other_out, heavy_out, unguarded]);
+    }
+
+    #[test]
+    fn a16_o16_evaluator_matches_device_dequant_multiply_order() {
+        // Choose (q, out_scale, inv_ratio) where `(q * os) * inv_ratio` and `q * (os * inv_ratio)`
+        // differ by 1 ULP in IEEE-754 f32.
+        let out_scale = 0.031_387_f32;
+        let in_scale = 0.3_f32;
+        let x_val = 1.0_f32;
+        let dyn_in_16 = x_val / (mxcc_quant::ARIES_A16_MAX as f32);
+        let inv_ratio_16 = dyn_in_16 / in_scale;
+        let q16 = 32_639_f32;
+        let dev_o16 = q16 * (out_scale * inv_ratio_16);
+        let old_o16 = (q16 * out_scale) * inv_ratio_16;
+        assert_ne!(
+            dev_o16.to_bits(),
+            old_o16.to_bits(),
+            "test vector must separate multiply orders by >= 1 ULP for A16->O16"
+        );
+
+        let shard_a16_o16 = CachedAriesLinear {
+            oc: 1,
+            ic: 1,
+            in_act_bits: 16,
+            out_act_bits: 16,
+            in_scale,
+            out_scales: vec![out_scale],
+            max_w_l2: 1.0,
+            w_q: vec![1],
+            ch_params: vec![mxcc_quant::PostMacChannelParam {
+                bias_i24: 0,
+                mult_pos: 1,
+                mult_neg: 1,
+                shift_hi: 0,
+                shift_lo: 0,
+                base_shift_hw: (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA) as u8,
+            }],
+            base_shift: 0,
+            paired_shifts: true,
+            act: FusedAct::None,
+            lut: None,
+        };
+        let y_o16 = shard_a16_o16.run_batch_dynamic(&[vec![x_val]])[0][0];
+        assert_eq!(
+            y_o16.to_bits(),
+            dev_o16.to_bits(),
+            "A16->O16 evaluator must use device multiply order q * (out_scale * inv_ratio)"
+        );
+
+        // Also check A16->O8 matches device `dequant_into` multiply order `q * (out_scale * inv_ratio)`.
+        let q8 = 127_f32;
+        let dev_o8 = q8 * (out_scale * inv_ratio_16);
+        let old_o8 = (q8 * out_scale) * inv_ratio_16;
+        assert_ne!(
+            dev_o8.to_bits(),
+            old_o8.to_bits(),
+            "test vector must separate multiply orders by >= 1 ULP for A16->O8"
+        );
+        let shard_a16_o8 = CachedAriesLinear {
+            out_act_bits: 8,
+            ch_params: vec![mxcc_quant::PostMacChannelParam {
+                bias_i24: 0,
+                mult_pos: 32_768,
+                mult_neg: 32_768,
+                shift_hi: 0,
+                shift_lo: 0,
+                base_shift_hw: ARIES_POST_MAC_SHIFT_OFFSET as u8,
+            }],
+            ..shard_a16_o16
+        };
+        let y_o8 = shard_a16_o8.run_batch_dynamic(&[vec![x_val]])[0][0];
+        assert_eq!(
+            y_o8.to_bits(),
+            dev_o8.to_bits(),
+            "A16->O8 evaluator must use device multiply order q * (out_scale * inv_ratio)"
+        );
     }
 
     #[test]
