@@ -56,6 +56,26 @@ fn default_conv_k() -> usize {
     4
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Llama3RopeScaling {
+    pub factor: f64,
+    pub low_freq_factor: f64,
+    pub high_freq_factor: f64,
+    pub original_max_position_embeddings: f64,
+}
+
+impl Default for Llama3RopeScaling {
+    fn default() -> Self {
+        Self {
+            factor: 8.0,
+            low_freq_factor: 1.0,
+            high_freq_factor: 4.0,
+            original_max_position_embeddings: 8192.0,
+        }
+    }
+}
+
 /// Parsed Llama/Qwen3/Qwen3.5/Qwen2.5 architecture configuration (compatible with HF `config.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaConfig {
@@ -73,6 +93,8 @@ pub struct LlamaConfig {
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     pub rope_theta: f64,
+    #[serde(default)]
+    pub llama3_rope_scaling: Option<Llama3RopeScaling>,
     #[serde(default = "default_partial_rotary")]
     pub partial_rotary_factor: f64,
     pub rms_norm_eps: f32,
@@ -163,6 +185,7 @@ impl LlamaConfig {
             vocab_size: 102400,
             max_position_embeddings: 32768,
             rope_theta: 500_000.0,
+            llama3_rope_scaling: None,
             partial_rotary_factor: 1.0,
             rms_norm_eps: 1e-5,
             zero_centered_norm: false,
@@ -194,6 +217,7 @@ impl LlamaConfig {
             vocab_size: 512,
             max_position_embeddings: 2048,
             rope_theta: 500_000.0,
+            llama3_rope_scaling: None,
             partial_rotary_factor: 1.0,
             rms_norm_eps: 1e-5,
             zero_centered_norm: false,
@@ -226,6 +250,7 @@ impl LlamaConfig {
             vocab_size: 512,
             max_position_embeddings: 4096,
             rope_theta: 1_000_000.0,
+            llama3_rope_scaling: None,
             partial_rotary_factor: 1.0,
             rms_norm_eps: 1e-6,
             zero_centered_norm: false,
@@ -258,6 +283,7 @@ impl LlamaConfig {
             vocab_size: 512,
             max_position_embeddings: 4096,
             rope_theta: 10_000_000.0,
+            llama3_rope_scaling: None,
             partial_rotary_factor: 0.25,
             rms_norm_eps: 1e-6,
             zero_centered_norm: true,
@@ -320,6 +346,32 @@ impl LlamaConfig {
             .map(|x| x as usize)
             .unwrap_or(32768);
         let rope_params = v.get("rope_parameters").filter(|x| x.is_object());
+        let llama3_rope_scaling: Option<Llama3RopeScaling> = v
+            .get("rope_scaling")
+            .filter(|p| p.as_object().is_some_and(|obj| !obj.is_empty()))
+            .or(rope_params)
+            .filter(|p| {
+                p.get("rope_type")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| p.get("type").and_then(serde_json::Value::as_str))
+                    == Some("llama3")
+            })
+            .or_else(|| v.get("llama3_rope_scaling").filter(|p| !p.is_null()))
+            .map(|p| serde_json::from_value(p.clone()))
+            .transpose()
+            .map_err(|e| EmitError::Other(format!("parsing Llama 3 RoPE scaling: {e}")))?;
+        if let Some(s) = &llama3_rope_scaling
+            && (s.factor <= 0.0
+                || s.low_freq_factor <= 0.0
+                || s.high_freq_factor <= s.low_freq_factor
+                || s.original_max_position_embeddings <= 0.0)
+        {
+            return Err(EmitError::Other(
+                "Llama 3 RoPE scaling requires positive factor, low_freq_factor and \
+                 original_max_position_embeddings. high_freq_factor must exceed low_freq_factor"
+                    .into(),
+            ));
+        }
         let rope_theta = rope_params
             .and_then(|rp| rp.get("rope_theta"))
             .and_then(serde_json::Value::as_f64)
@@ -466,6 +518,7 @@ impl LlamaConfig {
             vocab_size,
             max_position_embeddings,
             rope_theta,
+            llama3_rope_scaling,
             partial_rotary_factor,
             rms_norm_eps,
             zero_centered_norm,
@@ -1320,12 +1373,33 @@ pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
     }
 }
 
+fn llama3_inv_freq(rope_theta: f64, exponent: f64, scaling: &Llama3RopeScaling) -> f32 {
+    // Round the power before taking its reciprocal, as Transformers does with FP32 tensors.
+    let theta = f64::from(rope_theta as f32);
+    let base_inv = 1.0_f32 / theta.powf(f64::from(exponent as f32)) as f32;
+    let wavelen = std::f32::consts::TAU / base_inv;
+    let low_wavelen = (scaling.original_max_position_embeddings / scaling.low_freq_factor) as f32;
+    let high_wavelen = (scaling.original_max_position_embeddings / scaling.high_freq_factor) as f32;
+    let factor = scaling.factor as f32;
+    if wavelen < high_wavelen {
+        base_inv
+    } else if wavelen > low_wavelen {
+        base_inv / factor
+    } else {
+        let smooth = (scaling.original_max_position_embeddings as f32 / wavelen
+            - scaling.low_freq_factor as f32)
+            / (scaling.high_freq_factor - scaling.low_freq_factor) as f32;
+        (1.0 - smooth) * base_inv / factor + smooth * base_inv
+    }
+}
+
 fn rope_inplace_partial(
     x: &mut [f32],
     head_dim: usize,
     rotary_dim: usize,
     pos: usize,
     rope_theta: f64,
+    scaling: Option<&Llama3RopeScaling>,
 ) {
     let rdim = rotary_dim.min(head_dim) & !1;
     let half = rdim / 2;
@@ -1335,8 +1409,12 @@ fn rope_inplace_partial(
     let mut cos = Vec::with_capacity(half);
     let mut sin = Vec::with_capacity(half);
     for i in 0..half {
-        let inv_freq = rope_theta.powf(-(2.0 * i as f64) / (rdim as f64));
-        let angle = (pos as f64) * inv_freq;
+        let exponent = (2 * i) as f64 / rdim as f64;
+        let angle = if let Some(scaling) = scaling {
+            f64::from(pos as f32 * llama3_inv_freq(rope_theta, exponent, scaling))
+        } else {
+            (pos as f64) * rope_theta.powf(-exponent)
+        };
         cos.push(angle.cos() as f32);
         sin.push(angle.sin() as f32);
     }
@@ -1350,8 +1428,14 @@ fn rope_inplace_partial(
     }
 }
 
-fn rope_inplace(x: &mut [f32], head_dim: usize, pos: usize, rope_theta: f64) {
-    rope_inplace_partial(x, head_dim, head_dim, pos, rope_theta);
+fn rope_inplace(
+    x: &mut [f32],
+    head_dim: usize,
+    pos: usize,
+    rope_theta: f64,
+    scaling: Option<&Llama3RopeScaling>,
+) {
+    rope_inplace_partial(x, head_dim, head_dim, pos, rope_theta, scaling);
 }
 
 #[inline]
@@ -1872,6 +1956,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
     let q_proj_dim = cfg.q_proj_out_dim();
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     let rdim = cfg.rotary_dim();
+    let scaling = cfg.llama3_rope_scaling.as_ref();
     let verbose = cfg.hidden_size >= 1024;
 
     for l in 0..n_layers {
@@ -2056,8 +2141,8 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                     if let Some(ref kn) = k_norm {
                         rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
                     }
-                    rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta);
-                    rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                    rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
+                    rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
                     k_cache.push(k);
                     v_cache.push(v);
                     let mut attn = attention_step_f32(
@@ -2368,6 +2453,7 @@ pub fn forward_llama_fp32_with_calib(
     let q_proj_dim = cfg.q_proj_out_dim();
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     let rdim = cfg.rotary_dim();
+    let scaling = cfg.llama3_rope_scaling.as_ref();
     let verbose = cfg.hidden_size >= 1024;
     for l in 0..n_layers {
         let is_gdn = cfg.is_linear_attn_layer(l);
@@ -2509,8 +2595,8 @@ pub fn forward_llama_fp32_with_calib(
                 if let Some(ref kn) = k_norm {
                     rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
                 }
-                rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta);
-                rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
+                rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
                 k_cache.push(k);
                 v_cache.push(v);
 
@@ -3823,8 +3909,10 @@ pub fn eval_llm_mxqpack_chunks(
         .unwrap_or_else(|| cfg.clone());
     let q_proj_dim = cfg.q_proj_out_dim();
     let rdim = cfg.rotary_dim();
+    let scaling = cfg.llama3_rope_scaling.as_ref();
     let pack_q_proj_dim = pack_cfg.q_proj_out_dim();
     let pack_rdim = pack_cfg.rotary_dim();
+    let pack_scaling = pack_cfg.llama3_rope_scaling.as_ref();
     let verbose = h >= 1024;
 
     let chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
@@ -3986,8 +4074,8 @@ pub fn eval_llm_mxqpack_chunks(
                     if let Some(ref kn) = k_norm {
                         rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
                     }
-                    rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta);
-                    rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta);
+                    rope_inplace_partial(&mut q, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
+                    rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
                     k_cache.push(k);
                     v_cache.push(v);
                     let mut attn = attention_step_f32(
@@ -4297,8 +4385,22 @@ pub fn eval_llm_mxqpack_chunks(
                     if let Some(ref kn) = k_norm {
                         rms_norm_heads_inplace(&mut k, kn, eps);
                     }
-                    rope_inplace_partial(&mut q, head_dim, pack_rdim, pos, rope_theta);
-                    rope_inplace_partial(&mut k, head_dim, pack_rdim, pos, rope_theta);
+                    rope_inplace_partial(
+                        &mut q,
+                        head_dim,
+                        pack_rdim,
+                        pos,
+                        rope_theta,
+                        pack_scaling,
+                    );
+                    rope_inplace_partial(
+                        &mut k,
+                        head_dim,
+                        pack_rdim,
+                        pos,
+                        rope_theta,
+                        pack_scaling,
+                    );
                     k_cache.push(k);
                     v_cache.push(v);
                     let mut attn =
@@ -4614,6 +4716,7 @@ pub fn verify_llama_mxqpack(
     let q_proj_dim = pack_cfg.q_proj_out_dim();
     let kv_dim = n_kv_heads * head_dim;
     let rdim = pack_cfg.rotary_dim();
+    let scaling = pack_cfg.llama3_rope_scaling.as_ref();
     for l in 0..n_layers {
         let is_gdn = pack_cfg.is_linear_attn_layer(l);
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
@@ -4748,8 +4851,8 @@ pub fn verify_llama_mxqpack(
                 if let Some(ref kn) = k_norm {
                     rms_norm_heads_inplace(&mut k, kn, eps);
                 }
-                rope_inplace_partial(&mut q, head_dim, rdim, pos, rope_theta);
-                rope_inplace_partial(&mut k, head_dim, rdim, pos, rope_theta);
+                rope_inplace_partial(&mut q, head_dim, rdim, pos, rope_theta, scaling);
+                rope_inplace_partial(&mut k, head_dim, rdim, pos, rope_theta, scaling);
                 k_cache.push(k);
                 v_cache.push(v);
 
@@ -4905,6 +5008,7 @@ pub fn export_layer0_silicon_probes(
 
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
     let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let scaling = cfg.llama3_rope_scaling.as_ref();
     let mut k_cache = Vec::with_capacity(token_ids.len());
     let mut v_cache = Vec::with_capacity(token_ids.len());
 
@@ -4934,8 +5038,8 @@ pub fn export_layer0_silicon_probes(
         if let Some(ref kn) = k_norm0 {
             rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
         }
-        rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta);
-        rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta);
+        rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta, scaling);
+        rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta, scaling);
         k_cache.push(k);
         v_cache.push(v_raw.clone());
 
@@ -5189,6 +5293,9 @@ pub fn export_layer0_silicon_probes(
         .map_err(|e| EmitError::Other(e.to_string()))?;
     Ok(cosines)
 }
+
+#[cfg(test)]
+mod rope_tests;
 
 #[cfg(test)]
 mod tests {
