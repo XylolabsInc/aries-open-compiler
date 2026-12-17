@@ -323,12 +323,13 @@ impl Instruction {
         Self::new(hi, lo)
     }
 
-    /// Encode a contiguous 1D `DMA_LOAD` on unit 1 (DDR `[src_reg]` -> IMEM/Params/Weights `[dst_reg]`).
-    pub const fn dma_load_1d(
+    /// Encode a contiguous 1D `DMA_LOAD` on unit 1 from DDR bank `bank_src` (`8..=15`) to SRAM `[dst_reg]`.
+    pub const fn dma_load_1d_bank(
         src_reg: u8,
         dst_reg: u8,
         num_lines_reg: u8,
         chunk_len_reg: u8,
+        bank_src: u8,
     ) -> Self {
         Self::dma_2d(
             1,
@@ -338,9 +339,19 @@ impl Instruction {
             num_lines_reg,
             dst_reg,
             chunk_len_reg,
-            8,
+            bank_src,
             0,
         )
+    }
+
+    /// Encode a contiguous 1D `DMA_LOAD` on unit 1 (DDR bank 0 `[src_reg]` -> IMEM/Params/Weights `[dst_reg]`).
+    pub const fn dma_load_1d(
+        src_reg: u8,
+        dst_reg: u8,
+        num_lines_reg: u8,
+        chunk_len_reg: u8,
+    ) -> Self {
+        Self::dma_load_1d_bank(src_reg, dst_reg, num_lines_reg, chunk_len_reg, 8)
     }
 
     /// Encode a contiguous 1D `DMA_LOAD` on unit 0 (DDR `[src_reg]` -> Activation SRAM `0x0010_0000` `[dst_reg]`).

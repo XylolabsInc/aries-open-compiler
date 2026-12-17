@@ -1922,17 +1922,26 @@ fn effective_bits_for_gemma4(opts: &CompileLlmOptions, layer: Option<usize>, rol
 }
 
 /// Compute tile-safe and chunk-safe OC shard count for a projection (`<= 56 MiB` weight blob per
-/// shard, every shard `>= 64` OC tiles, and `lm_head` rounded to a multiple of `oc_shards`).
-pub(crate) fn compute_shard_count(
+/// Single shard or `<= 224 MiB` across 4 banks for Global4/Global8, keeping `>= 8` OC tiles per
+/// Global8 shard and `>= 4` per Global4 shard whenever the projection is wide enough).
+pub(crate) fn compute_shard_count_for_mode(
     oc: usize,
     ic: usize,
     bits: u8,
     oc_shards: usize,
     is_lm_head: bool,
+    core_mode: CoreMode,
 ) -> usize {
     let max_tiles = (oc / 64).max(1);
-    let base = oc_shards.max(1).min(max_tiles);
     let weight_bytes = ((oc as u64) * (ic as u64) * u64::from(bits)) / 8;
+    if matches!(core_mode, CoreMode::Global4 | CoreMode::Global8) {
+        let min_tiles_per_shard = if core_mode == CoreMode::Global8 { 8 } else { 4 };
+        let max_shards = (max_tiles / min_tiles_per_shard).max(1);
+        let base = oc_shards.max(1).min(max_shards);
+        let min_for_chunk = (weight_bytes.div_ceil(4 * 56 * 1024 * 1024) as usize).max(1);
+        return base.max(min_for_chunk).min(max_shards).max(1);
+    }
+    let base = oc_shards.max(1).min(max_tiles);
     let min_for_chunk = (weight_bytes.div_ceil(56 * 1024 * 1024) as usize).max(1);
     let target = if is_lm_head && base > 1 && min_for_chunk > base {
         min_for_chunk.div_ceil(base) * base
@@ -1940,6 +1949,17 @@ pub(crate) fn compute_shard_count(
         base.max(min_for_chunk)
     };
     target.min(max_tiles).max(1)
+}
+
+/// Compute tile-safe and chunk-safe OC shard count for a Single-mode projection.
+pub(crate) fn compute_shard_count(
+    oc: usize,
+    ic: usize,
+    bits: u8,
+    oc_shards: usize,
+    is_lm_head: bool,
+) -> usize {
+    compute_shard_count_for_mode(oc, ic, bits, oc_shards, is_lm_head, CoreMode::Single)
 }
 
 /// Compile a Gemma 4 model (`E2B`, `E4B`, `12B`, or synthetic) into a verified `.mxqpack` bundle.
@@ -2156,7 +2176,8 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         };
         drop(w_f32);
 
-        let n_shards = compute_shard_count(oc, ic, bits, oc_shards, is_lm_head);
+        let n_shards =
+            compute_shard_count_for_mode(oc, ic, bits, oc_shards, is_lm_head, opts.core_mode);
         let shard_ranges = partition_oc_shards(oc, n_shards);
         let is_sharded = shard_ranges.len() > 1;
         for (si, &(oc_start, oc_len)) in shard_ranges.iter().enumerate() {
@@ -4443,5 +4464,107 @@ mod tests {
         }
         assert!(pdir.join("manifest.json").exists());
         let _ = std::fs::remove_dir_all(&pdir);
+    }
+
+    #[test]
+    fn gemma4_global8_4bank_pack_matches_single_eval_and_vm_bit_exact() {
+        use mxcc_container::BlobKind;
+        use mxcc_sim::{AriesVm, VmConfig};
+
+        let m12 = SyntheticGemma4Model::generate(Gemma4Config::synthetic_12b_tiny(), 77);
+        let tokens: Vec<usize> = vec![2, 11, 29, 47, 83, 127];
+
+        for &(in_b, out_b) in &[(8u8, 8u8), (16, 16)] {
+            let mut a16_set = std::collections::BTreeSet::new();
+            let mut o16_set = std::collections::BTreeSet::new();
+            if in_b == 16 {
+                a16_set.insert("*".to_string());
+            }
+            if out_b == 16 {
+                o16_set.insert("*".to_string());
+            }
+            let single_opts = CompileLlmOptions {
+                bits: 8,
+                lm_head_bits: 8,
+                a16_projs: a16_set,
+                o16_projs: o16_set,
+                core_mode: CoreMode::Single,
+                oc_shards: 1,
+                ..CompileLlmOptions::default()
+            };
+            let global8_opts = CompileLlmOptions {
+                core_mode: CoreMode::Global8,
+                ..single_opts.clone()
+            };
+
+            let (pack_s, _) =
+                compile_gemma4_to_mxqpack_calibrated(&m12, &single_opts, None).expect("single");
+            let (pack_g8, sum_g8) =
+                compile_gemma4_to_mxqpack_calibrated(&m12, &global8_opts, None).expect("global8");
+            assert!(sum_g8.subgraphs_emitted > 0);
+
+            let rdr = MxqPackReader::parse(&pack_g8).expect("parse g8 pack");
+            let mut g8_checked = 0usize;
+            for ent in &rdr.manifest.entries {
+                if !ent.name.ends_with(".mxq") {
+                    continue;
+                }
+                let raw = rdr.read_entry(&ent.name).unwrap();
+                let mxq = MxqFile::parse(&raw).unwrap();
+                let rep = validate_container(&mxq);
+                assert!(
+                    rep.is_ok() && rep.warnings().next().is_none(),
+                    "A{in_b}O{out_b} {} failed validation: {:?}",
+                    ent.name,
+                    rep.findings
+                );
+                let oc = mxq.bundles[0].outputs[0].logical_shape[2] as usize;
+                let w_blobs = mxq.bundles[0]
+                    .blobs
+                    .iter()
+                    .filter(|b| b.kind == BlobKind::Weights)
+                    .count();
+                if oc >= 256 {
+                    assert_eq!(
+                        w_blobs, 4,
+                        "{} (oc={oc}) should stripe across 4 banks",
+                        ent.name
+                    );
+                }
+                let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+                let k = mxq.bundles[0].inputs[0].logical_shape[2] as usize;
+                let in_len = mxq.bundles[0].inputs[0].padded_shape[2] as usize;
+                let x_in: Vec<i8> = (0..in_len)
+                    .map(|i| (((i as i32 * 13 + 5) % 41) - 20) as i8)
+                    .collect();
+                let vm_out = vm.run_mxq_i8(&mxq, &[&x_in]).unwrap();
+                if oc >= 256 {
+                    for b in 0..4 {
+                        assert!(
+                            vm.ddr.bank_stats()[b].read_bytes > 0,
+                            "{} did not read DDR bank {b} (k={k})",
+                            ent.name
+                        );
+                    }
+                    g8_checked += 1;
+                }
+                assert!(!vm_out.outputs[0].data_i8.is_empty());
+            }
+            assert!(
+                g8_checked > 0,
+                "expected >= 1 4-bank Global8/Global4 subgraph"
+            );
+
+            let ev_s =
+                eval_gemma4_mxqpack_chunks(&m12, &pack_s, &[tokens.as_slice()]).expect("eval s");
+            let ev_g8 =
+                eval_gemma4_mxqpack_chunks(&m12, &pack_g8, &[tokens.as_slice()]).expect("eval g8");
+            assert_eq!(
+                ev_s.mean_kl_div.to_bits(),
+                ev_g8.mean_kl_div.to_bits(),
+                "A{in_b}O{out_b} Global8 eval-llm-kl must match Single bit-for-bit"
+            );
+            assert_eq!(ev_s.top1_pct.to_bits(), ev_g8.top1_pct.to_bits());
+        }
     }
 }

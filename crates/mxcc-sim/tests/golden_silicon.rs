@@ -3327,3 +3327,121 @@ fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
         }
     }
 }
+
+#[test]
+fn global8_and_global4_four_bank_striped_gemm_reads_all_four_banks_and_matches_single_bit_exact() {
+    use mxcc_quant::encode_a16_s8s8_vec;
+    use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
+
+    let (k, n) = (128usize, 512usize);
+    let w_scales: Vec<f32> = (0..n).map(|o| 0.015 + ((o % 7) as f32) * 0.002).collect();
+    let out_scales_a8: Vec<f32> = (0..n).map(|o| 0.2 + ((o % 5) as f32) * 0.03).collect();
+
+    for &(bits, in_b, out_b) in &[(8u8, 8u8, 8u8), (8, 16, 16), (4, 16, 16)] {
+        let max_w = if bits == 4 { 7i32 } else { 40i32 };
+        let span = 2 * max_w + 1;
+        let w_q: Vec<i8> = (0..n * k)
+            .map(|i| (((i as i32 * 37 + 13) % span) - max_w) as i8)
+            .collect();
+        let in_scale = if in_b == 16 {
+            1.0 / 32_639.0
+        } else {
+            1.0 / 127.0
+        };
+        let out_scales: Vec<f32> = if out_b == 16 {
+            out_scales_a8
+                .iter()
+                .map(|&s| s * (127.0 / 32_639.0))
+                .collect()
+        } else {
+            out_scales_a8.clone()
+        };
+        let in_raw_i8: Vec<i8> = if in_b == 16 {
+            let vals: Vec<i32> = (0..k)
+                .map(|i| ((i as i32 * 733 + 97) % 18_001) - 9_000)
+                .collect();
+            encode_a16_s8s8_vec(&vals)
+                .into_iter()
+                .map(|b| b as i8)
+                .collect()
+        } else {
+            (0..k)
+                .map(|i| (((i as i32 * 19 + 3) % 61) - 30) as i8)
+                .collect()
+        };
+
+        let knobs = AriesGemmIsaKnobs::default().with_act_bits(in_b, out_b);
+        let single_mxq = compile_aries_gemm(&AriesGemmSpec {
+            name: "ref_single",
+            m: 1,
+            k,
+            n,
+            bits,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale,
+            out_scale: out_scales[0],
+            out_scales: Some(&out_scales),
+            mxq_version: 7,
+            core_mode: CoreMode::Single,
+            knobs,
+        })
+        .expect("compile single");
+        let mut vm_single = AriesVm::new(VmConfig::default()).unwrap();
+        let single_out = vm_single.run_mxq_i8(&single_mxq, &[&in_raw_i8]).unwrap();
+
+        for mode in [CoreMode::Global4, CoreMode::Global8] {
+            let g_mxq = compile_aries_gemm(&AriesGemmSpec {
+                name: "test_global",
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale,
+                out_scale: out_scales[0],
+                out_scales: Some(&out_scales),
+                mxq_version: 7,
+                core_mode: mode,
+                knobs,
+            })
+            .expect("compile global");
+
+            // Execute both at default compiled addresses and intra-bank relocated (+1 MiB).
+            for reloc in [None, Some(ARIES_DRAM_BASE_ADDR + 0x0010_0000)] {
+                let mut vm = AriesVm::new(VmConfig {
+                    relocate_ddr_base: reloc,
+                    ..VmConfig::default()
+                })
+                .unwrap();
+                let mut prog = vm.load_mxq(&g_mxq).unwrap();
+                let cold = vm.execute_loaded(&mut prog, &[&in_raw_i8]).unwrap();
+                assert_eq!(
+                    cold.outputs[0].data_i8, single_out.outputs[0].data_i8,
+                    "W{bits}A{in_b}O{out_b} {mode:?} reloc={reloc:?} cold mismatch vs Single"
+                );
+                for b in 0..4 {
+                    assert!(
+                        vm.ddr.bank_stats()[b].read_bytes > 0,
+                        "W{bits}A{in_b}O{out_b} {mode:?} reloc={reloc:?} did not read DDR bank {b}"
+                    );
+                }
+                vm.ddr.reset_stats();
+                let warm = vm.execute_loaded(&mut prog, &[&in_raw_i8]).unwrap();
+                assert_eq!(
+                    warm.outputs[0].data_i8, single_out.outputs[0].data_i8,
+                    "W{bits}A{in_b}O{out_b} {mode:?} reloc={reloc:?} warm mismatch vs Single"
+                );
+                for b in 0..4 {
+                    assert!(
+                        vm.ddr.bank_stats()[b].read_bytes > 0,
+                        "W{bits}A{in_b}O{out_b} {mode:?} reloc={reloc:?} warm did not read DDR bank {b}"
+                    );
+                }
+            }
+        }
+    }
+}

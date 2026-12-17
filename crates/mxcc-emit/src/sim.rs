@@ -3,6 +3,8 @@
 
 //! Compatibility facade forwarding host simulation APIs to the standalone `mxcc-sim` crate.
 
+use std::borrow::Cow;
+
 use mxcc_calib::TensorF32;
 use mxcc_container::{BlobKind, MxqFile};
 use mxcc_ir::FusedAct;
@@ -33,6 +35,7 @@ pub(crate) struct CachedAriesLinear {
     pub(crate) ic: usize,
     pub(crate) in_act_bits: u8,
     pub(crate) out_act_bits: u8,
+    pub(crate) is_global: bool,
     pub(crate) in_scale: f32,
     pub(crate) out_scales: Vec<f32>,
     pub(crate) max_w_l2: f32,
@@ -71,26 +74,62 @@ impl CachedAriesLinear {
         if smooth_scales.is_some() {
             return Err("CachedAriesLinear does not support inline smooth_scales".into());
         }
-        let w_blob = bundle
+        let expected_w_bytes = oc.div_ceil(64) * ic.div_ceil(64) * 512 * usize::from(*bits);
+        if !matches!(*bits, 2 | 4 | 8) {
+            return Err("invalid weight bitwidth".into());
+        }
+        let first_w = bundle
             .blobs
             .get(*weight_blob_idx)
             .filter(|b| b.kind == BlobKind::Weights)
             .map(|b| b.data.as_slice())
             .ok_or("missing weight blob")?;
-        if !matches!(*bits, 2 | 4 | 8)
-            || w_blob.len() != oc.div_ceil(64) * ic.div_ceil(64) * 512 * usize::from(*bits)
-        {
-            return Err("invalid weight blob length".into());
-        }
-        let w_q = match *bits {
-            2 => {
-                unpack_weights_aries_int2_with_interleave(w_blob, *oc, *ic, 1, 1, *bank_interleaved)
+        let w_blob: Cow<'_, [u8]> = if first_w.len() == expected_w_bytes {
+            Cow::Borrowed(first_w)
+        } else {
+            let mut striped: Vec<(u64, &[u8])> = bundle
+                .blobs
+                .iter()
+                .filter(|b| b.kind == BlobKind::Weights)
+                .map(|b| {
+                    let addr = b.locs.first().map_or(0, |l| l.npu_addr);
+                    (addr, b.data.as_slice())
+                })
+                .collect();
+            striped.sort_by_key(|&(addr, _)| addr);
+            let total: usize = striped.iter().map(|(_, s)| s.len()).sum();
+            if total != expected_w_bytes {
+                return Err("invalid weight blob length".into());
             }
-            4 => {
-                unpack_weights_aries_int4_with_interleave(w_blob, *oc, *ic, 1, 1, *bank_interleaved)
+            let mut merged = Vec::with_capacity(total);
+            for (_, slice) in striped {
+                merged.extend_from_slice(slice);
             }
-            _ => unpack_weights_aries_int8(w_blob, *oc, *ic, 1, 1, *bank_interleaved),
+            Cow::Owned(merged)
         };
+        let w_q = match *bits {
+            2 => unpack_weights_aries_int2_with_interleave(
+                &w_blob,
+                *oc,
+                *ic,
+                1,
+                1,
+                *bank_interleaved,
+            ),
+            4 => unpack_weights_aries_int4_with_interleave(
+                &w_blob,
+                *oc,
+                *ic,
+                1,
+                1,
+                *bank_interleaved,
+            ),
+            _ => unpack_weights_aries_int8(&w_blob, *oc, *ic, 1, 1, *bank_interleaved),
+        };
+        let is_global = bundle
+            .cores
+            .iter()
+            .any(|c| matches!(c.mode_mask & 0x0f, 0x03 | 0x04));
         let params_bytes = plan
             .params_blob_idx
             .and_then(|i| bundle.blobs.get(i))
@@ -165,6 +204,7 @@ impl CachedAriesLinear {
             ic: *ic,
             in_act_bits,
             out_act_bits,
+            is_global,
             in_scale,
             out_scales,
             max_w_l2,
@@ -375,8 +415,16 @@ pub(crate) fn run_shards_batch(
     if n_tok == 0 {
         return Ok(Vec::new());
     }
+    let wave_size = if shards
+        .iter()
+        .any(|s| matches!(s, SimShard::Fast(sh) if sh.is_global))
+    {
+        1
+    } else {
+        LOCAL_CORES
+    };
     let mut combined = vec![Vec::new(); n_tok];
-    for wave in shards.chunks(LOCAL_CORES) {
+    for wave in shards.chunks(wave_size) {
         for shard in wave {
             match shard {
                 SimShard::Fast(sh) => {
@@ -450,6 +498,7 @@ mod tests {
             ic,
             in_act_bits: 16,
             out_act_bits: 16,
+            is_global: false,
             in_scale: 1.0,
             out_scales: vec![1.0],
             max_w_l2: max_weight_row_l2(&w_q, 1, ic),
@@ -518,6 +567,7 @@ mod tests {
             ic: 1,
             in_act_bits: 16,
             out_act_bits: 16,
+            is_global: false,
             in_scale,
             out_scales: vec![out_scale],
             max_w_l2: 1.0,

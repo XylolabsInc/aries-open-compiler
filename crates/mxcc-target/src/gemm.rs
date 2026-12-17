@@ -167,25 +167,32 @@ pub struct AriesGemmSpec<'a> {
     pub knobs: AriesGemmIsaKnobs,
 }
 
+const ARIES_DDR_BANK_STRIDE: u64 = 1u64 << 32;
+
 struct GemmArena {
-    cursor: u64,
+    cursors: [u64; 4],
     regions: Vec<RlcRegion>,
 }
 
 impl GemmArena {
     fn new() -> Self {
         Self {
-            cursor: 0,
+            cursors: [0; 4],
             regions: Vec::new(),
         }
     }
 
     fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
+        self.alloc_in_bank(0, size, align, kind)
+    }
+
+    fn alloc_in_bank(&mut self, bank: usize, size: usize, align: usize, kind: u32) -> u64 {
+        debug_assert!(bank < 4);
         let a = align.max(64) as u64;
-        let off = self.cursor.div_ceil(a) * a;
+        let off = self.cursors[bank].div_ceil(a) * a;
         let sz = (size.max(64) as u64).div_ceil(64) * 64;
-        self.cursor = off + sz;
-        let addr = ARIES_DRAM_BASE_ADDR + off;
+        self.cursors[bank] = off + sz;
+        let addr = ARIES_DRAM_BASE_ADDR + (bank as u64) * ARIES_DDR_BANK_STRIDE + off;
         self.regions.push(RlcRegion {
             npu_addr: addr,
             size: sz,
@@ -426,9 +433,11 @@ fn emit_global_controller_stream(
     ginsts.push(Instruction::movi(5, 0x1000));
     if let Some((p_addr, p_padded_len)) = param_bcast {
         debug_assert!(p_padded_len.is_multiple_of(4096) && p_padded_len >= 4096);
-        let p_pages = (p_padded_len / 4096).clamp(1, 32) as u32;
+        // Broadcast one 4 KiB cold page to 0x0b90_0000 to prime cluster Param SRAM while keeping
+        // cold GCTRL entry minimal; each local core loads its exact OC-slice Param chunks via u=1.
+        let p_pages = 1u32;
         let pm_idx = ginsts.len();
-        ginsts.push(Instruction::movi(2, (p_addr - ARIES_DRAM_BASE_ADDR) as u32));
+        ginsts.push(Instruction::movi(2, (p_addr & 0xffff_ffff) as u32));
         ginsts.push(Instruction::movi(3, 0x0b90_0000));
         ginsts.push(Instruction::movi(4, p_pages));
         ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
@@ -645,6 +654,7 @@ fn emit_one_oc_tile_step(
         // 1. Load this K-chunk's weights via 2D u=1 DMA (line len = 2048B W4 / 4096B INT8 <= AXI4 4 KiB).
         // In Global4/Global8 local streams, every u=1 Weight SRAM load must fence through local
         // CTRL_70 (0x0840/0x0840) + DMA_SYNC(u=1) before releasing MAC_W (0x0042).
+        let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
         insts.push(Instruction::movi_pair(
             41,
             42,
@@ -660,7 +670,7 @@ fn emit_one_oc_tile_step(
                 DEP_DMA_SYS_LOAD | DEP_MAC1,
             ));
             let w_dma = insts.len();
-            insts.push(Instruction::dma_load_1d(34, 43, 41, 42));
+            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
             patches.dma_load(w_addr, w_dma);
             insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
             insts.push(Instruction::dep_first(
@@ -678,7 +688,7 @@ fn emit_one_oc_tile_step(
                 DEP_DMA_SYS_LOAD | DEP_MAC1,
             ));
             let w_dma = insts.len();
-            insts.push(Instruction::dma_load_1d(34, 43, 41, 42));
+            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
             patches.dma_load(w_addr, w_dma);
         }
         insts.push(Instruction::alu_add_imm(34, 34, chunk_w_bytes));
@@ -998,10 +1008,7 @@ fn emit_general_gemm_m1_body(
 
     // Initialize runtime pointers shared across all Param Chunks & OC tiles
     let w_base_movi = insts.len();
-    insts.push(Instruction::movi(
-        34,
-        (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
-    ));
+    insts.push(Instruction::movi(34, (w_addr & 0xffff_ffff) as u32));
     patches.movi(w_addr, w_base_movi);
     if w_byte_off > 0 {
         insts.push(Instruction::alu_add_imm(34, 34, w_byte_off));
@@ -1600,10 +1607,41 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     let mut arena = GemmArena::new();
     let in_addr = arena.alloc(spec.m * k_pad * in_elem_bytes, 4096, 1);
     let out_addr = arena.alloc(spec.m * n_pad * out_elem_bytes, 4096, 2);
-    let w_addr = arena.alloc(w_packed.len(), 4096, 5);
-    let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
-
     let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
+
+    let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
+        CoreMode::Single => {
+            let w_addr = arena.alloc(w_packed.len(), 4096, 5);
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+            (vec![(w_addr, w_packed)], [w_addr; 4], p_addr)
+        }
+        CoreMode::Global4 | CoreMode::Global8 => {
+            // Stripe packed weights contiguously across all 4 LPDDR4X banks (0x8_..0xB_)
+            // so all 4/8 cores read distinct banks in parallel and concatenating bank blobs
+            // 0..4 reproduces `w_packed` in exact OC-tile order.
+            let is_global8 = effective_mode == CoreMode::Global8;
+            let n_clusters = if is_global8 { 2usize } else { 1usize };
+            let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+            let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+            let mut w_addrs = [0u64; 4];
+            let mut w_blobs = Vec::with_capacity(4);
+            for (b, slot_addr) in w_addrs.iter_mut().enumerate() {
+                let (tile_lo, tile_hi) = if is_global8 {
+                    (slices[2 * b].0, slices[2 * b + 1].0 + slices[2 * b + 1].1)
+                } else {
+                    (slices[b].0, slices[b].0 + slices[b].1)
+                };
+                let slice_bytes =
+                    w_packed[tile_lo * oc_tile_bytes..tile_hi * oc_tile_bytes].to_vec();
+                let addr = arena.alloc_in_bank(b, slice_bytes.len(), 4096, 5);
+                *slot_addr = addr;
+                w_blobs.push((addr, slice_bytes));
+            }
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+            (w_blobs, w_addrs, p_addr)
+        }
+        _ => unreachable!(),
+    };
 
     type LocFn = fn(u64) -> TargetLoc;
     struct ExecEntry {
@@ -1615,6 +1653,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     let (cores, data_loc, exec_entries): (Vec<CoreConfig>, LocFn, Vec<ExecEntry>) =
         match effective_mode {
             CoreMode::Single => {
+                let w_addr = w_bank_addrs[0];
                 let (insts, patches) = if is_single_tile {
                     emit_single_tile_stream(
                         in_addr,
@@ -1673,6 +1712,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                 let isa_slot: u32 = mode_mask;
                 let boot_slot: u32 = 0x10 | mode_mask;
                 let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+                let oc_tile_bytes = k_tiles * (tile_bytes as usize);
                 let mut entries = Vec::with_capacity(n_clusters * 6);
                 let mut core_cfgs = Vec::with_capacity(n_clusters * 5);
 
@@ -1688,10 +1728,18 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                     let mut raw_locals: Vec<(Vec<Instruction>, Vec<RlcPatch>)> =
                         Vec::with_capacity(4);
                     for c in 0..4 {
-                        let (tile_start, tile_count) = slices[cl * 4 + c];
+                        let slice_idx = cl * 4 + c;
+                        let (tile_start, tile_count) = slices[slice_idx];
+                        let w_bank = if is_global8 { slice_idx / 2 } else { slice_idx };
+                        let bank_tile_lo = if is_global8 {
+                            slices[2 * w_bank].0
+                        } else {
+                            slices[w_bank].0
+                        };
+                        let core_w_addr = w_bank_addrs[w_bank];
                         let out_byte_off =
                             (tile_start * spec.knobs.out_tile_bytes() as usize) as u32;
-                        let w_byte_off = (tile_start * k_tiles * tile_bytes as usize) as u32;
+                        let w_byte_off = ((tile_start - bank_tile_lo) * oc_tile_bytes) as u32;
                         let p_byte_off = (tile_start * 512) as u32;
                         let mut linsts = Vec::new();
                         let mut lpatches = GemmPatches::default();
@@ -1701,7 +1749,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                             &mut lpatches,
                             in_addr,
                             out_addr,
-                            w_addr,
+                            core_w_addr,
                             p_addr,
                             out_byte_off,
                             w_byte_off,
@@ -1795,10 +1843,16 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             _ => unreachable!(),
         };
 
-    let mut blobs = vec![
-        BinBlob::new(BlobKind::Weights, vec![data_loc(w_addr)], w_packed),
-        BinBlob::new(BlobKind::Params, vec![data_loc(p_addr)], p_bytes),
-    ];
+    let params_blob_idx = w_blobs_raw.len();
+    let mut blobs: Vec<BinBlob> = w_blobs_raw
+        .into_iter()
+        .map(|(addr, bytes)| BinBlob::new(BlobKind::Weights, vec![data_loc(addr)], bytes))
+        .collect();
+    blobs.push(BinBlob::new(
+        BlobKind::Params,
+        vec![data_loc(p_addr)],
+        p_bytes,
+    ));
 
     let tail = if spec.mxq_version >= 8 {
         let mut inb = Vec::with_capacity(exec_entries.len());
@@ -1924,7 +1978,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         output_shape: vec![spec.m, spec.n],
         input_scale: spec.in_scale,
         output_scale: spec.out_scale,
-        params_blob_idx: Some(1),
+        params_blob_idx: Some(params_blob_idx),
         lut_blob_idx: None,
         ops: vec![SimOp {
             name: spec.name.to_string(),
@@ -2663,6 +2717,137 @@ mod tests {
                 verify_probe_scoreboard(&insts, 0, true, is_global)
                     .unwrap_or_else(|e| panic!("{label} blob#{bi} warm scoreboard: {e}"));
             }
+        }
+    }
+
+    #[test]
+    fn global4_and_global8_stripe_weights_across_four_banks_preserving_packed_order() {
+        use mxcc_isa::{decode_stream, validate_container};
+
+        for (label, k, n, bits, mode, in_b, out_b) in [
+            (
+                "g4_128x256_w4_a8",
+                128,
+                256,
+                4u8,
+                CoreMode::Global4,
+                8u8,
+                8u8,
+            ),
+            ("g4_128x256_w8_a16", 128, 256, 8, CoreMode::Global4, 16, 16),
+            ("g8_128x512_w8_a8", 128, 512, 8, CoreMode::Global8, 8, 8),
+            ("g8_256x768_w8_a16", 256, 768, 8, CoreMode::Global8, 16, 16),
+            ("g8_256x512_w4_a16", 256, 512, 4, CoreMode::Global8, 16, 16),
+            ("g8_128x512_w2_a8", 128, 512, 2, CoreMode::Global8, 8, 8),
+        ] {
+            let max_w = match bits {
+                2 => 1i32,
+                4 => 7,
+                _ => 40,
+            };
+            let span = 2 * max_w + 1;
+            let w_q: Vec<i8> = (0..n * k)
+                .map(|i| (((i as i32 * 31 + 7) % span) - max_w) as i8)
+                .collect();
+            let w_scales = vec![0.02f32; n];
+            let knobs = AriesGemmIsaKnobs::default().with_act_bits(in_b, out_b);
+            let single_mxq = compile_aries_gemm(&AriesGemmSpec {
+                name: label,
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0 / 127.0,
+                out_scale: 0.1,
+                out_scales: None,
+                mxq_version: 7,
+                core_mode: CoreMode::Single,
+                knobs,
+            })
+            .expect("compile single reference");
+            let global_mxq = compile_aries_gemm(&AriesGemmSpec {
+                name: label,
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0 / 127.0,
+                out_scale: 0.1,
+                out_scales: None,
+                mxq_version: 7,
+                core_mode: mode,
+                knobs,
+            })
+            .expect("compile global 4-bank");
+
+            let rep = validate_container(&global_mxq);
+            assert!(
+                rep.is_ok() && rep.warnings().next().is_none(),
+                "{label} validation failed: {:?}",
+                rep.findings
+            );
+
+            let w_blobs: Vec<&BinBlob> = global_mxq.bundles[0]
+                .blobs
+                .iter()
+                .filter(|b| b.kind == BlobKind::Weights)
+                .collect();
+            assert_eq!(w_blobs.len(), 4, "{label} must emit 4 bank weight blobs");
+            let mut merged = Vec::new();
+            for (b, blob) in w_blobs.iter().enumerate() {
+                let addr = blob.locs[0].npu_addr;
+                let bank = ((addr - ARIES_DRAM_BASE_ADDR) >> 32) as usize;
+                assert_eq!(bank, b, "{label} weight blob {b} placed in bank {bank}");
+                assert!(
+                    addr.is_multiple_of(4096),
+                    "{label} bank {b} not 4 KiB aligned"
+                );
+                merged.extend_from_slice(&blob.data);
+            }
+            let single_w = single_mxq.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Weights)
+                .expect("single weight blob");
+            assert_eq!(
+                merged, single_w.data,
+                "{label} concatenated 4-bank weights must match Single w_packed byte-for-byte"
+            );
+            assert_eq!(
+                global_mxq.bundles[0].blobs[4].kind,
+                BlobKind::Params,
+                "{label} params blob should immediately follow 4 weight blobs"
+            );
+
+            // Verify local instruction streams issue u=1 DMA_LOADs targeting all 4 banks (8..=11).
+            let mut seen_banks = [false; 4];
+            for blob in &global_mxq.bundles[0].blobs {
+                if blob.kind != BlobKind::Instructions {
+                    continue;
+                }
+                let insts = decode_stream(&blob.data).expect("decode");
+                for inst in insts {
+                    if inst.major_opcode() == 0x0c
+                        && ((inst.hi >> 21) & 0x7) == 1
+                        && (inst.lo & 0x0001_0000) == 0
+                    {
+                        let bs = ((inst.lo >> 8) & 0xf) as usize;
+                        if (8..12).contains(&bs) {
+                            seen_banks[bs - 8] = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                seen_banks, [true; 4],
+                "{label} local streams must DMA weights from all 4 DDR banks (8..=11)"
+            );
         }
     }
 }

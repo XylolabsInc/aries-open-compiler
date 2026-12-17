@@ -3452,7 +3452,12 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             knobs: AriesGemmIsaKnobs::default(),
         };
         let mxq = compile_aries_gemm(&spec).expect("compile p2_19 Global4 W4 GEMM");
-        let decoded = decode_post_mac_params(&mxq.bundles[0].blobs[1].data, n_dim);
+        let p_blob = mxq.bundles[0]
+            .blobs
+            .iter()
+            .find(|b| b.kind == BlobKind::Params)
+            .expect("p2_19 params blob");
+        let decoded = decode_post_mac_params(&p_blob.data, n_dim);
         let bias_i24: Vec<i32> = decoded.iter().map(|p| p.bias_i24).collect();
         let mult_u16: Vec<u16> = decoded.iter().map(|p| p.mult_pos).collect();
         let nibs: Vec<u8> = decoded.iter().map(|p| p.shift_lo).collect();
@@ -3543,7 +3548,12 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             knobs: AriesGemmIsaKnobs::default(),
         };
         let mxq = compile_aries_gemm(&spec).expect("compile p2_20 Global8 W2 GEMM");
-        let decoded = decode_post_mac_params(&mxq.bundles[0].blobs[1].data, n_dim);
+        let p_blob = mxq.bundles[0]
+            .blobs
+            .iter()
+            .find(|b| b.kind == BlobKind::Params)
+            .expect("p2_20 params blob");
+        let decoded = decode_post_mac_params(&p_blob.data, n_dim);
         let bias_i24: Vec<i32> = decoded.iter().map(|p| p.bias_i24).collect();
         let mult_u16: Vec<u16> = decoded.iter().map(|p| p.mult_pos).collect();
         let nibs: Vec<u8> = decoded.iter().map(|p| p.shift_lo).collect();
@@ -4396,6 +4406,16 @@ mod tests {
         verify_global_cluster_contract(p19).expect("fixed p2_19 passes");
         verify_global_cluster_contract(p20).expect("fixed p2_20 passes");
 
+        let first_inst_idx = |m: &MxqFile| -> usize {
+            m.bundles[0]
+                .blobs
+                .iter()
+                .position(|b| b.kind == BlobKind::Instructions)
+                .expect("instructions blob")
+        };
+        let p19_inst0 = first_inst_idx(p19);
+        let p20_inst0 = first_inst_idx(p20);
+
         // Defect 1: partial @CRE (only global -2 entries, missing local cores 1..4).
         let mut bad_cre = p20.clone();
         bad_cre.bundles[0].cores.retain(|c| c.core_id == -2);
@@ -4403,7 +4423,7 @@ mod tests {
 
         // Defect 2: Cluster-1 @BIN TargetLoc using cluster_id=2 instead of 1.
         let mut bad_cl = p20.clone();
-        bad_cl.bundles[0].blobs[8].locs[0].cluster_id = 2;
+        bad_cl.bundles[0].blobs[p20_inst0 + 6].locs[0].cluster_id = 2;
         assert!(verify_global_cluster_contract(&bad_cl).is_err());
 
         // Defect 3: mismatched @RLC blob_slot (0x00 instead of 0x04).
@@ -4415,7 +4435,7 @@ mod tests {
 
         // Defect 4: sub-page 1536B local IMEM blob (< 4096 B).
         let mut bad_len = p19.clone();
-        bad_len.bundles[0].blobs[2].data.truncate(1536);
+        bad_len.bundles[0].blobs[p19_inst0].data.truncate(1536);
         assert!(verify_global_cluster_contract(&bad_len).is_err());
 
         // Defect 5: Global8 missing inter-cluster 0x0410 barriers in GCTRL.
@@ -4439,19 +4459,19 @@ mod tests {
 
         // Defect 6: stray pre-init u=0 wait 0x0820 before engine init (and 0x0278 instead of 0x0a78).
         let mut bad_init = p19.clone();
-        let mut ws = decode_stream(&bad_init.bundles[0].blobs[2].data).unwrap();
+        let mut ws = decode_stream(&bad_init.bundles[0].blobs[p19_inst0].data).unwrap();
         for w in &mut ws {
             if *w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0a78) {
                 *w = Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0278);
             }
         }
-        bad_init.bundles[0].blobs[2].data = encode_stream(&ws);
+        bad_init.bundles[0].blobs[p19_inst0].data = encode_stream(&ws);
         assert!(verify_global_cluster_contract(&bad_init).is_err());
         assert!(!validate_container(&bad_init).is_ok());
 
         // Defect 7: SINGLE-only u=1 weight DEP 04000000_00420042 in GLOCAL (pre-fix p2_19/p2_20).
         let mut bad_w_dep = p20.clone();
-        let mut ws7 = decode_stream(&bad_w_dep.bundles[0].blobs[2].data).unwrap();
+        let mut ws7 = decode_stream(&bad_w_dep.bundles[0].blobs[p20_inst0].data).unwrap();
         let mut replaced_w = false;
         for w in &mut ws7 {
             if *w == Instruction::dep_first(0x0, 0, 0x0840, 0x0042) {
@@ -4460,13 +4480,13 @@ mod tests {
             }
         }
         assert!(replaced_w, "expected GLOCAL 04000000_08400042 in p2_20");
-        bad_w_dep.bundles[0].blobs[2].data = encode_stream(&ws7);
+        bad_w_dep.bundles[0].blobs[p20_inst0].data = encode_stream(&ws7);
         assert!(verify_global_cluster_contract(&bad_w_dep).is_err());
         assert!(!validate_container(&bad_w_dep).is_ok());
 
         // Defect 8: u=1 param DEP sig=0x0140 attached directly to DMA_2D instead of DMA_SYNC(1).
         let mut bad_p_dep = p19.clone();
-        let mut ws8 = decode_stream(&bad_p_dep.bundles[0].blobs[2].data).unwrap();
+        let mut ws8 = decode_stream(&bad_p_dep.bundles[0].blobs[p19_inst0].data).unwrap();
         let mut replaced_p = false;
         for i in 0..ws8.len().saturating_sub(3) {
             if ws8[i]
@@ -4491,26 +4511,26 @@ mod tests {
             }
         }
         assert!(replaced_p, "expected u=1 param DMA_2D in p2_19");
-        bad_p_dep.bundles[0].blobs[2].data = encode_stream(&ws8);
+        bad_p_dep.bundles[0].blobs[p19_inst0].data = encode_stream(&ws8);
         assert!(verify_global_cluster_contract(&bad_p_dep).is_err());
         assert!(!validate_container(&bad_p_dep).is_ok());
 
         // Defect 9: GLOCAL 04000000_08400042 weight DMA missing 70000000_08400840 fence.
         let mut bad_fence = p19.clone();
-        let mut ws9 = decode_stream(&bad_fence.bundles[0].blobs[2].data).unwrap();
+        let mut ws9 = decode_stream(&bad_fence.bundles[0].blobs[p19_inst0].data).unwrap();
         let orig_len = ws9.len();
         ws9.retain(|&w| w != Instruction::global_barrier(0, 0x0840, 0x0840));
         assert!(ws9.len() < orig_len, "expected 70000000_08400840 in p2_19");
         while ws9.len() * 8 < 4096 {
             ws9.push(Instruction::zero_pad());
         }
-        bad_fence.bundles[0].blobs[2].data = encode_stream(&ws9);
+        bad_fence.bundles[0].blobs[p19_inst0].data = encode_stream(&ws9);
         assert!(verify_global_cluster_contract(&bad_fence).is_err());
         assert!(!validate_container(&bad_fence).is_ok());
 
         // Defect 10: Body Param SRAM DMA_2D with stale ActSRAM r54 != 0x0060_0040.
         let mut bad_r54 = p19.clone();
-        let mut ws10 = decode_stream(&bad_r54.bundles[0].blobs[2].data).unwrap();
+        let mut ws10 = decode_stream(&bad_r54.bundles[0].blobs[p19_inst0].data).unwrap();
         let mut replaced_r54 = false;
         for i in 0..ws10.len().saturating_sub(2) {
             if ws10[i] == Instruction::movi(54, 0x0060_0040)
@@ -4524,13 +4544,13 @@ mod tests {
             }
         }
         assert!(replaced_r54, "expected r54=0x0060_0040 before Param DMA_2D");
-        bad_r54.bundles[0].blobs[2].data = encode_stream(&ws10);
+        bad_r54.bundles[0].blobs[p19_inst0].data = encode_stream(&ws10);
         assert!(verify_global_cluster_contract(&bad_r54).is_err());
         assert!(!validate_container(&bad_r54).is_ok());
 
         // Defect 11: GLOCAL body Param SRAM DMA_2D waiting only 0x0040 without u=4 drain (0x0240).
         let mut bad_p_wait = p19.clone();
-        let mut ws11 = decode_stream(&bad_p_wait.bundles[0].blobs[2].data).unwrap();
+        let mut ws11 = decode_stream(&bad_p_wait.bundles[0].blobs[p19_inst0].data).unwrap();
         let mut replaced_pw = false;
         for i in 0..ws11.len().saturating_sub(3) {
             if ws11[i]
@@ -4552,7 +4572,7 @@ mod tests {
             replaced_pw,
             "expected DEP(0x0040, 0x0240) before Param DMA_2D"
         );
-        bad_p_wait.bundles[0].blobs[2].data = encode_stream(&ws11);
+        bad_p_wait.bundles[0].blobs[p19_inst0].data = encode_stream(&ws11);
         assert!(verify_global_cluster_contract(&bad_p_wait).is_err());
         assert!(!validate_container(&bad_p_wait).is_ok());
 

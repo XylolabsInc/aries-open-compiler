@@ -6,6 +6,7 @@
 //! Used for `host-reference-only` vision/ONNX containers whose 64-bit vector/depthwise ISA streams
 //! are not yet lowered, and as a cross-check oracle for `AriesVm`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use mxcc_calib::{TensorF32, apply_fused_act};
@@ -266,17 +267,40 @@ pub fn simulate_outputs(mxq: &MxqFile, input: &TensorF32) -> Result<Vec<SimOutpu
     };
     let weights =
         |idx: usize, oc: usize, ic: usize, kh: usize, kw: usize, bits: u8, interleave: bool| {
-            let data = blob(idx, BlobKind::Weights)?;
-            if !matches!(bits, 2 | 4 | 8)
-                || data.len()
-                    != oc.div_ceil(64) * ic.div_ceil(64) * kh * kw * 512 * usize::from(bits)
-            {
-                return Err(format!("incorrect weight size in blob {idx}"));
+            if !matches!(bits, 2 | 4 | 8) {
+                return Err(format!("unsupported weight bitwidth {bits} in blob {idx}"));
             }
+            let expected = oc.div_ceil(64) * ic.div_ceil(64) * kh * kw * 512 * usize::from(bits);
+            let first = blob(idx, BlobKind::Weights)?;
+            let data: Cow<'_, [u8]> = if first.len() == expected {
+                Cow::Borrowed(first)
+            } else if plan.ops.len() == 1 {
+                let mut striped: Vec<(u64, &[u8])> = bundle
+                    .blobs
+                    .iter()
+                    .filter(|b| b.kind == BlobKind::Weights)
+                    .map(|b| {
+                        let addr = b.locs.first().map_or(0, |l| l.npu_addr);
+                        (addr, b.data.as_slice())
+                    })
+                    .collect();
+                striped.sort_by_key(|&(addr, _)| addr);
+                let total: usize = striped.iter().map(|(_, s)| s.len()).sum();
+                if total != expected {
+                    return Err(format!("incorrect weight size in blob {idx}"));
+                }
+                let mut merged = Vec::with_capacity(total);
+                for (_, slice) in striped {
+                    merged.extend_from_slice(slice);
+                }
+                Cow::Owned(merged)
+            } else {
+                return Err(format!("incorrect weight size in blob {idx}"));
+            };
             Ok(match bits {
-                2 => unpack_weights_aries_int2_with_interleave(data, oc, ic, kh, kw, interleave),
-                4 => unpack_weights_aries_int4_with_interleave(data, oc, ic, kh, kw, interleave),
-                _ => unpack_weights_aries_int8(data, oc, ic, kh, kw, interleave),
+                2 => unpack_weights_aries_int2_with_interleave(&data, oc, ic, kh, kw, interleave),
+                4 => unpack_weights_aries_int4_with_interleave(&data, oc, ic, kh, kw, interleave),
+                _ => unpack_weights_aries_int8(&data, oc, ic, kh, kw, interleave),
             })
         };
 
