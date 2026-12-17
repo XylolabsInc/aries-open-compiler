@@ -11,9 +11,13 @@ const PAGE_SHIFT: u32 = 12;
 const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 const PAGE_MASK: usize = PAGE_SIZE - 1;
 
-// Local core SRAM region bounds
+// Local core SRAM region bounds.
+// Live silicon capacity probes (`g2_17a..e`) confirm each of the 6 ActSRAM slots
+// (`0A`, `1A`, `2A`, `0B`, `1B`, `2B` at `0x0000_0000 .. 0x0050_0000`, stride `0x0010_0000`)
+// is backed by exactly 128 KiB (`0x0002_0000` bytes; total 768 KiB local ActSRAM per core).
 pub const LOCAL_ACT_START: u32 = 0x0000_0000;
 pub const LOCAL_ACT_END: u32 = 0x0060_0000;
+pub const LOCAL_ACT_SLOT_BYTES: u32 = 0x0002_0000;
 pub const LOCAL_DUMMY_START: u32 = 0x0060_0000;
 pub const LOCAL_DUMMY_END: u32 = 0x0062_0000;
 pub const LOCAL_IMEM_START: u32 = 0x0080_0000;
@@ -90,8 +94,13 @@ fn in_any_window(addr: u32, len: usize, windows: &[(u32, u32)]) -> bool {
     windows.iter().any(|&(s, e)| addr >= s && end <= e)
 }
 
-const LOCAL_WINDOWS: [(u32, u32); 6] = [
-    (LOCAL_ACT_START, LOCAL_ACT_END),
+const LOCAL_WINDOWS: [(u32, u32); 11] = [
+    (0x0000_0000, LOCAL_ACT_SLOT_BYTES),
+    (0x0010_0000, 0x0010_0000 + LOCAL_ACT_SLOT_BYTES),
+    (0x0020_0000, 0x0020_0000 + LOCAL_ACT_SLOT_BYTES),
+    (0x0030_0000, 0x0030_0000 + LOCAL_ACT_SLOT_BYTES),
+    (0x0040_0000, 0x0040_0000 + LOCAL_ACT_SLOT_BYTES),
+    (0x0050_0000, 0x0050_0000 + LOCAL_ACT_SLOT_BYTES),
     (LOCAL_DUMMY_START, LOCAL_DUMMY_END),
     (LOCAL_IMEM_START, LOCAL_IMEM_END),
     (LOCAL_PARAM_START, LOCAL_PARAM_END),

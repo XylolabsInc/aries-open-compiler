@@ -7,11 +7,16 @@ pub mod gemm;
 mod layout;
 pub mod probes;
 pub mod probes_a16;
+pub mod probes_g2;
 pub mod probes_p2;
 mod program;
 pub use gemm::{
-    AriesGemmIsaKnobs, AriesGemmSpec, MAX_BANK_WEIGHT_BYTES, MAX_PARAM_OC_TILES_PER_CHUNK,
-    compile_aries_gemm, packed_weight_bank_budget,
+    AriesGemmIsaKnobs, AriesGemmSpec, BatchedActLayout, BatchedGemmKnobs, MAX_ACTSRAM_SLOT_BYTES,
+    MAX_BANK_WEIGHT_BYTES, MAX_PARAM_OC_TILES_PER_CHUNK, batched_super_chunk_lim,
+    compile_aries_gemm, compile_aries_gemm_batched, compile_aries_gemm_variants,
+    pack_batched_activations_parity_chunk_row, pack_batched_activations_planar_tile_major,
+    pack_batched_output_planar_per_oc_tile, packed_weight_bank_budget,
+    unpack_batched_output_planar_per_oc_tile,
 };
 pub use probes::{
     GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
@@ -21,6 +26,7 @@ pub use probes_a16::{
     A16CarrierArtifact, A16CarrierManifest, A16FamilyManifest, A16ProbeFamily, A16SuiteManifest,
     ActWidthMode, generate_a16_probe_suite, validate_a16_probe_mxq,
 };
+pub use probes_g2::{G2ManifestEntry, G2Probe, G2SuiteManifest, generate_g2_probe_suite};
 pub use probes_p2::{
     Phase2ManifestEntry, Phase2Probe, generate_phase2_wave1_probes, verify_global_cluster_contract,
     verify_probe_scoreboard,

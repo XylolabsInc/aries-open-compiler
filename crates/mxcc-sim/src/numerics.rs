@@ -230,11 +230,21 @@ pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
     }
 }
 
+/// Round `n / d` for positive `d`, with ties toward positive infinity and saturation to signed
+/// 8-bit `[-128, +127]`, matching live MLA100 O8 post-MAC silicon (`g2_01..g2_04`, `g2_13`).
+#[inline]
+pub fn rounded_div_i8_half_up(n: i128, d: i128) -> i8 {
+    assert!(d > 0, "O8 divisor must be positive");
+    let q = n.div_euclid(d) + i128::from(n.rem_euclid(d) >= d - (d >> 1));
+    q.clamp(-128, 127) as i8
+}
+
 /// Exact ARIES post-MAC fixed-point requantization:
-/// `clamp(round(acc * mult * 2^-(base_shift_hw + shift_nib - 7)), -128, 127)`.
+/// `clamp(round_half_up(acc * mult * 2^-(base_shift_hw + shift_nib - 7)), -128, 127)`.
 ///
-/// Uses `mult_pos` for `acc >= 0` and `mult_neg` for `acc < 0`, matching the MLA100
-/// post-MAC hardware pipeline bit-for-bit across all 17 Phase-1 probes and 14 Layer-0 projections.
+/// Uses `mult_pos` for `acc >= 0` and `mult_neg` for `acc < 0`, with ties rounded toward
+/// `+infinity`, matching the MLA100 post-MAC hardware pipeline bit-for-bit across all Phase-1,
+/// Phase-2, Layer-0, and batched `M=4..64` O8 silicon probes.
 #[inline]
 pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
     let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
@@ -245,7 +255,7 @@ pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
         if exp >= 126 {
             return 0;
         }
-        rounded_div_i8(n, 1i128 << exp)
+        rounded_div_i8_half_up(n, 1i128 << exp)
     } else if exp == 0 {
         n.clamp(-128, 127) as i8
     } else {

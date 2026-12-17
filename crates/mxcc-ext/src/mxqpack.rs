@@ -36,11 +36,15 @@ pub const FLAG_COMPRESSED_CHUNKS: u16 = 1 << 3;
 pub const FLAG_HAS_HADAMARD_ROTATION: u16 = 1 << 4;
 /// Header flag set on MXQP v2 bundles containing ARIES 16-bit (`PL_HL_S8S8`) activation subgraphs.
 pub const FLAG_HAS_A16_ACTIVATIONS: u16 = 1 << 5;
+/// Header flag set on MXQP v2 bundles containing multi-variant (`decode_m1` + `prefill_m{M}`) MXQv8 GEMM subgraphs.
+pub const FLAG_HAS_BATCHED_PREFILL: u16 = 1 << 6;
 
 /// Manifest `required_features` tag for orthogonal block Walsh-Hadamard rotation.
 pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
 /// Manifest `required_features` tag for ARIES 16-bit (`PL_HL_S8S8`) activations/outputs.
 pub const FEATURE_A16_S8S8_V1: &str = "a16_s8s8_v1";
+/// Manifest `required_features` tag for multi-variant batched prefill MXQv8 GEMM carriers.
+pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
 
 /// Per-chunk or per-entry compression algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -683,6 +687,12 @@ impl MxqPackBuilder {
         self.require_feature(FEATURE_A16_S8S8_V1)
     }
 
+    /// Require `batched_gemm_v1` multi-variant MXQv8 batched prefill support (upgrades header to
+    /// MXQP v2 and sets `FLAG_HAS_BATCHED_PREFILL`).
+    pub fn require_batched_gemm(&mut self) -> &mut Self {
+        self.require_feature(FEATURE_BATCHED_GEMM_V1)
+    }
+
     pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Result<Self> {
         if chunk_bytes == 0 || chunk_bytes > MAX_STREAM_CHUNK_BYTES {
             return Err(ExtError::InvalidChunkSize {
@@ -959,6 +969,10 @@ impl MxqPackBuilder {
         if has_a16 {
             flags |= FLAG_HAS_A16_ACTIVATIONS;
         }
+        let has_batched = self.required_features.contains(FEATURE_BATCHED_GEMM_V1);
+        if has_batched {
+            flags |= FLAG_HAS_BATCHED_PREFILL;
+        }
         let format_version = if self.required_features.is_empty() {
             MXQP_VERSION
         } else {
@@ -1126,7 +1140,11 @@ impl<'a> MxqPackReader<'a> {
             )));
         }
         if header.version == MXQP_VERSION {
-            if (header.flags & (FLAG_HAS_HADAMARD_ROTATION | FLAG_HAS_A16_ACTIVATIONS)) != 0
+            if (header.flags
+                & (FLAG_HAS_HADAMARD_ROTATION
+                    | FLAG_HAS_A16_ACTIVATIONS
+                    | FLAG_HAS_BATCHED_PREFILL))
+                != 0
                 || !manifest.required_features.is_empty()
             {
                 return Err(ExtError::Validation(
@@ -1141,7 +1159,10 @@ impl<'a> MxqPackReader<'a> {
                 )));
             }
             for feat in &manifest.required_features {
-                if feat != FEATURE_HADAMARD_BLOCK_V1 && feat != FEATURE_A16_S8S8_V1 {
+                if feat != FEATURE_HADAMARD_BLOCK_V1
+                    && feat != FEATURE_A16_S8S8_V1
+                    && feat != FEATURE_BATCHED_GEMM_V1
+                {
                     return Err(ExtError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"
                     )));
@@ -1166,6 +1187,17 @@ impl<'a> MxqPackReader<'a> {
             if has_a16 != flag_a16 {
                 return Err(ExtError::Validation(
                     "MXQP bundle a16_s8s8_v1 required_feature and FLAG_HAS_A16_ACTIVATIONS mismatch"
+                        .into(),
+                ));
+            }
+            let has_batched = manifest
+                .required_features
+                .iter()
+                .any(|f| f == FEATURE_BATCHED_GEMM_V1);
+            let flag_batched = (header.flags & FLAG_HAS_BATCHED_PREFILL) != 0;
+            if has_batched != flag_batched {
+                return Err(ExtError::Validation(
+                    "MXQP bundle batched_gemm_v1 required_feature and FLAG_HAS_BATCHED_PREFILL mismatch"
                         .into(),
                 ));
             }

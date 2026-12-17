@@ -38,9 +38,9 @@ use mxcc_sim::{
 };
 use mxcc_target::{
     A16CarrierManifest, A16FamilyManifest, A16SuiteManifest, CompileTargetOptions, CoreMode,
-    Phase2ManifestEntry, ProbeManifestEntry, generate_a16_probe_suite,
-    generate_phase2_wave1_probes, generate_silicon_probe_suite, verify_global_cluster_contract,
-    verify_probe_scoreboard,
+    G2ManifestEntry, G2SuiteManifest, Phase2ManifestEntry, ProbeManifestEntry,
+    generate_a16_probe_suite, generate_g2_probe_suite, generate_phase2_wave1_probes,
+    generate_silicon_probe_suite, verify_global_cluster_contract, verify_probe_scoreboard,
 };
 
 #[derive(Parser)]
@@ -297,6 +297,13 @@ enum Command {
         out: PathBuf,
     },
 
+    /// Generate the Phase G2.0 batched prefill (`M > 1`) ARIES micro-probe suite.
+    ProbeSuiteG2 {
+        /// Output directory for generated G2.0 .mxq probes, raw vectors, and g2_manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
     /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
     CompileLlm {
         /// Local Hugging Face model directory (config.json + *.safetensors).
@@ -380,6 +387,10 @@ enum Command {
         /// Vertically fuse Q/K/V and Gate/Up projections per layer (cuts host-NPU sync waves by 43%).
         #[arg(long)]
         fuse_qkv_mlp: bool,
+        /// Opt-in batched prefill row count (`0`/`1` = disabled; e.g. `32` or `64`). Emits dual-variant
+        /// MXQv8 (`decode_m1` + `prefill_m{M}`) body carriers sharing resident weights (`batched_gemm_v1`).
+        #[arg(long, default_value_t = 0)]
+        prefill_batch: usize,
         /// Export all 7 real Layer-0 projections + calibrated inputs + expected.i8 probes into DIR.
         #[arg(long)]
         export_layer0_probes: Option<PathBuf>,
@@ -1811,6 +1822,97 @@ fn main() -> Result<()> {
             );
         }
 
+        Command::ProbeSuiteG2 { out } => {
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("creating G2 probe dir {}", out.display()))?;
+            let probes = generate_g2_probe_suite();
+            let mut entries = Vec::with_capacity(probes.len());
+            let mut total_mxq_bytes = 0usize;
+
+            for p in &probes {
+                let rep = validate_container(&p.mxq);
+                if !rep.is_ok() {
+                    bail!(
+                        "G2 probe {} failed static validation: {:?}",
+                        p.id,
+                        rep.errors().collect::<Vec<_>>()
+                    );
+                }
+                let mxq_bytes = p.mxq.to_bytes();
+                total_mxq_bytes += mxq_bytes.len();
+                let mxq_file = format!("{}.mxq", p.id);
+                let input_file = format!("{}.in.bin", p.id);
+                let expected_file = format!("{}.exp.bin", p.id);
+                std::fs::write(out.join(&mxq_file), &mxq_bytes)?;
+                std::fs::write(out.join(&input_file), &p.raw_input)?;
+                std::fs::write(out.join(&expected_file), &p.raw_expected)?;
+
+                let mode_str = match p.mode {
+                    CoreMode::Single => "single",
+                    CoreMode::Multi => "multi",
+                    CoreMode::Global4 => "global4",
+                    CoreMode::Global8 => "global8",
+                    CoreMode::All => "all",
+                };
+                println!(
+                    "  [G{}] {:<26} mode={:<7} W{}A{}O{} M={:<3} K={:<4} N={:<4} r60={:#x} r61={:#x} in={}B out={}B mxq={}B diag={}",
+                    p.group,
+                    p.id,
+                    mode_str,
+                    p.weight_bits,
+                    p.in_act_bits,
+                    p.out_act_bits,
+                    p.m_rows,
+                    p.k_dim,
+                    p.n_dim,
+                    p.r60,
+                    p.r61,
+                    p.raw_input.len(),
+                    p.raw_expected.len(),
+                    mxq_bytes.len(),
+                    p.diagnostic,
+                );
+                entries.push(G2ManifestEntry {
+                    id: p.id.clone(),
+                    group: p.group,
+                    description: p.description.clone(),
+                    mxq_file,
+                    input_file,
+                    expected_file,
+                    mode: mode_str.to_string(),
+                    in_act_bits: p.in_act_bits,
+                    out_act_bits: p.out_act_bits,
+                    weight_bits: p.weight_bits,
+                    m_rows: p.m_rows,
+                    k_dim: p.k_dim,
+                    n_dim: p.n_dim,
+                    act_layout: p.act_layout.clone(),
+                    r60: p.r60,
+                    r61: p.r61,
+                    in_bytes: p.raw_input.len(),
+                    out_bytes: p.raw_expected.len(),
+                    iters: p.iters,
+                    stream_bytes: p.stream_bytes,
+                    diagnostic: p.diagnostic,
+                });
+            }
+
+            let manifest = G2SuiteManifest {
+                suite: "phase-g2.0-r2-batched-prefill".to_string(),
+                num_probes: entries.len(),
+                probes: entries,
+            };
+            let manifest_path = out.join("g2_manifest.json");
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            println!(
+                "Generated {} Phase G2.0 batched prefill probes ({:.2} MiB total MXQ) in {} (manifest: {})",
+                manifest.num_probes,
+                (total_mxq_bytes as f64) / (1024.0 * 1024.0),
+                out.display(),
+                manifest_path.display()
+            );
+        }
+
         Command::CompileLlm {
             model_dir,
             hf,
@@ -1838,6 +1940,7 @@ fn main() -> Result<()> {
             hadamard_block,
             oc_shards,
             fuse_qkv_mlp,
+            prefill_batch,
             export_layer0_probes,
             verify,
         } => {
@@ -1855,6 +1958,11 @@ fn main() -> Result<()> {
             }
             if mxq_version != 7 && mxq_version != 8 {
                 bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
+            }
+            if prefill_batch == 1 || prefill_batch > 1024 {
+                bail!(
+                    "unsupported --prefill-batch {prefill_batch}; expected 0 (disabled) or 2..=1024"
+                );
             }
             let parsed_calib_tokens: Option<Vec<usize>> = if let Some(ref path) = calib_tokens_file
             {
@@ -1925,6 +2033,7 @@ fn main() -> Result<()> {
                 smooth_alpha,
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
+                prefill_batch,
                 mixed_w8_projs: parsed_w8_projs,
                 a16_projs: parsed_a16_projs,
                 o16_projs: parsed_o16_projs,

@@ -746,6 +746,40 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                         format!("{btag}.@IVG"),
                         "MXQv8 has @INB entries but empty @IVG",
                     );
+                } else if !ivg.is_empty() {
+                    let mut declared_variants = std::collections::BTreeSet::new();
+                    for (mi, mode) in ivg.iter().enumerate() {
+                        let mut mode_seen = std::collections::BTreeSet::new();
+                        for v in &mode.variants {
+                            if !mode_seen.insert(v.variant_idx) {
+                                report.err(
+                                    format!("{btag}.@IVG[{mi}]"),
+                                    format!("duplicate @IVG variant_idx {}", v.variant_idx),
+                                );
+                            }
+                            declared_variants.insert(v.variant_idx);
+                        }
+                    }
+                    let present_variants: std::collections::BTreeSet<u32> =
+                        inb.iter().map(|e| e.variant_id).collect();
+                    for &vid in &declared_variants {
+                        if !present_variants.contains(&vid) {
+                            report.err(
+                                format!("{btag}.@IVG"),
+                                format!(
+                                    "@IVG declares variant_idx {vid} with no matching @INB entries"
+                                ),
+                            );
+                        }
+                    }
+                    for &vid in &present_variants {
+                        if !declared_variants.contains(&vid) {
+                            report.err(
+                                format!("{btag}.@INB"),
+                                format!("@INB entry references undeclared variant_id {vid}"),
+                            );
+                        }
+                    }
                 }
             }
         }

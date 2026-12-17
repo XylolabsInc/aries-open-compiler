@@ -733,6 +733,11 @@ pub struct CompileLlmOptions {
     /// Rotates weights (`W_rot = W H`) at compile time and activations (`X_rot = H X`) on host
     /// (`H^T = H, H^2 = I`) to crush activation/weight outlier crest factors with zero NPU overhead.
     pub hadamard_max_block: usize,
+    /// Optional batched prefill row count (`0` or `1` = disabled, default; e.g. `32` or `64`).
+    /// When `> 1`, body projections emit dual-variant MXQv8 (`decode_m1` + `prefill_m{M}`)
+    /// carriers sharing one resident weight payload (`lm_head` stays decode-only) and upgrade
+    /// `.mxqpack` to MXQP v2 `batched_gemm_v1`.
+    pub prefill_batch: usize,
     /// Parameterized ARIES GEMM ISA knobs (single place to update after silicon confirmation).
     pub knobs: AriesGemmIsaKnobs,
 }
@@ -756,6 +761,7 @@ impl Default for CompileLlmOptions {
             a16_projs: BTreeSet::new(),
             o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
+            prefill_batch: 0,
             knobs: AriesGemmIsaKnobs::default(),
         }
     }
@@ -3065,6 +3071,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 .and_then(|v| v.first().copied())
                 .unwrap_or(fallback_out_scale);
 
+            let emit_batched = opts.prefill_batch > 1 && role != "lm_head";
+            if emit_batched {
+                builder.require_batched_gemm();
+            }
             let spec = AriesGemmSpec {
                 name: &shard_name,
                 m: 1,
@@ -3077,11 +3087,23 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 in_scale,
                 out_scale: scalar_out,
                 out_scales: out_s_slice,
-                mxq_version: opts.mxq_version,
+                mxq_version: if emit_batched {
+                    opts.mxq_version.max(8)
+                } else {
+                    opts.mxq_version
+                },
                 core_mode: opts.core_mode,
                 knobs: opts.knobs.with_act_bits(in_act_bits, out_act_bits),
             };
-            let mxq = compile_aries_gemm(&spec)?;
+            let mxq = if emit_batched {
+                mxcc_target::compile_aries_gemm_variants(
+                    &spec,
+                    &[opts.prefill_batch],
+                    mxcc_target::BatchedGemmKnobs::default(),
+                )?
+            } else {
+                compile_aries_gemm(&spec)?
+            };
             let rep = validate_container(&mxq);
             if !rep.is_ok() {
                 return Err(EmitError::Other(format!(
@@ -5719,5 +5741,73 @@ mod tests {
         assert!(manifest.find_entry("layer_00_v_proj_s0.mxq").is_none());
         assert!(manifest.find_entry("layer_00_q_proj_s0.mxq").is_some());
         assert!(manifest.find_entry("layer_00_q_proj_s3.mxq").is_some());
+    }
+
+    #[test]
+    fn llama_dual_variant_global8_prefill_m32_shares_weights_and_keeps_lm_head_decode_only() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        let base_opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            max_layers: Some(1),
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            weight_method: WeightQuantMethod::MseClip,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        let (base_pack, _) =
+            compile_llama_to_mxqpack_calibrated(&model, &base_opts, None).expect("base compile");
+        let base_reader = MxqPackReader::parse(&base_pack).expect("parse base pack");
+        assert!(
+            !base_reader
+                .manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_BATCHED_GEMM_V1),
+            "default prefill_batch=0 must not set batched_gemm_v1"
+        );
+
+        let mut batched_opts = base_opts.clone();
+        batched_opts.prefill_batch = 32;
+        let (batched_pack, _) = compile_llama_to_mxqpack_calibrated(&model, &batched_opts, None)
+            .expect("batched compile");
+        let reader = MxqPackReader::parse(&batched_pack).expect("parse batched pack");
+        assert!(
+            reader
+                .manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_BATCHED_GEMM_V1),
+            "prefill_batch=32 must require batched_gemm_v1"
+        );
+        assert_ne!(reader.header.flags & mxcc_ext::FLAG_HAS_BATCHED_PREFILL, 0);
+
+        // Body projection must expose both M=1 and M=32 PlanarTileMajor / PlanarPerOcTile variants.
+        let gu_bytes = reader
+            .read_entry("layer_00_gate_up_proj.mxq")
+            .expect("read gate_up");
+        let gu_file = mxcc_container::MxqFile::parse(&gu_bytes).expect("parse gate_up");
+        assert!(mxcc_isa::validate_container(&gu_file).is_ok());
+        assert_eq!(gu_file.header.format_version, 8);
+        let gu_mma = gu_file.mma[0].decode_json().expect("decode gate_up @MMA");
+        let vars = gu_mma["mxcc_sim"]["gemm_variants_v1"]["variants"]
+            .as_array()
+            .expect("variants array");
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0]["rows"], 1);
+        assert_eq!(vars[1]["rows"], 32);
+        assert_eq!(vars[1]["input_layout"], "planar_tile_major");
+        assert_eq!(vars[1]["output_layout"], "planar_per_oc_tile");
+
+        // lm_head stays decode-only (no gemm_variants_v1).
+        let lm_bytes = reader.read_entry("lm_head.mxq").expect("read lm_head");
+        let lm_file = mxcc_container::MxqFile::parse(&lm_bytes).expect("parse lm_head");
+        let lm_mma = lm_file.mma[0].decode_json().expect("decode lm_head @MMA");
+        assert!(
+            lm_mma["mxcc_sim"].get("gemm_variants_v1").is_none(),
+            "lm_head must remain decode-only"
+        );
     }
 }

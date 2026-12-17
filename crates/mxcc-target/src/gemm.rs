@@ -113,6 +113,15 @@ impl AriesGemmIsaKnobs {
         (if self.out_is_16() { 0x0001_0000 } else { 0 }) | (if self.in_is_16() { 1 } else { 0 })
     }
 
+    /// Silicon-confirmed `r63` `HI -> LO` plane stride in 64-byte tiles for batched `M >= 1` GEMM:
+    /// `((out_is_16 ? m_rows : 0) << 16) | (in_is_16 ? m_rows : 0)`.
+    /// Equal to [`Self::r63_m1`] when `m_rows == 1`.
+    #[inline]
+    pub const fn r63_batched(self, m_rows: u32) -> u32 {
+        (if self.out_is_16() { m_rows << 16 } else { 0 })
+            | (if self.in_is_16() { m_rows } else { 0 })
+    }
+
     #[inline]
     pub const fn reg9_m1(self, k_tiles: u32) -> u32 {
         if !self.in_is_16() {
@@ -339,7 +348,7 @@ fn single_core_cfg() -> CoreConfig {
     }
 }
 
-fn single_core_loc(npu_addr: u64) -> TargetLoc {
+pub(crate) fn single_core_loc(npu_addr: u64) -> TargetLoc {
     let c = single_core_cfg();
     TargetLoc {
         core_id: c.core_id,
@@ -351,7 +360,7 @@ fn single_core_loc(npu_addr: u64) -> TargetLoc {
     }
 }
 
-fn global_cluster_core_cfgs(cluster_id: u16, mode_mask: u32) -> [CoreConfig; 5] {
+pub(crate) fn global_cluster_core_cfgs(cluster_id: u16, mode_mask: u32) -> [CoreConfig; 5] {
     let nib = mode_mask & 0x0f;
     [
         CoreConfig {
@@ -382,7 +391,7 @@ fn global_cluster_core_cfgs(cluster_id: u16, mode_mask: u32) -> [CoreConfig; 5] 
     ]
 }
 
-fn global_core_loc(cluster_id: u16, mode_mask: u32, npu_addr: u64) -> TargetLoc {
+pub(crate) fn global_core_loc(cluster_id: u16, mode_mask: u32, npu_addr: u64) -> TargetLoc {
     TargetLoc {
         core_id: -2,
         cluster_id,
@@ -408,7 +417,7 @@ fn partition_oc_tiles(oc_tiles: usize, n_slices: usize) -> Vec<(usize, usize)> {
 }
 
 /// Local core prologue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
-fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
+pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
     }
@@ -448,7 +457,7 @@ fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: boo
 /// When `drain_u4_to_u1` is true (MAC/GEMM streams), drains `u=4` (`MAC -> ActSRAM` sync) into
 /// `u=1` prior to the `0x0081_ffc0` + `0x70` completion handshake, matching public `AlexNet`,
 /// `MobileNetV2`, `ConvNeXt-Tiny`, and `DeiT-Tiny` `Global4`/`Global8` local epilogues.
-fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, drain_u4_to_u1: bool) {
+pub(crate) fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, drain_u4_to_u1: bool) {
     if drain_u4_to_u1 {
         insts.push(Instruction::dep_first(
             0x0,
@@ -486,7 +495,7 @@ fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, drain_u4_to_u1: bool
 /// IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages, kicks all 4 Local Cores via per-core MMIO
 /// registers, runs start/end `0x70` intra-cluster (and `0x0410` inter-cluster for `Global8`)
 /// barriers, and rings a single completion doorbell.
-fn emit_global_controller_stream(
+pub(crate) fn emit_global_controller_stream(
     local_addrs: &[u64; 4],
     local_padded_len: usize,
     param_bcast: Option<(u64, usize)>,
@@ -610,7 +619,7 @@ fn emit_global_controller_stream(
     (ginsts, gpatches.finish())
 }
 
-fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
+pub(crate) fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
     }
@@ -649,7 +658,7 @@ fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
     }
 }
 
-fn emit_epilogue(insts: &mut Vec<Instruction>) {
+pub(crate) fn emit_epilogue(insts: &mut Vec<Instruction>) {
     insts.extend_from_slice(&Instruction::single_core_done_epilogue());
     insts.push(Instruction::fence());
     for _ in 0..7 {
@@ -2198,6 +2207,2936 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     Ok(file)
 }
 
+/// Silicon-confirmed physical capacity of each local ActSRAM slot (`0A..2B`, `128 KiB` each).
+pub const MAX_ACTSRAM_SLOT_BYTES: u32 = 128 * 1024;
+
+/// DDR activation memory layout for batched (`M >= 1`) GEMM kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BatchedActLayout {
+    /// Silicon-confirmed planar tile-major layout per parity bank and super-chunk:
+    /// `[parity][super_chunk][k_in_chunk_parity][HI: M x 64 B][LO: M x 64 B]` for A16, or
+    /// `[parity][super_chunk][k_in_chunk_parity][M x 64 B]` for A8. Matches `MAC_EXEC`
+    /// `r60 = r61 = M * 64` and `r63 = ((out_is_16 ? M : 0) << 16) | (in_is_16 ? M : 0)` directly
+    /// with contiguous `<= 4 KiB` DMA bursts and supports both resident (`<= 128 KiB/slot`) and
+    /// per-super-chunk ActSRAM reload (`> 128 KiB/slot`) modes identically.
+    #[default]
+    PlanarTileMajor,
+    /// Legacy contiguous row-major `[M, T, X]` in DDR (kept for compatibility / diagnostics).
+    RowMajor,
+    /// Legacy pre-split parity/super-chunk row layout `[parity][super_chunk][row][j][X]`.
+    ParityChunkRow,
+    /// Legacy tile-major `[q, M, X]` gathered from row-major DDR.
+    TileMajor,
+}
+
+/// Configuration knobs for [`compile_aries_gemm_batched`].
+#[derive(Debug, Clone, Default)]
+pub struct BatchedGemmKnobs {
+    /// Input activation layout in DDR and ActSRAM.
+    pub act_layout: BatchedActLayout,
+    /// Optional explicit override for MAC `r60` input K-tile stride (defaults to `M * 64`).
+    pub r60_override: Option<u32>,
+    /// Optional explicit override for MAC `r61` output stride (defaults to `M * 64`).
+    pub r61_override: Option<u32>,
+    /// Optional pre-encoded `0xFF44` parameter tiles (`oc_tiles * 512` bytes) for deterministic
+    /// black-box micro-probes.
+    pub raw_params_override: Option<Vec<u8>>,
+}
+
+/// Compute the maximum K-tiles per super-chunk that respects both `max_k_tiles_per_super_chunk`
+/// (Weight SRAM `128 KiB` budget) and the physical `128 KiB` per-slot ActSRAM budget for `m_rows`.
+pub const fn batched_super_chunk_lim(m_rows: u32, in_tile_bytes: u32, max_k_tiles: usize) -> u32 {
+    let w_lim = if max_k_tiles < 2 {
+        2u32
+    } else {
+        max_k_tiles as u32
+    };
+    let row_tile = m_rows.saturating_mul(in_tile_bytes);
+    if row_tile == 0 {
+        return w_lim;
+    }
+    let max_even_in_slot = MAX_ACTSRAM_SLOT_BYTES / row_tile;
+    let act_lim = max_even_in_slot.saturating_mul(2);
+    if act_lim < 2 {
+        2
+    } else if act_lim < w_lim {
+        act_lim
+    } else {
+        w_lim
+    }
+}
+
+/// Factor a 64-byte-aligned contiguous DMA transfer into `(lines, line_len)` with
+/// `line_len <= 4096` (respecting the AXI4 4 KiB per-line burst limit) and maximal burst length.
+#[inline]
+fn contiguous_dma_2d_shape(total_bytes: u32) -> (u32, u32) {
+    debug_assert!(total_bytes > 0 && total_bytes.is_multiple_of(64));
+    if total_bytes <= 4096 {
+        (1, total_bytes)
+    } else if total_bytes.is_multiple_of(4096) {
+        (total_bytes / 4096, 4096)
+    } else if total_bytes.is_multiple_of(2048) {
+        (total_bytes / 2048, 2048)
+    } else if total_bytes.is_multiple_of(1024) {
+        (total_bytes / 1024, 1024)
+    } else if total_bytes.is_multiple_of(512) {
+        (total_bytes / 512, 512)
+    } else if total_bytes.is_multiple_of(256) {
+        (total_bytes / 256, 256)
+    } else if total_bytes.is_multiple_of(128) {
+        (total_bytes / 128, 128)
+    } else {
+        (total_bytes / 64, 64)
+    }
+}
+
+/// Validate a batched row count `m_rows` against the physical 128 KiB per-slot ActSRAM limit,
+/// 16-bit `r63` half-word packing, and `u32` DDR/DMA byte-offset arithmetic.
+fn validate_batched_m_rows(
+    name: &str,
+    m_rows: usize,
+    k_pad: usize,
+    n_pad: usize,
+    knobs: AriesGemmIsaKnobs,
+) -> crate::Result<(usize, usize)> {
+    if m_rows == 0 || m_rows > usize::from(u16::MAX) {
+        return Err(TargetError::Lowering {
+            node: name.to_string(),
+            message: format!("batched row count {m_rows} out of range 1..={}", u16::MAX),
+        });
+    }
+    let in_tile_bytes = knobs.in_tile_bytes() as usize;
+    let out_tile_bytes = knobs.out_tile_bytes() as usize;
+    let in_slot_bytes = m_rows
+        .checked_mul(in_tile_bytes)
+        .ok_or_else(|| TargetError::Lowering {
+            node: name.to_string(),
+            message: format!("batched input tile byte size overflow for M={m_rows}"),
+        })?;
+    if in_slot_bytes > MAX_ACTSRAM_SLOT_BYTES as usize {
+        return Err(TargetError::Lowering {
+            node: name.to_string(),
+            message: format!(
+                "batched input tile ({m_rows} rows x {in_tile_bytes} B = {in_slot_bytes} B) exceeds 128 KiB ActSRAM slot limit"
+            ),
+        });
+    }
+    let out_slot_bytes =
+        m_rows
+            .checked_mul(out_tile_bytes)
+            .ok_or_else(|| TargetError::Lowering {
+                node: name.to_string(),
+                message: format!("batched output tile byte size overflow for M={m_rows}"),
+            })?;
+    if out_slot_bytes > MAX_ACTSRAM_SLOT_BYTES as usize {
+        return Err(TargetError::Lowering {
+            node: name.to_string(),
+            message: format!(
+                "batched output tile ({m_rows} rows x {out_tile_bytes} B = {out_slot_bytes} B) exceeds 128 KiB ActSRAM slot limit"
+            ),
+        });
+    }
+    let in_elem_bytes = usize::from(knobs.in_act_bits / 8);
+    let out_elem_bytes = usize::from(knobs.out_act_bits / 8);
+    let total_in_bytes = m_rows
+        .checked_mul(k_pad)
+        .and_then(|v| v.checked_mul(in_elem_bytes))
+        .filter(|&v| u32::try_from(v).is_ok())
+        .ok_or_else(|| TargetError::Lowering {
+            node: name.to_string(),
+            message: format!("batched input buffer size overflow for M={m_rows}, k_pad={k_pad}"),
+        })?;
+    let total_out_bytes = m_rows
+        .checked_mul(n_pad)
+        .and_then(|v| v.checked_mul(out_elem_bytes))
+        .filter(|&v| u32::try_from(v).is_ok())
+        .ok_or_else(|| TargetError::Lowering {
+            node: name.to_string(),
+            message: format!("batched output buffer size overflow for M={m_rows}, n_pad={n_pad}"),
+        })?;
+    Ok((total_in_bytes, total_out_bytes))
+}
+
+/// Pack logical row-major activation bytes `[M, T, X]` into [`BatchedActLayout::PlanarTileMajor`]
+/// order `[parity][super_chunk][j][HI: M x 64 B][LO: M x 64 B]` (for A16) or
+/// `[parity][super_chunk][j][M x 64 B]` (for A8).
+pub fn pack_batched_activations_planar_tile_major(
+    row_major: &[u8],
+    m_rows: usize,
+    k_tiles: usize,
+    in_is_16: bool,
+    super_lim: usize,
+) -> Vec<u8> {
+    let tile_bytes = if in_is_16 { 128usize } else { 64usize };
+    let expected = m_rows * k_tiles * tile_bytes;
+    assert_eq!(row_major.len(), expected);
+    let mut k_chunks = Vec::new();
+    let mut rem = k_tiles;
+    while rem > 0 {
+        let take = rem.min(super_lim.max(2));
+        k_chunks.push(take);
+        rem -= take;
+    }
+    let mut out = Vec::with_capacity(expected);
+    for parity in 0..2usize {
+        let mut s = 0usize;
+        for &c in &k_chunks {
+            let even_c = c.div_ceil(2);
+            let q = if parity == 0 { even_c } else { c - even_c };
+            for j in 0..q {
+                let kt = s + parity + 2 * j;
+                if in_is_16 {
+                    // HI plane: M x 64 B
+                    for row in 0..m_rows {
+                        let src_off = (row * k_tiles + kt) * 128;
+                        out.extend_from_slice(&row_major[src_off..src_off + 64]);
+                    }
+                    // LO plane: M x 64 B
+                    for row in 0..m_rows {
+                        let src_off = (row * k_tiles + kt) * 128 + 64;
+                        out.extend_from_slice(&row_major[src_off..src_off + 64]);
+                    }
+                } else {
+                    for row in 0..m_rows {
+                        let src_off = (row * k_tiles + kt) * 64;
+                        out.extend_from_slice(&row_major[src_off..src_off + 64]);
+                    }
+                }
+            }
+            s += c;
+        }
+    }
+    assert_eq!(out.len(), expected);
+    out
+}
+
+/// Pack logical row-major output bytes `[M, U, Y]` into contiguous per-OC-tile planar DDR layout
+/// `[U][HI: M x 64 B][LO: M x 64 B]` (O16) or `[U][M x 64 B]` (O8), matching `DMA(5)` output of
+/// [`compile_aries_gemm_batched`].
+pub fn pack_batched_output_planar_per_oc_tile(
+    row_major: &[u8],
+    m_rows: usize,
+    oc_tiles: usize,
+    out_is_16: bool,
+) -> Vec<u8> {
+    let tile_bytes = if out_is_16 { 128usize } else { 64usize };
+    let expected = m_rows * oc_tiles * tile_bytes;
+    assert_eq!(row_major.len(), expected);
+    let mut out = Vec::with_capacity(expected);
+    for t in 0..oc_tiles {
+        if out_is_16 {
+            for row in 0..m_rows {
+                let src_off = (row * oc_tiles + t) * 128;
+                out.extend_from_slice(&row_major[src_off..src_off + 64]);
+            }
+            for row in 0..m_rows {
+                let src_off = (row * oc_tiles + t) * 128 + 64;
+                out.extend_from_slice(&row_major[src_off..src_off + 64]);
+            }
+        } else {
+            for row in 0..m_rows {
+                let src_off = (row * oc_tiles + t) * 64;
+                out.extend_from_slice(&row_major[src_off..src_off + 64]);
+            }
+        }
+    }
+    assert_eq!(out.len(), expected);
+    out
+}
+
+/// Inverse of [`pack_batched_output_planar_per_oc_tile`]: unpack `[U][HI: M x 64 B][LO: M x 64 B]`
+/// (O16) or `[U][M x 64 B]` (O8) back to logical row-major `[M, U, Y]`.
+pub fn unpack_batched_output_planar_per_oc_tile(
+    planar: &[u8],
+    m_rows: usize,
+    oc_tiles: usize,
+    out_is_16: bool,
+) -> Vec<u8> {
+    let tile_bytes = if out_is_16 { 128usize } else { 64usize };
+    let expected = m_rows * oc_tiles * tile_bytes;
+    assert_eq!(planar.len(), expected);
+    let mut out = vec![0u8; expected];
+    let oc_bytes = m_rows * tile_bytes;
+    for t in 0..oc_tiles {
+        let base = t * oc_bytes;
+        if out_is_16 {
+            let lo_base = base + m_rows * 64;
+            for row in 0..m_rows {
+                let dst_off = (row * oc_tiles + t) * 128;
+                out[dst_off..dst_off + 64]
+                    .copy_from_slice(&planar[base + row * 64..base + (row + 1) * 64]);
+                out[dst_off + 64..dst_off + 128]
+                    .copy_from_slice(&planar[lo_base + row * 64..lo_base + (row + 1) * 64]);
+            }
+        } else {
+            for row in 0..m_rows {
+                let dst_off = (row * oc_tiles + t) * 64;
+                out[dst_off..dst_off + 64]
+                    .copy_from_slice(&planar[base + row * 64..base + (row + 1) * 64]);
+            }
+        }
+    }
+    out
+}
+
+/// Pack logical row-major activation bytes `[M, T, X]` into [`BatchedActLayout::ParityChunkRow`]
+/// order `[parity][super_chunk][row][j][X]` (kept for backward compatibility / diagnostics).
+pub fn pack_batched_activations_parity_chunk_row(
+    row_major: &[u8],
+    m_rows: usize,
+    k_tiles: usize,
+    tile_bytes: usize,
+    super_lim: usize,
+) -> Vec<u8> {
+    let expected = m_rows * k_tiles * tile_bytes;
+    assert_eq!(row_major.len(), expected);
+    let mut k_chunks = Vec::new();
+    let mut rem = k_tiles;
+    while rem > 0 {
+        let take = rem.min(super_lim.max(2));
+        k_chunks.push(take);
+        rem -= take;
+    }
+    let mut out = Vec::with_capacity(expected);
+    for parity in 0..2usize {
+        let mut s = 0usize;
+        for &c in &k_chunks {
+            let even_c = c.div_ceil(2);
+            let q = if parity == 0 { even_c } else { c - even_c };
+            for row in 0..m_rows {
+                for j in 0..q {
+                    let kt = s + parity + 2 * j;
+                    let src_off = (row * k_tiles + kt) * tile_bytes;
+                    out.extend_from_slice(&row_major[src_off..src_off + tile_bytes]);
+                }
+            }
+            s += c;
+        }
+    }
+    assert_eq!(out.len(), expected);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_one_oc_tile_step_batched(
+    insts: &mut Vec<Instruction>,
+    patches: &mut GemmPatches,
+    in_addr: u64,
+    w_addr: u64,
+    out_addr: u64,
+    m_rows: u32,
+    k_tiles: u32,
+    k_chunks: &[u32],
+    even_total_bytes: u32,
+    act_reload_per_chunk: bool,
+    bits: u8,
+    knobs: AriesGemmIsaKnobs,
+    bank_parity: u8,
+    is_first_global: bool,
+    wait_param_reload: bool,
+    is_last_global: bool,
+    is_global: bool,
+) {
+    let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(bits, knobs);
+    let in_is_16 = knobs.in_is_16();
+    let in_tile_bytes = knobs.in_tile_bytes();
+    let out_tile_bytes = knobs.out_tile_bytes();
+    let out_sram_bytes = m_rows * out_tile_bytes;
+    let r_reg9 = if in_is_16 { 20u8 } else { 0u8 };
+    let act_bank_a = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2A
+    } else {
+        SRAM_ACT_1A
+    };
+    let act_bank_b = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2B
+    } else {
+        SRAM_ACT_1B
+    };
+    let out_sram = if bank_parity == 0 {
+        SRAM_ACT_0A
+    } else {
+        SRAM_ACT_0B
+    };
+
+    if !act_reload_per_chunk {
+        insts.push(Instruction::movi(36, out_sram));
+        insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+    }
+
+    let mut k_acc_start = 0u32;
+    let mut act_off_a = 0u32;
+    let mut act_off_b = 0u32;
+
+    for (ci, &chunk_tiles) in k_chunks.iter().enumerate() {
+        let is_first_chunk = ci == 0;
+        let is_last_chunk = ci + 1 == k_chunks.len();
+        let even_tiles = chunk_tiles.div_ceil(2);
+        let odd_tiles = chunk_tiles - even_tiles;
+        let chunk_w_bytes = chunk_tiles * tile_bytes;
+        let even_w_bytes = even_tiles * tile_bytes;
+        let slice_bytes_a = m_rows * even_tiles * in_tile_bytes;
+        let slice_bytes_b = m_rows * odd_tiles * in_tile_bytes;
+
+        let w_bank_idx = if k_chunks.len().is_multiple_of(2) {
+            ci % 2
+        } else {
+            (usize::from(bank_parity) + ci) % 2
+        };
+        let w_bank_off: u32 = if w_bank_idx == 0 { 0 } else { 0x0002_0000 };
+        let w_sram_dst = if w_bank_idx == 0 {
+            SRAM_WEIGHT_B0
+        } else {
+            SRAM_WEIGHT_B1
+        };
+
+        let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
+        insts.push(Instruction::movi_pair(
+            41,
+            42,
+            chunk_tiles as u16,
+            tile_bytes as u16,
+        ));
+        insts.push(Instruction::movi(43, w_sram_dst));
+        if is_global {
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                0x0800 | DEP_DMA_SYS_LOAD,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+            ));
+            let w_dma = insts.len();
+            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
+            patches.dma_load(w_addr, w_dma);
+            insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                0x0800 | DEP_DMA_SYS_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(1));
+        } else {
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+            ));
+            let w_dma = insts.len();
+            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
+            patches.dma_load(w_addr, w_dma);
+        }
+        insts.push(Instruction::alu_add_imm(34, 34, chunk_w_bytes));
+
+        // Optional K-chunk ActSRAM reload for Pass A (when total activations > 128 KiB/slot)
+        if act_reload_per_chunk {
+            let (in_lines_a, in_line_len_a) = contiguous_dma_2d_shape(slice_bytes_a);
+            insts.push(Instruction::movi(14, in_line_len_a));
+            insts.push(Instruction::movi(15, in_lines_a));
+            insts.push(Instruction::movi(38, slice_bytes_a));
+            insts.push(Instruction::movi(43, act_bank_a));
+            let in_movi = insts.len();
+            insts.push(Instruction::movi(
+                46,
+                (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + act_off_a,
+            ));
+            insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+            insts.push(Instruction::movi(54, act_bank_a));
+            insts.push(Instruction::movi(56, slice_bytes_a));
+            insts.push(Instruction::movi(62, 0));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+            ));
+            let in_dma = insts.len();
+            insts.push(Instruction::dma_2d(0, 46, 14, 14, 15, 43, 14, 8, 0));
+            patches.movi(in_addr, in_movi);
+            patches.dma_load(in_addr, in_dma);
+            insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC,
+                DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(3));
+
+            if is_last_chunk {
+                // Declare output ch=0xd AFTER input ch=0x9/0xa so Single-mode 9,a,d,e holds.
+                insts.push(Instruction::movi(36, out_sram));
+                insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+            }
+        }
+
+        // Pass A (Bank A: even K-tiles of this super-chunk)
+        let wait_u3_a = act_reload_per_chunk || (is_first_global && is_first_chunk);
+        let release_a = act_reload_per_chunk || is_last_global;
+        let sram_in_a = if act_reload_per_chunk {
+            act_bank_a
+        } else {
+            act_bank_a + act_off_a
+        };
+        if wait_u3_a {
+            insts.push(Instruction::movi(62, 0));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+                DEP_SYNC_ACT_MAC,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        }
+        if release_a {
+            insts.push(Instruction::movi(51, 1));
+            insts.push(Instruction::movi(48, sram_in_a));
+            insts.push(Instruction::movi(52, slice_bytes_a));
+        } else {
+            insts.push(Instruction::movi(51, 0));
+        }
+        let a_commits = is_last_chunk && odd_tiles == 0;
+        if a_commits {
+            insts.push(Instruction::movi(50, 1));
+            insts.push(Instruction::movi(49, out_sram));
+            insts.push(Instruction::movi(53, out_sram_bytes));
+        } else {
+            insts.push(Instruction::movi(50, 0));
+        }
+        insts.push(Instruction::movi(58, sram_in_a));
+        insts.push(Instruction::movi(59, out_sram));
+
+        let ch9_wait_a = if wait_u3_a {
+            DEP_SYNC_ACT_MAC | DEP_MAC_ENG
+        } else {
+            DEP_MAC_ENG
+        };
+        let mut ch3_wait_a = DEP_MAC_OUT;
+        if wait_u3_a || (wait_param_reload && is_first_chunk) {
+            ch3_wait_a |= DEP_SYNC_ACT_MAC;
+        }
+        if is_last_chunk {
+            ch3_wait_a |= DEP_SRAM_REGION;
+        }
+        let ch3_fl_a = if a_commits || knobs.ch3_flag_all_passes {
+            knobs.ch3_commit_flag
+        } else {
+            0
+        };
+        let ch3_sig_a = if a_commits {
+            DEP_SYNC_MAC_OUT | DEP_MAC_OUT
+        } else {
+            DEP_MAC_OUT
+        };
+        let ch5_sig_a = if odd_tiles == 0 {
+            DEP_DMA_SYS_LOAD | DEP_MAC_ENG
+        } else {
+            DEP_MAC_ENG
+        };
+        insts.push(Instruction::dep_first(0x9, 0, DEP_MAC_ENG, ch9_wait_a));
+        insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_first(
+            0x5,
+            0,
+            DEP_MAC_ENG,
+            DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+        ));
+        insts.push(Instruction::dep_last(0x5, 0, ch5_sig_a, DEP_MAC_ENG));
+        insts.push(Instruction::dep_first(
+            0x3,
+            ch3_fl_a,
+            DEP_MAC_OUT,
+            ch3_wait_a,
+        ));
+        insts.push(Instruction::dep_last(0x3, ch3_fl_a, ch3_sig_a, DEP_MAC_OUT));
+
+        let w_reg6_a = (w_bank_off << reg6_shift) | reg6_flag;
+        let mac_v2_a = if in_is_16 && k_tiles >= 2 {
+            2 * even_tiles - 1
+        } else {
+            even_tiles
+        };
+        insts.push(Instruction::movi(23, mac_v2_a));
+        insts.push(Instruction::movi(25, (even_tiles - 1) << 16));
+        insts.push(Instruction::movi(
+            28,
+            if a_commits { k_tiles - 1 } else { k_acc_start },
+        ));
+        insts.push(Instruction::movi(26, w_reg6_a));
+        insts.push(Instruction::mac_exec_10(
+            [31, 21, 23, 28, 5, 24, 26, 0, 25, r_reg9],
+            0x00,
+        ));
+
+        if odd_tiles == 0 {
+            k_acc_start += chunk_tiles;
+            act_off_a += slice_bytes_a;
+            continue;
+        }
+
+        // Optional K-chunk ActSRAM reload for Pass B
+        if act_reload_per_chunk {
+            let (in_lines_b, in_line_len_b) = contiguous_dma_2d_shape(slice_bytes_b);
+            insts.push(Instruction::movi(14, in_line_len_b));
+            insts.push(Instruction::movi(15, in_lines_b));
+            insts.push(Instruction::movi(38, slice_bytes_b));
+            insts.push(Instruction::movi(43, act_bank_b));
+            let in_movi = insts.len();
+            insts.push(Instruction::movi(
+                46,
+                (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + even_total_bytes + act_off_b,
+            ));
+            insts.push(Instruction::sram_region(0x9, 1, 35, 0, 43, 38));
+            insts.push(Instruction::movi(54, act_bank_b));
+            insts.push(Instruction::movi(56, slice_bytes_b));
+            insts.push(Instruction::movi(62, 1));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+            ));
+            let in_dma = insts.len();
+            insts.push(Instruction::dma_2d(0, 46, 14, 14, 15, 43, 14, 8, 0));
+            patches.movi(in_addr, in_movi);
+            patches.dma_load(in_addr, in_dma);
+            insts.push(Instruction::sram_region(0xa, 1, 0, 0, 43, 38));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC,
+                DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        }
+
+        // Pass B (Bank B: odd K-tiles of this super-chunk)
+        let wait_u3_b = act_reload_per_chunk || (is_first_global && is_first_chunk);
+        let release_b = act_reload_per_chunk || is_last_global;
+        let sram_in_b = if act_reload_per_chunk {
+            act_bank_b
+        } else {
+            act_bank_b + act_off_b
+        };
+        if wait_u3_b {
+            insts.push(Instruction::movi(62, 1));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+                DEP_SYNC_ACT_MAC,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        }
+        if release_b {
+            insts.push(Instruction::movi(51, 1));
+            insts.push(Instruction::movi(48, sram_in_b));
+            insts.push(Instruction::movi(52, slice_bytes_b));
+        } else {
+            insts.push(Instruction::movi(51, 0));
+        }
+        if is_last_chunk {
+            insts.push(Instruction::movi(50, 1));
+            insts.push(Instruction::movi(49, out_sram));
+            insts.push(Instruction::movi(53, out_sram_bytes));
+        } else {
+            insts.push(Instruction::movi(50, 0));
+        }
+        insts.push(Instruction::movi(58, sram_in_b));
+
+        let ch9_wait_b = if wait_u3_b {
+            DEP_SYNC_ACT_MAC | DEP_MAC_ENG
+        } else {
+            DEP_MAC_ENG
+        };
+        let ch3_wait_b = if wait_u3_b {
+            DEP_SYNC_ACT_MAC | DEP_MAC_OUT
+        } else {
+            DEP_MAC_OUT
+        };
+        let ch3_fl = if is_last_chunk || knobs.ch3_flag_all_passes {
+            knobs.ch3_commit_flag
+        } else {
+            0
+        };
+        let ch3_sig = if is_last_chunk {
+            DEP_SYNC_MAC_OUT | DEP_MAC_OUT
+        } else {
+            DEP_MAC_OUT
+        };
+        insts.push(Instruction::dep_first(0x9, 0, DEP_MAC_ENG, ch9_wait_b));
+        insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_first(0x5, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+        insts.push(Instruction::dep_last(
+            0x5,
+            0,
+            DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+            DEP_MAC_ENG,
+        ));
+        insts.push(Instruction::dep_first(0x3, ch3_fl, DEP_MAC_OUT, ch3_wait_b));
+        insts.push(Instruction::dep_last(0x3, ch3_fl, ch3_sig, DEP_MAC_OUT));
+
+        let w_reg6_b = ((w_bank_off + even_w_bytes) << reg6_shift) | reg6_flag;
+        let k_acc_b = k_acc_start + chunk_tiles - 1;
+        if odd_tiles != even_tiles {
+            let mac_v2_b = if in_is_16 && k_tiles >= 2 {
+                2 * odd_tiles - 1
+            } else {
+                odd_tiles
+            };
+            insts.push(Instruction::movi(23, mac_v2_b));
+            insts.push(Instruction::movi(25, (odd_tiles - 1) << 16));
+        }
+        insts.push(Instruction::movi(30, k_acc_b));
+        insts.push(Instruction::movi(26, w_reg6_b));
+        insts.push(Instruction::mac_exec_10(
+            [31, 21, 23, 30, 5, 24, 26, 0, 25, r_reg9],
+            0x00,
+        ));
+
+        k_acc_start += chunk_tiles;
+        act_off_a += slice_bytes_a;
+        act_off_b += slice_bytes_b;
+    }
+
+    // Sync u=4 -> contiguous per-OC-tile planar store `[HI: M x 64 B][LO: M x 64 B]` (or `[M x 64 B]`)
+    // `r19 = out_line_len` (<= 4096 B), `r27 = out_lines`, `r33 = out_ddr_off` advancing by `out_sram_bytes`.
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dma_sync(4));
+    insts.push(Instruction::sram_region(0xe, 5, 39, 0, 36, 29));
+    insts.push(Instruction::movi(54, out_sram));
+    insts.push(Instruction::movi(56, out_sram_bytes));
+    insts.push(Instruction::mov_reg(62, 5));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE,
+        DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+    ));
+    let out_dma = insts.len();
+    insts.push(Instruction::dma_2d(5, 36, 19, 19, 27, 33, 19, 0, 8));
+    patches.dma_store(out_addr, out_dma);
+
+    insts.push(Instruction::alu_add_imm(33, 33, out_sram_bytes));
+    insts.push(Instruction::alu_add_imm(31, 31, 8));
+    insts.push(Instruction::alu_add_imm(5, 5, 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_general_gemm_batched_body(
+    insts: &mut Vec<Instruction>,
+    patches: &mut GemmPatches,
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    p_addr: u64,
+    out_byte_off: u32,
+    w_byte_off: u32,
+    p_byte_off: u32,
+    m_rows: u32,
+    k_pad: usize,
+    _total_n_pad: usize,
+    oc_tiles: usize,
+    bits: u8,
+    knobs: AriesGemmIsaKnobs,
+    batched: &BatchedGemmKnobs,
+    is_global: bool,
+) {
+    let k_tiles = (k_pad / 64) as u32;
+    let total_even_k = k_tiles.div_ceil(2);
+    let total_odd_k = k_tiles - total_even_k;
+    let in_is_16 = knobs.in_is_16();
+    let in_tile_bytes = knobs.in_tile_bytes();
+    let out_tile_bytes = knobs.out_tile_bytes();
+    let out_sram_bytes = m_rows * out_tile_bytes;
+    let reg0_width_bits = knobs.reg0_width_bits();
+    let act_bank_a = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2A
+    } else {
+        SRAM_ACT_1A
+    };
+    let act_bank_b = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2B
+    } else {
+        SRAM_ACT_1B
+    };
+
+    let super_lim =
+        batched_super_chunk_lim(m_rows, in_tile_bytes, knobs.max_k_tiles_per_super_chunk);
+    let mut k_chunks = Vec::new();
+    let mut rem_k = k_tiles;
+    while rem_k > 0 {
+        let take = rem_k.min(super_lim);
+        k_chunks.push(take);
+        rem_k -= take;
+    }
+
+    let even_total_bytes = m_rows * total_even_k * in_tile_bytes;
+    let act_reload_per_chunk = even_total_bytes > MAX_ACTSRAM_SLOT_BYTES;
+    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+
+    // 1. In resident mode (<= 128 KiB/slot), preload all even/odd activation K-tiles once before
+    // the OC loop. When total activations exceed the physical 128 KiB per-slot ActSRAM limit,
+    // `emit_one_oc_tile_step_batched` reloads each super-chunk cleanly into ActSRAM.
+    if !act_reload_per_chunk {
+        match batched.act_layout {
+            BatchedActLayout::PlanarTileMajor => {
+                for parity in 0u32..2 {
+                    let n_parity_tiles = if parity == 0 {
+                        total_even_k
+                    } else {
+                        total_odd_k
+                    };
+                    if n_parity_tiles == 0 {
+                        continue;
+                    }
+                    let sram_dst = if parity == 0 { act_bank_a } else { act_bank_b };
+                    let parity_bytes = m_rows * n_parity_tiles * in_tile_bytes;
+                    let (n_lines, line_len) = contiguous_dma_2d_shape(parity_bytes);
+                    let ddr_off = if parity == 0 { 0 } else { even_total_bytes };
+                    let slot_reg = parity as u8;
+                    insts.push(Instruction::movi(29, line_len));
+                    insts.push(Instruction::movi(23, n_lines));
+                    insts.push(Instruction::movi(38, parity_bytes));
+                    insts.push(Instruction::movi(43, sram_dst));
+                    let in_movi = insts.len();
+                    insts.push(Instruction::movi(
+                        46,
+                        (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
+                    ));
+                    insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+                    insts.push(Instruction::movi(54, sram_dst));
+                    insts.push(Instruction::movi(56, parity_bytes));
+                    insts.push(Instruction::movi(62, parity));
+                    insts.push(Instruction::dep_first(
+                        0x0,
+                        0,
+                        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                        DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+                    ));
+                    let in_dma = insts.len();
+                    insts.push(Instruction::dma_2d(0, 46, 29, 29, 23, 43, 29, 8, 0));
+                    patches.movi(in_addr, in_movi);
+                    patches.dma_load(in_addr, in_dma);
+
+                    insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+                    insts.push(Instruction::dep_first(
+                        0x0,
+                        0,
+                        DEP_SYNC_ACT_MAC,
+                        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                    ));
+                    insts.push(Instruction::dma_sync(3));
+                }
+            }
+            BatchedActLayout::RowMajor | BatchedActLayout::ParityChunkRow => {
+                insts.push(Instruction::movi(29, in_tile_bytes));
+                let src_stride = match batched.act_layout {
+                    BatchedActLayout::ParityChunkRow => in_tile_bytes,
+                    BatchedActLayout::RowMajor => {
+                        if k_tiles == 1 {
+                            in_tile_bytes
+                        } else {
+                            2 * in_tile_bytes
+                        }
+                    }
+                    BatchedActLayout::PlanarTileMajor | BatchedActLayout::TileMajor => {
+                        unreachable!()
+                    }
+                };
+                insts.push(Instruction::movi(27, src_stride));
+                for parity in 0u32..2 {
+                    let n_parity_tiles = if parity == 0 {
+                        total_even_k
+                    } else {
+                        total_odd_k
+                    };
+                    if n_parity_tiles == 0 {
+                        continue;
+                    }
+                    let sram_dst = if parity == 0 { act_bank_a } else { act_bank_b };
+                    let n_lines = m_rows * n_parity_tiles;
+                    let parity_bytes = n_lines * in_tile_bytes;
+                    let ddr_off = match batched.act_layout {
+                        BatchedActLayout::ParityChunkRow => {
+                            if parity == 0 {
+                                0
+                            } else {
+                                even_total_bytes
+                            }
+                        }
+                        BatchedActLayout::RowMajor => parity * in_tile_bytes,
+                        BatchedActLayout::PlanarTileMajor | BatchedActLayout::TileMajor => {
+                            unreachable!()
+                        }
+                    };
+                    let slot_reg = parity as u8;
+                    insts.push(Instruction::movi(23, n_lines));
+                    insts.push(Instruction::movi(38, parity_bytes));
+                    insts.push(Instruction::movi(43, sram_dst));
+                    let in_movi = insts.len();
+                    insts.push(Instruction::movi(
+                        46,
+                        (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
+                    ));
+                    insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+                    insts.push(Instruction::movi(54, sram_dst));
+                    insts.push(Instruction::movi(56, parity_bytes));
+                    insts.push(Instruction::movi(62, parity));
+                    insts.push(Instruction::dep_first(
+                        0x0,
+                        0,
+                        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                        DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+                    ));
+                    let in_dma = insts.len();
+                    insts.push(Instruction::dma_2d(0, 46, 27, 29, 23, 43, 29, 8, 0));
+                    patches.movi(in_addr, in_movi);
+                    patches.dma_load(in_addr, in_dma);
+
+                    insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+                    insts.push(Instruction::dep_first(
+                        0x0,
+                        0,
+                        DEP_SYNC_ACT_MAC,
+                        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                    ));
+                    insts.push(Instruction::dma_sync(3));
+                }
+            }
+            BatchedActLayout::TileMajor => {
+                insts.push(Instruction::movi(29, in_tile_bytes));
+                insts.push(Instruction::movi(27, k_tiles * in_tile_bytes));
+                insts.push(Instruction::movi(23, m_rows));
+                for parity in 0u32..2 {
+                    let n_parity_tiles = if parity == 0 {
+                        total_even_k
+                    } else {
+                        total_odd_k
+                    };
+                    if n_parity_tiles == 0 {
+                        continue;
+                    }
+                    let sram_dst = if parity == 0 { act_bank_a } else { act_bank_b };
+                    let parity_bytes = m_rows * n_parity_tiles * in_tile_bytes;
+                    let slot_reg = parity as u8;
+                    insts.push(Instruction::movi(38, parity_bytes));
+                    insts.push(Instruction::movi(43, sram_dst));
+                    insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+                    insts.push(Instruction::movi(54, sram_dst));
+                    insts.push(Instruction::movi(56, parity_bytes));
+                    insts.push(Instruction::movi(62, parity));
+                    for j in 0..n_parity_tiles {
+                        let is_first = j == 0;
+                        let is_last = j + 1 == n_parity_tiles;
+                        let ddr_off = (parity + 2 * j) * in_tile_bytes;
+                        let tile_sram = sram_dst + j * m_rows * in_tile_bytes;
+                        insts.push(Instruction::movi(43, tile_sram));
+                        let in_movi = insts.len();
+                        insts.push(Instruction::movi(
+                            46,
+                            (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
+                        ));
+                        let wait = if is_first {
+                            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD
+                        } else {
+                            DEP_DMA_ACT_LOAD
+                        };
+                        let sig = if is_last {
+                            DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD
+                        } else {
+                            DEP_DMA_ACT_LOAD
+                        };
+                        insts.push(Instruction::dep_first(0x0, 0, sig, wait));
+                        let in_dma = insts.len();
+                        insts.push(Instruction::dma_2d(0, 46, 27, 29, 23, 43, 29, 8, 0));
+                        patches.movi(in_addr, in_movi);
+                        patches.dma_load(in_addr, in_dma);
+                    }
+                    insts.push(Instruction::movi(43, sram_dst));
+                    insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+                    insts.push(Instruction::dep_first(
+                        0x0,
+                        0,
+                        DEP_SYNC_ACT_MAC,
+                        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                    ));
+                    insts.push(Instruction::dma_sync(3));
+                }
+            }
+        }
+    }
+
+    // 2. Runtime pointers & silicon-confirmed batched MAC constants (`r60 = r61 = M * 64`,
+    // `r63 = ((out_is_16 ? M : 0) << 16) | (in_is_16 ? M : 0)`).
+    let w_base_movi = insts.len();
+    insts.push(Instruction::movi(34, (w_addr & 0xffff_ffff) as u32));
+    patches.movi(w_addr, w_base_movi);
+    if w_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(34, 34, w_byte_off));
+    }
+    let out_base_movi = insts.len();
+    insts.push(Instruction::movi(
+        33,
+        (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    patches.movi(out_addr, out_base_movi);
+    if out_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(33, 33, out_byte_off));
+    }
+
+    let (out_lines, out_line_len) = contiguous_dma_2d_shape(out_sram_bytes);
+    let default_stride = m_rows * 64;
+    insts.push(Instruction::movi(19, out_line_len)); // DMA(5) contiguous line len & stride (<= 4096)
+    insts.push(Instruction::movi(21, m_rows)); // MAC regs[1] = M
+    insts.push(Instruction::movi(24, k_pad as u32)); // MAC regs[5] = K
+    insts.push(Instruction::movi(27, out_lines)); // DMA(5) contiguous line count
+    insts.push(Instruction::movi(29, out_sram_bytes)); // SRAM_08 ch=0xd/0xe len = M*Y
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(39, u32::from(DEP_DMA_STORE)));
+    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
+    insts.push(Instruction::movi(
+        60,
+        batched.r60_override.unwrap_or(default_stride),
+    ));
+    insts.push(Instruction::movi(
+        61,
+        batched.r61_override.unwrap_or(default_stride),
+    ));
+    insts.push(Instruction::movi(63, knobs.r63_batched(m_rows)));
+    insts.push(Instruction::movi(5, 0));
+    if in_is_16 {
+        insts.push(Instruction::movi(20, knobs.reg9_m1(k_tiles)));
+    }
+
+    let p_chunk_max = knobs
+        .max_param_oc_tiles_per_chunk
+        .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
+    let p_base_movi = insts.len();
+    insts.push(Instruction::movi(
+        44,
+        (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    patches.movi(p_addr, p_base_movi);
+    if p_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(44, 44, p_byte_off));
+    }
+
+    let mut global_done = 0usize;
+    while global_done < oc_tiles {
+        let chunk_oc = (oc_tiles - global_done).min(p_chunk_max);
+        let chunk_p_bytes = (chunk_oc * 512) as u32;
+
+        if is_global {
+            let drain_u4 = global_done > 0 || knobs.use_engine_init;
+            if drain_u4 {
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
+                    DEP_SYNC_MAC_OUT,
+                ));
+                insts.push(Instruction::dma_sync(4));
+            }
+            let p_wait = if drain_u4 {
+                DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD
+            } else {
+                DEP_DMA_SYS_LOAD
+            };
+            insts.push(Instruction::movi_pair(41, 42, chunk_oc as u16, 512));
+            insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, p_wait));
+            insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+            insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+            let p_dma = insts.len();
+            insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
+            patches.dma_load(p_addr, p_dma);
+            insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
+            insts.push(Instruction::movi(31, reg0_width_bits));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+                DEP_DMA_SYS_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(1));
+            insts.push(Instruction::movi(62, 0));
+            let p_sync_sig = if global_done > 0 && !act_reload_per_chunk {
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT
+            } else {
+                DEP_SYNC_ACT_MAC
+            };
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                p_sync_sig,
+                DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        } else {
+            if global_done > 0 {
+                insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+                insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
+                    DEP_SYNC_MAC_OUT,
+                ));
+                insts.push(Instruction::dma_sync(4));
+            } else {
+                insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+            }
+            let p_wait = if global_done > 0 {
+                DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD
+            } else {
+                DEP_DMA_SYS_LOAD
+            };
+            let (p_lines, p_line_bytes) = if chunk_oc == 1 {
+                (1u16, 4096u16)
+            } else {
+                (chunk_oc as u16, 512u16)
+            };
+            insts.push(Instruction::movi_pair(41, 42, p_lines, p_line_bytes));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+                p_wait,
+            ));
+            let p_dma = insts.len();
+            insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
+            patches.dma_load(p_addr, p_dma);
+            insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
+            insts.push(Instruction::movi(31, reg0_width_bits));
+            insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+            insts.push(Instruction::movi(62, 0));
+            let p_sync_sig = if global_done > 0 && !act_reload_per_chunk {
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT
+            } else {
+                DEP_SYNC_ACT_MAC
+            };
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                p_sync_sig,
+                DEP_SYNC_ACT_MAC | DEP_DMA_SYS_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(3));
+        }
+
+        let chunk_start = global_done;
+        let chunk_end = global_done + chunk_oc;
+        let mut cur = chunk_start;
+
+        if cur == 0 {
+            let is_last = oc_tiles == 1;
+            emit_one_oc_tile_step_batched(
+                insts,
+                patches,
+                in_addr,
+                w_addr,
+                out_addr,
+                m_rows,
+                k_tiles,
+                &k_chunks,
+                even_total_bytes,
+                act_reload_per_chunk,
+                bits,
+                knobs,
+                0,
+                true,
+                false,
+                is_last,
+                is_global,
+            );
+            cur += 1;
+        } else {
+            let is_last = cur + 1 == oc_tiles;
+            emit_one_oc_tile_step_batched(
+                insts,
+                patches,
+                in_addr,
+                w_addr,
+                out_addr,
+                m_rows,
+                k_tiles,
+                &k_chunks,
+                even_total_bytes,
+                act_reload_per_chunk,
+                bits,
+                knobs,
+                (cur % 2) as u8,
+                false,
+                !act_reload_per_chunk,
+                is_last,
+                is_global,
+            );
+            cur += 1;
+        }
+
+        let reserve_last = usize::from(chunk_end == oc_tiles && cur < chunk_end);
+        let loop_end_raw = chunk_end - reserve_last;
+        if cur < loop_end_raw && (cur % 2 == 1) {
+            emit_one_oc_tile_step_batched(
+                insts,
+                patches,
+                in_addr,
+                w_addr,
+                out_addr,
+                m_rows,
+                k_tiles,
+                &k_chunks,
+                even_total_bytes,
+                act_reload_per_chunk,
+                bits,
+                knobs,
+                1,
+                false,
+                false,
+                false,
+                is_global,
+            );
+            cur += 1;
+        }
+
+        let pairs = (loop_end_raw.saturating_sub(cur)) / 2;
+        if pairs > 0 {
+            let pair_target = (cur + pairs * 2) as u32;
+            insts.push(Instruction::movi(45, pair_target));
+            let loop_pc = (insts.len() * 8) as u32;
+            emit_one_oc_tile_step_batched(
+                insts,
+                patches,
+                in_addr,
+                w_addr,
+                out_addr,
+                m_rows,
+                k_tiles,
+                &k_chunks,
+                even_total_bytes,
+                act_reload_per_chunk,
+                bits,
+                knobs,
+                0,
+                false,
+                false,
+                false,
+                is_global,
+            );
+            emit_one_oc_tile_step_batched(
+                insts,
+                patches,
+                in_addr,
+                w_addr,
+                out_addr,
+                m_rows,
+                k_tiles,
+                &k_chunks,
+                even_total_bytes,
+                act_reload_per_chunk,
+                bits,
+                knobs,
+                1,
+                false,
+                false,
+                false,
+                is_global,
+            );
+            insts.push(Instruction::branch_lt(5, 45, loop_pc));
+            cur += pairs * 2;
+        }
+
+        while cur < chunk_end {
+            let is_last = cur + 1 == oc_tiles;
+            emit_one_oc_tile_step_batched(
+                insts,
+                patches,
+                in_addr,
+                w_addr,
+                out_addr,
+                m_rows,
+                k_tiles,
+                &k_chunks,
+                even_total_bytes,
+                act_reload_per_chunk,
+                bits,
+                knobs,
+                (cur % 2) as u8,
+                false,
+                false,
+                is_last,
+                is_global,
+            );
+            cur += 1;
+        }
+
+        global_done = chunk_end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_single_tile_stream_batched(
+    in_addr: u64,
+    out_addr: u64,
+    w_addr: u64,
+    p_addr: u64,
+    m_rows: u32,
+    bits: u8,
+    knobs: AriesGemmIsaKnobs,
+    batched: &BatchedGemmKnobs,
+) -> (Vec<Instruction>, Vec<RlcPatch>) {
+    let mut insts = Vec::new();
+    let mut patches = GemmPatches::default();
+    emit_prologue(&mut insts, knobs.use_engine_init);
+
+    let in_is_16 = knobs.in_is_16();
+    let in_tile_bytes = knobs.in_tile_bytes();
+    let out_tile_bytes = knobs.out_tile_bytes();
+    let in_bytes = m_rows * in_tile_bytes;
+    let out_bytes = m_rows * out_tile_bytes;
+    let default_stride = m_rows * 64;
+    let r60_val = batched.r60_override.unwrap_or(default_stride);
+    let r61_val = batched.r61_override.unwrap_or(default_stride);
+    let (w_bytes, _reg6_shift, w_reg6) = gemm_weight_mode(bits, knobs);
+
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
+    let p_movi = insts.len();
+    insts.push(Instruction::movi(
+        44,
+        (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::movi_pair(7, 6, 1, 4096));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_SYS_LOAD,
+        DEP_DMA_SYS_LOAD,
+    ));
+    let p_dma = insts.len();
+    insts.push(Instruction::dma_load_1d(44, 22, 7, 6));
+    patches.movi(p_addr, p_movi);
+    patches.dma_load(p_addr, p_dma);
+
+    // Load input activations (multi-line 2D when in_bytes > 4096 to respect AXI4 4 KiB line limit)
+    insts.push(Instruction::movi(43, SRAM_ACT_1A));
+    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+    insts.push(Instruction::movi(38, in_bytes));
+    let in_movi = insts.len();
+    insts.push(Instruction::movi(
+        46,
+        (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+    insts.push(Instruction::movi(54, SRAM_ACT_1A));
+    insts.push(Instruction::movi(56, in_bytes));
+    insts.push(Instruction::movi(62, 0));
+    let (in_lines, in_line_len) = contiguous_dma_2d_shape(in_bytes);
+    if in_lines > 1 {
+        insts.push(Instruction::movi(19, in_line_len));
+        insts.push(Instruction::movi(21, in_lines));
+    }
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+        DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+    ));
+    let in_dma = insts.len();
+    if in_lines > 1 {
+        insts.push(Instruction::dma_2d(0, 46, 19, 19, 21, 43, 19, 8, 0));
+    } else {
+        insts.push(Instruction::dma_load_1d_contig(0, 46, 38, 43));
+    }
+    patches.movi(in_addr, in_movi);
+    patches.dma_load(in_addr, in_dma);
+
+    insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC,
+        DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+    ));
+    insts.push(Instruction::dma_sync(3));
+
+    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    let w_movi = insts.len();
+    insts.push(Instruction::movi(
+        46,
+        (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::movi(42, w_bytes));
+    insts.push(Instruction::movi(43, SRAM_WEIGHT_B0));
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_SYS_LOAD | DEP_MAC1,
+        DEP_DMA_SYS_LOAD | DEP_MAC1,
+    ));
+    let w_dma = insts.len();
+    insts.push(Instruction::dma_load_1d_contig(1, 46, 42, 43));
+    patches.movi(w_addr, w_movi);
+    patches.dma_load(w_addr, w_dma);
+
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+        DEP_SYNC_ACT_MAC,
+    ));
+    insts.push(Instruction::dma_sync(3));
+
+    insts.push(Instruction::movi(36, SRAM_ACT_0A));
+    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
+    insts.push(Instruction::movi(29, out_bytes));
+    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
+
+    insts.push(Instruction::movi(51, 1));
+    insts.push(Instruction::movi(48, SRAM_ACT_1A));
+    insts.push(Instruction::movi(52, in_bytes));
+    insts.push(Instruction::movi(50, 1));
+    insts.push(Instruction::movi(49, SRAM_ACT_0A));
+    insts.push(Instruction::movi(53, out_bytes));
+    insts.push(Instruction::movi(58, SRAM_ACT_1A));
+    insts.push(Instruction::movi(59, SRAM_ACT_0A));
+    insts.push(Instruction::movi(60, r60_val));
+    insts.push(Instruction::movi(61, r61_val));
+    insts.push(Instruction::movi(63, knobs.r63_batched(m_rows)));
+    insts.push(Instruction::movi(5, 0));
+
+    insts.push(Instruction::dep_first(
+        0x9,
+        0,
+        DEP_MAC_ENG,
+        DEP_SYNC_ACT_MAC | DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+    insts.push(Instruction::dep_first(
+        0x5,
+        0,
+        DEP_MAC_ENG,
+        DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_last(
+        0x5,
+        0,
+        DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+        DEP_MAC_ENG,
+    ));
+    insts.push(Instruction::dep_first(
+        0x3,
+        knobs.ch3_commit_flag,
+        DEP_MAC_OUT,
+        DEP_SRAM_REGION | DEP_SYNC_ACT_MAC | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dep_last(
+        0x3,
+        knobs.ch3_commit_flag,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+        DEP_MAC_OUT,
+    ));
+
+    let r_reg9 = if in_is_16 {
+        insts.push(Instruction::movi(30, knobs.reg9_m1(1)));
+        30u8
+    } else {
+        0u8
+    };
+    insts.push(Instruction::movi(31, knobs.reg0_width_bits()));
+    insts.push(Instruction::movi(20, m_rows));
+    insts.push(Instruction::movi(24, 64));
+    insts.push(Instruction::movi(26, w_reg6));
+    insts.push(Instruction::mac_exec_10(
+        [31, 20, 1, 0, 0, 24, 26, 0, 0, r_reg9],
+        0x00,
+    ));
+
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+        DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
+    ));
+    insts.push(Instruction::dma_sync(4));
+
+    insts.push(Instruction::movi(27, u32::from(DEP_DMA_STORE)));
+    let out_movi = insts.len();
+    insts.push(Instruction::movi(
+        47,
+        (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    insts.push(Instruction::sram_region(0xe, 0, 27, 0, 36, 29));
+    insts.push(Instruction::movi(54, SRAM_ACT_0A));
+    insts.push(Instruction::movi(56, out_bytes));
+    insts.push(Instruction::movi(62, 0));
+    let (out_lines, out_line_len) = contiguous_dma_2d_shape(out_bytes);
+    if out_lines > 1 {
+        insts.push(Instruction::movi(19, out_line_len));
+        insts.push(Instruction::movi(21, out_lines));
+    }
+    insts.push(Instruction::dep_first(
+        0x0,
+        0,
+        DEP_DMA_STORE,
+        DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
+    ));
+    let out_dma = insts.len();
+    if out_lines > 1 {
+        insts.push(Instruction::dma_2d(5, 36, 19, 19, 21, 47, 19, 0, 8));
+    } else {
+        insts.push(Instruction::dma_store_1d_contig(36, 29, 47));
+    }
+    patches.movi(out_addr, out_movi);
+    patches.dma_store(out_addr, out_dma);
+
+    emit_epilogue(&mut insts);
+    (insts, patches.finish())
+}
+
+/// Compile a standalone batched (`M >= 1`) ARIES GEMM `.mxq` supporting `Single`, `Global4`, and
+/// `Global8` across both `A8/O8` and `A16/O16` with configurable activation layout and MAC stride
+/// hypotheses (used by Phase G2.0 micro-probes and Phase G2 batched prefill).
+pub fn compile_aries_gemm_batched(
+    spec: &AriesGemmSpec<'_>,
+    batched: &BatchedGemmKnobs,
+) -> crate::Result<MxqFile> {
+    if !matches!(spec.bits, 2 | 4 | 8) {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "unsupported weight bits {} (expected 2, 4, or 8)",
+                spec.bits
+            ),
+        });
+    }
+    if !matches!(spec.knobs.in_act_bits, 8 | 16) || !matches!(spec.knobs.out_act_bits, 8 | 16) {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "unsupported activation widths in={} out={} (expected 8 or 16)",
+                spec.knobs.in_act_bits, spec.knobs.out_act_bits
+            ),
+        });
+    }
+    if spec.knobs.max_param_oc_tiles_per_chunk == 0
+        || spec.knobs.max_param_oc_tiles_per_chunk > MAX_PARAM_OC_TILES_PER_CHUNK
+    {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "max_param_oc_tiles_per_chunk={} out of range 1..={MAX_PARAM_OC_TILES_PER_CHUNK}",
+                spec.knobs.max_param_oc_tiles_per_chunk
+            ),
+        });
+    }
+    if spec.m == 0 || spec.k == 0 || spec.n == 0 {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!("zero GEMM dimension ({}x{}x{})", spec.m, spec.k, spec.n),
+        });
+    }
+    if spec.w_q.len() != spec.n * spec.k || spec.w_scales.len() != spec.n {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: "weight or scale buffer length mismatch".to_string(),
+        });
+    }
+
+    let k_pad = align_up(spec.k, 64);
+    let n_pad = align_up(spec.n, 64);
+    let oc_tiles = n_pad / 64;
+    let k_tiles = k_pad / 64;
+    let bank_interleaved = k_pad >= 128;
+    let (batched_in_bytes, batched_out_bytes) =
+        validate_batched_m_rows(spec.name, spec.m, k_pad, n_pad, spec.knobs)?;
+
+    let effective_mode = match spec.core_mode {
+        CoreMode::Global8 if oc_tiles >= 8 => CoreMode::Global8,
+        CoreMode::Global8 | CoreMode::Global4 if oc_tiles >= 4 => CoreMode::Global4,
+        _ => CoreMode::Single,
+    };
+    let is_single_tile = effective_mode == CoreMode::Single && spec.k <= 64 && spec.n <= 64;
+
+    if !is_single_tile && batched.act_layout == BatchedActLayout::RowMajor && spec.m > 1 {
+        let super_lim = spec.knobs.max_k_tiles_per_super_chunk.max(2);
+        if k_tiles > super_lim || (k_tiles >= 2 && !k_tiles.is_multiple_of(2)) {
+            return Err(TargetError::Lowering {
+                node: spec.name.to_string(),
+                message: format!(
+                    "RowMajor batched GEMM requires K=64 or even K_tiles <= {super_lim} (got K_tiles={k_tiles}); use PlanarTileMajor"
+                ),
+            });
+        }
+    }
+
+    let w_packed = match spec.bits {
+        2 => pack_weights_aries_int2_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        4 => pack_weights_aries_int4_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
+    };
+
+    let (mut p_bytes, base_shift) = if let Some(ref raw_p) = batched.raw_params_override {
+        if raw_p.len() < oc_tiles * 512 {
+            return Err(TargetError::Lowering {
+                node: spec.name.to_string(),
+                message: format!(
+                    "raw_params_override too small: {} < {}",
+                    raw_p.len(),
+                    oc_tiles * 512
+                ),
+            });
+        }
+        (raw_p.clone(), i32::from(raw_p[496]))
+    } else {
+        let bias_vec: Vec<f32> = match spec.bias {
+            Some(b) => b.to_vec(),
+            None => vec![0.0f32; spec.n],
+        };
+        let (mut pb, bs) = if let Some(os) = spec.out_scales {
+            encode_post_mac_params_per_channel(&bias_vec, spec.in_scale, spec.w_scales, os, 1.0)
+        } else {
+            encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
+        };
+        let o16_shift_delta = if spec.knobs.out_is_16() {
+            ARIES_O16_SHIFT_DELTA
+        } else {
+            0
+        };
+        let shift_delta =
+            (spec.knobs.param_shift_offset - ARIES_POST_MAC_SHIFT_OFFSET) + o16_shift_delta;
+        if shift_delta != 0 {
+            for blk in pb.as_chunks_mut::<512>().0 {
+                let shifted = i32::from(blk[496]) + shift_delta;
+                if !(0..=127).contains(&shifted) {
+                    return Err(TargetError::Lowering {
+                        node: spec.name.to_string(),
+                        message: format!("post-MAC byte[496] out of range: {shifted}"),
+                    });
+                }
+                blk[496] = shifted as u8;
+            }
+        }
+        (pb, bs)
+    };
+
+    let p_chunk_max = spec
+        .knobs
+        .max_param_oc_tiles_per_chunk
+        .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
+    let last_chunk_offset = ((oc_tiles.saturating_sub(1)) / p_chunk_max) * p_chunk_max * 512;
+    let min_p_bytes = p_bytes.len().max(last_chunk_offset + 4096);
+    p_bytes.resize(align_up(min_p_bytes, 4096), 0);
+
+    let in_elem_bytes = usize::from(spec.knobs.in_act_bits / 8);
+    let out_elem_bytes = usize::from(spec.knobs.out_act_bits / 8);
+    let mut arena = GemmArena::new();
+    let in_addr = arena.alloc(batched_in_bytes, 4096, 1, spec.name)?;
+    let out_addr = arena.alloc(batched_out_bytes, 4096, 2, spec.name)?;
+    let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
+
+    let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
+        CoreMode::Single => {
+            let w_addr = arena.alloc(w_packed.len(), 4096, 5, spec.name)?;
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6, spec.name)?;
+            (vec![(w_addr, w_packed)], [w_addr; 4], p_addr)
+        }
+        CoreMode::Global4 | CoreMode::Global8 => {
+            let is_global8 = effective_mode == CoreMode::Global8;
+            let n_clusters = if is_global8 { 2usize } else { 1usize };
+            let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+            let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+            let mut w_addrs = [0u64; 4];
+            let mut w_blobs = Vec::with_capacity(4);
+            for (b, slot_addr) in w_addrs.iter_mut().enumerate() {
+                let (tile_lo, tile_hi) = if is_global8 {
+                    (slices[2 * b].0, slices[2 * b + 1].0 + slices[2 * b + 1].1)
+                } else {
+                    (slices[b].0, slices[b].0 + slices[b].1)
+                };
+                let slice_bytes =
+                    w_packed[tile_lo * oc_tile_bytes..tile_hi * oc_tile_bytes].to_vec();
+                let addr = arena.alloc_in_bank(b, slice_bytes.len(), 4096, 5, spec.name)?;
+                *slot_addr = addr;
+                w_blobs.push((addr, slice_bytes));
+            }
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6, spec.name)?;
+            (w_blobs, w_addrs, p_addr)
+        }
+        _ => unreachable!(),
+    };
+
+    type LocFn = fn(u64) -> TargetLoc;
+    struct ExecEntry {
+        blob: BinBlob,
+        patches: Vec<RlcPatch>,
+        blob_addr: u64,
+        blob_slot: u32,
+    }
+    let (cores, data_loc, exec_entries): (Vec<CoreConfig>, LocFn, Vec<ExecEntry>) =
+        match effective_mode {
+            CoreMode::Single => {
+                let w_addr = w_bank_addrs[0];
+                let (insts, patches) = if is_single_tile {
+                    emit_single_tile_stream_batched(
+                        in_addr,
+                        out_addr,
+                        w_addr,
+                        p_addr,
+                        spec.m as u32,
+                        spec.bits,
+                        spec.knobs,
+                        batched,
+                    )
+                } else {
+                    let mut sinsts = Vec::new();
+                    let mut spatches = GemmPatches::default();
+                    emit_prologue(&mut sinsts, spec.knobs.use_engine_init);
+                    emit_general_gemm_batched_body(
+                        &mut sinsts,
+                        &mut spatches,
+                        in_addr,
+                        out_addr,
+                        w_addr,
+                        p_addr,
+                        0,
+                        0,
+                        0,
+                        spec.m as u32,
+                        k_pad,
+                        n_pad,
+                        oc_tiles,
+                        spec.bits,
+                        spec.knobs,
+                        batched,
+                        false,
+                    );
+                    emit_epilogue(&mut sinsts);
+                    (sinsts, spatches.finish())
+                };
+                let isa_bytes = encode_stream(&insts);
+                let isa_len = isa_bytes.len();
+                let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6, spec.name)?;
+                let boot_bytes =
+                    emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
+                        .to_vec();
+                let boot_patch = RlcPatch {
+                    base_addr: isa_addr,
+                    movi_sites: vec![1],
+                    dma_load_sites: vec![6],
+                    dma_store_sites: vec![],
+                };
+                let entries = vec![
+                    ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Instructions,
+                            vec![single_core_loc(isa_addr)],
+                            isa_bytes,
+                        ),
+                        patches,
+                        blob_addr: isa_addr,
+                        blob_slot: 0,
+                    },
+                    ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Bootstrap,
+                            vec![single_core_loc(ARIES_IMEM_C0_LOCAL0)],
+                            boot_bytes,
+                        ),
+                        patches: vec![boot_patch],
+                        blob_addr: ARIES_IMEM_C0_LOCAL0,
+                        blob_slot: 0x14,
+                    },
+                ];
+                (vec![single_core_cfg()], single_core_loc, entries)
+            }
+            CoreMode::Global4 | CoreMode::Global8 => {
+                let is_global8 = effective_mode == CoreMode::Global8;
+                let n_clusters = if is_global8 { 2usize } else { 1usize };
+                let mode_mask: u32 = if is_global8 { 0x04 } else { 0x03 };
+                let isa_slot: u32 = mode_mask;
+                let boot_slot: u32 = 0x10 | mode_mask;
+                let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+                let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+                let mut entries = Vec::with_capacity(n_clusters * 6);
+                let mut core_cfgs = Vec::with_capacity(n_clusters * 5);
+
+                for cl in 0..n_clusters {
+                    let cluster_id = (cl + 1) as u16;
+                    core_cfgs.extend_from_slice(&global_cluster_core_cfgs(cluster_id, mode_mask));
+                    let boot_imem = if cl == 0 {
+                        ARIES_IMEM_C0_GLOBAL
+                    } else {
+                        ARIES_IMEM_C1_GLOBAL
+                    };
+
+                    let mut raw_locals: Vec<(Vec<Instruction>, Vec<RlcPatch>)> =
+                        Vec::with_capacity(4);
+                    for c in 0..4 {
+                        let slice_idx = cl * 4 + c;
+                        let (tile_start, tile_count) = slices[slice_idx];
+                        let w_bank = if is_global8 { slice_idx / 2 } else { slice_idx };
+                        let bank_tile_lo = if is_global8 {
+                            slices[2 * w_bank].0
+                        } else {
+                            slices[w_bank].0
+                        };
+                        let core_w_addr = w_bank_addrs[w_bank];
+                        let out_byte_off =
+                            (tile_start * spec.m * spec.knobs.out_tile_bytes() as usize) as u32;
+                        let w_byte_off = ((tile_start - bank_tile_lo) * oc_tile_bytes) as u32;
+                        let p_byte_off = (tile_start * 512) as u32;
+                        let mut linsts = Vec::new();
+                        let mut lpatches = GemmPatches::default();
+                        emit_global_local_prologue(&mut linsts, spec.knobs.use_engine_init);
+                        emit_general_gemm_batched_body(
+                            &mut linsts,
+                            &mut lpatches,
+                            in_addr,
+                            out_addr,
+                            core_w_addr,
+                            p_addr,
+                            out_byte_off,
+                            w_byte_off,
+                            p_byte_off,
+                            spec.m as u32,
+                            k_pad,
+                            n_pad,
+                            tile_count,
+                            spec.bits,
+                            spec.knobs,
+                            batched,
+                            true,
+                        );
+                        emit_global_local_epilogue(&mut linsts, true);
+                        raw_locals.push((linsts, lpatches.finish()));
+                    }
+
+                    let raw_max_bytes = raw_locals
+                        .iter()
+                        .map(|(ins, _)| ins.len() * 8)
+                        .max()
+                        .unwrap_or(4096);
+                    let common_len = align_up(raw_max_bytes.max(4096), 4096);
+                    let mut local_addrs = [0u64; 4];
+                    for (c, (mut linsts, lp)) in raw_locals.into_iter().enumerate() {
+                        while linsts.len() * 8 < common_len {
+                            linsts.push(Instruction::zero_pad());
+                        }
+                        let lbytes = encode_stream(&linsts);
+                        let laddr = arena.alloc(common_len, 4096, 6, spec.name)?;
+                        local_addrs[c] = laddr;
+                        entries.push(ExecEntry {
+                            blob: BinBlob::new(
+                                BlobKind::Instructions,
+                                vec![global_core_loc(1, mode_mask, laddr)],
+                                lbytes,
+                            ),
+                            patches: lp,
+                            blob_addr: laddr,
+                            blob_slot: isa_slot,
+                        });
+                    }
+
+                    let (ginsts, gpatches) = emit_global_controller_stream(
+                        &local_addrs,
+                        common_len,
+                        Some((p_addr, p_bytes.len())),
+                        is_global8,
+                        cl,
+                    );
+                    let gbytes = encode_stream(&ginsts);
+                    let glen = gbytes.len();
+                    let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6, spec.name)?;
+                    entries.push(ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Instructions,
+                            vec![global_core_loc(1, mode_mask, gaddr)],
+                            gbytes,
+                        ),
+                        patches: gpatches,
+                        blob_addr: gaddr,
+                        blob_slot: isa_slot,
+                    });
+
+                    let boot_bytes =
+                        emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true)
+                            .to_vec();
+                    let boot_patch = RlcPatch {
+                        base_addr: gaddr,
+                        movi_sites: vec![1],
+                        dma_load_sites: vec![6],
+                        dma_store_sites: vec![],
+                    };
+                    entries.push(ExecEntry {
+                        blob: BinBlob::new(
+                            BlobKind::Bootstrap,
+                            vec![global_core_loc(1, mode_mask, boot_imem)],
+                            boot_bytes,
+                        ),
+                        patches: vec![boot_patch],
+                        blob_addr: boot_imem,
+                        blob_slot: boot_slot,
+                    });
+                }
+
+                let mk_data_loc: LocFn = if is_global8 {
+                    |addr| global_core_loc(1, 0x04, addr)
+                } else {
+                    |addr| global_core_loc(1, 0x03, addr)
+                };
+                (core_cfgs, mk_data_loc, entries)
+            }
+            _ => unreachable!(),
+        };
+
+    let params_blob_idx = w_blobs_raw.len();
+    let mut blobs: Vec<BinBlob> = w_blobs_raw
+        .into_iter()
+        .map(|(addr, bytes)| BinBlob::new(BlobKind::Weights, vec![data_loc(addr)], bytes))
+        .collect();
+    blobs.push(BinBlob::new(
+        BlobKind::Params,
+        vec![data_loc(p_addr)],
+        p_bytes,
+    ));
+
+    let tail = if spec.mxq_version >= 8 {
+        let mut inb = Vec::with_capacity(exec_entries.len());
+        for entry in exec_entries {
+            inb.push(InbEntry {
+                blob: entry.blob,
+                regions: arena.regions.clone(),
+                patches: entry.patches,
+                variant_id: 0,
+            });
+        }
+        let ivg_mode_id: u32 = match effective_mode {
+            CoreMode::Global8 | CoreMode::All => 0x84,
+            CoreMode::Global4 => 0x83,
+            CoreMode::Multi => 0x81,
+            CoreMode::Single => 0x80,
+        };
+        TailSection::V8InbIvg {
+            inb,
+            ivg: vec![IvgMode {
+                mode_id: ivg_mode_id,
+                variants: vec![IvgVariant {
+                    name: format!("prefill_m{}", spec.m),
+                    variant_idx: 0,
+                    meta: [0, 0, 0, 0],
+                    conds: vec![],
+                }],
+            }],
+        }
+    } else {
+        let mut rlc_groups = Vec::with_capacity(exec_entries.len());
+        for entry in exec_entries {
+            blobs.push(entry.blob);
+            rlc_groups.push(RlcGroup {
+                regions: arena.regions.clone(),
+                patches: entry.patches,
+                target_blobs: vec![RlcTargetBlob {
+                    blob_addr: entry.blob_addr,
+                    blob_slot: entry.blob_slot,
+                }],
+            });
+        }
+        TailSection::V7Rlc(rlc_groups)
+    };
+
+    let in_hwc = [spec.m as u32, 1, spec.k as u32];
+    let in_hwc_pad = [spec.m as u32, 1, (k_pad * in_elem_bytes) as u32];
+    let out_hwc = [spec.m as u32, 1, spec.n as u32];
+    let out_hwc_pad = [spec.m as u32, 1, (n_pad * out_elem_bytes) as u32];
+    let in_map_len = if spec.knobs.in_is_16() {
+        in_hwc_pad[2]
+    } else {
+        in_hwc[2]
+    };
+    let out_map_len = if spec.knobs.out_is_16() {
+        out_hwc_pad[2]
+    } else {
+        out_hwc[2]
+    };
+
+    let mut ipt = TensorDesc {
+        name: "input".to_string(),
+        locs: vec![data_loc(in_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: 0x0002,
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: in_hwc,
+        logical_shape: in_hwc,
+        padded_shape: in_hwc_pad,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: vec![spec.in_scale],
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            in_hwc[0],
+            in_hwc[1],
+            in_hwc_pad[1],
+            in_map_len,
+        )),
+    };
+    ipt.recompute_checksums();
+
+    let mut opt = TensorDesc {
+        name: "output".to_string(),
+        locs: vec![data_loc(out_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: if spec.out_scales.is_some() {
+            0x0003
+        } else {
+            0x0002
+        },
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: out_hwc,
+        logical_shape: out_hwc,
+        padded_shape: out_hwc_pad,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: match spec.out_scales {
+            Some(os) => os.to_vec(),
+            None => vec![spec.out_scale],
+        },
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            out_hwc[0],
+            out_hwc[1],
+            out_hwc_pad[1],
+            out_map_len,
+        )),
+    };
+    opt.recompute_checksums();
+
+    let sim_plan = SimPlan {
+        paired_shifts: true,
+        in_act_bits: spec.knobs.in_act_bits,
+        out_act_bits: spec.knobs.out_act_bits,
+        input_vid: 0,
+        output_vid: 1,
+        output_vids: vec![1],
+        addresses: vec![],
+        input_shape: vec![spec.m, spec.k],
+        output_shape: vec![spec.m, spec.n],
+        input_scale: spec.in_scale,
+        output_scale: spec.out_scale,
+        params_blob_idx: Some(params_blob_idx),
+        lut_blob_idx: None,
+        ops: vec![SimOp {
+            name: spec.name.to_string(),
+            inputs: vec![0],
+            output: 1,
+            out_shape: vec![spec.m, spec.n],
+            in_scale: spec.in_scale,
+            out_scale: spec.out_scale,
+            kind: SimOpKind::Linear {
+                weight_blob_idx: 0,
+                param_byte_offset: 0,
+                base_shift,
+                lut_byte_offset: None,
+                oc: spec.n,
+                ic: spec.k,
+                bits: spec.bits,
+                bank_interleaved,
+                act: FusedAct::None,
+                w_scales: spec.w_scales.to_vec(),
+                smooth_scales: None,
+            },
+        }],
+    };
+
+    let mma_json = serde_json::json!({
+        "info": {
+            "infTypeMap": { "sg1": "Deeplearning" },
+            "layerOrder": ["sg1"],
+            "modelInputList": ["input"],
+            "modelOutputList": ["output"],
+            "opset": 17,
+            "recurrentStates": {},
+            "source": "mxcc-llm",
+            "srcShapeMap": {
+                "input": [1, in_hwc[0], in_hwc[1], in_hwc[2]],
+                "output": [1, out_hwc[0], out_hwc[1], out_hwc[2]],
+            },
+            "projectionName": spec.name,
+        },
+        "provenance": {
+            "compiler": "aries-open-compiler/mxcc",
+            "version": "0.1.0",
+            "targetDevice": "aries-rb",
+            "bits": spec.bits,
+            "mode": format!("{effective_mode:?}"),
+            "batched_m": spec.m,
+            "act_layout": format!("{:?}", batched.act_layout),
+        },
+        "sg1": {
+            "bundleIndex": 0,
+            "inputList": ["input"],
+            "isUnsupported": false,
+            "layerName": "sg1",
+            "layerType": "DeepLearning",
+            "outputList": ["output"],
+            "removeActList": [],
+        },
+        "mxcc_sim": sim_plan,
+    });
+
+    let mut file = MxqFile {
+        header: MxqHeader {
+            reserved0: 0,
+            format_version: spec.mxq_version,
+            target_arch: TARGET_ARCH_ARIES_RB,
+            compiler_patch: 0,
+            compiler_minor: 1,
+            compiler_major: 0,
+            flags: 0,
+            file_checksum: 0,
+            components: vec![
+                ComponentRev {
+                    name: "aries-open-compiler".to_string(),
+                    git_rev: *b"00000003",
+                },
+                ComponentRev {
+                    name: "mxcc-container".to_string(),
+                    git_rev: *b"00000003",
+                },
+            ],
+        },
+        mma: vec![MmaEntry::from_json(0x1fe0, &mma_json)],
+        gcx: if spec.mxq_version >= 8 {
+            Some([0u8; 20])
+        } else {
+            None
+        },
+        bundles: vec![Bundle {
+            mta: [0, 0],
+            cores,
+            inputs: vec![ipt],
+            outputs: vec![opt],
+            sql: vec![],
+            blobs,
+            rmi: vec![
+                RmiEntry {
+                    id: 16,
+                    index: 0,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+                RmiEntry {
+                    id: 17,
+                    index: 1,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+            ],
+            cad: vec![],
+            tail,
+        }],
+    };
+    file.recompute_checksums();
+    Ok(file)
+}
+
+/// Compile a multi-variant MXQv8 ARIES GEMM container (`decode_m1` + one or more `prefill_m{M}`
+/// batched variants) sharing a single resident 1-bank (`Single`) or 4-bank (`Global4`/`Global8`)
+/// `@WEG` weight payload and shared `0xFF44` parameter blob with zero duplicate weight bytes.
+///
+/// The shared `@IPT`/`@OPT` tensor descriptors retain the `M = 1` decode row contract while the
+/// input/output DDR regions are sized for `max_m = max(1, prefill_rows)` rows. Each `@IVG` variant
+/// selects its exact row count via `(cond_type=3, axis=8193, op=5, value=rows)` and its layout is
+/// recorded in `@MMA.mxcc_sim.gemm_variants_v1`.
+pub fn compile_aries_gemm_variants(
+    spec: &AriesGemmSpec<'_>,
+    prefill_rows: &[usize],
+    batched: BatchedGemmKnobs,
+) -> crate::Result<MxqFile> {
+    if spec.m != 1 {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "compile_aries_gemm_variants requires decode base spec.m == 1, got {}",
+                spec.m
+            ),
+        });
+    }
+    if spec.mxq_version < 8 {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "compile_aries_gemm_variants requires MXQv8 (@INB/@IVG), got v{}",
+                spec.mxq_version
+            ),
+        });
+    }
+    if spec.bias.is_some() {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: "compile_aries_gemm_variants requires zero MAC bias for independent per-row dynamic scaling".to_string(),
+        });
+    }
+    if prefill_rows.is_empty() {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: "compile_aries_gemm_variants requires at least one prefill_rows > 1"
+                .to_string(),
+        });
+    }
+    let mut prev_m = 1usize;
+    for &m in prefill_rows {
+        if m <= prev_m {
+            return Err(TargetError::Lowering {
+                node: spec.name.to_string(),
+                message: format!(
+                    "prefill_rows must be strictly increasing and > 1, got {prefill_rows:?}"
+                ),
+            });
+        }
+        prev_m = m;
+    }
+    let max_m = *prefill_rows.last().unwrap();
+
+    if spec.k == 0 || spec.n == 0 || !matches!(spec.bits, 2 | 4 | 8) {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "invalid GEMM spec: m={} k={} n={} bits={}",
+                spec.m, spec.k, spec.n, spec.bits
+            ),
+        });
+    }
+    if spec.w_q.len() != spec.n * spec.k || spec.w_scales.len() != spec.n {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "weight/scale shape mismatch: w_q={} (expected {}), w_scales={} (expected {})",
+                spec.w_q.len(),
+                spec.n * spec.k,
+                spec.w_scales.len(),
+                spec.n
+            ),
+        });
+    }
+    if let Some(os) = spec.out_scales
+        && os.len() != spec.n
+    {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "out_scales length mismatch: got {}, expected {}",
+                os.len(),
+                spec.n
+            ),
+        });
+    }
+    if !matches!(spec.knobs.in_act_bits, 8 | 16) || !matches!(spec.knobs.out_act_bits, 8 | 16) {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "unsupported activation widths: in={} out={} (expected 8 or 16)",
+                spec.knobs.in_act_bits, spec.knobs.out_act_bits
+            ),
+        });
+    }
+
+    let k_pad = align_up(spec.k, 64);
+    let n_pad = align_up(spec.n, 64);
+    let k_tiles = k_pad / 64;
+    let oc_tiles = n_pad / 64;
+    let mut max_in_bytes = 0usize;
+    let mut max_out_bytes = 0usize;
+    for &m in prefill_rows {
+        let (ib, ob) = validate_batched_m_rows(spec.name, m, k_pad, n_pad, spec.knobs)?;
+        max_in_bytes = max_in_bytes.max(ib);
+        max_out_bytes = max_out_bytes.max(ob);
+    }
+    let effective_mode = match spec.core_mode {
+        CoreMode::Global8 if oc_tiles >= 8 => CoreMode::Global8,
+        CoreMode::Global8 | CoreMode::Global4 if oc_tiles >= 4 => CoreMode::Global4,
+        CoreMode::Global8 | CoreMode::Global4 | CoreMode::Single | CoreMode::Multi => {
+            CoreMode::Single
+        }
+        CoreMode::All => {
+            return Err(TargetError::Lowering {
+                node: spec.name.to_string(),
+                message: "compile_aries_gemm_variants does not support CoreMode::All".to_string(),
+            });
+        }
+    };
+    let is_single_tile = effective_mode == CoreMode::Single && k_tiles == 1 && oc_tiles == 1;
+    let bank_interleaved = !is_single_tile && k_tiles >= 2;
+
+    // 1. Pack 0xFF4C weights ONCE (shared across all variants; 0 duplicate bytes).
+    let w_packed = match spec.bits {
+        2 => pack_weights_aries_int2_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        4 => pack_weights_aries_int4_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
+    };
+
+    // 2. Encode 0xFF44 post-MAC parameters ONCE (shared across all variants).
+    let bias_vec = vec![0.0f32; spec.n];
+    let (mut p_bytes, base_shift) = if let Some(os) = spec.out_scales {
+        encode_post_mac_params_per_channel(&bias_vec, spec.in_scale, spec.w_scales, os, 1.0)
+    } else {
+        encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
+    };
+    let o16_shift_delta = if spec.knobs.out_is_16() {
+        ARIES_O16_SHIFT_DELTA
+    } else {
+        0
+    };
+    let shift_delta =
+        (spec.knobs.param_shift_offset - ARIES_POST_MAC_SHIFT_OFFSET) + o16_shift_delta;
+    if shift_delta != 0 {
+        for blk in p_bytes.as_chunks_mut::<512>().0 {
+            let cur = i32::from(blk[496]);
+            let shifted = cur + shift_delta;
+            if !(0..=127).contains(&shifted) {
+                return Err(TargetError::Lowering {
+                    node: spec.name.to_string(),
+                    message: format!(
+                        "A16/O16 shift adjustment out of range: byte[496]={cur} + delta={shift_delta} = {shifted}"
+                    ),
+                });
+            }
+            blk[496] = shifted as u8;
+        }
+    }
+    let p_chunk_max = spec
+        .knobs
+        .max_param_oc_tiles_per_chunk
+        .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
+    let last_chunk_offset = ((oc_tiles.saturating_sub(1)) / p_chunk_max) * p_chunk_max * 512;
+    let min_p_bytes = p_bytes.len().max(last_chunk_offset + 4096);
+    p_bytes.resize(align_up(min_p_bytes, 4096), 0);
+
+    // 3. Allocate shared I/O (sized for max_m rows), 1-bank or 4-bank weights, and params ONCE.
+    let in_elem_bytes = usize::from(spec.knobs.in_act_bits / 8);
+    let out_elem_bytes = usize::from(spec.knobs.out_act_bits / 8);
+    let mut arena = GemmArena::new();
+    let in_addr = arena.alloc(max_in_bytes, 4096, 1, spec.name)?;
+    let out_addr = arena.alloc(max_out_bytes, 4096, 2, spec.name)?;
+    let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
+
+    let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
+        CoreMode::Single => {
+            let w_addr = arena.alloc(w_packed.len(), 4096, 5, spec.name)?;
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6, spec.name)?;
+            (vec![(w_addr, w_packed)], [w_addr; 4], p_addr)
+        }
+        CoreMode::Global4 | CoreMode::Global8 => {
+            let is_global8 = effective_mode == CoreMode::Global8;
+            let n_clusters = if is_global8 { 2usize } else { 1usize };
+            let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+            let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+            let mut w_addrs = [0u64; 4];
+            let mut w_blobs = Vec::with_capacity(4);
+            for (b, slot_addr) in w_addrs.iter_mut().enumerate() {
+                let (tile_lo, tile_hi) = if is_global8 {
+                    (slices[2 * b].0, slices[2 * b + 1].0 + slices[2 * b + 1].1)
+                } else {
+                    (slices[b].0, slices[b].0 + slices[b].1)
+                };
+                let slice_bytes =
+                    w_packed[tile_lo * oc_tile_bytes..tile_hi * oc_tile_bytes].to_vec();
+                let addr = arena.alloc_in_bank(b, slice_bytes.len(), 4096, 5, spec.name)?;
+                *slot_addr = addr;
+                w_blobs.push((addr, slice_bytes));
+            }
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6, spec.name)?;
+            (w_blobs, w_addrs, p_addr)
+        }
+        _ => unreachable!(),
+    };
+    let shared_region_count = arena.regions.len();
+
+    type LocFn = fn(u64) -> TargetLoc;
+    let (cores, data_loc): (Vec<CoreConfig>, LocFn) = match effective_mode {
+        CoreMode::Single => (vec![single_core_cfg()], single_core_loc),
+        CoreMode::Global4 => (global_cluster_core_cfgs(1, 0x03).to_vec(), |addr| {
+            global_core_loc(1, 0x03, addr)
+        }),
+        CoreMode::Global8 => {
+            let mut c = Vec::with_capacity(10);
+            c.extend_from_slice(&global_cluster_core_cfgs(1, 0x04));
+            c.extend_from_slice(&global_cluster_core_cfgs(2, 0x04));
+            (c, |addr| global_core_loc(1, 0x04, addr))
+        }
+        _ => unreachable!(),
+    };
+
+    // 4. Emit variant 0 (decode M=1) + variants 1.. (batched prefill M>1) into @INB + @IVG.
+    let mut variant_rows_list: Vec<usize> = Vec::with_capacity(1 + prefill_rows.len());
+    variant_rows_list.push(1);
+    variant_rows_list.extend_from_slice(prefill_rows);
+
+    let mut inb: Vec<InbEntry> = Vec::new();
+    let mut ivg_variants: Vec<IvgVariant> = Vec::with_capacity(variant_rows_list.len());
+    let mut meta_variants: Vec<serde_json::Value> = Vec::with_capacity(variant_rows_list.len());
+
+    let effective_batched_layout = batched.act_layout;
+    let effective_batched = BatchedGemmKnobs {
+        act_layout: effective_batched_layout,
+        ..batched
+    };
+    let batched_layout_tag = match effective_batched_layout {
+        BatchedActLayout::PlanarTileMajor => "planar_tile_major",
+        BatchedActLayout::RowMajor => "row_major",
+        BatchedActLayout::ParityChunkRow => "parity_chunk_row",
+        BatchedActLayout::TileMajor => "tile_major",
+    };
+
+    for (vi, &m_rows) in variant_rows_list.iter().enumerate() {
+        let variant_id = vi as u32;
+        let var_reg_start = arena.regions.len();
+        let mut var_blobs: Vec<(BinBlob, Vec<RlcPatch>)> = Vec::new();
+
+        match effective_mode {
+            CoreMode::Single => {
+                let w_addr = w_bank_addrs[0];
+                let (insts, patches) = if m_rows == 1 {
+                    if is_single_tile {
+                        emit_single_tile_stream(
+                            in_addr, out_addr, w_addr, p_addr, 1, spec.bits, spec.knobs,
+                        )
+                    } else {
+                        emit_general_gemm_m1_stream(
+                            in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, spec.bits, spec.knobs,
+                        )
+                    }
+                } else if is_single_tile {
+                    emit_single_tile_stream_batched(
+                        in_addr,
+                        out_addr,
+                        w_addr,
+                        p_addr,
+                        m_rows as u32,
+                        spec.bits,
+                        spec.knobs,
+                        &effective_batched,
+                    )
+                } else {
+                    let mut sinsts = Vec::new();
+                    let mut spatches = GemmPatches::default();
+                    emit_prologue(&mut sinsts, spec.knobs.use_engine_init);
+                    emit_general_gemm_batched_body(
+                        &mut sinsts,
+                        &mut spatches,
+                        in_addr,
+                        out_addr,
+                        w_addr,
+                        p_addr,
+                        0,
+                        0,
+                        0,
+                        m_rows as u32,
+                        k_pad,
+                        n_pad,
+                        oc_tiles,
+                        spec.bits,
+                        spec.knobs,
+                        &effective_batched,
+                        false,
+                    );
+                    emit_epilogue(&mut sinsts);
+                    (sinsts, spatches.finish())
+                };
+                let isa_bytes = encode_stream(&insts);
+                let isa_len = isa_bytes.len();
+                let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6, spec.name)?;
+                let boot_bytes =
+                    emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
+                        .to_vec();
+                let boot_patch = RlcPatch {
+                    base_addr: isa_addr,
+                    movi_sites: vec![1],
+                    dma_load_sites: vec![6],
+                    dma_store_sites: vec![],
+                };
+                var_blobs.push((
+                    BinBlob::new(
+                        BlobKind::Instructions,
+                        vec![single_core_loc(isa_addr)],
+                        isa_bytes,
+                    ),
+                    patches,
+                ));
+                var_blobs.push((
+                    BinBlob::new(
+                        BlobKind::Bootstrap,
+                        vec![single_core_loc(ARIES_IMEM_C0_LOCAL0)],
+                        boot_bytes,
+                    ),
+                    vec![boot_patch],
+                ));
+            }
+            CoreMode::Global4 | CoreMode::Global8 => {
+                let is_global8 = effective_mode == CoreMode::Global8;
+                let n_clusters = if is_global8 { 2usize } else { 1usize };
+                let mode_mask: u32 = if is_global8 { 0x04 } else { 0x03 };
+                let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+                let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+
+                for cl in 0..n_clusters {
+                    let boot_imem = if cl == 0 {
+                        ARIES_IMEM_C0_GLOBAL
+                    } else {
+                        ARIES_IMEM_C1_GLOBAL
+                    };
+                    let mut raw_locals: Vec<(Vec<Instruction>, Vec<RlcPatch>)> =
+                        Vec::with_capacity(4);
+                    for c in 0..4 {
+                        let slice_idx = cl * 4 + c;
+                        let (tile_start, tile_count) = slices[slice_idx];
+                        let w_bank = if is_global8 { slice_idx / 2 } else { slice_idx };
+                        let bank_tile_lo = if is_global8 {
+                            slices[2 * w_bank].0
+                        } else {
+                            slices[w_bank].0
+                        };
+                        let core_w_addr = w_bank_addrs[w_bank];
+                        let out_byte_off =
+                            (tile_start * m_rows * spec.knobs.out_tile_bytes() as usize) as u32;
+                        let w_byte_off = ((tile_start - bank_tile_lo) * oc_tile_bytes) as u32;
+                        let p_byte_off = (tile_start * 512) as u32;
+                        let mut linsts = Vec::new();
+                        let mut lpatches = GemmPatches::default();
+                        emit_global_local_prologue(&mut linsts, spec.knobs.use_engine_init);
+                        if m_rows == 1 {
+                            emit_general_gemm_m1_body(
+                                &mut linsts,
+                                &mut lpatches,
+                                in_addr,
+                                out_addr,
+                                core_w_addr,
+                                p_addr,
+                                out_byte_off,
+                                w_byte_off,
+                                p_byte_off,
+                                k_pad,
+                                tile_count,
+                                spec.bits,
+                                spec.knobs,
+                                true,
+                            );
+                        } else {
+                            emit_general_gemm_batched_body(
+                                &mut linsts,
+                                &mut lpatches,
+                                in_addr,
+                                out_addr,
+                                core_w_addr,
+                                p_addr,
+                                out_byte_off,
+                                w_byte_off,
+                                p_byte_off,
+                                m_rows as u32,
+                                k_pad,
+                                n_pad,
+                                tile_count,
+                                spec.bits,
+                                spec.knobs,
+                                &effective_batched,
+                                true,
+                            );
+                        }
+                        emit_global_local_epilogue(&mut linsts, true);
+                        raw_locals.push((linsts, lpatches.finish()));
+                    }
+
+                    let raw_max_bytes = raw_locals
+                        .iter()
+                        .map(|(ins, _)| ins.len() * 8)
+                        .max()
+                        .unwrap_or(4096);
+                    let common_len = align_up(raw_max_bytes.max(4096), 4096);
+                    let mut local_addrs = [0u64; 4];
+                    for (c, (mut linsts, lp)) in raw_locals.into_iter().enumerate() {
+                        while linsts.len() * 8 < common_len {
+                            linsts.push(Instruction::zero_pad());
+                        }
+                        let lbytes = encode_stream(&linsts);
+                        let laddr = arena.alloc(common_len, 4096, 6, spec.name)?;
+                        local_addrs[c] = laddr;
+                        var_blobs.push((
+                            BinBlob::new(
+                                BlobKind::Instructions,
+                                vec![global_core_loc(1, mode_mask, laddr)],
+                                lbytes,
+                            ),
+                            lp,
+                        ));
+                    }
+
+                    let (ginsts, gpatches) = emit_global_controller_stream(
+                        &local_addrs,
+                        common_len,
+                        Some((p_addr, p_bytes.len())),
+                        is_global8,
+                        cl,
+                    );
+                    let gbytes = encode_stream(&ginsts);
+                    let glen = gbytes.len();
+                    let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6, spec.name)?;
+                    var_blobs.push((
+                        BinBlob::new(
+                            BlobKind::Instructions,
+                            vec![global_core_loc(1, mode_mask, gaddr)],
+                            gbytes,
+                        ),
+                        gpatches,
+                    ));
+
+                    let boot_bytes =
+                        emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true)
+                            .to_vec();
+                    let boot_patch = RlcPatch {
+                        base_addr: gaddr,
+                        movi_sites: vec![1],
+                        dma_load_sites: vec![6],
+                        dma_store_sites: vec![],
+                    };
+                    var_blobs.push((
+                        BinBlob::new(
+                            BlobKind::Bootstrap,
+                            vec![global_core_loc(1, mode_mask, boot_imem)],
+                            boot_bytes,
+                        ),
+                        vec![boot_patch],
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        let mut var_regions =
+            Vec::with_capacity(shared_region_count + (arena.regions.len() - var_reg_start));
+        var_regions.extend_from_slice(&arena.regions[..shared_region_count]);
+        var_regions.extend_from_slice(&arena.regions[var_reg_start..]);
+        for (blob, patches) in var_blobs {
+            inb.push(InbEntry {
+                blob,
+                regions: var_regions.clone(),
+                patches,
+                variant_id,
+            });
+        }
+
+        let vname = if m_rows == 1 {
+            "decode_m1".to_string()
+        } else {
+            format!("prefill_m{m_rows}")
+        };
+        let layout_tag = if m_rows == 1 {
+            "row_major"
+        } else {
+            batched_layout_tag
+        };
+        ivg_variants.push(IvgVariant {
+            name: vname,
+            variant_idx: variant_id,
+            meta: [0, 0, 0, 0],
+            conds: vec![IvgCond {
+                cond_type: 3,
+                axis: 8193,
+                op: 5,
+                value: m_rows as u64,
+            }],
+        });
+        let out_layout_tag = if m_rows == 1 {
+            "row_major"
+        } else {
+            "planar_per_oc_tile"
+        };
+        let var_k_super_lim = if m_rows == 1 {
+            spec.knobs.max_k_tiles_per_super_chunk.max(2) as u32
+        } else {
+            batched_super_chunk_lim(
+                m_rows as u32,
+                spec.knobs.in_tile_bytes(),
+                spec.knobs.max_k_tiles_per_super_chunk,
+            )
+        };
+        meta_variants.push(serde_json::json!({
+            "id": variant_id,
+            "rows": m_rows,
+            "input_layout": layout_tag,
+            "output_layout": out_layout_tag,
+            "k_super_lim": var_k_super_lim,
+        }));
+    }
+
+    let params_blob_idx = w_blobs_raw.len();
+    let mut blobs: Vec<BinBlob> = w_blobs_raw
+        .into_iter()
+        .map(|(addr, bytes)| BinBlob::new(BlobKind::Weights, vec![data_loc(addr)], bytes))
+        .collect();
+    blobs.push(BinBlob::new(
+        BlobKind::Params,
+        vec![data_loc(p_addr)],
+        p_bytes,
+    ));
+
+    let ivg_mode_id: u32 = match effective_mode {
+        CoreMode::Global8 | CoreMode::All => 0x84,
+        CoreMode::Global4 => 0x83,
+        CoreMode::Multi => 0x81,
+        CoreMode::Single => 0x80,
+    };
+    let tail = TailSection::V8InbIvg {
+        inb,
+        ivg: vec![IvgMode {
+            mode_id: ivg_mode_id,
+            variants: ivg_variants,
+        }],
+    };
+
+    // Decode-compatible [1, 1, K] / [1, 1, N] shared tensor descriptors.
+    let in_hwc = [1u32, 1, spec.k as u32];
+    let in_hwc_pad = [1u32, 1, (k_pad * in_elem_bytes) as u32];
+    let out_hwc = [1u32, 1, spec.n as u32];
+    let out_hwc_pad = [1u32, 1, (n_pad * out_elem_bytes) as u32];
+    let in_map_len = if spec.knobs.in_is_16() {
+        in_hwc_pad[2]
+    } else {
+        in_hwc[2]
+    };
+    let out_map_len = if spec.knobs.out_is_16() {
+        out_hwc_pad[2]
+    } else {
+        out_hwc[2]
+    };
+
+    let mut ipt = TensorDesc {
+        name: "input".to_string(),
+        locs: vec![data_loc(in_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: 0x0002,
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: in_hwc,
+        logical_shape: in_hwc,
+        padded_shape: in_hwc_pad,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: vec![spec.in_scale],
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            in_hwc[0],
+            in_hwc[1],
+            in_hwc_pad[1],
+            in_map_len,
+        )),
+    };
+    ipt.recompute_checksums();
+
+    let mut opt = TensorDesc {
+        name: "output".to_string(),
+        locs: vec![data_loc(out_addr)],
+        u0: 0,
+        u1: 0,
+        tensor_flags: if spec.out_scales.is_some() {
+            0x0003
+        } else {
+            0x0002
+        },
+        dtype_code: 7,
+        layout_ver: 1,
+        orig_shape: out_hwc,
+        logical_shape: out_hwc,
+        padded_shape: out_hwc_pad,
+        dynamic_axes: [-1, -1, -1],
+        quant_mode: 0,
+        scales: spec
+            .out_scales
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![spec.out_scale]),
+        scales_checksum: 0,
+        zero_points: vec![],
+        zp_checksum: 0,
+        copy_map: Some(ScatterGatherMap::build_nhwc_row_map(
+            out_hwc[0],
+            out_hwc[1],
+            out_hwc_pad[1],
+            out_map_len,
+        )),
+    };
+    opt.recompute_checksums();
+
+    let sim_plan = SimPlan {
+        paired_shifts: true,
+        in_act_bits: spec.knobs.in_act_bits,
+        out_act_bits: spec.knobs.out_act_bits,
+        input_vid: 0,
+        output_vid: 1,
+        output_vids: vec![1],
+        addresses: vec![],
+        input_shape: vec![1, spec.k],
+        output_shape: vec![1, spec.n],
+        input_scale: spec.in_scale,
+        output_scale: spec.out_scale,
+        params_blob_idx: Some(params_blob_idx),
+        lut_blob_idx: None,
+        ops: vec![SimOp {
+            name: spec.name.to_string(),
+            inputs: vec![0],
+            output: 1,
+            out_shape: vec![1, spec.n],
+            in_scale: spec.in_scale,
+            out_scale: spec.out_scale,
+            kind: SimOpKind::Linear {
+                weight_blob_idx: 0,
+                param_byte_offset: 0,
+                base_shift,
+                lut_byte_offset: None,
+                oc: spec.n,
+                ic: spec.k,
+                bits: spec.bits,
+                bank_interleaved,
+                act: FusedAct::None,
+                w_scales: spec.w_scales.to_vec(),
+                smooth_scales: None,
+            },
+        }],
+    };
+    let mut sim_val = serde_json::to_value(&sim_plan).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = sim_val.as_object_mut() {
+        obj.insert(
+            "gemm_variants_v1".to_string(),
+            serde_json::json!({
+                "max_rows": max_m,
+                "k_super_lim": spec.knobs.max_k_tiles_per_super_chunk.max(2),
+                "variants": meta_variants,
+            }),
+        );
+    }
+
+    let mma_json = serde_json::json!({
+        "info": {
+            "infTypeMap": { "sg1": "Deeplearning" },
+            "layerOrder": ["sg1"],
+            "modelInputList": ["input"],
+            "modelOutputList": ["output"],
+            "opset": 17,
+            "recurrentStates": {},
+            "source": "mxcc-llm",
+            "srcShapeMap": {
+                "input": [1, in_hwc[0], in_hwc[1], in_hwc[2]],
+                "output": [1, out_hwc[0], out_hwc[1], out_hwc[2]],
+            },
+            "projectionName": spec.name,
+        },
+        "sg1": {
+            "bundleIndex": 0,
+            "inputList": ["input"],
+            "isUnsupported": false,
+            "layerName": "sg1",
+            "layerType": "DeepLearning",
+            "outputList": ["output"],
+            "removeActList": [],
+        },
+        "mxcc_sim": sim_val,
+    });
+
+    let mut file = MxqFile {
+        header: MxqHeader {
+            reserved0: 0,
+            format_version: spec.mxq_version,
+            target_arch: TARGET_ARCH_ARIES_RB,
+            compiler_patch: 0,
+            compiler_minor: 1,
+            compiler_major: 0,
+            flags: 0,
+            file_checksum: 0,
+            components: vec![
+                ComponentRev {
+                    name: "aries-open-compiler".to_string(),
+                    git_rev: *b"00000003",
+                },
+                ComponentRev {
+                    name: "mxcc-container".to_string(),
+                    git_rev: *b"00000003",
+                },
+            ],
+        },
+        mma: vec![MmaEntry::from_json(0x1fe0, &mma_json)],
+        gcx: Some([0u8; 20]),
+        bundles: vec![Bundle {
+            mta: [0, 0],
+            cores,
+            inputs: vec![ipt],
+            outputs: vec![opt],
+            sql: vec![],
+            blobs,
+            rmi: vec![
+                RmiEntry {
+                    id: 16,
+                    index: 0,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+                RmiEntry {
+                    id: 17,
+                    index: 1,
+                    scale: 1.0,
+                    zero_point: 0,
+                },
+            ],
+            cad: vec![],
+            tail,
+        }],
+    };
+    file.recompute_checksums();
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3044,5 +5983,108 @@ mod tests {
                 other => panic!("expected V8InbIvg tail, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn batched_gemm_rejects_actsram_overflow_and_invalid_rows() {
+        let k = 64usize;
+        let n = 64usize;
+        let w_q = vec![1i8; n * k];
+        let w_scales = vec![0.01f32; n];
+        let a16_knobs = AriesGemmIsaKnobs::default().with_act_bits(16, 16);
+        let mk_spec = |m: usize| AriesGemmSpec {
+            name: "bad_batched_rows",
+            m,
+            k,
+            n,
+            bits: 8,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale: 1.0 / 32639.0,
+            out_scale: 1.0 / 32639.0,
+            out_scales: None,
+            mxq_version: 8,
+            core_mode: CoreMode::Single,
+            knobs: a16_knobs,
+        };
+        // A16/O16: 1024 * 128 = 131,072 B fits 128 KiB slot; 1025 overflows.
+        for bad_m in [0usize, 1025, 65_536, usize::MAX] {
+            assert!(
+                compile_aries_gemm_batched(&mk_spec(bad_m), &BatchedGemmKnobs::default()).is_err(),
+                "compile_aries_gemm_batched must reject m={bad_m}"
+            );
+        }
+        let dec_spec = mk_spec(1);
+        for bad_rows in [
+            &[][..],
+            &[1usize][..],
+            &[32, 16][..],
+            &[32, 32][..],
+            &[1025][..],
+            &[usize::MAX][..],
+        ] {
+            assert!(
+                compile_aries_gemm_variants(&dec_spec, bad_rows, BatchedGemmKnobs::default())
+                    .is_err(),
+                "compile_aries_gemm_variants must reject prefill_rows={bad_rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_variants_global8_k6144_emits_per_variant_k_super_lim_and_shares_weights() {
+        let k = 6144usize;
+        let n = 512usize;
+        let w_q = vec![2i8; n * k];
+        let w_scales = vec![0.01f32; n];
+        let out_scales = vec![0.05f32; n];
+        let spec = AriesGemmSpec {
+            name: "g8_k6144_kreload",
+            m: 1,
+            k,
+            n,
+            bits: 8,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale: 0.01,
+            out_scale: 0.05,
+            out_scales: Some(&out_scales),
+            mxq_version: 8,
+            core_mode: CoreMode::Global8,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+        };
+        let dual = compile_aries_gemm_variants(&spec, &[32, 128], BatchedGemmKnobs::default())
+            .expect("compile dual-variant K=6144");
+        let w_blobs: Vec<_> = dual.bundles[0]
+            .blobs
+            .iter()
+            .filter(|b| b.kind == BlobKind::Weights)
+            .collect();
+        assert_eq!(w_blobs.len(), 4, "4-bank Global8 weights shared once");
+        let total_w_bytes: usize = w_blobs.iter().map(|b| b.data.len()).sum();
+        assert_eq!(total_w_bytes, k * n, "zero duplicate weight bytes");
+
+        let mma_val = dual.mma[0].decode_json().expect("decode @MMA");
+        let gv = &mma_val["mxcc_sim"]["gemm_variants_v1"];
+        assert_eq!(gv["max_rows"], 128);
+        let vars = gv["variants"].as_array().expect("variants array");
+        assert_eq!(vars.len(), 3);
+        assert_eq!(vars[0]["rows"], 1);
+        assert_eq!(vars[0]["input_layout"], "row_major");
+        assert_eq!(vars[0]["output_layout"], "row_major");
+        assert_eq!(vars[0]["k_super_lim"], 32);
+        assert_eq!(vars[1]["rows"], 32);
+        assert_eq!(vars[1]["input_layout"], "planar_tile_major");
+        assert_eq!(vars[1]["output_layout"], "planar_per_oc_tile");
+        assert_eq!(vars[1]["k_super_lim"], 32);
+        assert_eq!(vars[2]["rows"], 128);
+        assert_eq!(vars[2]["input_layout"], "planar_tile_major");
+        assert_eq!(vars[2]["output_layout"], "planar_per_oc_tile");
+        assert_eq!(
+            vars[2]["k_super_lim"], 16,
+            "M=128 A16 must clamp k_super_lim from 32 down to 16 tiles for 128 KiB ActSRAM slot"
+        );
     }
 }

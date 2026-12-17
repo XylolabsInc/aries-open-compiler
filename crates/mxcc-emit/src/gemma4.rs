@@ -2272,6 +2272,10 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 .and_then(|v| v.first().copied())
                 .unwrap_or(fallback_out_scale);
 
+            let emit_batched = opts.prefill_batch > 1 && !is_lm_head;
+            if emit_batched {
+                builder.require_batched_gemm();
+            }
             let spec = AriesGemmSpec {
                 name: &shard_name,
                 m: 1,
@@ -2284,11 +2288,23 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 in_scale,
                 out_scale: scalar_out,
                 out_scales: out_s_slice,
-                mxq_version: opts.mxq_version,
+                mxq_version: if emit_batched {
+                    opts.mxq_version.max(8)
+                } else {
+                    opts.mxq_version
+                },
                 core_mode: opts.core_mode,
                 knobs: opts.knobs.with_act_bits(in_act_bits, out_act_bits),
             };
-            let mxq = compile_aries_gemm(&spec)?;
+            let mxq = if emit_batched {
+                mxcc_target::compile_aries_gemm_variants(
+                    &spec,
+                    &[opts.prefill_batch],
+                    mxcc_target::BatchedGemmKnobs::default(),
+                )?
+            } else {
+                compile_aries_gemm(&spec)?
+            };
             let rep = validate_container(&mxq);
             if !rep.is_ok() {
                 return Err(EmitError::Other(format!(
@@ -4694,5 +4710,148 @@ mod tests {
             compute_shard_count_for_mode_checked(64, 1_000_000, 8, 1, false, CoreMode::Single)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn gemma4_dual_variant_global8_prefill_m32_shares_weights_and_matches_vm_and_decode() {
+        let m12 = SyntheticGemma4Model::generate(Gemma4Config::synthetic_12b_tiny(), 77);
+        let tokens = vec![2usize, 7, 13, 29];
+        let base_opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            weight_method: WeightQuantMethod::MseClip,
+            knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        let (pack_m1, _) =
+            compile_gemma4_to_mxqpack_calibrated(&m12, &base_opts, None).expect("compile m1");
+        let mut batched_opts = base_opts.clone();
+        batched_opts.prefill_batch = 32;
+        let (pack_m32, _) =
+            compile_gemma4_to_mxqpack_calibrated(&m12, &batched_opts, None).expect("compile m32");
+
+        let r1 = MxqPackReader::parse(&pack_m1).expect("parse m1");
+        let r32 = MxqPackReader::parse(&pack_m32).expect("parse m32");
+        assert!(
+            !r1.manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_BATCHED_GEMM_V1)
+        );
+        assert!(
+            r32.manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_BATCHED_GEMM_V1)
+        );
+        assert_ne!(r32.header.flags & mxcc_ext::FLAG_HAS_BATCHED_PREFILL, 0);
+
+        let mut dual_body_checked = 0usize;
+        let mut lm_head_checked = 0usize;
+        for ent in &r32.manifest.entries {
+            if !ent.name.ends_with(".mxq") {
+                continue;
+            }
+            let raw32 = r32.read_entry(&ent.name).expect("read m32 entry");
+            let mxq32 = MxqFile::parse(&raw32).expect("parse m32 mxq");
+            let raw1 = r1.read_entry(&ent.name).expect("read m1 entry");
+            let mxq1 = MxqFile::parse(&raw1).expect("parse m1 mxq");
+            // Weight bytes must be 100% identical (0 duplicate bytes for prefill variant).
+            let w1: usize = mxq1.bundles[0]
+                .blobs
+                .iter()
+                .filter(|b| b.kind == mxcc_container::BlobKind::Weights)
+                .map(|b| b.data.len())
+                .sum();
+            let w32: usize = mxq32.bundles[0]
+                .blobs
+                .iter()
+                .filter(|b| b.kind == mxcc_container::BlobKind::Weights)
+                .map(|b| b.data.len())
+                .sum();
+            assert_eq!(w32, w1, "weight bytes changed on {}", ent.name);
+
+            if ent.name.starts_with("lm_head") {
+                if let mxcc_container::TailSection::V8InbIvg { ivg, .. } = &mxq32.bundles[0].tail {
+                    assert_eq!(ivg[0].variants.len(), 1, "lm_head must remain decode-only");
+                }
+                lm_head_checked += 1;
+                continue;
+            }
+            if let mxcc_container::TailSection::V8InbIvg { ivg, .. } = &mxq32.bundles[0].tail {
+                assert_eq!(
+                    ivg[0].variants.len(),
+                    2,
+                    "body projection {} must emit decode_m1 + prefill_m32",
+                    ent.name
+                );
+            } else {
+                panic!("expected MXQv8 on {}", ent.name);
+            }
+            // Spot-check first two body projections in AriesVm: 32x decode_m1 == prefill_m32.
+            if dual_body_checked < 2 {
+                let in_row_bytes = mxq32.bundles[0].inputs[0].padded_shape[2] as usize;
+                let out_row_bytes = mxq32.bundles[0].outputs[0].padded_shape[2] as usize;
+                let mut x_all = vec![0i8; 32 * in_row_bytes];
+                for r in 0..32 {
+                    for b in 0..in_row_bytes {
+                        x_all[r * in_row_bytes + b] = (((r * 11 + b * 5 + 3) % 19) as i8) - 9;
+                    }
+                }
+                let mut vm1 = mxcc_sim::AriesVm::new(mxcc_sim::VmConfig::default()).unwrap();
+                let mut p1 = vm1.load_mxq_variant(&mxq32, 1).unwrap();
+                let mut exp = Vec::new();
+                for r in 0..32 {
+                    let row = &x_all[r * in_row_bytes..(r + 1) * in_row_bytes];
+                    exp.extend_from_slice(
+                        &vm1.execute_loaded(&mut p1, &[row]).unwrap().outputs[0].data_i8,
+                    );
+                }
+                let x_all_u8: Vec<u8> = x_all.iter().map(|&b| b as u8).collect();
+                let x_packed_i8: Vec<i8> = mxcc_target::pack_batched_activations_planar_tile_major(
+                    &x_all_u8,
+                    32,
+                    in_row_bytes / 128,
+                    true,
+                    32,
+                )
+                .into_iter()
+                .map(|b| b as i8)
+                .collect();
+                let mut vm32 = mxcc_sim::AriesVm::new(mxcc_sim::VmConfig::default()).unwrap();
+                let mut p32 = vm32.load_mxq_variant(&mxq32, 32).unwrap();
+                let got_raw: Vec<u8> = vm32
+                    .execute_loaded(&mut p32, &[&x_packed_i8])
+                    .unwrap()
+                    .outputs[0]
+                    .data_i8
+                    .iter()
+                    .map(|&b| b as u8)
+                    .collect();
+                let got: Vec<i8> = mxcc_target::unpack_batched_output_planar_per_oc_tile(
+                    &got_raw,
+                    32,
+                    out_row_bytes / 128,
+                    true,
+                )
+                .into_iter()
+                .map(|b| b as i8)
+                .collect();
+                assert_eq!(got, exp, "prefill_m32 mismatch on {}", ent.name);
+            }
+            dual_body_checked += 1;
+        }
+        assert!(dual_body_checked >= 4);
+        assert!(lm_head_checked >= 1);
+
+        // Host evaluator KL must match m1 pack bit-for-bit.
+        let ev1 = eval_gemma4_mxqpack_chunks(&m12, &pack_m1, &[tokens.as_slice()]).unwrap();
+        let ev32 = eval_gemma4_mxqpack_chunks(&m12, &pack_m32, &[tokens.as_slice()]).unwrap();
+        assert_eq!(ev1.mean_kl_div.to_bits(), ev32.mean_kl_div.to_bits());
+        assert_eq!(ev1.top1_pct.to_bits(), ev32.top1_pct.to_bits());
     }
 }
