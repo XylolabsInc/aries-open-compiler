@@ -41,9 +41,22 @@ fn exact_imem_base_to_core_seq(addr: u64) -> Option<usize> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Dma2dFields {
+    unit: u8,
+    src_reg: u8,
+    src_stride_reg: u8,
+    chunk_len_reg: u8,
+    num_lines_reg: u8,
+    dst_reg: u8,
+    dst_stride_reg: u8,
+    bank_src: u8,
+    bank_dst: u8,
+}
+
 /// Decode a `DMA_2D` (`opcode 0x0c`) transfer if `inst` is a 2D DMA instruction (not `DMA_SYNC` or
-/// `GLOBAL_BARRIER`). Returns `(unit, src_reg, chunk_len_reg, num_lines_reg, dst_reg, bank_src, bank_dst)`.
-fn decode_dma_2d_fields(inst: &crate::isa::Instruction) -> Option<(u8, u8, u8, u8, u8, u8, u8)> {
+/// `GLOBAL_BARRIER`), including both source and destination stride register indices.
+fn decode_dma_2d_fields(inst: &crate::isa::Instruction) -> Option<Dma2dFields> {
     if (inst.hi >> 24) != 0x0c {
         return None;
     }
@@ -58,18 +71,62 @@ fn decode_dma_2d_fields(inst: &crate::isa::Instruction) -> Option<(u8, u8, u8, u
     }
     let unit = ((inst.hi >> 21) & 0x7) as u8;
     let src_reg = ((inst.hi >> 15) & 0x3f) as u8;
+    let src_stride_reg = ((inst.hi >> 9) & 0x3f) as u8;
     let chunk_len_reg = ((inst.hi >> 3) & 0x3f) as u8;
     let num_lines_reg = (((inst.hi & 0x7) << 3) | (inst.lo >> 29)) as u8;
     let dst_reg = ((inst.lo >> 23) & 0x3f) as u8;
-    Some((
+    let dst_stride_reg = ((inst.lo >> 17) & 0x3f) as u8;
+    Some(Dma2dFields {
         unit,
         src_reg,
+        src_stride_reg,
         chunk_len_reg,
         num_lines_reg,
         dst_reg,
+        dst_stride_reg,
         bank_src,
         bank_dst,
-    ))
+    })
+}
+
+/// Compute the full strided DDR extent `[base .. last_end)` of a 2D DMA transfer (`line` in
+/// `0..num_lines` accessing `[base + line * stride .. base + line * stride + chunk_len)`),
+/// rejecting zero-sized transfers, 32-bit address wraparound, and out-of-window accesses.
+fn validate_strided_ddr_bounds(
+    base: u32,
+    stride: u32,
+    chunk_len: u32,
+    num_lines: u32,
+    win_start: u64,
+    win_limit: u64,
+    label: &str,
+) -> Result<u64, String> {
+    if chunk_len == 0 || num_lines == 0 {
+        return Err(format!(
+            "{label} has zero transfer length (chunk_len={chunk_len}, num_lines={num_lines})"
+        ));
+    }
+    let last_step = u64::from(num_lines - 1)
+        .checked_mul(u64::from(stride))
+        .ok_or_else(|| format!("{label} stride*lines overflows"))?;
+    let last_start = u64::from(base)
+        .checked_add(last_step)
+        .ok_or_else(|| format!("{label} strided address overflows"))?;
+    let last_end = last_start
+        .checked_add(u64::from(chunk_len))
+        .ok_or_else(|| format!("{label} strided end overflows"))?;
+    if last_end > u64::from(u32::MAX) + 1 {
+        return Err(format!(
+            "{label} strided extent [0x{base:x}..0x{last_end:x}) wraps 32-bit DDR offset"
+        ));
+    }
+    let win_end = win_start.saturating_add(win_limit);
+    if u64::from(base) < win_start || last_end > win_end {
+        return Err(format!(
+            "{label} strided extent [0x{base:x}..0x{last_end:x}) (stride=0x{stride:x}, len={chunk_len}, lines={num_lines}) exceeds window [0x{win_start:x}..0x{win_end:x})"
+        ));
+    }
+    Ok(last_end)
 }
 
 /// Extract `(target_ddr_addr, load_bytes)` from a `0xFF14` IMEM bootstrap instruction stream.
@@ -96,16 +153,22 @@ fn extract_bootstrap_target(data: &[u8]) -> Option<(u64, u64)> {
                 }
             }
             0x0c => {
-                if let Some((_, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
-                    decode_dma_2d_fields(inst)
-                    && b_src == 8
-                    && (b_dst == 0 || b_dst == 1)
+                if let Some(d) = decode_dma_2d_fields(inst)
+                    && d.bank_src == 8
+                    && (d.bank_dst == 0 || d.bank_dst == 1)
                 {
-                    let dst = r[dst_r as usize];
-                    if dst == 0x0880_0000 || dst == 0x0080_0000 {
-                        let ddr_addr = ARIES_DRAM_BASE_ADDR + u64::from(r[src_r as usize]);
-                        let load_bytes =
-                            u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                    let dst = r[d.dst_reg as usize];
+                    let chunk_len = r[d.chunk_len_reg as usize];
+                    let num_lines = r[d.num_lines_reg as usize];
+                    let src_stride = r[d.src_stride_reg as usize];
+                    let dst_stride = r[d.dst_stride_reg as usize];
+                    if (dst == 0x0880_0000 || dst == 0x0080_0000)
+                        && chunk_len > 0
+                        && num_lines > 0
+                        && (num_lines == 1 || (src_stride == chunk_len && dst_stride == chunk_len))
+                    {
+                        let ddr_addr = ARIES_DRAM_BASE_ADDR + u64::from(r[d.src_reg as usize]);
+                        let load_bytes = u64::from(chunk_len) * u64::from(num_lines);
                         return Some((ddr_addr, load_bytes));
                     }
                 }
@@ -142,14 +205,25 @@ fn extract_controller_local_loads(data: &[u8]) -> Option<[(u64, u64); 4]> {
                 }
             }
             0x0c => {
-                if let Some((0, src_r, len_r, lines_r, dst_r, 8, 1)) = decode_dma_2d_fields(inst) {
-                    let dst = r[dst_r as usize];
-                    if (dst & 0x00ff_ffff) == 0x0080_0000 {
+                if let Some(d) = decode_dma_2d_fields(inst)
+                    && d.unit == 0
+                    && d.bank_src == 8
+                    && d.bank_dst == 1
+                {
+                    let dst = r[d.dst_reg as usize];
+                    let chunk_len = r[d.chunk_len_reg as usize];
+                    let num_lines = r[d.num_lines_reg as usize];
+                    let src_stride = r[d.src_stride_reg as usize];
+                    let dst_stride = r[d.dst_stride_reg as usize];
+                    if (dst & 0x00ff_ffff) == 0x0080_0000
+                        && chunk_len > 0
+                        && num_lines > 0
+                        && (num_lines == 1 || (src_stride == chunk_len && dst_stride == chunk_len))
+                    {
                         let core = (dst >> 24) as usize;
                         if core < 4 {
-                            let ddr_addr = ARIES_DRAM_BASE_ADDR + u64::from(r[src_r as usize]);
-                            let load_bytes =
-                                u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                            let ddr_addr = ARIES_DRAM_BASE_ADDR + u64::from(r[d.src_reg as usize]);
+                            let load_bytes = u64::from(chunk_len) * u64::from(num_lines);
                             slots[core] = Some((ddr_addr, load_bytes));
                         }
                     }
@@ -166,7 +240,7 @@ struct LocalGemmTrace {
     mac_m_rows: Vec<u32>,
     in_load_count: usize,
     out_store_count: usize,
-    out_store_total_bytes: u64,
+    out_store_intervals: Vec<(u64, u64)>,
     out_of_bounds_msg: Option<String>,
     halted: bool,
 }
@@ -195,7 +269,7 @@ fn trace_local_gemm_geometry(
         mac_m_rows: Vec::new(),
         in_load_count: 0,
         out_store_count: 0,
-        out_store_total_bytes: 0,
+        out_store_intervals: Vec::new(),
         out_of_bounds_msg: None,
         halted: false,
     };
@@ -290,35 +364,65 @@ fn trace_local_gemm_geometry(
                 break;
             }
             0x0c => {
-                if let Some((unit, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
-                    decode_dma_2d_fields(&inst)
-                {
-                    let bytes = u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
-                    if unit == 0 && b_src == 8 && b_dst == 0 {
-                        let src = u64::from(r[src_r as usize]);
+                if let Some(d) = decode_dma_2d_fields(&inst) {
+                    let chunk_len = r[d.chunk_len_reg as usize];
+                    let num_lines = r[d.num_lines_reg as usize];
+                    if d.unit == 0 && d.bank_src == 8 && d.bank_dst == 0 {
+                        let src = r[d.src_reg as usize];
+                        let src_stride = r[d.src_stride_reg as usize];
                         trace.in_load_count += 1;
-                        let end = src.saturating_add(bytes);
-                        if src < in_ddr_off || end > in_ddr_off.saturating_add(in_limit_bytes) {
-                            trace.out_of_bounds_msg.get_or_insert_with(|| {
-                                format!(
-                                    "DMA_LOAD u=0 [0x{src:x}..0x{end:x}) exceeds input window [0x{in_ddr_off:x}..0x{:x})",
-                                    in_ddr_off.saturating_add(in_limit_bytes)
-                                )
-                            });
+                        if let Err(msg) = validate_strided_ddr_bounds(
+                            src,
+                            src_stride,
+                            chunk_len,
+                            num_lines,
+                            in_ddr_off,
+                            in_limit_bytes,
+                            "DMA_LOAD u=0",
+                        ) {
+                            trace.out_of_bounds_msg.get_or_insert(msg);
                         }
-                    } else if unit == 5 && b_src == 0 && b_dst == 8 {
-                        let dst = u64::from(r[dst_r as usize]);
+                    } else if d.unit == 5 && d.bank_src == 0 && d.bank_dst == 8 {
+                        let dst = r[d.dst_reg as usize];
+                        let dst_stride = r[d.dst_stride_reg as usize];
                         trace.out_store_count += 1;
-                        trace.out_store_total_bytes =
-                            trace.out_store_total_bytes.saturating_add(bytes);
-                        let end = dst.saturating_add(bytes);
-                        if dst < out_ddr_off || end > out_ddr_off.saturating_add(out_limit_bytes) {
-                            trace.out_of_bounds_msg.get_or_insert_with(|| {
-                                format!(
-                                    "DMA_STORE u=5 [0x{dst:x}..0x{end:x}) exceeds output window [0x{out_ddr_off:x}..0x{:x})",
-                                    out_ddr_off.saturating_add(out_limit_bytes)
-                                )
-                            });
+                        match validate_strided_ddr_bounds(
+                            dst,
+                            dst_stride,
+                            chunk_len,
+                            num_lines,
+                            out_ddr_off,
+                            out_limit_bytes,
+                            "DMA_STORE u=5",
+                        ) {
+                            Err(msg) => {
+                                trace.out_of_bounds_msg.get_or_insert(msg);
+                            }
+                            Ok(last_end) => {
+                                if num_lines > 1 && dst_stride < chunk_len {
+                                    trace.out_of_bounds_msg.get_or_insert_with(|| {
+                                        format!(
+                                            "DMA_STORE u=5 overlapping lines (dst_stride=0x{dst_stride:x} < chunk_len=0x{chunk_len:x}, lines={num_lines})"
+                                        )
+                                    });
+                                } else if num_lines == 1 || dst_stride == chunk_len {
+                                    trace.out_store_intervals.push((u64::from(dst), last_end));
+                                } else if num_lines > 65_536 {
+                                    trace.out_of_bounds_msg.get_or_insert_with(|| {
+                                        format!(
+                                            "DMA_STORE u=5 non-contiguous line count {num_lines} exceeds verification cap"
+                                        )
+                                    });
+                                } else {
+                                    for line in 0..num_lines {
+                                        let s = u64::from(dst)
+                                            + u64::from(line) * u64::from(dst_stride);
+                                        trace
+                                            .out_store_intervals
+                                            .push((s, s + u64::from(chunk_len)));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1269,7 +1373,8 @@ fn validate_v8_gemm_variants_geometry(
                 continue;
             }
 
-            let mut total_out_stored = 0u64;
+            let mut all_out_intervals: Vec<(u64, u64)> = Vec::new();
+            let mut any_trace_err = false;
             for (laddr, lentry) in &local_blobs {
                 match trace_local_gemm_geometry(
                     &lentry.blob.data,
@@ -1280,6 +1385,7 @@ fn validate_v8_gemm_variants_geometry(
                 ) {
                     Ok(tr) => {
                         if !tr.halted {
+                            any_trace_err = true;
                             report.err(
                                 &vtag,
                                 format!(
@@ -1288,6 +1394,7 @@ fn validate_v8_gemm_variants_geometry(
                             );
                         }
                         if tr.mac_count == 0 {
+                            any_trace_err = true;
                             report.err(
                                 &vtag,
                                 format!("local stream 0x{laddr:010x} executes zero MAC_EXEC ops"),
@@ -1295,6 +1402,7 @@ fn validate_v8_gemm_variants_geometry(
                         }
                         if let Some(&bad_m) = tr.mac_m_rows.iter().find(|&&m| u64::from(m) != rows)
                         {
+                            any_trace_err = true;
                             report.err(
                                 &vtag,
                                 format!(
@@ -1303,6 +1411,7 @@ fn validate_v8_gemm_variants_geometry(
                             );
                         }
                         if tr.in_load_count == 0 || tr.out_store_count == 0 {
+                            any_trace_err = true;
                             report.err(
                                 &vtag,
                                 format!(
@@ -1312,23 +1421,53 @@ fn validate_v8_gemm_variants_geometry(
                             );
                         }
                         if let Some(oob) = tr.out_of_bounds_msg {
+                            any_trace_err = true;
                             report.err(&vtag, format!("local stream 0x{laddr:010x}: {oob}"));
                         }
-                        total_out_stored =
-                            total_out_stored.saturating_add(tr.out_store_total_bytes);
+                        all_out_intervals.extend(tr.out_store_intervals);
                     }
                     Err(e) => {
+                        any_trace_err = true;
                         report.err(&vtag, format!("local stream 0x{laddr:010x}: {e}"));
                     }
                 }
             }
-            if total_out_stored != out_limit {
-                report.err(
-                    &vtag,
-                    format!(
-                        "variant executable output DMA_STORE total {total_out_stored} B != expected rows*out_row_padded ({out_limit} B)"
-                    ),
-                );
+            if !any_trace_err {
+                all_out_intervals.sort_by_key(|&(s, e)| (s, e));
+                let expected_end = out_ddr_off.saturating_add(out_limit);
+                let mut cursor = out_ddr_off;
+                let mut coverage_ok = !all_out_intervals.is_empty();
+                for &(s, e) in &all_out_intervals {
+                    if s < cursor {
+                        report.err(
+                            &vtag,
+                            format!(
+                                "variant output DMA_STORE overlap: [0x{s:x}..0x{e:x}) overlaps already-written bytes up to 0x{cursor:x}"
+                            ),
+                        );
+                        coverage_ok = false;
+                        break;
+                    }
+                    if s > cursor {
+                        report.err(
+                            &vtag,
+                            format!(
+                                "variant output DMA_STORE uncovered gap [0x{cursor:x}..0x{s:x}) inside expected window [0x{out_ddr_off:x}..0x{expected_end:x})"
+                            ),
+                        );
+                        coverage_ok = false;
+                        break;
+                    }
+                    cursor = e;
+                }
+                if coverage_ok && cursor != expected_end {
+                    report.err(
+                        &vtag,
+                        format!(
+                            "variant output DMA_STORE coverage ended at 0x{cursor:x}, expected 0x{expected_end:x} ({out_limit} B)"
+                        ),
+                    );
+                }
             }
         }
     }

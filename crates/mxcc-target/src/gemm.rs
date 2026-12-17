@@ -308,12 +308,17 @@ pub fn packed_resident_bank_budget(
     };
 
     // Estimate instruction bytes across decode (M=1) + every prefill variant (4 KiB-aligned per
-    // local/global blob, strictly bounding actual emitted stream sizes).
+    // local/global blob). Both `emit_general_gemm_body` and `emit_general_gemm_batched_body` reuse
+    // an OC-pair loop inside each `p_chunk_max` parameter reload chunk, emitting at most 6 step
+    // bodies per chunk (first + odd-align + 2 loop-body + up to 2 tail) rather than one per tile.
     let in_tile_bytes = knobs.in_tile_bytes();
     let mut total_inst_bytes = 0u64;
     let k_tiles_u32 = (k_tiles as u32).max(1);
-    let mut variant_k_chunks: Vec<u64> = Vec::with_capacity(1 + prefill_rows.len());
-    variant_k_chunks.push(k_tiles.div_ceil(PACKED_WEIGHT_SUPER_TILE_K as usize).max(1) as u64);
+    let mut variant_chunk_counts: Vec<(u64, u64)> = Vec::with_capacity(1 + prefill_rows.len());
+    variant_chunk_counts.push((
+        k_tiles.div_ceil(PACKED_WEIGHT_SUPER_TILE_K as usize).max(1) as u64,
+        0,
+    ));
     for &m in prefill_rows {
         if m > 1 {
             let m_u32 = (m as u32).min(u32::from(u16::MAX));
@@ -324,14 +329,20 @@ pub fn packed_resident_bank_budget(
                 tile_bytes as u32,
                 knobs.max_k_tiles_per_super_chunk,
             );
-            variant_k_chunks.push(chunks.len().max(1) as u64);
+            let combined = chunks.iter().filter(|c| c.parity_pass.is_none()).count() as u64;
+            let single_parity = chunks.iter().filter(|c| c.parity_pass.is_some()).count() as u64;
+            variant_chunk_counts.push((combined, single_parity));
         }
     }
-    let param_reloads = max_slice_tiles.div_ceil(p_chunk_max) as u64;
-    for k_chunks in variant_k_chunks {
-        let core_words = 160u64
-            .saturating_add((max_slice_tiles as u64).saturating_mul(36 + k_chunks * 72))
-            .saturating_add(param_reloads.saturating_mul(32));
+    let param_reloads = max_slice_tiles.div_ceil(p_chunk_max).max(1) as u64;
+    let emitted_steps = (max_slice_tiles as u64).min(param_reloads.saturating_mul(6));
+    for (combined_chunks, single_parity_chunks) in variant_chunk_counts {
+        let words_per_step = 24u64
+            .saturating_add(combined_chunks.saturating_mul(100))
+            .saturating_add(single_parity_chunks.saturating_mul(60));
+        let core_words = 240u64
+            .saturating_add(emitted_steps.saturating_mul(words_per_step))
+            .saturating_add(param_reloads.saturating_mul(40));
         let common_len = align_up_u64(core_words.saturating_mul(8).max(4096), 4096);
         let var_bytes = n_local_cores
             .saturating_mul(common_len)
@@ -4567,13 +4578,14 @@ pub fn compile_aries_gemm_batched(
     let in_hwc_pad = [spec.m as u32, 1, (k_pad * in_elem_bytes) as u32];
     let out_hwc = [spec.m as u32, 1, spec.n as u32];
     let out_hwc_pad = [spec.m as u32, 1, (n_pad * out_elem_bytes) as u32];
-    let planar_batched = spec.m > 1 && batched.act_layout != BatchedActLayout::RowMajor;
-    let in_map_len = if spec.knobs.in_is_16() || planar_batched {
+    let planar_in = spec.m > 1 && batched.act_layout != BatchedActLayout::RowMajor;
+    let planar_out = spec.m > 1;
+    let in_map_len = if spec.knobs.in_is_16() || planar_in {
         in_hwc_pad[2]
     } else {
         in_hwc[2]
     };
-    let out_map_len = if spec.knobs.out_is_16() || planar_batched {
+    let out_map_len = if spec.knobs.out_is_16() || planar_out {
         out_hwc_pad[2]
     } else {
         out_hwc[2]
@@ -4698,6 +4710,7 @@ pub fn compile_aries_gemm_batched(
             "mode": format!("{effective_mode:?}"),
             "batched_m": spec.m,
             "act_layout": format!("{:?}", batched.act_layout),
+            "out_layout": if spec.m > 1 { "PlanarPerOcTile" } else { "RowMajor" },
         },
         "sg1": {
             "bundleIndex": 0,

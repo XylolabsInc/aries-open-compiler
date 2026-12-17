@@ -337,9 +337,12 @@ pub struct LoadedProgram {
     pub outputs: Vec<(TensorDesc, u64)>,
     pub in_act_bits: u8,
     pub out_act_bits: u8,
-    /// When `true` (selected `M > 1` batched GEMM variant), inputs and outputs use explicit
-    /// padded planar byte buffers rather than 1-row `@IPT`/`@OPT` scatter/gather copy maps.
+    /// When `true`, inputs use explicit padded planar byte buffers rather than 1-row `@IPT` copy
+    /// maps.
     pub batched_planar_io: bool,
+    /// When `true`, outputs use explicit padded per-OC-tile planar byte buffers (independent of
+    /// input layout, e.g. `RowMajor` input with `PlanarPerOcTile` output).
+    pub batched_planar_out: bool,
     pub has_booted_cold: bool,
 }
 
@@ -465,21 +468,29 @@ impl AriesVm {
             self.load_bundle_variant(bundle, self.config.relocate_ddr_base, selected_variant)?;
         prog.in_act_bits = in_act_bits;
         prog.out_act_bits = out_act_bits;
-        let standalone_planar_batched = requested_rows.is_none()
-            && mxq
-                .mma
+        let (standalone_planar_in, standalone_planar_out) = if requested_rows.is_none() {
+            mxq.mma
                 .first()
                 .and_then(|m| m.decode_json().ok())
                 .and_then(|j| j.get("provenance").cloned())
-                .is_some_and(|p| {
+                .map_or((false, false), |p| {
                     let m_rows = p.get("batched_m").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let layout = p.get("act_layout").and_then(|v| v.as_str()).unwrap_or("");
-                    m_rows > 1 && !layout.is_empty() && layout != "RowMajor"
-                });
+                    let in_layout = p.get("act_layout").and_then(|v| v.as_str()).unwrap_or("");
+                    let out_layout = p.get("out_layout").and_then(|v| v.as_str());
+                    let planar_in = m_rows > 1 && !in_layout.is_empty() && in_layout != "RowMajor";
+                    // Standalone batched GEMM always stores outputs per OC tile when M > 1,
+                    // regardless of input layout (`RowMajor` or `PlanarTileMajor`).
+                    let planar_out = m_rows > 1 && out_layout != Some("RowMajor");
+                    (planar_in, planar_out)
+                })
+        } else {
+            (false, false)
+        };
         if let Some(rows) = requested_rows
             && rows > 1
         {
             prog.batched_planar_io = true;
+            prog.batched_planar_out = true;
             for (desc, _) in &mut prog.inputs {
                 desc.logical_shape[0] = rows as u32;
                 desc.padded_shape[0] = rows as u32;
@@ -490,13 +501,18 @@ impl AriesVm {
                 desc.padded_shape[0] = rows as u32;
                 desc.copy_map = None;
             }
-        } else if standalone_planar_batched {
-            prog.batched_planar_io = true;
-            for (desc, _) in &mut prog.inputs {
-                desc.copy_map = None;
+        } else {
+            if standalone_planar_in {
+                prog.batched_planar_io = true;
+                for (desc, _) in &mut prog.inputs {
+                    desc.copy_map = None;
+                }
             }
-            for (desc, _) in &mut prog.outputs {
-                desc.copy_map = None;
+            if standalone_planar_out {
+                prog.batched_planar_out = true;
+                for (desc, _) in &mut prog.outputs {
+                    desc.copy_map = None;
+                }
             }
         }
         Ok(prog)
@@ -663,6 +679,7 @@ impl AriesVm {
             in_act_bits: 8,
             out_act_bits: 8,
             batched_planar_io: false,
+            batched_planar_out: false,
             has_booted_cold: false,
         })
     }
@@ -689,6 +706,7 @@ impl AriesVm {
         let is_a16_planar = prog.in_act_bits == 16;
         let is_o16_planar = prog.out_act_bits == 16;
         let is_batched_planar = prog.batched_planar_io;
+        let is_batched_planar_out = prog.batched_planar_io || prog.batched_planar_out;
         let output_lengths = prog
             .outputs
             .iter()
@@ -827,7 +845,7 @@ impl AriesVm {
         // 5. Gather @OPT outputs from DDR
         let mut outputs = Vec::with_capacity(prog.outputs.len());
         for ((desc, addr), (logical_len, padded_len)) in prog.outputs.iter().zip(output_lengths) {
-            let raw_planar_out = is_o16_planar || is_batched_planar;
+            let raw_planar_out = is_o16_planar || is_batched_planar_out;
             let host_len = if raw_planar_out {
                 padded_len
             } else {
@@ -3718,88 +3736,99 @@ mod tests {
 
     #[test]
     fn standalone_batched_o8_partial_tiles_preserve_all_rows_v7_and_v8() {
-        // Reproduces G2-R2 standalone O8 partial-tile bug:
+        // Reproduces G2-R2 & G2-R3 standalone O8 partial-tile bug across BOTH PlanarTileMajor and
+        // RowMajor input layouts:
         // Single W8, M=4, K=64, N in {65, 129}, A8 & A16, O8, MXQv7 & v8, W[n-1, 0]=1, x[r,0]=r+1.
-        for &n in &[65usize, 129usize] {
-            let (m, k) = (4usize, 64usize);
-            let oc_tiles = n.div_ceil(64);
-            let last_tile = oc_tiles - 1;
-            let last_lane = (n - 1) % 64;
-            let mut w_q = vec![0i8; n * k];
-            w_q[(n - 1) * k] = 1;
-            let w_scales = vec![1.0f32; n];
-            let out_scales = vec![1.0f32; n];
-            for &in_b in &[8u8, 16u8] {
-                for &ver in &[7u16, 8u16] {
-                    let spec = mxcc_target::AriesGemmSpec {
-                        name: "standalone_o8_partial",
-                        m,
-                        k,
-                        n,
-                        bits: 8,
-                        w_q: &w_q,
-                        w_scales: &w_scales,
-                        bias: None,
-                        in_scale: 1.0,
-                        out_scale: 1.0,
-                        out_scales: Some(&out_scales),
-                        mxq_version: ver,
-                        core_mode: mxcc_target::CoreMode::Single,
-                        knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(in_b, 8),
-                    };
-                    let mxq = mxcc_target::compile_aries_gemm_batched(
-                        &spec,
-                        &mxcc_target::BatchedGemmKnobs::default(),
-                    )
-                    .expect("compile standalone partial O8");
-                    let bytes = mxq.to_bytes();
-                    let reparsed = mxcc_container::MxqFile::parse(&bytes).expect("reparse");
-                    let vrep = mxcc_isa::validate_container(&reparsed);
-                    assert!(vrep.is_ok(), "validate failed: {:?}", vrep.findings);
-
-                    let row_in = if in_b == 16 { 128 } else { 64 };
-                    let mut all_in = vec![0u8; m * row_in];
-                    for r in 0..m {
-                        let v = (r + 1) as i32;
-                        if in_b == 16 {
-                            let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v);
-                            all_in[r * row_in] = hi as u8;
-                            all_in[r * row_in + 64] = lo as u8;
-                        } else {
-                            all_in[r * row_in] = v as u8;
-                        }
-                    }
-                    let packed_i8: Vec<i8> =
-                        mxcc_target::pack_batched_activations_planar_tile_major(
-                            &all_in,
+        for &layout in &[
+            mxcc_target::BatchedActLayout::PlanarTileMajor,
+            mxcc_target::BatchedActLayout::RowMajor,
+        ] {
+            for &n in &[65usize, 129usize] {
+                let (m, k) = (4usize, 64usize);
+                let oc_tiles = n.div_ceil(64);
+                let last_tile = oc_tiles - 1;
+                let last_lane = (n - 1) % 64;
+                let mut w_q = vec![0i8; n * k];
+                w_q[(n - 1) * k] = 1;
+                let w_scales = vec![1.0f32; n];
+                let out_scales = vec![1.0f32; n];
+                for &in_b in &[8u8, 16u8] {
+                    for &ver in &[7u16, 8u16] {
+                        let spec = mxcc_target::AriesGemmSpec {
+                            name: "standalone_o8_partial",
                             m,
-                            1,
-                            in_b == 16,
-                            32,
-                        )
-                        .into_iter()
-                        .map(|b| b as i8)
-                        .collect();
+                            k,
+                            n,
+                            bits: 8,
+                            w_q: &w_q,
+                            w_scales: &w_scales,
+                            bias: None,
+                            in_scale: 1.0,
+                            out_scale: 1.0,
+                            out_scales: Some(&out_scales),
+                            mxq_version: ver,
+                            core_mode: mxcc_target::CoreMode::Single,
+                            knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(in_b, 8),
+                        };
+                        let knobs = mxcc_target::BatchedGemmKnobs {
+                            act_layout: layout,
+                            ..mxcc_target::BatchedGemmKnobs::default()
+                        };
+                        let mxq = mxcc_target::compile_aries_gemm_batched(&spec, &knobs)
+                            .expect("compile standalone partial O8");
+                        let bytes = mxq.to_bytes();
+                        let reparsed = mxcc_container::MxqFile::parse(&bytes).expect("reparse");
+                        let vrep = mxcc_isa::validate_container(&reparsed);
+                        assert!(vrep.is_ok(), "validate failed: {:?}", vrep.findings);
 
-                    let mut vm = AriesVm::new(VmConfig::default()).unwrap();
-                    let mut prog = vm.load_mxq(&reparsed).unwrap();
-                    for pass in ["cold", "warm"] {
-                        let res = vm.execute_loaded(&mut prog, &[&packed_i8]).unwrap();
-                        assert_eq!(
-                            res.outputs[0].data_i8.len(),
-                            m * oc_tiles * 64,
-                            "N={n} A{in_b} v{ver} ({pass}) must return full padded planar bytes"
-                        );
-                        let got: Vec<i8> = (0..m)
-                            .map(|r| {
-                                res.outputs[0].data_i8[last_tile * m * 64 + r * 64 + last_lane]
-                            })
-                            .collect();
-                        assert_eq!(
-                            got,
-                            vec![1i8, 2, 3, 4],
-                            "N={n} A{in_b} v{ver} ({pass}) dropped partial-tile rows"
-                        );
+                        let row_in = if in_b == 16 { 128 } else { 64 };
+                        let mut all_in = vec![0u8; m * row_in];
+                        for r in 0..m {
+                            let v = (r + 1) as i32;
+                            if in_b == 16 {
+                                let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v);
+                                all_in[r * row_in] = hi as u8;
+                                all_in[r * row_in + 64] = lo as u8;
+                            } else {
+                                all_in[r * row_in] = v as u8;
+                            }
+                        }
+                        let packed_i8: Vec<i8> =
+                            if layout == mxcc_target::BatchedActLayout::RowMajor && in_b == 8 {
+                                all_in.into_iter().map(|b| b as i8).collect()
+                            } else {
+                                mxcc_target::pack_batched_activations_planar_tile_major(
+                                    &all_in,
+                                    m,
+                                    1,
+                                    in_b == 16,
+                                    32,
+                                )
+                                .into_iter()
+                                .map(|b| b as i8)
+                                .collect()
+                            };
+
+                        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+                        let mut prog = vm.load_mxq(&reparsed).unwrap();
+                        for pass in ["cold", "warm"] {
+                            let res = vm.execute_loaded(&mut prog, &[&packed_i8]).unwrap();
+                            assert_eq!(
+                                res.outputs[0].data_i8.len(),
+                                m * oc_tiles * 64,
+                                "layout={layout:?} N={n} A{in_b} v{ver} ({pass}) must return full padded planar bytes"
+                            );
+                            let got: Vec<i8> = (0..m)
+                                .map(|r| {
+                                    res.outputs[0].data_i8[last_tile * m * 64 + r * 64 + last_lane]
+                                })
+                                .collect();
+                            assert_eq!(
+                                got,
+                                vec![1i8, 2, 3, 4],
+                                "layout={layout:?} N={n} A{in_b} v{ver} ({pass}) dropped partial-tile rows"
+                            );
+                        }
                     }
                 }
             }
@@ -3959,6 +3988,193 @@ mod tests {
         assert!(
             !mxcc_isa::validate_container(&short_boot).is_ok(),
             "4-byte truncated bootstrap must fail validation"
+        );
+    }
+
+    #[test]
+    fn validate_container_rejects_strided_dma_overflow_and_overlapping_output_stores() {
+        // Build a valid Global8 W8/A16/O16 K=192 N=512 M=1+64 multi-variant container.
+        // At M=64, input load uses multiple lines (even K=2 tiles * 64 rows * 128 B = 16,384 B -> 4 lines x 4096 B)
+        // and each local core's output store writes 64 rows * 128 B = 8,192 B (2 lines x 4096 B).
+        let (k, n) = (192usize, 512usize);
+        let w_q = vec![1i8; n * k];
+        let w_scales = vec![1.0f32; n];
+        let out_scales = vec![1.0f32; n];
+        let spec = mxcc_target::AriesGemmSpec {
+            name: "g8_stride_cov_check",
+            m: 1,
+            k,
+            n,
+            bits: 8,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale: 1.0,
+            out_scale: 1.0,
+            out_scales: Some(&out_scales),
+            mxq_version: 8,
+            core_mode: mxcc_target::CoreMode::Global8,
+            knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+        };
+        let mxq = mxcc_target::compile_aries_gemm_variants(
+            &spec,
+            &[64],
+            mxcc_target::BatchedGemmKnobs::default(),
+        )
+        .expect("compile multi-variant M=1+64");
+        let valid = mxcc_container::MxqFile::parse(&mxq.to_bytes()).expect("reparse valid");
+        assert!(
+            mxcc_isa::validate_container(&valid).is_ok(),
+            "unmodified M=1+64 container must pass validation"
+        );
+
+        let recompute_cksum = |data: &[u8]| -> u32 {
+            data.iter()
+                .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+        };
+
+        // Helper: find local instruction blobs of variant 1 (M=64) by finding the 8 local streams
+        // (excluding the 2 controller streams, which are shorter).
+        let find_local_indices = |m: &mxcc_container::MxqFile| -> Vec<usize> {
+            let mxcc_container::TailSection::V8InbIvg { ref inb, .. } = m.bundles[0].tail else {
+                panic!("expected V8");
+            };
+            let mut idxs: Vec<usize> = inb
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.variant_id == 1 && e.blob.kind == mxcc_container::BlobKind::Instructions
+                })
+                .map(|(i, _)| i)
+                .collect();
+            // Local blobs are emitted before the controller blob in each cluster; filter to blobs
+            // containing a MAC_EXEC instruction.
+            idxs.retain(|&i| {
+                mxcc_isa::decode_stream(&inb[i].blob.data)
+                    .map(|ins| ins.iter().any(|x| (x.hi >> 26) == 0b00_0100))
+                    .unwrap_or(false)
+            });
+            assert_eq!(idxs.len(), 8);
+            idxs
+        };
+
+        // 1. Inflate u=0 DMA_LOAD src_stride so chunk_len*num_lines fits, but strided extent
+        // exceeds the M=64 input window.
+        let mut bad_in_stride = valid.clone();
+        let local_idxs = find_local_indices(&bad_in_stride);
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
+            bad_in_stride.bundles[0].tail
+        {
+            let blob = &mut inb[local_idxs[0]].blob;
+            let mut insts = mxcc_isa::decode_stream(&blob.data).unwrap();
+            // Find the first u=0 DDR->SRAM DMA_2D (uses r29 as src_stride=4096, chunk_len=4096,
+            // num_lines=4 in r23). Change its src_stride_reg to r45 after setting r45 = 65536
+            // using the unused NOP slot right before the DMA (or replace an adjacent scratch reg).
+            // Easier & exact: find the u=0 DMA_2D and point its src_stride_reg to a register
+            // holding a larger value (e.g. r38 = parity_bytes = 16384 > 4096 -> 3*16384+4096 = 53248 > 24576!).
+            let dma_pos = insts
+                .iter()
+                .position(|x| {
+                    (x.hi >> 24) == 0x0c
+                        && (x.lo & 0x0001_0000) == 0
+                        && ((x.hi >> 21) & 0x7) == 0
+                        && ((x.lo >> 8) & 0xf) == 8
+                        && (x.lo & 0xf) == 0
+                })
+                .expect("u=0 DMA_LOAD");
+            // r38 holds parity_bytes (16384); setting src_stride_reg = 38 keeps chunk_len*lines=16384
+            // unchanged while pushing last_end = base + 3*16384 + 4096 = 53248 > 24576 input window!
+            insts[dma_pos].hi = (insts[dma_pos].hi & !(0x3f << 9)) | (38u32 << 9);
+            blob.data = mxcc_isa::encode_stream(&insts);
+            blob.checksum = recompute_cksum(&blob.data);
+        }
+        let bad_in_stride = mxcc_container::MxqFile::parse(&bad_in_stride.to_bytes()).unwrap();
+        let rep1 = mxcc_isa::validate_container(&bad_in_stride);
+        assert!(
+            !rep1.is_ok(),
+            "inflated u=0 DMA_LOAD src_stride must fail validation"
+        );
+        assert!(
+            rep1.errors()
+                .any(|f| f.message.contains("DMA_LOAD u=0 strided extent")),
+            "expected strided input extent error, got: {:?}",
+            rep1.findings
+        );
+
+        // 2. Inflate u=5 DMA_STORE dst_stride so chunk_len*num_lines fits, but strided extent
+        // exceeds the M=64 output window (each local core writes 2 lines x 4096 B; point
+        // dst_stride_reg to r38 = 16384 on the last core, pushing last_end past out_limit!).
+        let mut bad_out_stride = valid.clone();
+        let local_idxs = find_local_indices(&bad_out_stride);
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
+            bad_out_stride.bundles[0].tail
+        {
+            let blob = &mut inb[local_idxs[7]].blob;
+            let mut insts = mxcc_isa::decode_stream(&blob.data).unwrap();
+            let dma_pos = insts
+                .iter()
+                .position(|x| {
+                    (x.hi >> 24) == 0x0c
+                        && (x.lo & 0x0001_0000) == 0
+                        && ((x.hi >> 21) & 0x7) == 5
+                        && ((x.lo >> 8) & 0xf) == 0
+                        && (x.lo & 0xf) == 8
+                })
+                .expect("u=5 DMA_STORE");
+            // Point dst_stride_reg (lo bits 22:17) to r38 (16384): on core 7 (dst=out+7*8192),
+            // line 1 lands at out+7*8192+16384+4096 = out+77824 > out+65536!
+            insts[dma_pos].lo = (insts[dma_pos].lo & !(0x3f << 17)) | (38u32 << 17);
+            blob.data = mxcc_isa::encode_stream(&insts);
+            blob.checksum = recompute_cksum(&blob.data);
+        }
+        let bad_out_stride = mxcc_container::MxqFile::parse(&bad_out_stride.to_bytes()).unwrap();
+        let rep2 = mxcc_isa::validate_container(&bad_out_stride);
+        assert!(
+            !rep2.is_ok(),
+            "inflated u=5 DMA_STORE dst_stride must fail validation"
+        );
+        assert!(
+            rep2.errors()
+                .any(|f| f.message.contains("DMA_STORE u=5 strided extent")),
+            "expected strided output extent error, got: {:?}",
+            rep2.findings
+        );
+
+        // 3. Overlapping output stores across cores: zero core 1's initial `ALU_ADD_IMM r33, r33, out_byte_off`
+        // so core 1 writes over core 0's output DDR window while total stored bytes across all 8
+        // cores STILL equals 65,536 B (core 0 written twice, core 1 never written!).
+        let mut overlap_out = valid.clone();
+        let local_idxs = find_local_indices(&overlap_out);
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
+            overlap_out.bundles[0].tail
+        {
+            let blob1 = &mut inb[local_idxs[1]].blob;
+            let mut insts1 = mxcc_isa::decode_stream(&blob1.data).unwrap();
+            let add33 = insts1
+                .iter_mut()
+                .find(|x| {
+                    (x.hi >> 24) == 0x48
+                        && ((x.hi >> 16) & 0xff) == 0x00
+                        && ((x.hi >> 6) & 0x3f) == 33
+                        && (x.hi & 0x3f) == 33
+                        && x.lo != 0
+                })
+                .expect("core 1 ALU_ADD_IMM r33, r33, out_byte_off");
+            add33.lo = 0;
+            blob1.data = mxcc_isa::encode_stream(&insts1);
+            blob1.checksum = recompute_cksum(&blob1.data);
+        }
+        let overlap_out = mxcc_container::MxqFile::parse(&overlap_out.to_bytes()).unwrap();
+        let rep3 = mxcc_isa::validate_container(&overlap_out);
+        assert!(
+            !rep3.is_ok(),
+            "overlapping output DMA_STORE across cores must fail validation"
+        );
+        assert!(
+            rep3.errors()
+                .any(|f| f.message.contains("DMA_STORE overlap")),
+            "expected output overlap error, got: {:?}",
+            rep3.findings
         );
     }
 }

@@ -4780,21 +4780,124 @@ mod tests {
             assert!(rtot <= 4 * mxcc_target::MAX_BANK_WEIGHT_BYTES);
         }
         // One step smaller (26,624 x 8,192 W8 Global8) leaves headroom for params + insts + 64 KiB
-        // rounding and still fits cleanly in 1 shard.
-        assert_eq!(
-            compute_shard_count_for_mode_resident_checked(
-                26_624,
-                8_192,
-                8,
+        // rounding and still fits cleanly in 1 shard — for BOTH M=64 and M=128 (and full ladder),
+        // because emission uses an OC-pair loop rather than unrolling every OC tile.
+        for prefill in [
+            &[64usize][..],
+            &[128usize][..],
+            &[4, 8, 16, 32, 64, 128][..],
+        ] {
+            assert_eq!(
+                compute_shard_count_for_mode_resident_checked(
+                    26_624,
+                    8_192,
+                    8,
+                    1,
+                    false,
+                    CoreMode::Global8,
+                    prefill,
+                    a16_knobs,
+                )
+                .unwrap(),
                 1,
-                false,
+                "26,624 x 8,192 Global8 W8/A16/O16 with prefill={prefill:?} must fit in 1 shard"
+            );
+            assert_eq!(
+                compute_shard_count_for_mode_resident_checked(
+                    28_672,
+                    8_192,
+                    8,
+                    1,
+                    false,
+                    CoreMode::Global8,
+                    prefill,
+                    a16_knobs,
+                )
+                .unwrap(),
+                2,
+                "28,672 x 8,192 Global8 W8/A16/O16 with prefill={prefill:?} must split to 2 shards"
+            );
+        }
+        // Verify the loop-aware resident upper bound strictly dominates actual emitted Bank-0
+        // non-I/O span for a real Global8 W8/A16/O16 K=2048 N=1024 M=1+128 carrier (multiple OC
+        // tiles per core -> exercises the OC-pair loop).
+        {
+            let (oc, ic) = (1024usize, 2048usize);
+            let (est_total, est_bank, _) = mxcc_target::packed_resident_bank_budget(
+                oc,
+                ic,
+                8,
                 CoreMode::Global8,
-                &[64],
+                &[128],
                 a16_knobs,
+            );
+            let w_q = vec![1i8; oc * ic];
+            let w_scales = vec![1.0f32; oc];
+            let out_scales = vec![1.0f32; oc];
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "m128_budget_check",
+                m: 1,
+                k: ic,
+                n: oc,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0,
+                out_scale: 1.0,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: CoreMode::Global8,
+                knobs: a16_knobs,
+            };
+            let mxq = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &[128],
+                mxcc_target::BatchedGemmKnobs::default(),
             )
-            .unwrap(),
-            1
-        );
+            .expect("compile Global8 K=2048 N=1024 M=1+128");
+            let b = &mxq.bundles[0];
+            let mut bank_min = [u64::MAX; 4];
+            let mut bank_max = [0u64; 4];
+            let mut track = |addr: u64, len: u64| {
+                let bank = ((addr - mxcc_container::ARIES_DRAM_BASE_ADDR) >> 32) as usize;
+                if bank < 4 {
+                    bank_min[bank] = bank_min[bank].min(addr);
+                    bank_max[bank] = bank_max[bank].max(addr + len);
+                }
+            };
+            for blob in &b.blobs {
+                if let Some(loc) = blob.locs.first() {
+                    track(loc.npu_addr, blob.data.len() as u64);
+                }
+            }
+            if let mxcc_container::TailSection::V8InbIvg { ref inb, .. } = b.tail {
+                for e in inb {
+                    if e.blob.kind == mxcc_container::BlobKind::Instructions
+                        && let Some(loc) = e.blob.locs.first()
+                    {
+                        track(loc.npu_addr, e.blob.data.len() as u64);
+                    }
+                }
+            }
+            let mut actual_total = 0u64;
+            let mut actual_max_bank = 0u64;
+            for bk in 0..4 {
+                if bank_max[bk] > bank_min[bk] {
+                    let span = (bank_max[bk] - bank_min[bk]).div_ceil(65_536) * 65_536;
+                    actual_total += span;
+                    actual_max_bank = actual_max_bank.max(span);
+                }
+            }
+            assert!(
+                est_bank >= actual_max_bank,
+                "resident estimate bank {est_bank} < actual {actual_max_bank}"
+            );
+            assert!(
+                est_total >= actual_total,
+                "resident estimate total {est_total} < actual {actual_total}"
+            );
+        }
         // Padding counterexample: logical < 224 MiB, packed = 225.75 MiB, max bank = 56.4375 MiB -> must split to 2.
         let s1 =
             compute_shard_count_for_mode_checked(28_667, 8_193, 8, 1, false, CoreMode::Global8)
