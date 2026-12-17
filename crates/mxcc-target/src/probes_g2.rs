@@ -1621,11 +1621,164 @@ fn build_dram_bw_global8_probe(
     }
 }
 
-/// Generate the Phase G2.0-r2 silicon verification suite (31 non-diagnostic carriers):
+/// Build the `g2_19a` silicon probe verifying that `M=128, K=2048` A16/O16 preserves exact
+/// decode (`M=1`) `i30` accumulator saturation order (`0,2,...,30` before `1,3,...,31` -> `8943`).
+fn build_a16_saturation_order_probe() -> G2Probe {
+    let (m_rows, k_dim, n_dim) = (128usize, 2048usize, 64usize);
+    let k_tiles = k_dim / 64;
+    let mut w_q = vec![0i8; n_dim * k_dim];
+    for c in 0..64 {
+        w_q[c] = 127; // tile 0
+        w_q[64 + c] = -127; // tile 1
+        w_q[2 * 64 + c] = 127; // tile 2
+        w_q[30 * 64 + c] = 127; // tile 30
+    }
+    let w_scales = vec![1.0f32; n_dim];
+    let out_scales = vec![32768.0f32; n_dim];
+    let knobs = AriesGemmIsaKnobs::default().with_act_bits(16, 16);
+    let spec = AriesGemmSpec {
+        name: "g2_19a_a16_o16_m128_k2048_sat_order",
+        m: m_rows,
+        k: k_dim,
+        n: n_dim,
+        bits: 8,
+        w_q: &w_q,
+        w_scales: &w_scales,
+        bias: None,
+        in_scale: 1.0,
+        out_scale: 32768.0,
+        out_scales: Some(&out_scales),
+        core_mode: CoreMode::Single,
+        mxq_version: 7,
+        knobs,
+    };
+    let mxq = compile_aries_gemm_batched(&spec, &BatchedGemmKnobs::default())
+        .expect("compile g2_19a sat_order probe");
+
+    let (hi30k, lo30k) = encode_a16_s8s8_lane(30_000);
+    let row_in = k_tiles * 128;
+    let mut one_row = vec![0u8; row_in];
+    for kt in [0usize, 1, 2, 30] {
+        for c in 0..64 {
+            one_row[kt * 128 + c] = hi30k as u8;
+            one_row[kt * 128 + 64 + c] = lo30k as u8;
+        }
+    }
+    let mut raw_in_rm = Vec::with_capacity(m_rows * row_in);
+    for _ in 0..m_rows {
+        raw_in_rm.extend_from_slice(&one_row);
+    }
+    let raw_input =
+        pack_batched_activations_planar_tile_major(&raw_in_rm, m_rows, k_tiles, true, 32);
+
+    let (hi_exp, lo_exp) = encode_a16_s8s8_lane(8943);
+    let mut raw_expected = vec![0u8; m_rows * 128];
+    for r in 0..m_rows {
+        raw_expected[r * 64] = hi_exp as u8;
+        raw_expected[m_rows * 64 + r * 64] = lo_exp as u8;
+    }
+
+    G2Probe {
+        id: "g2_19a_a16_o16_m128_k2048_sat_order".to_string(),
+        group: 3,
+        description: "Single W8 A16->O16 M=128 K=2048 N=64 saturating i30 reduction-order parity with decode (8943)".to_string(),
+        mode: CoreMode::Single,
+        in_act_bits: 16,
+        out_act_bits: 16,
+        weight_bits: 8,
+        m_rows,
+        k_dim,
+        n_dim,
+        act_layout: format!("{:?}", BatchedActLayout::PlanarTileMajor),
+        r60: (m_rows * 64) as u32,
+        r61: (m_rows * 64) as u32,
+        iters: 10,
+        stream_bytes: k_tiles * 4096,
+        diagnostic: false,
+        mxq,
+        raw_input,
+        raw_expected,
+    }
+}
+
+/// Build an O8 partial-output-tile silicon probe (`Single W8 M=4 K=64 N=65 O8`) verifying full
+/// padded planar readback of all 4 rows on the last channel (`[1, 2, 3, 4]`).
+fn build_o8_partial_tile_probe(id: &str, in_act_bits: u8) -> G2Probe {
+    let (m_rows, k_dim, n_dim) = (4usize, 64usize, 65usize);
+    let oc_tiles = n_dim.div_ceil(64);
+    let mut w_q = vec![0i8; n_dim * k_dim];
+    w_q[64 * k_dim] = 1; // W[64, 0] = 1 (tile 1, lane 0)
+    let w_scales = vec![1.0f32; n_dim];
+    let out_scales = vec![1.0f32; n_dim];
+    let knobs = AriesGemmIsaKnobs::default().with_act_bits(in_act_bits, 8);
+    let spec = AriesGemmSpec {
+        name: id,
+        m: m_rows,
+        k: k_dim,
+        n: n_dim,
+        bits: 8,
+        w_q: &w_q,
+        w_scales: &w_scales,
+        bias: None,
+        in_scale: 1.0,
+        out_scale: 1.0,
+        out_scales: Some(&out_scales),
+        core_mode: CoreMode::Single,
+        mxq_version: 7,
+        knobs,
+    };
+    let mxq = compile_aries_gemm_batched(&spec, &BatchedGemmKnobs::default())
+        .expect("compile o8 partial tile probe");
+
+    let row_in = if in_act_bits == 16 { 128 } else { 64 };
+    let mut raw_in_rm = vec![0u8; m_rows * row_in];
+    for r in 0..m_rows {
+        let v = (r + 1) as i32;
+        if in_act_bits == 16 {
+            let (hi, lo) = encode_a16_s8s8_lane(v);
+            raw_in_rm[r * row_in] = hi as u8;
+            raw_in_rm[r * row_in + 64] = lo as u8;
+        } else {
+            raw_in_rm[r * row_in] = v as u8;
+        }
+    }
+    let raw_input =
+        pack_batched_activations_planar_tile_major(&raw_in_rm, m_rows, 1, in_act_bits == 16, 32);
+    let mut raw_expected = vec![0u8; m_rows * oc_tiles * 64];
+    for r in 0..m_rows {
+        raw_expected[m_rows * 64 + r * 64] = (r + 1) as u8;
+    }
+
+    G2Probe {
+        id: id.to_string(),
+        group: 3,
+        description: format!(
+            "Single W8 A{in_act_bits}->O8 M=4 K=64 N=65 partial output tile padded planar readback"
+        ),
+        mode: CoreMode::Single,
+        in_act_bits,
+        out_act_bits: 8,
+        weight_bits: 8,
+        m_rows,
+        k_dim,
+        n_dim,
+        act_layout: format!("{:?}", BatchedActLayout::PlanarTileMajor),
+        r60: (m_rows * 64) as u32,
+        r61: (m_rows * 64) as u32,
+        iters: 10,
+        stream_bytes: oc_tiles * 4096,
+        diagnostic: false,
+        mxq,
+        raw_input,
+        raw_expected,
+    }
+}
+
+/// Generate the Phase G2.0-r3 silicon verification suite (34 non-diagnostic carriers):
 /// - Group 0 (10): Single-tile `A8->O8`, `A16->O16`, `A8->O16`, `A16->O8` (`M=4..64`, `r60=M*64`, `r63=(out16?M:0)<<16|(in16?M:0)`)
 /// - Group 1 (8): Dual-bank multi-K (`K=128,192,256,4096`), `M=128`, W4, multi-OC (`N=256`), and K-chunk ActSRAM reload (`K=6144 > 128 KiB/slot`)
 /// - Group 2 (8): 4-bank `Global8` A8/A16/W4 `M=1/32/64` speedup, K-chunk reload (`M=64 K=4096`, `M=32 K=6144 N=512/1024`), and LLM shape (`M=32 K=2048 N=2048`)
-/// - Group 3 (5): Exact `64 KiB`/`128 KiB` ActSRAM ceiling + `16 MiB` Global8 M=1 GEMM, `64 MiB` 4-bank Global8 pure DMA roofline, and `16 MiB` 1-bank Single pure DMA roofline.
+/// - Group 3 (8): Exact `64 KiB`/`128 KiB` ActSRAM ceiling + `16 MiB` Global8 M=1 GEMM, `64 MiB` 4-bank Global8 pure DMA roofline, `16 MiB` 1-bank Single pure DMA roofline, `M=128 K=2048` A16 `i30` saturation-order parity, and `M=4 N=65` O8 partial-tile readback (`A8->O8` & `A16->O8`).
 pub fn generate_g2_probe_suite() -> Vec<G2Probe> {
     vec![
         // --- Group 0: Single-tile batched A8/A16/O8/O16 M=4..64 ---
@@ -2095,6 +2248,9 @@ pub fn generate_g2_probe_suite() -> Vec<G2Probe> {
         ),
         build_dram_bw_global8_probe("g2_18b_bw_g8_dma_4bank_64m", 3, 2 * 1024 * 1024, 4, 10),
         build_dram_bw_single_probe("g2_18c_bw_s_dma_1bank_16m", 3, 2 * 1024 * 1024, 8, 10),
+        build_a16_saturation_order_probe(),
+        build_o8_partial_tile_probe("g2_19b_w8a8_o8_m4_n65_partial", 8),
+        build_o8_partial_tile_probe("g2_19c_w8a16_o8_m4_n65_partial", 16),
     ]
 }
 
@@ -2104,9 +2260,9 @@ mod tests {
     use crate::probes_p2::{verify_global_cluster_contract, verify_probe_scoreboard};
 
     #[test]
-    fn g2_r2_all_31_probes_pass_fifo_scoreboard_cold_and_warm() {
+    fn g2_r2_all_34_probes_pass_fifo_scoreboard_cold_and_warm() {
         let probes = generate_g2_probe_suite();
-        assert_eq!(probes.len(), 31);
+        assert_eq!(probes.len(), 34);
         for p in &probes {
             let b = &p.mxq.bundles[0];
             if matches!(p.mode, CoreMode::Global4 | CoreMode::Global8) {

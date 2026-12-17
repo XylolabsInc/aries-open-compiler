@@ -465,6 +465,17 @@ impl AriesVm {
             self.load_bundle_variant(bundle, self.config.relocate_ddr_base, selected_variant)?;
         prog.in_act_bits = in_act_bits;
         prog.out_act_bits = out_act_bits;
+        let standalone_planar_batched = requested_rows.is_none()
+            && mxq
+                .mma
+                .first()
+                .and_then(|m| m.decode_json().ok())
+                .and_then(|j| j.get("provenance").cloned())
+                .is_some_and(|p| {
+                    let m_rows = p.get("batched_m").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let layout = p.get("act_layout").and_then(|v| v.as_str()).unwrap_or("");
+                    m_rows > 1 && !layout.is_empty() && layout != "RowMajor"
+                });
         if let Some(rows) = requested_rows
             && rows > 1
         {
@@ -477,6 +488,14 @@ impl AriesVm {
             for (desc, _) in &mut prog.outputs {
                 desc.logical_shape[0] = rows as u32;
                 desc.padded_shape[0] = rows as u32;
+                desc.copy_map = None;
+            }
+        } else if standalone_planar_batched {
+            prog.batched_planar_io = true;
+            for (desc, _) in &mut prog.inputs {
+                desc.copy_map = None;
+            }
+            for (desc, _) in &mut prog.outputs {
                 desc.copy_map = None;
             }
         }
@@ -2731,7 +2750,7 @@ mod tests {
     #[test]
     fn g2_probe_suite_cold_and_warm_match_golden_bytes_in_vm() {
         let probes = mxcc_target::generate_g2_probe_suite();
-        assert_eq!(probes.len(), 31);
+        assert_eq!(probes.len(), 34);
         let mut verified = 0usize;
         for p in &probes {
             let rep = mxcc_isa::validate_container(&p.mxq);
@@ -2759,7 +2778,7 @@ mod tests {
             }
             verified += 1;
         }
-        assert_eq!(verified, 31);
+        assert_eq!(verified, 34);
     }
 
     #[test]
@@ -3554,5 +3573,392 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a16_saturation_order_matches_decode_across_m1_to_m128_single_and_global8() {
+        // Reproduces G2-R2 saturating i30 reduction-order case:
+        // K=2048, tiles 0,1,2,30 filled with x=30000; W[0]=+127 on tiles 0,2,30 and -127 on tile 1;
+        // output scale 32768, no bias -> exact decode order (0,2,30 then 1) yields 8943 for EVERY
+        // M in [1, 4, 64, 65, 96, 128] on both Single N=64 and Global8 N=512 (variants + standalone).
+        for &(mode, n) in &[
+            (mxcc_target::CoreMode::Single, 64usize),
+            (mxcc_target::CoreMode::Global8, 512usize),
+        ] {
+            let k = 2048usize;
+            let k_tiles = k / 64;
+            let oc_tiles = n / 64;
+            let mut w_q = vec![0i8; n * k];
+            for c in 0..64 {
+                w_q[c] = 127; // tile 0
+                w_q[64 + c] = -127; // tile 1
+                w_q[2 * 64 + c] = 127; // tile 2
+                w_q[30 * 64 + c] = 127; // tile 30
+            }
+            let w_scales = vec![1.0f32; n];
+            let out_scales = vec![32768.0f32; n];
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "sat_order",
+                m: 1,
+                k,
+                n,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0,
+                out_scale: 32768.0,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: mode,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            };
+            let prefill_ms = [4usize, 64, 65, 96, 128];
+            let dual = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &prefill_ms,
+                mxcc_target::BatchedGemmKnobs::default(),
+            )
+            .expect("compile sat_order variants");
+            let vrep = mxcc_isa::validate_container(&dual);
+            assert!(
+                vrep.is_ok(),
+                "validate sat_order failed: {:?}",
+                vrep.findings
+            );
+
+            // Build one M=1 input row with 30000 in all 64 lanes of tiles 0, 1, 2, 30.
+            let (hi30k, lo30k) = mxcc_quant::encode_a16_s8s8_lane(30_000);
+            let row_in_bytes = k_tiles * 128;
+            let mut one_row = vec![0u8; row_in_bytes];
+            for kt in [0usize, 1, 2, 30] {
+                for c in 0..64 {
+                    one_row[kt * 128 + c] = hi30k as u8;
+                    one_row[kt * 128 + 64 + c] = lo30k as u8;
+                }
+            }
+            let one_row_i8: Vec<i8> = one_row.iter().map(|&b| b as i8).collect();
+            let mut vm_dec = AriesVm::new(VmConfig::default()).unwrap();
+            let mut prog_dec = vm_dec.load_mxq_variant(&dual, 1).unwrap();
+            let res_dec = vm_dec
+                .execute_loaded(&mut prog_dec, &[&one_row_i8])
+                .unwrap();
+            let dec_val = mxcc_quant::decode_a16_s8s8_lane(
+                res_dec.outputs[0].data_i8[0],
+                res_dec.outputs[0].data_i8[64],
+            );
+            assert_eq!(dec_val, 8943, "decode reference for {mode:?}");
+
+            for &m in &prefill_ms {
+                let mut all_in = Vec::with_capacity(m * row_in_bytes);
+                for _ in 0..m {
+                    all_in.extend_from_slice(&one_row);
+                }
+                let packed_i8: Vec<i8> = mxcc_target::pack_batched_activations_planar_tile_major(
+                    &all_in, m, k_tiles, true, 32,
+                )
+                .into_iter()
+                .map(|b| b as i8)
+                .collect();
+
+                // Check multi-variant entry point cold & warm.
+                let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+                let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
+                for pass in ["cold", "warm"] {
+                    let res = vm_pre.execute_loaded(&mut prog_pre, &[&packed_i8]).unwrap();
+                    let got_u8: Vec<u8> = res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+                    let unp = mxcc_target::unpack_batched_output_planar_per_oc_tile(
+                        &got_u8, m, oc_tiles, true,
+                    );
+                    for r in 0..m {
+                        let got = mxcc_quant::decode_a16_s8s8_lane(
+                            unp[r * oc_tiles * 128] as i8,
+                            unp[r * oc_tiles * 128 + 64] as i8,
+                        );
+                        assert_eq!(
+                            got, 8943,
+                            "{mode:?} variants M={m} row={r} ({pass}) saturation order drifted"
+                        );
+                    }
+                }
+
+                // Check standalone `compile_aries_gemm_batched` entry point cold & warm.
+                if mode == mxcc_target::CoreMode::Single && matches!(m, 65 | 128) {
+                    let sb_spec = mxcc_target::AriesGemmSpec { m, ..spec };
+                    let sb = mxcc_target::compile_aries_gemm_batched(
+                        &sb_spec,
+                        &mxcc_target::BatchedGemmKnobs::default(),
+                    )
+                    .expect("compile standalone sat_order");
+                    assert!(mxcc_isa::validate_container(&sb).is_ok());
+                    let mut vm_sb = AriesVm::new(VmConfig::default()).unwrap();
+                    let mut prog_sb = vm_sb.load_mxq(&sb).unwrap();
+                    for pass in ["cold", "warm"] {
+                        let res = vm_sb.execute_loaded(&mut prog_sb, &[&packed_i8]).unwrap();
+                        let got_u8: Vec<u8> =
+                            res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+                        let unp = mxcc_target::unpack_batched_output_planar_per_oc_tile(
+                            &got_u8, m, oc_tiles, true,
+                        );
+                        for r in 0..m {
+                            let got = mxcc_quant::decode_a16_s8s8_lane(
+                                unp[r * oc_tiles * 128] as i8,
+                                unp[r * oc_tiles * 128 + 64] as i8,
+                            );
+                            assert_eq!(
+                                got, 8943,
+                                "Single standalone M={m} row={r} ({pass}) saturation order drifted"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_batched_o8_partial_tiles_preserve_all_rows_v7_and_v8() {
+        // Reproduces G2-R2 standalone O8 partial-tile bug:
+        // Single W8, M=4, K=64, N in {65, 129}, A8 & A16, O8, MXQv7 & v8, W[n-1, 0]=1, x[r,0]=r+1.
+        for &n in &[65usize, 129usize] {
+            let (m, k) = (4usize, 64usize);
+            let oc_tiles = n.div_ceil(64);
+            let last_tile = oc_tiles - 1;
+            let last_lane = (n - 1) % 64;
+            let mut w_q = vec![0i8; n * k];
+            w_q[(n - 1) * k] = 1;
+            let w_scales = vec![1.0f32; n];
+            let out_scales = vec![1.0f32; n];
+            for &in_b in &[8u8, 16u8] {
+                for &ver in &[7u16, 8u16] {
+                    let spec = mxcc_target::AriesGemmSpec {
+                        name: "standalone_o8_partial",
+                        m,
+                        k,
+                        n,
+                        bits: 8,
+                        w_q: &w_q,
+                        w_scales: &w_scales,
+                        bias: None,
+                        in_scale: 1.0,
+                        out_scale: 1.0,
+                        out_scales: Some(&out_scales),
+                        mxq_version: ver,
+                        core_mode: mxcc_target::CoreMode::Single,
+                        knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(in_b, 8),
+                    };
+                    let mxq = mxcc_target::compile_aries_gemm_batched(
+                        &spec,
+                        &mxcc_target::BatchedGemmKnobs::default(),
+                    )
+                    .expect("compile standalone partial O8");
+                    let bytes = mxq.to_bytes();
+                    let reparsed = mxcc_container::MxqFile::parse(&bytes).expect("reparse");
+                    let vrep = mxcc_isa::validate_container(&reparsed);
+                    assert!(vrep.is_ok(), "validate failed: {:?}", vrep.findings);
+
+                    let row_in = if in_b == 16 { 128 } else { 64 };
+                    let mut all_in = vec![0u8; m * row_in];
+                    for r in 0..m {
+                        let v = (r + 1) as i32;
+                        if in_b == 16 {
+                            let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v);
+                            all_in[r * row_in] = hi as u8;
+                            all_in[r * row_in + 64] = lo as u8;
+                        } else {
+                            all_in[r * row_in] = v as u8;
+                        }
+                    }
+                    let packed_i8: Vec<i8> =
+                        mxcc_target::pack_batched_activations_planar_tile_major(
+                            &all_in,
+                            m,
+                            1,
+                            in_b == 16,
+                            32,
+                        )
+                        .into_iter()
+                        .map(|b| b as i8)
+                        .collect();
+
+                    let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+                    let mut prog = vm.load_mxq(&reparsed).unwrap();
+                    for pass in ["cold", "warm"] {
+                        let res = vm.execute_loaded(&mut prog, &[&packed_i8]).unwrap();
+                        assert_eq!(
+                            res.outputs[0].data_i8.len(),
+                            m * oc_tiles * 64,
+                            "N={n} A{in_b} v{ver} ({pass}) must return full padded planar bytes"
+                        );
+                        let got: Vec<i8> = (0..m)
+                            .map(|r| {
+                                res.outputs[0].data_i8[last_tile * m * 64 + r * 64 + last_lane]
+                            })
+                            .collect();
+                        assert_eq!(
+                            got,
+                            vec![1i8, 2, 3, 4],
+                            "N={n} A{in_b} v{ver} ({pass}) dropped partial-tile rows"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_nondefault_k_super_chunk_limit_across_all_gemm_entry_points() {
+        let (k, n) = (2048usize, 64usize);
+        let w_q = vec![0i8; n * k];
+        let w_scales = vec![1.0f32; n];
+        for bad_lim in [16usize, 31usize, 64usize] {
+            let mut knobs = mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16);
+            knobs.max_k_tiles_per_super_chunk = bad_lim;
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "bad_klim",
+                m: 1,
+                k,
+                n,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0,
+                out_scale: 1.0,
+                out_scales: None,
+                mxq_version: 8,
+                core_mode: mxcc_target::CoreMode::Single,
+                knobs,
+            };
+            assert!(
+                mxcc_target::compile_aries_gemm(&spec).is_err(),
+                "compile_aries_gemm must reject max_k_tiles_per_super_chunk={bad_lim}"
+            );
+            let spec_m4 = mxcc_target::AriesGemmSpec { m: 4, ..spec };
+            assert!(
+                mxcc_target::compile_aries_gemm_batched(
+                    &spec_m4,
+                    &mxcc_target::BatchedGemmKnobs::default(),
+                )
+                .is_err(),
+                "compile_aries_gemm_batched must reject max_k_tiles_per_super_chunk={bad_lim}"
+            );
+            assert!(
+                mxcc_target::compile_aries_gemm_variants(
+                    &spec,
+                    &[4],
+                    mxcc_target::BatchedGemmKnobs::default(),
+                )
+                .is_err(),
+                "compile_aries_gemm_variants must reject max_k_tiles_per_super_chunk={bad_lim}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_container_rejects_swapped_inb_variants_missing_local_shifted_boot_and_short_boot() {
+        // Reproduces all 4 G2-R2 variant-validation mutations on Global8 W8/A16/O16 K=192 N=576
+        // M=[1,4,8,16,32,64,65,96,128].
+        let (k, n) = (192usize, 576usize);
+        let w_q = vec![1i8; n * k];
+        let w_scales = vec![0.02f32; n];
+        let out_scales = vec![0.05f32; n];
+        let spec = mxcc_target::AriesGemmSpec {
+            name: "var_mut",
+            m: 1,
+            k,
+            n,
+            bits: 8,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale: 0.01,
+            out_scale: 0.05,
+            out_scales: Some(&out_scales),
+            mxq_version: 8,
+            core_mode: mxcc_target::CoreMode::Global8,
+            knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+        };
+        let valid = mxcc_target::compile_aries_gemm_variants(
+            &spec,
+            &[4, 8, 16, 32, 64, 65, 96, 128],
+            mxcc_target::BatchedGemmKnobs::default(),
+        )
+        .expect("compile valid multi-variant");
+        let rep = mxcc_isa::validate_container(&valid);
+        assert!(rep.is_ok(), "valid baseline failed: {:?}", rep.findings);
+
+        // 1. Swap variant IDs 4 (M=32) and 5 (M=64) on all @INB entries while leaving @IVG/@MMA intact.
+        let mut swapped = valid.clone();
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } = swapped.bundles[0].tail {
+            for e in inb.iter_mut() {
+                if e.variant_id == 4 {
+                    e.variant_id = 5;
+                } else if e.variant_id == 5 {
+                    e.variant_id = 4;
+                }
+            }
+        }
+        let swapped = mxcc_container::MxqFile::parse(&swapped.to_bytes()).expect("reparse swapped");
+        assert!(
+            !mxcc_isa::validate_container(&swapped).is_ok(),
+            "swapped @INB variant IDs 4<->5 must fail validation"
+        );
+
+        // 2. Remove the first M=32 (variant 4) local instruction blob.
+        let mut missing_local = valid.clone();
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
+            missing_local.bundles[0].tail
+            && let Some(pos) = inb.iter().position(|e| {
+                e.variant_id == 4 && e.blob.kind == mxcc_container::BlobKind::Instructions
+            })
+        {
+            inb.remove(pos);
+        }
+        let missing_local =
+            mxcc_container::MxqFile::parse(&missing_local.to_bytes()).expect("reparse missing");
+        assert!(
+            !mxcc_isa::validate_container(&missing_local).is_ok(),
+            "missing local instruction blob must fail validation"
+        );
+
+        // 3. Shift a bootstrap IMEM address by +1 byte.
+        let mut shifted_boot = valid.clone();
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
+            shifted_boot.bundles[0].tail
+            && let Some(e) = inb
+                .iter_mut()
+                .find(|e| e.variant_id == 4 && e.blob.kind == mxcc_container::BlobKind::Bootstrap)
+        {
+            e.blob.locs[0].npu_addr += 1;
+        }
+        let shifted_boot =
+            mxcc_container::MxqFile::parse(&shifted_boot.to_bytes()).expect("reparse shifted");
+        assert!(
+            !mxcc_isa::validate_container(&shifted_boot).is_ok(),
+            "1-byte shifted bootstrap IMEM address must fail validation"
+        );
+
+        // 4. Truncate a bootstrap to 4 bytes.
+        let mut short_boot = valid.clone();
+        if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
+            short_boot.bundles[0].tail
+            && let Some(e) = inb
+                .iter_mut()
+                .find(|e| e.variant_id == 4 && e.blob.kind == mxcc_container::BlobKind::Bootstrap)
+        {
+            e.blob.data = vec![0x7c, 0x00, 0x00, 0x00];
+            e.blob.checksum = e
+                .blob
+                .data
+                .iter()
+                .fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
+        }
+        let short_boot =
+            mxcc_container::MxqFile::parse(&short_boot.to_bytes()).expect("reparse short");
+        assert!(
+            !mxcc_isa::validate_container(&short_boot).is_ok(),
+            "4-byte truncated bootstrap must fail validation"
+        );
     }
 }

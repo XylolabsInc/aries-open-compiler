@@ -16,6 +16,321 @@ const L2_C1_END: u64 = 0x0000_0001_1a00_0000;
 const BAR4_START: u64 = 0x0000_0001_0000_0000;
 const BAR4_END: u64 = 0x0000_0001_2000_0000;
 const MAX_DDR_ADDR: u64 = ARIES_DRAM_BASE_ADDR + (32u64 << 30);
+const MIN_BOOTSTRAP_BYTES: usize = 64;
+const MAX_BOOTSTRAP_BYTES: usize = 16 * 1024;
+
+/// Map an exact ARIES IMEM base address to its flat core index (`0..10`), rejecting any shifted
+/// or non-IMEM BAR4 address.
+fn exact_imem_base_to_core_seq(addr: u64) -> Option<usize> {
+    if !(BAR4_START..BAR4_END).contains(&addr) {
+        return None;
+    }
+    let off = addr - BAR4_START;
+    if (off & 0x00ff_ffff) != 0x0080_0000 {
+        return None;
+    }
+    let cluster = (off >> 28) as usize;
+    if cluster >= 2 {
+        return None;
+    }
+    let slot = ((off >> 24) & 0xf) as usize;
+    match slot {
+        8 => Some(cluster * 5),
+        0..=3 => Some(cluster * 5 + 1 + slot),
+        _ => None,
+    }
+}
+
+/// Decode a `DMA_2D` (`opcode 0x0c`) transfer if `inst` is a 2D DMA instruction (not `DMA_SYNC` or
+/// `GLOBAL_BARRIER`). Returns `(unit, src_reg, chunk_len_reg, num_lines_reg, dst_reg, bank_src, bank_dst)`.
+fn decode_dma_2d_fields(inst: &crate::isa::Instruction) -> Option<(u8, u8, u8, u8, u8, u8, u8)> {
+    if (inst.hi >> 24) != 0x0c {
+        return None;
+    }
+    // Exclude DMA_SYNC (lo == 0x0001_0000) and GLOBAL_BARRIER (bit 16 set or zero bank pair).
+    if (inst.lo & 0x0001_0000) != 0 {
+        return None;
+    }
+    let bank_src = ((inst.lo >> 8) & 0xf) as u8;
+    let bank_dst = (inst.lo & 0xf) as u8;
+    if bank_src == 0 && bank_dst == 0 {
+        return None;
+    }
+    let unit = ((inst.hi >> 21) & 0x7) as u8;
+    let src_reg = ((inst.hi >> 15) & 0x3f) as u8;
+    let chunk_len_reg = ((inst.hi >> 3) & 0x3f) as u8;
+    let num_lines_reg = (((inst.hi & 0x7) << 3) | (inst.lo >> 29)) as u8;
+    let dst_reg = ((inst.lo >> 23) & 0x3f) as u8;
+    Some((
+        unit,
+        src_reg,
+        chunk_len_reg,
+        num_lines_reg,
+        dst_reg,
+        bank_src,
+        bank_dst,
+    ))
+}
+
+/// Extract `(target_ddr_addr, load_bytes)` from a `0xFF14` IMEM bootstrap instruction stream.
+fn extract_bootstrap_target(data: &[u8]) -> Option<(u64, u64)> {
+    let insts = decode_stream(data).ok()?;
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    for inst in &insts {
+        match inst.hi >> 24 {
+            0x20 => {
+                let rd = (inst.hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = inst.lo;
+                }
+            }
+            0x24 => {
+                let r_hi = ((inst.hi >> 6) & 0x3f) as usize;
+                let r_lo = (inst.hi & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = inst.lo >> 16;
+                }
+                if r_lo > 1 {
+                    r[r_lo] = inst.lo & 0xffff;
+                }
+            }
+            0x0c => {
+                if let Some((_, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
+                    decode_dma_2d_fields(inst)
+                    && b_src == 8
+                    && (b_dst == 0 || b_dst == 1)
+                {
+                    let dst = r[dst_r as usize];
+                    if dst == 0x0880_0000 || dst == 0x0080_0000 {
+                        let ddr_addr = ARIES_DRAM_BASE_ADDR + u64::from(r[src_r as usize]);
+                        let load_bytes =
+                            u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                        return Some((ddr_addr, load_bytes));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract the 4 local-core IMEM loads `(slot 0..4 -> (ddr_addr, load_bytes))` from a cluster
+/// Global Controller instruction stream (`Global4`/`Global8`).
+fn extract_controller_local_loads(data: &[u8]) -> Option<[(u64, u64); 4]> {
+    let insts = decode_stream(data).ok()?;
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    let mut slots: [Option<(u64, u64)>; 4] = [None; 4];
+    for inst in &insts {
+        match inst.hi >> 24 {
+            0x20 => {
+                let rd = (inst.hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = inst.lo;
+                }
+            }
+            0x24 => {
+                let r_hi = ((inst.hi >> 6) & 0x3f) as usize;
+                let r_lo = (inst.hi & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = inst.lo >> 16;
+                }
+                if r_lo > 1 {
+                    r[r_lo] = inst.lo & 0xffff;
+                }
+            }
+            0x0c => {
+                if let Some((0, src_r, len_r, lines_r, dst_r, 8, 1)) = decode_dma_2d_fields(inst) {
+                    let dst = r[dst_r as usize];
+                    if (dst & 0x00ff_ffff) == 0x0080_0000 {
+                        let core = (dst >> 24) as usize;
+                        if core < 4 {
+                            let ddr_addr = ARIES_DRAM_BASE_ADDR + u64::from(r[src_r as usize]);
+                            let load_bytes =
+                                u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                            slots[core] = Some((ddr_addr, load_bytes));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some([slots[0]?, slots[1]?, slots[2]?, slots[3]?])
+}
+
+struct LocalGemmTrace {
+    mac_count: usize,
+    mac_m_rows: Vec<u32>,
+    in_load_count: usize,
+    out_store_count: usize,
+    out_store_total_bytes: u64,
+    out_of_bounds_msg: Option<String>,
+    halted: bool,
+}
+
+/// Trace scalar control flow (cold entry `pc = 8`) on a local GEMM stream to verify executed
+/// `MAC_EXEC` row counts and `DMA_2D` input/output transfer bounds directly from executable ISA.
+fn trace_local_gemm_geometry(
+    data: &[u8],
+    in_ddr_off: u64,
+    in_limit_bytes: u64,
+    out_ddr_off: u64,
+    out_limit_bytes: u64,
+) -> Result<LocalGemmTrace, String> {
+    let insts = decode_stream(data).map_err(|e| format!("decode local stream: {e}"))?;
+    if insts.len() <= 8 {
+        return Err(format!(
+            "local GEMM stream too short ({} words)",
+            insts.len()
+        ));
+    }
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    let mut pc = 8usize;
+    let mut trace = LocalGemmTrace {
+        mac_count: 0,
+        mac_m_rows: Vec::new(),
+        in_load_count: 0,
+        out_store_count: 0,
+        out_store_total_bytes: 0,
+        out_of_bounds_msg: None,
+        halted: false,
+    };
+
+    const MAX_STEPS: usize = 200_000;
+    for _ in 0..MAX_STEPS {
+        if pc >= insts.len() {
+            return Err(format!("local GEMM PC {pc} fell past stream end"));
+        }
+        let inst = insts[pc];
+        let op = inst.hi >> 24;
+        if (inst.hi >> 26) == 0b00_0100 {
+            // MAC_EXEC
+            let flags = (inst.lo & 0xff) as u8;
+            if flags != 0x20 {
+                let word = (u64::from(inst.hi) << 32) | u64::from(inst.lo);
+                let r1_idx = ((word >> 48) & 0x1f) as usize;
+                trace.mac_count += 1;
+                trace.mac_m_rows.push(r[r1_idx]);
+            }
+            pc += 1;
+            continue;
+        }
+        match op {
+            0x20 => {
+                let rd = (inst.hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = inst.lo;
+                }
+                pc += 1;
+            }
+            0x24 => {
+                let r_hi = ((inst.hi >> 6) & 0x3f) as usize;
+                let r_lo = (inst.hi & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = inst.lo >> 16;
+                }
+                if r_lo > 1 {
+                    r[r_lo] = inst.lo & 0xffff;
+                }
+                pc += 1;
+            }
+            0x2e => {
+                let rd = (inst.hi & 0x3f) as usize;
+                let rs = ((inst.lo >> 26) & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = r[rs];
+                }
+                pc += 1;
+            }
+            0x48 => {
+                let sub = (inst.hi >> 16) & 0xff;
+                let rs = ((inst.hi >> 6) & 0x3f) as usize;
+                let rd = (inst.hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = match sub {
+                        0x00 => r[rs].wrapping_add(inst.lo),
+                        0x20 => r[rs].wrapping_shl(inst.lo & 31),
+                        0x40 => r[rs].wrapping_shr(inst.lo & 31),
+                        _ => r[rd],
+                    };
+                }
+                pc += 1;
+            }
+            0x68 => {
+                let target = (inst.lo as usize) / 8;
+                if target >= insts.len() {
+                    return Err(format!("BRANCH target 0x{:x} out of range", inst.lo));
+                }
+                pc = target;
+            }
+            0x6a => {
+                let ra = ((inst.hi >> 6) & 0x3f) as usize;
+                let rb = (inst.hi & 0x3f) as usize;
+                if r[ra] == r[rb] {
+                    pc = (inst.lo as usize) / 8;
+                } else {
+                    pc += 1;
+                }
+            }
+            0x6b => {
+                let ra = ((inst.hi >> 6) & 0x3f) as usize;
+                let rb = (inst.hi & 0x3f) as usize;
+                if r[ra] < r[rb] {
+                    pc = (inst.lo as usize) / 8;
+                } else {
+                    pc += 1;
+                }
+            }
+            0x7c => {
+                trace.halted = true;
+                break;
+            }
+            0x0c => {
+                if let Some((unit, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
+                    decode_dma_2d_fields(&inst)
+                {
+                    let bytes = u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                    if unit == 0 && b_src == 8 && b_dst == 0 {
+                        let src = u64::from(r[src_r as usize]);
+                        trace.in_load_count += 1;
+                        let end = src.saturating_add(bytes);
+                        if src < in_ddr_off || end > in_ddr_off.saturating_add(in_limit_bytes) {
+                            trace.out_of_bounds_msg.get_or_insert_with(|| {
+                                format!(
+                                    "DMA_LOAD u=0 [0x{src:x}..0x{end:x}) exceeds input window [0x{in_ddr_off:x}..0x{:x})",
+                                    in_ddr_off.saturating_add(in_limit_bytes)
+                                )
+                            });
+                        }
+                    } else if unit == 5 && b_src == 0 && b_dst == 8 {
+                        let dst = u64::from(r[dst_r as usize]);
+                        trace.out_store_count += 1;
+                        trace.out_store_total_bytes =
+                            trace.out_store_total_bytes.saturating_add(bytes);
+                        let end = dst.saturating_add(bytes);
+                        if dst < out_ddr_off || end > out_ddr_off.saturating_add(out_limit_bytes) {
+                            trace.out_of_bounds_msg.get_or_insert_with(|| {
+                                format!(
+                                    "DMA_STORE u=5 [0x{dst:x}..0x{end:x}) exceeds output window [0x{out_ddr_off:x}..0x{:x})",
+                                    out_ddr_off.saturating_add(out_limit_bytes)
+                                )
+                            });
+                        }
+                    }
+                }
+                pc += 1;
+            }
+            _ => {
+                pc += 1;
+            }
+        }
+    }
+    Ok(trace)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -120,6 +435,28 @@ fn validate_isa_blob(
     report.instructions_checked += insts.len();
 
     let is_bootstrap = blob.kind == BlobKind::Bootstrap;
+    if is_bootstrap {
+        if blob.data.len() < MIN_BOOTSTRAP_BYTES || blob.data.len() > MAX_BOOTSTRAP_BYTES {
+            report.err(
+                loc_label,
+                format!(
+                    "IMEM bootstrap length {} B outside valid range [{MIN_BOOTSTRAP_BYTES}..={MAX_BOOTSTRAP_BYTES}]",
+                    blob.data.len()
+                ),
+            );
+        }
+        for (li, tl) in blob.locs.iter().enumerate() {
+            if exact_imem_base_to_core_seq(tl.npu_addr).is_none() {
+                report.err(
+                    format!("{loc_label}.loc[{li}]"),
+                    format!(
+                        "IMEM bootstrap address 0x{:010x} is not an exact core IMEM base",
+                        tl.npu_addr
+                    ),
+                );
+            }
+        }
+    }
     let mut has_halt = false;
     let mut has_branch = false;
     let byte_len = blob.data.len() as u32;
@@ -595,6 +932,408 @@ fn check_locs(locs: &[TargetLoc], size: u64, loc: &str, report: &mut ValidationR
     }
 }
 
+fn validate_v8_gemm_variants_geometry(
+    file: &MxqFile,
+    bundle: &mxcc_container::Bundle,
+    inb: &[mxcc_container::InbEntry],
+    ivg: &[mxcc_container::IvgMode],
+    btag: &str,
+    report: &mut ValidationReport,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Optional @MMA gemm_variants_v1 metadata cross-check against @IVG.
+    let mma_variants: Option<BTreeMap<u32, u64>> = file
+        .mma
+        .first()
+        .and_then(|m| m.decode_json().ok())
+        .and_then(|j| {
+            j.get("mxcc_sim")
+                .and_then(|s| s.get("gemm_variants_v1"))
+                .and_then(|g| g.get("variants"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    let mut map = BTreeMap::new();
+                    for item in arr {
+                        if let (Some(id), Some(rows)) = (
+                            item.get("id").and_then(|x| x.as_u64()),
+                            item.get("rows").and_then(|x| x.as_u64()),
+                        ) {
+                            map.insert(id as u32, rows);
+                        }
+                    }
+                    map
+                })
+        });
+
+    let Some(in_desc) = bundle.inputs.first() else {
+        return;
+    };
+    let Some(out_desc) = bundle.outputs.first() else {
+        return;
+    };
+    let in_row_padded = u64::from(in_desc.padded_shape[1]) * u64::from(in_desc.padded_shape[2]);
+    let out_row_padded = u64::from(out_desc.padded_shape[1]) * u64::from(out_desc.padded_shape[2]);
+    if in_row_padded == 0 || out_row_padded == 0 {
+        return;
+    }
+
+    for mode in ivg {
+        let mode_nibble = mode.mode_id & 0x0f;
+        let in_addr = in_desc
+            .locs
+            .iter()
+            .find(|l| (l.mode_mask & 0x0f) == mode_nibble)
+            .or_else(|| in_desc.locs.first())
+            .map(|l| l.npu_addr);
+        let out_addr = out_desc
+            .locs
+            .iter()
+            .find(|l| (l.mode_mask & 0x0f) == mode_nibble)
+            .or_else(|| out_desc.locs.first())
+            .map(|l| l.npu_addr);
+        let (Some(in_addr), Some(out_addr)) = (in_addr, out_addr) else {
+            continue;
+        };
+        if in_addr < ARIES_DRAM_BASE_ADDR || out_addr < ARIES_DRAM_BASE_ADDR {
+            continue;
+        }
+        let in_ddr_off = in_addr - ARIES_DRAM_BASE_ADDR;
+        let out_ddr_off = out_addr - ARIES_DRAM_BASE_ADDR;
+
+        for iv in &mode.variants {
+            let exact_rows = iv
+                .conds
+                .iter()
+                .find(|c| c.cond_type == 3 && c.axis == 8193 && c.op == 5)
+                .map(|c| c.value);
+            let Some(rows) = exact_rows else {
+                if let Some(ref mma_map) = mma_variants
+                    && mma_map.contains_key(&iv.variant_idx)
+                {
+                    report.err(
+                        format!("{btag}.@IVG[var={}]", iv.variant_idx),
+                        "gemm_variants_v1 variant lacks exact @IVG row condition",
+                    );
+                }
+                continue;
+            };
+            if let Some(ref mma_map) = mma_variants {
+                match mma_map.get(&iv.variant_idx) {
+                    Some(&mma_rows) if mma_rows == rows => {}
+                    Some(&mma_rows) => {
+                        report.err(
+                            format!("{btag}.@IVG[var={}]", iv.variant_idx),
+                            format!(
+                                "@IVG rows={rows} disagrees with @MMA gemm_variants_v1 rows={mma_rows}"
+                            ),
+                        );
+                    }
+                    None => {
+                        report.err(
+                            format!("{btag}.@IVG[var={}]", iv.variant_idx),
+                            "@IVG variant missing from @MMA gemm_variants_v1",
+                        );
+                    }
+                }
+            }
+            if rows == 0 {
+                report.err(
+                    format!("{btag}.@IVG[var={}]", iv.variant_idx),
+                    "variant declares rows=0",
+                );
+                continue;
+            }
+            let Some(in_limit) = rows.checked_mul(in_row_padded) else {
+                report.err(
+                    format!("{btag}.@IVG[var={}]", iv.variant_idx),
+                    "variant input byte span overflows u64",
+                );
+                continue;
+            };
+            let Some(out_limit) = rows.checked_mul(out_row_padded) else {
+                report.err(
+                    format!("{btag}.@IVG[var={}]", iv.variant_idx),
+                    "variant output byte span overflows u64",
+                );
+                continue;
+            };
+
+            let vtag = format!("{btag}.@INB[var={},rows={rows}]", iv.variant_idx);
+            let var_entries: Vec<&mxcc_container::InbEntry> = inb
+                .iter()
+                .filter(|e| {
+                    e.variant_id == iv.variant_idx
+                        && e.blob
+                            .locs
+                            .iter()
+                            .any(|l| (l.mode_mask & 0x0f) == mode_nibble)
+                })
+                .collect();
+
+            let mut inst_by_addr: BTreeMap<u64, &mxcc_container::InbEntry> = BTreeMap::new();
+            let mut inst_count = 0usize;
+            let mut boot_entries: Vec<(usize, &mxcc_container::InbEntry)> = Vec::new();
+            let mut boot_seqs: BTreeSet<usize> = BTreeSet::new();
+            for entry in &var_entries {
+                match entry.blob.kind {
+                    BlobKind::Instructions => {
+                        inst_count += 1;
+                        if let Some(addr) = entry
+                            .blob
+                            .locs
+                            .iter()
+                            .find(|l| (l.mode_mask & 0x0f) == mode_nibble)
+                            .map(|l| l.npu_addr)
+                            && inst_by_addr.insert(addr, entry).is_some()
+                        {
+                            report.err(
+                                &vtag,
+                                format!("duplicate instruction DDR address 0x{addr:010x}"),
+                            );
+                        }
+                    }
+                    BlobKind::Bootstrap => {
+                        for loc in entry
+                            .blob
+                            .locs
+                            .iter()
+                            .filter(|l| (l.mode_mask & 0x0f) == mode_nibble)
+                        {
+                            if let Some(seq) = exact_imem_base_to_core_seq(loc.npu_addr) {
+                                if !boot_seqs.insert(seq) {
+                                    report.err(
+                                        &vtag,
+                                        format!("duplicate IMEM bootstrap for core seq {seq}"),
+                                    );
+                                } else {
+                                    boot_entries.push((seq, entry));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let (expected_inst_count, is_global) = match mode_nibble {
+                0 => {
+                    if boot_seqs.len() != 1
+                        || !matches!(boot_seqs.iter().next().copied(), Some(1..=4 | 6..=9))
+                    {
+                        report.err(
+                            &vtag,
+                            format!(
+                                "Single variant requires exactly 1 local IMEM bootstrap, got {boot_seqs:?}"
+                            ),
+                        );
+                        continue;
+                    }
+                    (1usize, false)
+                }
+                3 => {
+                    if boot_seqs.len() != 1 || !boot_seqs.contains(&0) {
+                        report.err(
+                            &vtag,
+                            format!(
+                                "Global4 variant requires IMEM bootstrap {{0}}, got {boot_seqs:?}"
+                            ),
+                        );
+                        continue;
+                    }
+                    (5usize, true)
+                }
+                4 => {
+                    if boot_seqs.len() != 2 || !boot_seqs.contains(&0) || !boot_seqs.contains(&5) {
+                        report.err(
+                            &vtag,
+                            format!(
+                                "Global8 variant requires IMEM bootstraps {{0, 5}}, got {boot_seqs:?}"
+                            ),
+                        );
+                        continue;
+                    }
+                    (10usize, true)
+                }
+                _ => continue,
+            };
+
+            if inst_count != expected_inst_count {
+                report.err(
+                    &vtag,
+                    format!(
+                        "variant requires {expected_inst_count} instruction blobs for mode 0x{mode_nibble:x}, found {inst_count}"
+                    ),
+                );
+                continue;
+            }
+
+            let mut local_blobs: Vec<(u64, &mxcc_container::InbEntry)> = Vec::new();
+            let mut used_inst_addrs: BTreeSet<u64> = BTreeSet::new();
+            let mut chain_ok = true;
+            for (seq, boot) in &boot_entries {
+                let Some((target_ddr, load_bytes)) = extract_bootstrap_target(&boot.blob.data)
+                else {
+                    report.err(
+                        &vtag,
+                        format!("IMEM bootstrap seq {seq} has no valid DDR->IMEM load"),
+                    );
+                    chain_ok = false;
+                    continue;
+                };
+                let Some(&target_entry) = inst_by_addr.get(&target_ddr) else {
+                    report.err(
+                        &vtag,
+                        format!(
+                            "IMEM bootstrap seq {seq} targets DDR 0x{target_ddr:010x} not owned by variant {}",
+                            iv.variant_idx
+                        ),
+                    );
+                    chain_ok = false;
+                    continue;
+                };
+                if load_bytes < target_entry.blob.data.len() as u64 {
+                    report.err(
+                        &vtag,
+                        format!(
+                            "IMEM bootstrap seq {seq} loads {load_bytes} B < target stream {} B",
+                            target_entry.blob.data.len()
+                        ),
+                    );
+                    chain_ok = false;
+                    continue;
+                }
+                if !boot.patches.iter().any(|p| p.base_addr == target_ddr) {
+                    report.err(
+                        &vtag,
+                        format!(
+                            "IMEM bootstrap seq {seq} missing relocation patch for target 0x{target_ddr:010x}"
+                        ),
+                    );
+                    chain_ok = false;
+                    continue;
+                }
+                used_inst_addrs.insert(target_ddr);
+                if !is_global {
+                    local_blobs.push((target_ddr, target_entry));
+                } else {
+                    let Some(local_loads) = extract_controller_local_loads(&target_entry.blob.data)
+                    else {
+                        report.err(
+                            &vtag,
+                            format!(
+                                "Global controller at 0x{target_ddr:010x} (seq {seq}) does not load all 4 local core IMEMs"
+                            ),
+                        );
+                        chain_ok = false;
+                        continue;
+                    };
+                    for (c, (laddr, lbytes)) in local_loads.into_iter().enumerate() {
+                        let Some(&lentry) = inst_by_addr.get(&laddr) else {
+                            report.err(
+                                &vtag,
+                                format!(
+                                    "Global controller seq {seq} local core {c} targets DDR 0x{laddr:010x} missing from variant {}",
+                                    iv.variant_idx
+                                ),
+                            );
+                            chain_ok = false;
+                            continue;
+                        };
+                        if lbytes != lentry.blob.data.len() as u64 {
+                            report.err(
+                                &vtag,
+                                format!(
+                                    "Global controller seq {seq} local core {c} load length {lbytes} B != blob length {} B",
+                                    lentry.blob.data.len()
+                                ),
+                            );
+                            chain_ok = false;
+                            continue;
+                        }
+                        if !used_inst_addrs.insert(laddr) {
+                            report.err(
+                                &vtag,
+                                format!(
+                                    "Global controller seq {seq} reuses local instruction DDR 0x{laddr:010x}"
+                                ),
+                            );
+                            chain_ok = false;
+                            continue;
+                        }
+                        local_blobs.push((laddr, lentry));
+                    }
+                }
+            }
+            if !chain_ok || used_inst_addrs.len() != expected_inst_count {
+                continue;
+            }
+
+            let mut total_out_stored = 0u64;
+            for (laddr, lentry) in &local_blobs {
+                match trace_local_gemm_geometry(
+                    &lentry.blob.data,
+                    in_ddr_off,
+                    in_limit,
+                    out_ddr_off,
+                    out_limit,
+                ) {
+                    Ok(tr) => {
+                        if !tr.halted {
+                            report.err(
+                                &vtag,
+                                format!(
+                                    "local stream 0x{laddr:010x} did not reach HALT within trace budget"
+                                ),
+                            );
+                        }
+                        if tr.mac_count == 0 {
+                            report.err(
+                                &vtag,
+                                format!("local stream 0x{laddr:010x} executes zero MAC_EXEC ops"),
+                            );
+                        }
+                        if let Some(&bad_m) = tr.mac_m_rows.iter().find(|&&m| u64::from(m) != rows)
+                        {
+                            report.err(
+                                &vtag,
+                                format!(
+                                    "local stream 0x{laddr:010x} executes MAC_EXEC M={bad_m}, but variant declares rows={rows}"
+                                ),
+                            );
+                        }
+                        if tr.in_load_count == 0 || tr.out_store_count == 0 {
+                            report.err(
+                                &vtag,
+                                format!(
+                                    "local stream 0x{laddr:010x} missing input DMA_LOAD ({}) or output DMA_STORE ({})",
+                                    tr.in_load_count, tr.out_store_count
+                                ),
+                            );
+                        }
+                        if let Some(oob) = tr.out_of_bounds_msg {
+                            report.err(&vtag, format!("local stream 0x{laddr:010x}: {oob}"));
+                        }
+                        total_out_stored =
+                            total_out_stored.saturating_add(tr.out_store_total_bytes);
+                    }
+                    Err(e) => {
+                        report.err(&vtag, format!("local stream 0x{laddr:010x}: {e}"));
+                    }
+                }
+            }
+            if total_out_stored != out_limit {
+                report.err(
+                    &vtag,
+                    format!(
+                        "variant executable output DMA_STORE total {total_out_stored} B != expected rows*out_row_padded ({out_limit} B)"
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Validate an entire parsed `.MXQ` container before runtime loading or silicon execution.
 pub fn validate_container(file: &MxqFile) -> ValidationReport {
     let mut report = ValidationReport::default();
@@ -780,6 +1519,11 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                             );
                         }
                     }
+
+                    // Bind every GEMM variant in `@IVG` (and `@MMA` `gemm_variants_v1` if present)
+                    // to complete bootstrap -> controller -> local instruction blobs and verify
+                    // executed MAC row counts and DMA transfer windows directly from the ISA.
+                    validate_v8_gemm_variants_geometry(file, b, inb, ivg, &btag, &mut report);
                 }
             }
         }

@@ -186,6 +186,21 @@ pub const ARIES_DDR_ALLOC_ALIGN: u64 = 65_536;
 /// Fixed super-tile K-block count used by `pack_weights_aries_*` when `bank_interleave_fc` is true.
 const PACKED_WEIGHT_SUPER_TILE_K: u32 = 32;
 
+fn validate_k_super_chunk_limit(
+    node: &str,
+    max_k_tiles_per_super_chunk: usize,
+) -> crate::Result<()> {
+    if max_k_tiles_per_super_chunk != PACKED_WEIGHT_SUPER_TILE_K as usize {
+        return Err(TargetError::Lowering {
+            node: node.to_string(),
+            message: format!(
+                "unsupported max_k_tiles_per_super_chunk={max_k_tiles_per_super_chunk} (weight packing requires {PACKED_WEIGHT_SUPER_TILE_K})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 #[inline]
 fn align_up_u64(v: u64, align: u64) -> u64 {
     v.div_ceil(align).saturating_mul(align)
@@ -1715,6 +1730,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             ),
         });
     }
+    validate_k_super_chunk_limit(spec.name, spec.knobs.max_k_tiles_per_super_chunk)?;
     if (spec.knobs.in_is_16() || spec.knobs.out_is_16()) && spec.m != 1 {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
@@ -2648,20 +2664,25 @@ pub fn pack_batched_activations_parity_chunk_row(
 
 /// One execution K-chunk paired cleanly against `pack_weights_aries_*`'s fixed 32-tile packed
 /// super-tile layout (`[even_0..pack_even, odd_0..pack_odd]`).
+///
+/// When `parity_pass` is `None` (`M <= 64` or all A8), the full 32-tile packed block fits inside
+/// one ActSRAM Bank A + Bank B pair and executes Pass A (all even tiles) then Pass B (all odd
+/// tiles). When `M > 64` with A16 overflows a single 128 KiB parity slot, the block splits into
+/// ordered single-parity sub-passes: all even sub-passes first (`Some(0)`), then all odd
+/// sub-passes (`Some(1)`), preserving the exact decode `0,2,...,30, 1,3,...,31` reduction and
+/// signed 30-bit accumulator saturation order while using one contiguous Weight DMA per sub-pass.
 #[derive(Clone, Copy, Debug)]
 struct BatchedKChunk {
     chunk_tiles: u32,
     even_tiles: u32,
     odd_tiles: u32,
-    /// Relative byte offset from `r34` (current 32-tile packed block base) to even weight tiles.
-    even_w_rel_bytes: u32,
-    /// Relative byte offset from `r34` to odd weight tiles (unused when `odd_tiles == 0`).
-    odd_w_rel_bytes: u32,
-    /// When `true` (`odd_tiles > 0` and split inside a 32-tile packed block), even and odd weight
-    /// runs are non-adjacent in DDR and must be loaded with two Weight DMAs into Weight SRAM.
-    split_weight_dma: bool,
-    /// Bytes to advance `r34` after this chunk (`pack_len * tile_bytes` on the last sub-chunk of
-    /// each 32-tile packed block, `0` on earlier sub-chunks of the same packed block).
+    /// `None` = combined even+odd 32-tile block; `Some(0)` = even-only sub-pass; `Some(1)` = odd-only sub-pass.
+    parity_pass: Option<u8>,
+    /// Relative byte offset from `r34` (current 32-tile packed block base) to this chunk's
+    /// contiguous weight run.
+    w_rel_bytes: u32,
+    /// Bytes to advance `r34` after this chunk (`pack_len * tile_bytes` on the last sub-pass of
+    /// each 32-tile packed block, `0` on earlier sub-passes of the same packed block).
     advance_w_bytes: u32,
 }
 
@@ -2670,45 +2691,71 @@ fn build_batched_k_chunks(
     m_rows: u32,
     in_tile_bytes: u32,
     tile_bytes: u32,
-    max_k_tiles_per_super_chunk: usize,
+    _max_k_tiles_per_super_chunk: usize,
 ) -> Vec<BatchedKChunk> {
     let pack_lim = PACKED_WEIGHT_SUPER_TILE_K;
-    let sub_lim = batched_super_chunk_lim(
-        m_rows,
-        in_tile_bytes,
-        max_k_tiles_per_super_chunk.min(pack_lim as usize),
-    )
-    .min(pack_lim);
+    let row_tile = m_rows.saturating_mul(in_tile_bytes).max(1);
+    let max_per_parity = (MAX_ACTSRAM_SLOT_BYTES / row_tile).max(1);
     let mut chunks = Vec::new();
     let mut pack_base = 0u32;
     while pack_base < k_tiles {
         let pack_len = (k_tiles - pack_base).min(pack_lim);
         let pack_even = pack_len.div_ceil(2);
-        let mut sub_start = 0u32;
-        while sub_start < pack_len {
-            let sub_len = (pack_len - sub_start).min(sub_lim);
-            let even_tiles = sub_len.div_ceil(2);
-            let odd_tiles = sub_len - even_tiles;
-            let even_w_rel_bytes = (sub_start / 2) * tile_bytes;
-            let odd_w_rel_bytes = (pack_even + sub_start / 2) * tile_bytes;
-            let split_weight_dma =
-                odd_tiles > 0 && odd_w_rel_bytes != even_w_rel_bytes + even_tiles * tile_bytes;
-            let is_last_in_pack = sub_start + sub_len == pack_len;
-            let advance_w_bytes = if is_last_in_pack {
-                pack_len * tile_bytes
-            } else {
-                0
-            };
+        let pack_odd = pack_len - pack_even;
+        if pack_even <= max_per_parity {
             chunks.push(BatchedKChunk {
-                chunk_tiles: sub_len,
-                even_tiles,
-                odd_tiles,
-                even_w_rel_bytes,
-                odd_w_rel_bytes,
-                split_weight_dma,
-                advance_w_bytes,
+                chunk_tiles: pack_len,
+                even_tiles: pack_even,
+                odd_tiles: pack_odd,
+                parity_pass: None,
+                w_rel_bytes: 0,
+                advance_w_bytes: pack_len * tile_bytes,
             });
-            sub_start += sub_len;
+        } else {
+            // Preserve exact decode reduction order: all even tiles of the 32-tile block first,
+            // then all odd tiles, split evenly across ActSRAM-bounded single-parity sub-passes.
+            let n_even_sub = pack_even.div_ceil(max_per_parity);
+            let even_step = pack_even.div_ceil(n_even_sub);
+            let mut off = 0u32;
+            while off < pack_even {
+                let take = (pack_even - off).min(even_step);
+                let is_last_block_sub = pack_odd == 0 && (off + take == pack_even);
+                chunks.push(BatchedKChunk {
+                    chunk_tiles: take,
+                    even_tiles: take,
+                    odd_tiles: 0,
+                    parity_pass: Some(0),
+                    w_rel_bytes: off * tile_bytes,
+                    advance_w_bytes: if is_last_block_sub {
+                        pack_len * tile_bytes
+                    } else {
+                        0
+                    },
+                });
+                off += take;
+            }
+            if pack_odd > 0 {
+                let n_odd_sub = pack_odd.div_ceil(max_per_parity);
+                let odd_step = pack_odd.div_ceil(n_odd_sub);
+                let mut odd_off = 0u32;
+                while odd_off < pack_odd {
+                    let take = (pack_odd - odd_off).min(odd_step);
+                    let is_last_block_sub = odd_off + take == pack_odd;
+                    chunks.push(BatchedKChunk {
+                        chunk_tiles: take,
+                        even_tiles: 0,
+                        odd_tiles: take,
+                        parity_pass: Some(1),
+                        w_rel_bytes: (pack_even + odd_off) * tile_bytes,
+                        advance_w_bytes: if is_last_block_sub {
+                            pack_len * tile_bytes
+                        } else {
+                            0
+                        },
+                    });
+                    odd_off += take;
+                }
+            }
         }
         pack_base += pack_len;
     }
@@ -2765,16 +2812,12 @@ fn emit_one_oc_tile_step_batched(
     let mut k_acc_start = 0u32;
     let mut act_off_a = 0u32;
     let mut act_off_b = 0u32;
+    let mut single_parity_slot = 0usize;
 
     for (ci, &chunk) in k_chunks.iter().enumerate() {
         let is_first_chunk = ci == 0;
         let is_last_chunk = ci + 1 == k_chunks.len();
         let chunk_tiles = chunk.chunk_tiles;
-        let even_tiles = chunk.even_tiles;
-        let odd_tiles = chunk.odd_tiles;
-        let even_w_bytes = even_tiles * tile_bytes;
-        let slice_bytes_a = m_rows * even_tiles * in_tile_bytes;
-        let slice_bytes_b = m_rows * odd_tiles * in_tile_bytes;
 
         let w_bank_idx = if k_chunks.len().is_multiple_of(2) {
             ci % 2
@@ -2789,123 +2832,200 @@ fn emit_one_oc_tile_step_batched(
         };
 
         let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
-        if !chunk.split_weight_dma {
-            let src_reg = if chunk.even_w_rel_bytes == 0 {
-                34
-            } else {
-                insts.push(Instruction::alu_add_imm(47, 34, chunk.even_w_rel_bytes));
-                47
-            };
-            insts.push(Instruction::movi_pair(
-                41,
-                42,
-                chunk_tiles as u16,
-                tile_bytes as u16,
-            ));
-            insts.push(Instruction::movi(43, w_sram_dst));
-            if is_global {
-                insts.push(Instruction::dep_first(
-                    0x0,
-                    0,
-                    0x0800 | DEP_DMA_SYS_LOAD,
-                    DEP_DMA_SYS_LOAD | DEP_MAC1,
-                ));
-                let w_dma = insts.len();
-                insts.push(Instruction::dma_load_1d_bank(
-                    src_reg, 43, 41, 42, w_bank_src,
-                ));
-                patches.dma_load(w_addr, w_dma);
-                insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
-                insts.push(Instruction::dep_first(
-                    0x0,
-                    0,
-                    DEP_DMA_SYS_LOAD | DEP_MAC1,
-                    0x0800 | DEP_DMA_SYS_LOAD,
-                ));
-                insts.push(Instruction::dma_sync(1));
-            } else {
-                insts.push(Instruction::dep_first(
-                    0x0,
-                    0,
-                    DEP_DMA_SYS_LOAD | DEP_MAC1,
-                    DEP_DMA_SYS_LOAD | DEP_MAC1,
-                ));
-                let w_dma = insts.len();
-                insts.push(Instruction::dma_load_1d_bank(
-                    src_reg, 43, 41, 42, w_bank_src,
-                ));
-                patches.dma_load(w_addr, w_dma);
-            }
+        let src_reg = if chunk.w_rel_bytes == 0 {
+            34
         } else {
-            // Activation reload split inside a 32-tile packed weight block: load the even weight
-            // run into Weight SRAM `[0..even_w_bytes)` and the matching odd weight run into
-            // `[even_w_bytes..chunk_tiles*tile_bytes)` so shared decode weights stay untouched.
-            let even_src = if chunk.even_w_rel_bytes == 0 {
-                34
-            } else {
-                insts.push(Instruction::alu_add_imm(47, 34, chunk.even_w_rel_bytes));
-                47
-            };
-            insts.push(Instruction::movi_pair(
-                41,
-                42,
-                even_tiles as u16,
-                tile_bytes as u16,
-            ));
-            insts.push(Instruction::movi(43, w_sram_dst));
+            insts.push(Instruction::alu_add_imm(47, 34, chunk.w_rel_bytes));
+            47
+        };
+        insts.push(Instruction::movi_pair(
+            41,
+            42,
+            chunk_tiles as u16,
+            tile_bytes as u16,
+        ));
+        insts.push(Instruction::movi(43, w_sram_dst));
+        if is_global {
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
-                DEP_DMA_SYS_LOAD,
+                0x0800 | DEP_DMA_SYS_LOAD,
                 DEP_DMA_SYS_LOAD | DEP_MAC1,
             ));
-            let w_dma_e = insts.len();
+            let w_dma = insts.len();
             insts.push(Instruction::dma_load_1d_bank(
-                even_src, 43, 41, 42, w_bank_src,
+                src_reg, 43, 41, 42, w_bank_src,
             ));
-            patches.dma_load(w_addr, w_dma_e);
-
-            insts.push(Instruction::alu_add_imm(47, 34, chunk.odd_w_rel_bytes));
-            insts.push(Instruction::movi_pair(
-                41,
-                42,
-                odd_tiles as u16,
-                tile_bytes as u16,
+            patches.dma_load(w_addr, w_dma);
+            insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                0x0800 | DEP_DMA_SYS_LOAD,
             ));
-            insts.push(Instruction::movi(43, w_sram_dst + even_w_bytes));
-            if is_global {
-                insts.push(Instruction::dep_first(
-                    0x0,
-                    0,
-                    0x0800 | DEP_DMA_SYS_LOAD,
-                    DEP_DMA_SYS_LOAD,
-                ));
-                let w_dma_o = insts.len();
-                insts.push(Instruction::dma_load_1d_bank(47, 43, 41, 42, w_bank_src));
-                patches.dma_load(w_addr, w_dma_o);
-                insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
-                insts.push(Instruction::dep_first(
-                    0x0,
-                    0,
-                    DEP_DMA_SYS_LOAD | DEP_MAC1,
-                    0x0800 | DEP_DMA_SYS_LOAD,
-                ));
-                insts.push(Instruction::dma_sync(1));
-            } else {
-                insts.push(Instruction::dep_first(
-                    0x0,
-                    0,
-                    DEP_DMA_SYS_LOAD | DEP_MAC1,
-                    DEP_DMA_SYS_LOAD,
-                ));
-                let w_dma_o = insts.len();
-                insts.push(Instruction::dma_load_1d_bank(47, 43, 41, 42, w_bank_src));
-                patches.dma_load(w_addr, w_dma_o);
-            }
+            insts.push(Instruction::dma_sync(1));
+        } else {
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                DEP_DMA_SYS_LOAD | DEP_MAC1,
+            ));
+            let w_dma = insts.len();
+            insts.push(Instruction::dma_load_1d_bank(
+                src_reg, 43, 41, 42, w_bank_src,
+            ));
+            patches.dma_load(w_addr, w_dma);
         }
         if chunk.advance_w_bytes > 0 {
             insts.push(Instruction::alu_add_imm(34, 34, chunk.advance_w_bytes));
         }
+
+        // Single-parity sub-pass (M > 64 A16): executes all even sub-passes of each 32-tile block
+        // first, then all odd sub-passes, ping-ponging ActSRAM 2A/2B to preserve exact decode i30
+        // saturation order.
+        if let Some(parity) = chunk.parity_pass {
+            let slice_bytes = m_rows * chunk_tiles * in_tile_bytes;
+            let bank_id = (single_parity_slot % 2) as u8;
+            let act_bank = if bank_id == 0 { act_bank_a } else { act_bank_b };
+            let ddr_off = if parity == 0 {
+                act_off_a
+            } else {
+                even_total_bytes + act_off_b
+            };
+            let (in_lines, in_line_len) = contiguous_dma_2d_shape(slice_bytes);
+            insts.push(Instruction::movi(14, in_line_len));
+            insts.push(Instruction::movi(15, in_lines));
+            insts.push(Instruction::movi(38, slice_bytes));
+            insts.push(Instruction::movi(43, act_bank));
+            let in_movi = insts.len();
+            insts.push(Instruction::movi(
+                46,
+                (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
+            ));
+            insts.push(Instruction::sram_region(0x9, bank_id, 35, 0, 43, 38));
+            insts.push(Instruction::movi(54, act_bank));
+            insts.push(Instruction::movi(56, slice_bytes));
+            insts.push(Instruction::movi(62, u32::from(bank_id)));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+                DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+            ));
+            let in_dma = insts.len();
+            insts.push(Instruction::dma_2d(0, 46, 14, 14, 15, 43, 14, 8, 0));
+            patches.movi(in_addr, in_movi);
+            patches.dma_load(in_addr, in_dma);
+            insts.push(Instruction::sram_region(0xa, bank_id, 0, 0, 43, 38));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC,
+                DEP_SYNC_ACT_MAC | DEP_DMA_ACT_LOAD,
+            ));
+            insts.push(Instruction::dma_sync(3));
+
+            if is_last_chunk {
+                insts.push(Instruction::movi(36, out_sram));
+                insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+            }
+
+            insts.push(Instruction::movi(62, u32::from(bank_id)));
+            insts.push(Instruction::dep_first(
+                0x0,
+                0,
+                DEP_SYNC_ACT_MAC | DEP_MAC_OUT | 0x0001,
+                DEP_SYNC_ACT_MAC,
+            ));
+            insts.push(Instruction::dma_sync(3));
+            insts.push(Instruction::movi(51, 1));
+            insts.push(Instruction::movi(48, act_bank));
+            insts.push(Instruction::movi(52, slice_bytes));
+            if is_last_chunk {
+                insts.push(Instruction::movi(50, 1));
+                insts.push(Instruction::movi(49, out_sram));
+                insts.push(Instruction::movi(53, out_sram_bytes));
+            } else {
+                insts.push(Instruction::movi(50, 0));
+            }
+            insts.push(Instruction::movi(58, act_bank));
+            insts.push(Instruction::movi(59, out_sram));
+
+            let mut ch3_wait = DEP_MAC_OUT | DEP_SYNC_ACT_MAC;
+            if is_last_chunk {
+                ch3_wait |= DEP_SRAM_REGION;
+            }
+            let ch3_fl = if is_last_chunk || knobs.ch3_flag_all_passes {
+                knobs.ch3_commit_flag
+            } else {
+                0
+            };
+            let ch3_sig = if is_last_chunk {
+                DEP_SYNC_MAC_OUT | DEP_MAC_OUT
+            } else {
+                DEP_MAC_OUT
+            };
+            insts.push(Instruction::dep_first(
+                0x9,
+                0,
+                DEP_MAC_ENG,
+                DEP_SYNC_ACT_MAC | DEP_MAC_ENG,
+            ));
+            insts.push(Instruction::dep_last(0x9, 0, DEP_MAC_ENG, DEP_MAC_ENG));
+            insts.push(Instruction::dep_first(
+                0x5,
+                0,
+                DEP_MAC_ENG,
+                DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+            ));
+            insts.push(Instruction::dep_last(
+                0x5,
+                0,
+                DEP_DMA_SYS_LOAD | DEP_MAC_ENG,
+                DEP_MAC_ENG,
+            ));
+            insts.push(Instruction::dep_first(0x3, ch3_fl, DEP_MAC_OUT, ch3_wait));
+            insts.push(Instruction::dep_last(0x3, ch3_fl, ch3_sig, DEP_MAC_OUT));
+
+            let w_reg6 = (w_bank_off << reg6_shift) | reg6_flag;
+            let mac_v2 = if in_is_16 && k_tiles >= 2 {
+                2 * chunk_tiles - 1
+            } else {
+                chunk_tiles
+            };
+            insts.push(Instruction::movi(23, mac_v2));
+            insts.push(Instruction::movi(25, (chunk_tiles - 1) << 16));
+            insts.push(Instruction::movi(
+                28,
+                if is_last_chunk {
+                    k_tiles - 1
+                } else {
+                    k_acc_start
+                },
+            ));
+            insts.push(Instruction::movi(26, w_reg6));
+            insts.push(Instruction::mac_exec_10(
+                [31, 21, 23, 28, 5, 24, 26, 0, 25, r_reg9],
+                0x00,
+            ));
+
+            k_acc_start += chunk_tiles;
+            single_parity_slot += 1;
+            if parity == 0 {
+                act_off_a += slice_bytes;
+            } else {
+                act_off_b += slice_bytes;
+            }
+            continue;
+        }
+
+        let even_tiles = chunk.even_tiles;
+        let odd_tiles = chunk.odd_tiles;
+        let even_w_bytes = even_tiles * tile_bytes;
+        let slice_bytes_a = m_rows * even_tiles * in_tile_bytes;
+        let slice_bytes_b = m_rows * odd_tiles * in_tile_bytes;
 
         // Optional K-chunk ActSRAM reload for Pass A (when total activations > 128 KiB/slot)
         if act_reload_per_chunk {
@@ -4002,6 +4122,7 @@ pub fn compile_aries_gemm_batched(
             ),
         });
     }
+    validate_k_super_chunk_limit(spec.name, spec.knobs.max_k_tiles_per_super_chunk)?;
     if spec.knobs.max_param_oc_tiles_per_chunk == 0
         || spec.knobs.max_param_oc_tiles_per_chunk > MAX_PARAM_OC_TILES_PER_CHUNK
     {
@@ -4446,12 +4567,13 @@ pub fn compile_aries_gemm_batched(
     let in_hwc_pad = [spec.m as u32, 1, (k_pad * in_elem_bytes) as u32];
     let out_hwc = [spec.m as u32, 1, spec.n as u32];
     let out_hwc_pad = [spec.m as u32, 1, (n_pad * out_elem_bytes) as u32];
-    let in_map_len = if spec.knobs.in_is_16() {
+    let planar_batched = spec.m > 1 && batched.act_layout != BatchedActLayout::RowMajor;
+    let in_map_len = if spec.knobs.in_is_16() || planar_batched {
         in_hwc_pad[2]
     } else {
         in_hwc[2]
     };
-    let out_map_len = if spec.knobs.out_is_16() {
+    let out_map_len = if spec.knobs.out_is_16() || planar_batched {
         out_hwc_pad[2]
     } else {
         out_hwc[2]
@@ -4745,6 +4867,7 @@ pub fn compile_aries_gemm_variants(
             ),
         });
     }
+    validate_k_super_chunk_limit(spec.name, spec.knobs.max_k_tiles_per_super_chunk)?;
 
     let k_pad = align_up(spec.k, 64);
     let n_pad = align_up(spec.n, 64);
