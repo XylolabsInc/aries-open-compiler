@@ -1924,7 +1924,7 @@ fn effective_bits_for_gemma4(opts: &CompileLlmOptions, layer: Option<usize>, rol
 /// Return true iff every OC shard produced by `partition_oc_shards(oc, n_shards)` fits within the
 /// per-bank (`56 MiB`) and total packed weight budget under `core_mode` (accounting for 64-tile
 /// padding, Global8 adjacent-core bank pairing, and Global4/Single fallbacks).
-fn shards_fit_bank_budget(
+pub(crate) fn shards_fit_bank_budget(
     oc: usize,
     ic: usize,
     bits: u8,
@@ -1970,9 +1970,22 @@ pub(crate) fn compute_shard_count_for_mode_checked(
             (weight_bytes.div_ceil(4 * mxcc_target::MAX_BANK_WEIGHT_BYTES) as usize).max(1);
         base.max(min_for_chunk).min(max_global_shards).max(1)
     } else {
-        let base = oc_shards.max(1).min(max_tiles);
+        // Preserve the legacy Single/Multi partition whenever its packed layout already fits the
+        // 56 MiB per-bank weight budget.
+        let legacy_max_tiles = (oc / 64).max(1);
+        let legacy_base = oc_shards.max(1).min(legacy_max_tiles);
         let min_for_chunk =
             (weight_bytes.div_ceil(mxcc_target::MAX_BANK_WEIGHT_BYTES) as usize).max(1);
+        let legacy_target = if is_lm_head && legacy_base > 1 && min_for_chunk > legacy_base {
+            min_for_chunk.div_ceil(legacy_base) * legacy_base
+        } else {
+            legacy_base.max(min_for_chunk)
+        };
+        let legacy_candidate = legacy_target.min(legacy_max_tiles).max(1);
+        if shards_fit_bank_budget(oc, ic, bits, legacy_candidate, core_mode) {
+            return Ok(legacy_candidate);
+        }
+        let base = oc_shards.max(1).min(max_tiles);
         let target = if is_lm_head && base > 1 && min_for_chunk > base {
             min_for_chunk.div_ceil(base) * base
         } else {

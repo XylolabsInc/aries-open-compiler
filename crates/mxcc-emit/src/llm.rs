@@ -3036,15 +3036,21 @@ pub fn compile_llama_to_mxqpack_calibrated(
         };
         drop(w_f32);
 
-        let effective_shards = crate::gemma4::compute_shard_count_for_mode_checked(
-            oc,
-            ic,
-            bits,
-            oc_shards,
-            role == "lm_head",
-            opts.core_mode,
-        )?;
-        let shard_ranges = partition_oc_shards(oc, effective_shards);
+        let shard_ranges = if matches!(opts.core_mode, CoreMode::Single | CoreMode::Multi)
+            && crate::gemma4::shards_fit_bank_budget(oc, ic, bits, oc_shards, opts.core_mode)
+        {
+            partition_oc_shards(oc, oc_shards)
+        } else {
+            let effective_shards = crate::gemma4::compute_shard_count_for_mode_checked(
+                oc,
+                ic,
+                bits,
+                oc_shards,
+                role == "lm_head",
+                opts.core_mode,
+            )?;
+            partition_oc_shards(oc, effective_shards)
+        };
         let is_sharded = shard_ranges.len() > 1;
         for (si, &(oc_start, oc_len)) in shard_ranges.iter().enumerate() {
             let shard_name = if is_sharded {
@@ -5678,5 +5684,40 @@ mod tests {
         assert!(q35.is_linear_attn_layer(2));
         assert!(!q35.is_linear_attn_layer(3));
         assert_eq!(q35.gdn_qkv_dim(), 2 * 256 + 512);
+    }
+
+    #[test]
+    fn single_unfused_qwen3_preserves_legacy_partition_when_under_budget() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        let opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            max_layers: Some(1),
+            core_mode: CoreMode::Single,
+            oc_shards: 4,
+            fuse_qkv_mlp: false,
+            weight_method: WeightQuantMethod::MseClip,
+            ..CompileLlmOptions::default()
+        };
+        let (pack, rep) = compile_llama_to_mxqpack_calibrated(&model, &opts, None)
+            .expect("compile single unfused qwen3");
+        // K/V are 128x256 (2 OC tiles < 4 requested shards, 32 KiB packed <= 56 MiB):
+        // legacy Single partition keeps 1 carrier each, yielding 26 subgraphs total
+        // (q=4, k=1, v=1, o=4, gate=4, up=4, down=4, lm_head=4).
+        assert_eq!(rep.subgraphs_emitted, 26);
+        assert_eq!(pack.len(), 1_680_064);
+        assert_eq!(
+            mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&pack)),
+            "e132fdad152a03864fdc13c84f1258c2de694b08ffd505dcee95bc50439be890",
+            "Single unfused Qwen3 pack must stay byte-identical to main"
+        );
+        let reader = MxqPackReader::parse(&pack).expect("parse single unfused qwen3 pack");
+        let manifest = &reader.manifest;
+        assert!(manifest.find_entry("layer_00_k_proj.mxq").is_some());
+        assert!(manifest.find_entry("layer_00_v_proj.mxq").is_some());
+        assert!(manifest.find_entry("layer_00_k_proj_s0.mxq").is_none());
+        assert!(manifest.find_entry("layer_00_v_proj_s0.mxq").is_none());
+        assert!(manifest.find_entry("layer_00_q_proj_s0.mxq").is_some());
+        assert!(manifest.find_entry("layer_00_q_proj_s3.mxq").is_some());
     }
 }
