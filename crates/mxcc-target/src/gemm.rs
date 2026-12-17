@@ -18,11 +18,12 @@ use mxcc_isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
     MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
-    SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE, SRAM_GLOBAL_SCRATCH,
-    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
+    SRAM_ACT_2A, SRAM_ACT_2B, SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE,
+    SRAM_GLOBAL_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap,
+    encode_stream,
 };
 use mxcc_quant::{
-    ARIES_POST_MAC_SHIFT_OFFSET, align_up, encode_post_mac_params,
+    ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_SHIFT_OFFSET, align_up, encode_post_mac_params,
     encode_post_mac_params_per_channel, pack_weights_aries_int2_with_interleave,
     pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
 };
@@ -51,6 +52,10 @@ pub struct AriesGemmIsaKnobs {
     pub max_param_oc_tiles_per_chunk: usize,
     /// Maximum K-tiles (`x 64` channels) per Weight SRAM super-chunk (`32` = `2048` ICs, matching `pack.rs`).
     pub max_k_tiles_per_super_chunk: usize,
+    /// Input activation bitwidth (`8` for default INT8, `16` for silicon-verified `PL_HL_S8S8` A16).
+    pub in_act_bits: u8,
+    /// Output activation bitwidth (`8` for default INT8, `16` for silicon-verified `PL_HL_S8S8` O16).
+    pub out_act_bits: u8,
 }
 
 impl Default for AriesGemmIsaKnobs {
@@ -64,6 +69,58 @@ impl Default for AriesGemmIsaKnobs {
             param_shift_offset: ARIES_POST_MAC_SHIFT_OFFSET,
             max_param_oc_tiles_per_chunk: 128,
             max_k_tiles_per_super_chunk: 32,
+            in_act_bits: 8,
+            out_act_bits: 8,
+        }
+    }
+}
+
+impl AriesGemmIsaKnobs {
+    /// Return a copy configured for the requested `(in_act_bits, out_act_bits)` (`8` or `16`).
+    pub const fn with_act_bits(mut self, in_act_bits: u8, out_act_bits: u8) -> Self {
+        self.in_act_bits = in_act_bits;
+        self.out_act_bits = out_act_bits;
+        self
+    }
+
+    #[inline]
+    pub const fn in_is_16(self) -> bool {
+        self.in_act_bits == 16
+    }
+
+    #[inline]
+    pub const fn out_is_16(self) -> bool {
+        self.out_act_bits == 16
+    }
+
+    #[inline]
+    pub const fn in_tile_bytes(self) -> u32 {
+        if self.in_is_16() { 128 } else { 64 }
+    }
+
+    #[inline]
+    pub const fn out_tile_bytes(self) -> u32 {
+        if self.out_is_16() { 128 } else { 64 }
+    }
+
+    #[inline]
+    pub const fn reg0_width_bits(self) -> u32 {
+        (if self.out_is_16() { 0x1000 } else { 0 }) | (if self.in_is_16() { 0x2000 } else { 0 })
+    }
+
+    #[inline]
+    pub const fn r63_m1(self) -> u32 {
+        (if self.out_is_16() { 0x0001_0000 } else { 0 }) | (if self.in_is_16() { 1 } else { 0 })
+    }
+
+    #[inline]
+    pub const fn reg9_m1(self, k_tiles: u32) -> u32 {
+        if !self.in_is_16() {
+            0
+        } else if k_tiles <= 1 {
+            0x0000_0080
+        } else {
+            0x0001_0080
         }
     }
 }
@@ -535,6 +592,20 @@ fn emit_one_oc_tile_step(
     is_global: bool,
 ) {
     let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(bits, knobs);
+    let in_is_16 = knobs.in_is_16();
+    let in_tile_bytes = knobs.in_tile_bytes();
+    let out_tile_bytes = knobs.out_tile_bytes();
+    let r_reg9 = if in_is_16 { 20u8 } else { 0u8 };
+    let act_bank_a = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2A
+    } else {
+        SRAM_ACT_1A
+    };
+    let act_bank_b = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2B
+    } else {
+        SRAM_ACT_1B
+    };
     let out_sram = if bank_parity == 0 {
         SRAM_ACT_0A
     } else {
@@ -627,8 +698,8 @@ fn emit_one_oc_tile_step(
         if is_last_global {
             // Release this K-chunk's even ActSRAM slice (exact match to AlexNet FC2 [0x04ce..0x04d0])
             insts.push(Instruction::movi(51, 1));
-            insts.push(Instruction::movi(48, SRAM_ACT_1A + act_half_off));
-            insts.push(Instruction::movi(52, even_tiles * 64));
+            insts.push(Instruction::movi(48, act_bank_a + act_half_off));
+            insts.push(Instruction::movi(52, even_tiles * in_tile_bytes));
         } else {
             insts.push(Instruction::movi(51, 0));
         }
@@ -636,11 +707,11 @@ fn emit_one_oc_tile_step(
         if a_commits {
             insts.push(Instruction::movi(50, 1));
             insts.push(Instruction::movi(49, out_sram));
-            insts.push(Instruction::movi(53, 0x40));
+            insts.push(Instruction::movi(53, out_tile_bytes));
         } else {
             insts.push(Instruction::movi(50, 0));
         }
-        insts.push(Instruction::movi(58, SRAM_ACT_1A + act_half_off));
+        insts.push(Instruction::movi(58, act_bank_a + act_half_off));
         insts.push(Instruction::movi(59, out_sram));
 
         let ch9_wait_a = if wait_u3_a {
@@ -690,7 +761,12 @@ fn emit_one_oc_tile_step(
         insts.push(Instruction::dep_last(0x3, ch3_fl_a, ch3_sig_a, DEP_MAC_OUT));
 
         let w_reg6_a = (w_bank_off << reg6_shift) | reg6_flag;
-        insts.push(Instruction::movi(23, even_tiles));
+        let mac_v2_a = if in_is_16 && k_tiles >= 2 {
+            2 * even_tiles - 1
+        } else {
+            even_tiles
+        };
+        insts.push(Instruction::movi(23, mac_v2_a));
         insts.push(Instruction::movi(25, (even_tiles - 1) << 16));
         insts.push(Instruction::movi(
             28,
@@ -698,17 +774,17 @@ fn emit_one_oc_tile_step(
         ));
         insts.push(Instruction::movi(26, w_reg6_a));
         insts.push(Instruction::mac_exec_10(
-            [31, 1, 23, 28, 5, 24, 26, 0, 25, 0],
+            [31, 1, 23, 28, 5, 24, 26, 0, 25, r_reg9],
             0x00,
         ));
 
         if odd_tiles == 0 {
             k_acc_start += chunk_tiles;
-            act_half_off += even_tiles * 64;
+            act_half_off += even_tiles * in_tile_bytes;
             continue;
         }
 
-        // 3. Pass B (Bank B: odd K-tiles of this chunk; commits final INT8 on last chunk!)
+        // 3. Pass B (Bank B: odd K-tiles of this chunk; commits final output on last chunk!)
         let wait_u3_b = is_first_global && is_first_chunk;
         if wait_u3_b {
             insts.push(Instruction::movi(62, 1));
@@ -723,19 +799,19 @@ fn emit_one_oc_tile_step(
         if is_last_global {
             // Release this K-chunk's odd ActSRAM slice (exact match to AlexNet FC2 [0x054b..0x054d])
             insts.push(Instruction::movi(51, 1));
-            insts.push(Instruction::movi(48, SRAM_ACT_1B + act_half_off));
-            insts.push(Instruction::movi(52, odd_tiles * 64));
+            insts.push(Instruction::movi(48, act_bank_b + act_half_off));
+            insts.push(Instruction::movi(52, odd_tiles * in_tile_bytes));
         } else {
             insts.push(Instruction::movi(51, 0));
         }
         if is_last_chunk {
             insts.push(Instruction::movi(50, 1));
             insts.push(Instruction::movi(49, out_sram));
-            insts.push(Instruction::movi(53, 0x40));
+            insts.push(Instruction::movi(53, out_tile_bytes));
         } else {
             insts.push(Instruction::movi(50, 0));
         }
-        insts.push(Instruction::movi(58, SRAM_ACT_1B + act_half_off));
+        insts.push(Instruction::movi(58, act_bank_b + act_half_off));
 
         let ch9_wait_b = if wait_u3_b {
             DEP_SYNC_ACT_MAC | DEP_MAC_ENG
@@ -773,21 +849,26 @@ fn emit_one_oc_tile_step(
         // Exact match to AlexNet FC2 [0x0542]: chunk end index - 1 (= k_tiles - 1 on last chunk)
         let k_acc_b = k_acc_start + chunk_tiles - 1;
         if odd_tiles != even_tiles {
-            insts.push(Instruction::movi(23, odd_tiles));
+            let mac_v2_b = if in_is_16 && k_tiles >= 2 {
+                2 * odd_tiles - 1
+            } else {
+                odd_tiles
+            };
+            insts.push(Instruction::movi(23, mac_v2_b));
             insts.push(Instruction::movi(25, (odd_tiles - 1) << 16));
         }
         insts.push(Instruction::movi(30, k_acc_b));
         insts.push(Instruction::movi(26, w_reg6_b));
         insts.push(Instruction::mac_exec_10(
-            [31, 1, 23, 30, 5, 24, 26, 0, 25, 0],
+            [31, 1, 23, 30, 5, 24, 26, 0, 25, r_reg9],
             0x00,
         ));
 
         k_acc_start += chunk_tiles;
-        act_half_off += even_tiles * 64;
+        act_half_off += even_tiles * in_tile_bytes;
     }
 
-    // 4. Sync u=4 -> Store 64B OC tile from out_sram -> DDR[r33] via u=5
+    // 4. Sync u=4 -> Store 64B (O8) or 128B (O16) OC tile from out_sram -> DDR[r33] via u=5
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -797,7 +878,7 @@ fn emit_one_oc_tile_step(
     insts.push(Instruction::dma_sync(4));
     insts.push(Instruction::sram_region(0xe, 5, 39, 0, 36, 29));
     insts.push(Instruction::movi(54, out_sram));
-    insts.push(Instruction::movi(56, 0x40));
+    insts.push(Instruction::movi(56, out_tile_bytes));
     insts.push(Instruction::mov_reg(62, 5));
     insts.push(Instruction::dep_first(
         0x0,
@@ -810,7 +891,7 @@ fn emit_one_oc_tile_step(
     patches.dma_store(out_addr, out_dma);
 
     // Advance DDR output pointer, param line pointer, and OC-tile index
-    insts.push(Instruction::alu_add_imm(33, 33, 64));
+    insts.push(Instruction::alu_add_imm(33, 33, out_tile_bytes));
     insts.push(Instruction::alu_add_imm(31, 31, 8));
     insts.push(Instruction::alu_add_imm(5, 5, 1));
 }
@@ -840,6 +921,20 @@ fn emit_general_gemm_m1_body(
     let k_tiles = (k_pad / 64) as u32;
     let total_even_k = k_tiles.div_ceil(2);
     let total_odd_k = k_tiles - total_even_k;
+    let in_is_16 = knobs.in_is_16();
+    let in_tile_bytes = knobs.in_tile_bytes();
+    let out_tile_bytes = knobs.out_tile_bytes();
+    let reg0_width_bits = knobs.reg0_width_bits();
+    let act_bank_a = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2A
+    } else {
+        SRAM_ACT_1A
+    };
+    let act_bank_b = if in_is_16 && k_tiles >= 2 {
+        SRAM_ACT_2B
+    } else {
+        SRAM_ACT_1B
+    };
 
     // Partition K-tiles into <= 32-tile super-chunks (exact match to pack.rs 2048-IC super-tiles)
     let super_lim = knobs.max_k_tiles_per_super_chunk.max(2) as u32;
@@ -851,10 +946,10 @@ fn emit_general_gemm_m1_body(
         rem_k -= take;
     }
 
-    // 1. Load all even K-tiles into ActSRAM Bank A (0x0010_0000) and all odd K-tiles into Bank B (0x0040_0000)
+    // 1. Load all even K-tiles into ActSRAM Bank A and all odd K-tiles into Bank B
     insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
-    insts.push(Instruction::movi(27, 0x80)); // DDR stride between same-parity K-tiles
-    insts.push(Instruction::movi(29, 0x40)); // 64B per K-tile
+    insts.push(Instruction::movi(27, 2 * in_tile_bytes)); // DDR stride between same-parity K-tiles
+    insts.push(Instruction::movi(29, in_tile_bytes)); // 64B (A8) or 128B (A16) per K-tile
 
     for parity in 0u32..2 {
         let n_lines = if parity == 0 {
@@ -865,12 +960,8 @@ fn emit_general_gemm_m1_body(
         if n_lines == 0 {
             continue;
         }
-        let sram_dst = if parity == 0 {
-            SRAM_ACT_1A
-        } else {
-            SRAM_ACT_1B
-        };
-        let parity_bytes = n_lines * 64;
+        let sram_dst = if parity == 0 { act_bank_a } else { act_bank_b };
+        let parity_bytes = n_lines * in_tile_bytes;
         let slot_reg = parity as u8;
         insts.push(Instruction::movi(23, n_lines));
         insts.push(Instruction::movi(38, parity_bytes));
@@ -878,7 +969,7 @@ fn emit_general_gemm_m1_body(
         let in_movi = insts.len();
         insts.push(Instruction::movi(
             46,
-            (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + parity * 64,
+            (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + parity * in_tile_bytes,
         ));
         insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
         insts.push(Instruction::movi(54, sram_dst));
@@ -931,8 +1022,14 @@ fn emit_general_gemm_m1_body(
     insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     insts.push(Instruction::movi(60, 0x40));
     insts.push(Instruction::movi(61, 0x40));
-    insts.push(Instruction::movi(63, 0));
+    insts.push(Instruction::movi(63, knobs.r63_m1()));
     insts.push(Instruction::movi(5, 0)); // local OC-tile index
+    if out_tile_bytes != in_tile_bytes {
+        insts.push(Instruction::movi(29, out_tile_bytes));
+    }
+    if in_is_16 {
+        insts.push(Instruction::movi(20, knobs.reg9_m1(k_tiles)));
+    }
 
     // Partition OC-tiles into <= 128-tile (<= 64 KiB) Param SRAM chunks.
     let p_chunk_max = knobs.max_param_oc_tiles_per_chunk.max(2);
@@ -979,7 +1076,7 @@ fn emit_general_gemm_m1_body(
             insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
             patches.dma_load(p_addr, p_dma);
             insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
-            insts.push(Instruction::movi(31, 0)); // reset param 64B-line ptr to 0 for this chunk
+            insts.push(Instruction::movi(31, reg0_width_bits)); // reset param 64B-line ptr (+ A16/O16 width bits)
 
             insts.push(Instruction::dep_first(
                 0x0,
@@ -1039,7 +1136,7 @@ fn emit_general_gemm_m1_body(
             insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
             patches.dma_load(p_addr, p_dma);
             insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
-            insts.push(Instruction::movi(31, 0)); // reset param 64B-line ptr to 0 for this chunk
+            insts.push(Instruction::movi(31, reg0_width_bits)); // reset param 64B-line ptr (+ A16/O16 width bits)
 
             insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
             insts.push(Instruction::movi(62, 0));
@@ -1189,7 +1286,11 @@ fn emit_single_tile_stream(
     let mut patches = GemmPatches::default();
     emit_prologue(&mut insts, knobs.use_engine_init);
 
-    let act_bytes = m_rows * 64;
+    let in_is_16 = knobs.in_is_16();
+    let out_is_16 = knobs.out_is_16();
+    let in_bytes = m_rows * knobs.in_tile_bytes();
+    let out_bytes = m_rows * knobs.out_tile_bytes();
+    let row_stride_val = if in_is_16 || out_is_16 { 64 } else { in_bytes };
     let (w_bytes, _reg6_shift, w_reg6) = gemm_weight_mode(bits, knobs);
 
     // Load 4096B page of 0xFF44 into Param SRAM 0x0090_0000 via u=1 (r54=0x0060_0040)
@@ -1215,7 +1316,7 @@ fn emit_single_tile_stream(
     // Load input activations first (SRAM_08 order: 9, a, d, e)
     insts.push(Instruction::movi(43, SRAM_ACT_1A));
     insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
-    insts.push(Instruction::movi(38, act_bytes));
+    insts.push(Instruction::movi(38, in_bytes));
     let in_movi = insts.len();
     insts.push(Instruction::movi(
         46,
@@ -1223,7 +1324,7 @@ fn emit_single_tile_stream(
     ));
     insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
     insts.push(Instruction::movi(54, SRAM_ACT_1A));
-    insts.push(Instruction::movi(56, act_bytes));
+    insts.push(Instruction::movi(56, in_bytes));
     insts.push(Instruction::movi(62, 0));
     insts.push(Instruction::dep_first(
         0x0,
@@ -1274,20 +1375,20 @@ fn emit_single_tile_stream(
 
     insts.push(Instruction::movi(36, SRAM_ACT_0A));
     insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(29, act_bytes));
+    insts.push(Instruction::movi(29, out_bytes));
     insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
 
     insts.push(Instruction::movi(51, 1));
     insts.push(Instruction::movi(48, SRAM_ACT_1A));
-    insts.push(Instruction::movi(52, act_bytes));
+    insts.push(Instruction::movi(52, in_bytes));
     insts.push(Instruction::movi(50, 1));
     insts.push(Instruction::movi(49, SRAM_ACT_0A));
-    insts.push(Instruction::movi(53, act_bytes));
+    insts.push(Instruction::movi(53, out_bytes));
     insts.push(Instruction::movi(58, SRAM_ACT_1A));
     insts.push(Instruction::movi(59, SRAM_ACT_0A));
-    insts.push(Instruction::movi(60, act_bytes));
-    insts.push(Instruction::movi(61, act_bytes));
-    insts.push(Instruction::movi(63, 0));
+    insts.push(Instruction::movi(60, row_stride_val));
+    insts.push(Instruction::movi(61, row_stride_val));
+    insts.push(Instruction::movi(63, knobs.r63_m1()));
     // Hardware-reserved SRAM_08 ch=0xd slot register for MAC_OUT (must match ch=0xd slot=0!)
     insts.push(Instruction::movi(5, 0));
 
@@ -1323,12 +1424,18 @@ fn emit_single_tile_stream(
         DEP_MAC_OUT,
     ));
 
-    insts.push(Instruction::movi(31, 0));
+    let r_reg9 = if in_is_16 {
+        insts.push(Instruction::movi(30, knobs.reg9_m1(1)));
+        30u8
+    } else {
+        0u8
+    };
+    insts.push(Instruction::movi(31, knobs.reg0_width_bits()));
     insts.push(Instruction::movi(20, m_rows));
     insts.push(Instruction::movi(24, 64));
     insts.push(Instruction::movi(26, w_reg6));
     insts.push(Instruction::mac_exec_10(
-        [31, 20, 1, 0, 0, 24, 26, 0, 0, 0],
+        [31, 20, 1, 0, 0, 24, 26, 0, 0, r_reg9],
         0x00,
     ));
 
@@ -1348,7 +1455,7 @@ fn emit_single_tile_stream(
     ));
     insts.push(Instruction::sram_region(0xe, 0, 27, 0, 36, 29));
     insts.push(Instruction::movi(54, SRAM_ACT_0A));
-    insts.push(Instruction::movi(56, act_bytes));
+    insts.push(Instruction::movi(56, out_bytes));
     insts.push(Instruction::movi(62, 0));
     insts.push(Instruction::dep_first(
         0x0,
@@ -1375,6 +1482,24 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
             message: format!("unsupported bits {} (expected 2, 4, or 8)", spec.bits),
+        });
+    }
+    if !matches!(spec.knobs.in_act_bits, 8 | 16) || !matches!(spec.knobs.out_act_bits, 8 | 16) {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "unsupported activation widths in={} out={} (expected 8 or 16)",
+                spec.knobs.in_act_bits, spec.knobs.out_act_bits
+            ),
+        });
+    }
+    if (spec.knobs.in_is_16() || spec.knobs.out_is_16()) && spec.m != 1 {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "A16/O16 GEMM currently supports M=1 decode only (got M={})",
+                spec.m
+            ),
         });
     }
     if spec.m == 0 || spec.k == 0 || spec.n == 0 {
@@ -1438,11 +1563,27 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     } else {
         encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
     };
-    // Allow knobs.param_shift_offset to adjust every tile's byte[496] if calibrated on silicon
-    if spec.knobs.param_shift_offset != ARIES_POST_MAC_SHIFT_OFFSET {
-        let delta = spec.knobs.param_shift_offset - ARIES_POST_MAC_SHIFT_OFFSET;
+    // Allow knobs.param_shift_offset and silicon-verified O16 d_out=+8 to adjust every tile's byte[496]
+    let o16_shift_delta = if spec.knobs.out_is_16() {
+        ARIES_O16_SHIFT_DELTA
+    } else {
+        0
+    };
+    let shift_delta =
+        (spec.knobs.param_shift_offset - ARIES_POST_MAC_SHIFT_OFFSET) + o16_shift_delta;
+    if shift_delta != 0 {
         for blk in p_bytes.as_chunks_mut::<512>().0 {
-            blk[496] = (i32::from(blk[496]) + delta).clamp(0, 255) as u8;
+            let shifted = i32::from(blk[496]) + shift_delta;
+            if !(0..=127).contains(&shifted) {
+                return Err(TargetError::Lowering {
+                    node: spec.name.to_string(),
+                    message: format!(
+                        "post-MAC byte[496] out of range after shift_delta={shift_delta}: {}",
+                        shifted
+                    ),
+                });
+            }
+            blk[496] = shifted as u8;
         }
     }
 
@@ -1454,9 +1595,11 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     let padded_p = align_up(min_p_bytes, 4096);
     p_bytes.resize(padded_p, 0);
 
+    let in_elem_bytes = usize::from(spec.knobs.in_act_bits / 8);
+    let out_elem_bytes = usize::from(spec.knobs.out_act_bits / 8);
     let mut arena = GemmArena::new();
-    let in_addr = arena.alloc(spec.m * k_pad, 4096, 1);
-    let out_addr = arena.alloc(spec.m * n_pad, 4096, 2);
+    let in_addr = arena.alloc(spec.m * k_pad * in_elem_bytes, 4096, 1);
+    let out_addr = arena.alloc(spec.m * n_pad * out_elem_bytes, 4096, 2);
     let w_addr = arena.alloc(w_packed.len(), 4096, 5);
     let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
 
@@ -1546,7 +1689,8 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         Vec::with_capacity(4);
                     for c in 0..4 {
                         let (tile_start, tile_count) = slices[cl * 4 + c];
-                        let out_byte_off = (tile_start * 64) as u32;
+                        let out_byte_off =
+                            (tile_start * spec.knobs.out_tile_bytes() as usize) as u32;
                         let w_byte_off = (tile_start * k_tiles * tile_bytes as usize) as u32;
                         let p_byte_off = (tile_start * 512) as u32;
                         let mut linsts = Vec::new();
@@ -1695,9 +1839,19 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     };
 
     let in_hwc = [spec.m as u32, 1, spec.k as u32];
-    let in_hwc_pad = [spec.m as u32, 1, k_pad as u32];
+    let in_hwc_pad = [spec.m as u32, 1, (k_pad * in_elem_bytes) as u32];
     let out_hwc = [spec.m as u32, 1, spec.n as u32];
-    let out_hwc_pad = [spec.m as u32, 1, n_pad as u32];
+    let out_hwc_pad = [spec.m as u32, 1, (n_pad * out_elem_bytes) as u32];
+    let in_map_len = if spec.knobs.in_is_16() {
+        in_hwc_pad[2]
+    } else {
+        in_hwc[2]
+    };
+    let out_map_len = if spec.knobs.out_is_16() {
+        out_hwc_pad[2]
+    } else {
+        out_hwc[2]
+    };
 
     let mut ipt = TensorDesc {
         name: "input".to_string(),
@@ -1720,7 +1874,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             in_hwc[0],
             in_hwc[1],
             in_hwc_pad[1],
-            in_hwc[2],
+            in_map_len,
         )),
     };
     ipt.recompute_checksums();
@@ -1753,13 +1907,15 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             out_hwc[0],
             out_hwc[1],
             out_hwc_pad[1],
-            out_hwc[2],
+            out_map_len,
         )),
     };
     opt.recompute_checksums();
 
     let sim_plan = SimPlan {
         paired_shifts: true,
+        in_act_bits: spec.knobs.in_act_bits,
+        out_act_bits: spec.knobs.out_act_bits,
         input_vid: 0,
         output_vid: 1,
         output_vids: vec![1],

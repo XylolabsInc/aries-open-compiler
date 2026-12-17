@@ -2085,12 +2085,37 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             });
         }
 
+        let (in_act_bits, out_act_bits) = opts.effective_act_bits_for(role);
+        if in_act_bits == 16 || out_act_bits == 16 {
+            builder.require_a16_activations();
+        }
         let w_row_rms = matrix_row_rms(&w_f32, oc, ic);
         let est_out_rms = (in_rms_hint * w_row_rms).max(1e-4);
-        let in_scale = 1.0f32 / 127.0f32;
-        let fallback_out_scale = fallback_out_override
-            .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
-            .unwrap_or_else(|| (w_row_rms * 3.0 / 127.0).max(1e-6));
+        let in_scale = if in_act_bits == 16 {
+            1.0f32 / 32_639.0f32
+        } else {
+            1.0f32 / 127.0f32
+        };
+        let scaled_per_ch_out: Option<Vec<f32>> = if out_act_bits == 16 {
+            per_ch_out.map(|v| {
+                v.iter()
+                    .map(|&s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                    .collect()
+            })
+        } else {
+            None
+        };
+        let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
+        let fallback_out_scale = if out_act_bits == 16 {
+            fallback_out_override
+                .map(|s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                .or_else(|| eff_per_ch_out.and_then(|v| v.first().copied()))
+                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0).max(1e-8))
+        } else {
+            fallback_out_override
+                .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
+                .unwrap_or_else(|| (w_row_rms * 3.0 / 127.0).max(1e-6))
+        };
 
         let qw = match opts.weight_method {
             WeightQuantMethod::MinMax => quantize_per_channel_minmax(&w_f32, oc, ic, bits),
@@ -2142,7 +2167,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             };
             let w_q_slice = &qw.qdata[oc_start * ic..(oc_start + oc_len) * ic];
             let w_s_slice = &qw.scales[oc_start..oc_start + oc_len];
-            let out_s_slice = per_ch_out.map(|v| &v[oc_start..oc_start + oc_len]);
+            let out_s_slice = eff_per_ch_out.map(|v| &v[oc_start..oc_start + oc_len]);
             let scalar_out = out_s_slice
                 .and_then(|v| v.first().copied())
                 .unwrap_or(fallback_out_scale);
@@ -2161,7 +2186,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 out_scales: out_s_slice,
                 mxq_version: opts.mxq_version,
                 core_mode: opts.core_mode,
-                knobs: opts.knobs,
+                knobs: opts.knobs.with_act_bits(in_act_bits, out_act_bits),
             };
             let mxq = compile_aries_gemm(&spec)?;
             let rep = validate_container(&mxq);
@@ -2191,7 +2216,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         quant_layers.push(LayerQuantMeta {
             name: proj_name.to_string(),
             weight_bits: bits,
-            act_bits: 8,
+            act_bits: in_act_bits,
             group_size: 0,
             method: if smooth_vec.is_some_and(|sv| sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)) {
                 QuantMethodTag::SmoothQuant

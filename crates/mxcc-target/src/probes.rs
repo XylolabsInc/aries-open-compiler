@@ -939,6 +939,8 @@ pub(crate) fn build_probe_mxq(
 pub(crate) fn identity_sim_plan(len: usize) -> SimPlan {
     SimPlan {
         paired_shifts: true,
+        in_act_bits: 8,
+        out_act_bits: 8,
         input_vid: 0,
         output_vid: 1,
         output_vids: vec![1],
@@ -974,6 +976,8 @@ fn linear_sim_plan(
 ) -> SimPlan {
     SimPlan {
         paired_shifts: true,
+        in_act_bits: 8,
+        out_act_bits: 8,
         input_vid: 0,
         output_vid: 1,
         output_vids: vec![1],

@@ -6,7 +6,8 @@
 use mxcc_container::{BlobKind, MxqFile};
 use mxcc_ir::FusedAct;
 use mxcc_quant::{
-    decode_post_mac_params, unpack_weights_aries_int2_with_interleave,
+    ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_GUARD_MAX, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN,
+    decode_post_mac_params, max_weight_row_l2, unpack_weights_aries_int2_with_interleave,
     unpack_weights_aries_int4_with_interleave, unpack_weights_aries_int8,
 };
 use mxcc_target::SimOpKind;
@@ -14,20 +15,24 @@ use rayon::prelude::*;
 
 pub use mxcc_sim::{
     AriesVm, SimError, SimOutput, SimTensor, VmConfig, VmMode, VmOutputTensor, VmRunResult,
-    load_sim_plan, requant_post_mac_with_legacy, runtime_order, simulate_mxq, simulate_outputs,
+    load_sim_plan, requant_post_mac_o16, requant_post_mac_with_legacy, runtime_order, simulate_mxq,
+    simulate_outputs,
 };
 
 fn quantize_f32_to_i8(x: f32, scale: f32) -> i8 {
     (x / scale.max(1e-8)).round().clamp(-128.0, 127.0) as i8
 }
 
-/// Pre-unpacked single-op ARIES linear projection matching `simulate_mxq` bit-for-bit while
-/// amortizing `0xFF4C` weight unpacking and `0xFF44` parameter decoding across batches of tokens.
+/// Pre-unpacked single-op ARIES linear projection matching `simulate_mxq` / `AriesVm` bit-for-bit
+/// while amortizing `0xFF4C` weight unpacking and `0xFF44` parameter decoding across token batches.
 pub(crate) struct CachedAriesLinear {
     pub(crate) oc: usize,
     pub(crate) ic: usize,
+    pub(crate) in_act_bits: u8,
+    pub(crate) out_act_bits: u8,
     pub(crate) in_scale: f32,
     pub(crate) out_scales: Vec<f32>,
+    pub(crate) max_w_l2: f32,
     w_q: Vec<i8>,
     ch_params: Vec<mxcc_quant::PostMacChannelParam>,
     base_shift: i32,
@@ -127,11 +132,39 @@ impl CachedAriesLinear {
             .map(|t| t.scales.clone())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![op.out_scale]);
+        let in_act_bits = if plan.in_act_bits == 16
+            || bundle
+                .inputs
+                .first()
+                .is_some_and(|t| t.padded_shape[2] as usize == 2 * ic.div_ceil(64) * 64)
+        {
+            16
+        } else {
+            8
+        };
+        let out_act_bits = if plan.out_act_bits == 16
+            || bundle
+                .outputs
+                .first()
+                .is_some_and(|t| t.padded_shape[2] as usize == 2 * oc.div_ceil(64) * 64)
+        {
+            16
+        } else {
+            8
+        };
+        let max_w_l2 = if in_act_bits == 16 {
+            max_weight_row_l2(&w_q, *oc, *ic)
+        } else {
+            0.0
+        };
         Ok(Self {
             oc: *oc,
             ic: *ic,
+            in_act_bits,
+            out_act_bits,
             in_scale,
             out_scales,
+            max_w_l2,
             w_q,
             ch_params,
             base_shift: *base_shift,
@@ -141,8 +174,8 @@ impl CachedAriesLinear {
         })
     }
 
-    /// Execute a batch of `T` activation vectors with per-token homogeneous dynamic INT8 scaling,
-    /// matching `simulate_mxq` bit-for-bit.
+    /// Execute a batch of `T` activation vectors with per-token homogeneous dynamic INT8 or
+    /// `PL_HL_S8S8` A16 scaling (with Cauchy-Schwarz `i30` guard), matching `AriesVm` bit-for-bit.
     pub(crate) fn run_batch_dynamic(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let n_tok = xs.len();
         if n_tok == 0 {
@@ -151,6 +184,109 @@ impl CachedAriesLinear {
         let ic = self.ic;
         let oc = self.oc;
         let in_scale = self.in_scale;
+        let in_is_16 = self.in_act_bits == 16;
+        let out_is_16 = self.out_act_bits == 16;
+
+        let per_ch = self.out_scales.len() == oc;
+        let scalar_out = self.out_scales.first().copied().unwrap_or(1.0);
+        let base_shift = self.base_shift;
+        let paired_shifts = self.paired_shifts;
+        let act = self.act;
+        let lut = self.lut.as_deref();
+
+        if in_is_16 || out_is_16 {
+            let mut x_q_all = vec![0i32; n_tok * ic];
+            let mut inv_ratios = vec![1.0f32; n_tok];
+            for (t, x) in xs.iter().enumerate() {
+                if in_is_16 {
+                    let mut amax = 0.0f32;
+                    let mut sum_sq = 0.0f64;
+                    for &v in x {
+                        amax = amax.max(v.abs());
+                        sum_sq += f64::from(v) * f64::from(v);
+                    }
+                    let l2 = sum_sq.sqrt() as f32;
+                    let guard_min = if self.max_w_l2 > 0.0 {
+                        (l2 * self.max_w_l2) / ARIES_ACC_I30_GUARD_MAX
+                    } else {
+                        0.0
+                    };
+                    let dyn_in = (amax / (ARIES_A16_MAX as f32)).max(guard_min).max(1e-9);
+                    let inv_dyn = 1.0 / dyn_in;
+                    inv_ratios[t] = dyn_in / in_scale.max(1e-12);
+                    let dst = &mut x_q_all[t * ic..(t + 1) * ic];
+                    for (d, &v) in dst.iter_mut().zip(x.iter()) {
+                        *d = (v * inv_dyn)
+                            .round()
+                            .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32)
+                            as i32;
+                    }
+                } else {
+                    let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let dyn_in = (amax / 127.0).max(1e-7);
+                    let ratio = in_scale / dyn_in;
+                    inv_ratios[t] = dyn_in / in_scale.max(1e-12);
+                    let dst = &mut x_q_all[t * ic..(t + 1) * ic];
+                    for (d, &v) in dst.iter_mut().zip(x.iter()) {
+                        *d = i32::from(quantize_f32_to_i8(v * ratio, in_scale));
+                    }
+                }
+            }
+
+            let mut by_oc = vec![0.0f32; oc * n_tok];
+            by_oc
+                .par_chunks_mut(n_tok)
+                .enumerate()
+                .for_each(|(o, row_out)| {
+                    let w_row = &self.w_q[o * ic..(o + 1) * ic];
+                    let p = self.ch_params[o];
+                    let os = if per_ch {
+                        self.out_scales[o]
+                    } else {
+                        scalar_out
+                    };
+                    for t in 0..n_tok {
+                        let x_row = &x_q_all[t * ic..(t + 1) * ic];
+                        let mut dot = 0i64;
+                        if in_is_16 {
+                            for (&xi, &wi) in x_row.iter().zip(w_row.iter()) {
+                                dot = (dot + i64::from(xi) * i64::from(wi))
+                                    .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                            }
+                        } else {
+                            for (&xi, &wi) in x_row.iter().zip(w_row.iter()) {
+                                dot += i64::from(xi) * i64::from(wi);
+                            }
+                        }
+                        let acc = dot + i64::from(p.bias_i24);
+                        if out_is_16 {
+                            let mut qv = requant_post_mac_o16(acc, p);
+                            if act == FusedAct::Relu {
+                                qv = qv.max(0);
+                            }
+                            row_out[t] = ((qv as f32) * os) * inv_ratios[t];
+                        } else {
+                            let mut qv =
+                                requant_post_mac_with_legacy(acc, p, base_shift, paired_shifts);
+                            if let Some(l) = lut {
+                                qv = l[qv as u8 as usize] as i8;
+                            } else if act == FusedAct::Relu {
+                                qv = qv.max(0);
+                            }
+                            row_out[t] = (f32::from(qv) * os) * inv_ratios[t];
+                        }
+                    }
+                });
+
+            let mut out = vec![vec![0.0f32; oc]; n_tok];
+            for o in 0..oc {
+                let src = &by_oc[o * n_tok..(o + 1) * n_tok];
+                for t in 0..n_tok {
+                    out[t][o] = src[t];
+                }
+            }
+            return out;
+        }
 
         let mut x_q_all = vec![0i8; n_tok * ic];
         let mut inv_ratios = vec![1.0f32; n_tok];
@@ -164,13 +300,6 @@ impl CachedAriesLinear {
                 *d = quantize_f32_to_i8(v * ratio, in_scale);
             }
         }
-
-        let per_ch = self.out_scales.len() == oc;
-        let scalar_out = self.out_scales.first().copied().unwrap_or(1.0);
-        let base_shift = self.base_shift;
-        let paired_shifts = self.paired_shifts;
-        let act = self.act;
-        let lut = self.lut.as_deref();
 
         // Compute [oc][n_tok] reading each weight row once across all tokens in the batch
         let mut by_oc = vec![0.0f32; oc * n_tok];

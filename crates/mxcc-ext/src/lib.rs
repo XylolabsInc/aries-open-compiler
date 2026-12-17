@@ -20,11 +20,11 @@ pub use mma::{
 };
 pub use mxqpack::{
     BundleEntryMeta, CompressionKind, DEFAULT_HOT_EXPERT_DDR_BUDGET, EncodedStreamChunk, EntryKind,
-    ExpertEntry, ExpertTable, ExpertTableBuilder, FEATURE_HADAMARD_BLOCK_V1,
-    FLAG_COMPRESSED_CHUNKS, FLAG_HAS_EXPERT_TABLE, FLAG_HAS_HADAMARD_ROTATION,
-    FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype, MAX_STREAM_CHUNK_BYTES,
-    MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackBuilder,
-    MxqPackHeader, MxqPackManifest, MxqPackReader, MxqPackValidator, PAYLOAD_ALIGN,
+    ExpertEntry, ExpertTable, ExpertTableBuilder, FEATURE_A16_S8S8_V1, FEATURE_HADAMARD_BLOCK_V1,
+    FLAG_COMPRESSED_CHUNKS, FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_EXPERT_TABLE,
+    FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype,
+    MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED,
+    MxqPackBuilder, MxqPackHeader, MxqPackManifest, MxqPackReader, MxqPackValidator, PAYLOAD_ALIGN,
     StreamChunkDesc, StreamChunkSplitter, StreamChunkTable, TOC_ENTRY_SIZE, TocEntry,
     ValidationReport, align_up, compress_bytes, decompress_bytes, hex_encode, sha256_bytes,
 };
@@ -885,5 +885,53 @@ mod tests {
             MxqPackReader::parse(&bytes),
             Err(ExtError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn mxqpack_v2_a16_activations_and_combined_hadamard_guards() {
+        // Standalone a16_s8s8_v1 upgrades to MXQP v2 and is rejected by strict v1 parsers.
+        let mut a16_builder = MxqPackBuilder::new("a16-v2");
+        a16_builder.require_a16_activations();
+        a16_builder
+            .add_host_tensor("embed_tokens", HostTensorDtype::Fp32, vec![4], &[0u8; 16])
+            .expect("add a16");
+        let a16_bytes = a16_builder.build_bytes().expect("build a16");
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&a16_bytes),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let r_a16 = MxqPackReader::parse(&a16_bytes).expect("parse a16 v2");
+        assert_eq!(r_a16.header.version, MXQP_VERSION_EXTENDED);
+        assert_ne!(r_a16.header.flags & FLAG_HAS_A16_ACTIVATIONS, 0);
+        assert_eq!(r_a16.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert_eq!(
+            r_a16.manifest.required_features,
+            vec![FEATURE_A16_S8S8_V1.to_string()]
+        );
+        MxqPackValidator::verify_all(&r_a16).expect("verify a16 v2");
+
+        // Combined hadamard_block_v1 + a16_s8s8_v1 sets both flags and features cleanly.
+        let mut both_builder = MxqPackBuilder::new("hadamard-a16-v2");
+        both_builder.require_hadamard_rotation();
+        both_builder.require_a16_activations();
+        both_builder
+            .add_host_tensor("embed_tokens", HostTensorDtype::Fp32, vec![4], &[0u8; 16])
+            .expect("add both");
+        let both_bytes = both_builder.build_bytes().expect("build both");
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&both_bytes),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let r_both = MxqPackReader::parse(&both_bytes).expect("parse both v2");
+        assert_ne!(r_both.header.flags & FLAG_HAS_HADAMARD_ROTATION, 0);
+        assert_ne!(r_both.header.flags & FLAG_HAS_A16_ACTIVATIONS, 0);
+        assert_eq!(
+            r_both.manifest.required_features,
+            vec![
+                FEATURE_A16_S8S8_V1.to_string(),
+                FEATURE_HADAMARD_BLOCK_V1.to_string(),
+            ]
+        );
+        MxqPackValidator::verify_all(&r_both).expect("verify both v2");
     }
 }

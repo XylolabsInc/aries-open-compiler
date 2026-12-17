@@ -657,3 +657,86 @@ pub fn build_activation_lut_i8(act: FusedAct, in_scale: f32, out_scale: f32) -> 
     }
     lut
 }
+
+/// Minimum representable signed value in ARIES 16-bit `PL_HL_S8S8` activation format (`(-128, 0)`).
+pub const ARIES_A16_MIN: i32 = -32_768;
+
+/// Maximum representable signed value in ARIES 16-bit `PL_HL_S8S8` activation format (`(+127, +127)`).
+pub const ARIES_A16_MAX: i32 = 32_639;
+
+/// Minimum value of the ARIES signed 30-bit saturating MAC accumulator (`-2^29`).
+pub const ARIES_ACC_I30_MIN: i64 = -(1i64 << 29);
+
+/// Maximum value of the ARIES signed 30-bit saturating MAC accumulator (`+2^29 - 1`).
+pub const ARIES_ACC_I30_MAX: i64 = (1i64 << 29) - 1;
+
+/// Safe per-dot-product Cauchy-Schwarz guard ceiling (strictly below `ARIES_ACC_I30_MAX`).
+pub const ARIES_ACC_I30_GUARD_MAX: f32 = 500_000_000.0;
+
+/// Extra `byte[496]` right-shift offset required by ARIES hardware when emitting O16 (`d_out = +8`).
+pub const ARIES_O16_SHIFT_DELTA: i32 = 8;
+
+/// Split a signed integer into ARIES balanced signed-signed radix-256 `(hi_s8, lo_s8)` bytes
+/// where `V = 256 * hi_s8 + lo_s8` and `V` is clamped to `[-32_768, +32_639]`.
+#[inline]
+pub fn encode_a16_s8s8_lane(val: i32) -> (i8, i8) {
+    let vc = val.clamp(ARIES_A16_MIN, ARIES_A16_MAX);
+    let hi = ((vc + 128) >> 8) as i8;
+    let lo = (vc - 256 * i32::from(hi)) as i8;
+    (hi, lo)
+}
+
+/// Reconstruct a signed integer from ARIES `(hi_s8, lo_s8)` bytes: `256 * hi_s8 + lo_s8`.
+#[inline]
+pub fn decode_a16_s8s8_lane(hi: i8, lo: i8) -> i32 {
+    256 * i32::from(hi) + i32::from(lo)
+}
+
+/// Encode `vals` (padded with zeros to a multiple of 64) into planar high-first `PL_HL_S8S8`
+/// tiles (`[hi[0..64], lo[0..64]]` per 64-channel tile = `128 B/tile`).
+pub fn encode_a16_s8s8_vec(vals: &[i32]) -> Vec<u8> {
+    let tiles = vals.len().div_ceil(ARIES_TILE_IC).max(1);
+    let mut out = vec![0u8; tiles * 128];
+    for (i, &v) in vals.iter().enumerate() {
+        let t = i / ARIES_TILE_IC;
+        let lane = i % ARIES_TILE_IC;
+        let (hi, lo) = encode_a16_s8s8_lane(v);
+        out[t * 128 + lane] = hi as u8;
+        out[t * 128 + 64 + lane] = lo as u8;
+    }
+    out
+}
+
+/// Decode `n_channels` logical elements from planar high-first `PL_HL_S8S8` tiles (`128 B/tile`).
+pub fn decode_a16_s8s8_vec(raw: &[u8], n_channels: usize) -> Vec<i32> {
+    let mut out = Vec::with_capacity(n_channels);
+    for i in 0..n_channels {
+        let t = i / ARIES_TILE_IC;
+        let lane = i % ARIES_TILE_IC;
+        let hi_idx = t * 128 + lane;
+        let lo_idx = t * 128 + 64 + lane;
+        if lo_idx < raw.len() {
+            out.push(decode_a16_s8s8_lane(raw[hi_idx] as i8, raw[lo_idx] as i8));
+        } else {
+            out.push(0);
+        }
+    }
+    out
+}
+
+/// Compute `max_n ||w_q[n, :]||_2` across all `oc` rows of a row-major `[oc, ic]` weight matrix
+/// for the runtime Cauchy-Schwarz `i30` accumulator overflow guard.
+pub fn max_weight_row_l2(w_q: &[i8], oc: usize, ic: usize) -> f32 {
+    let mut max_sq = 0u64;
+    for row in w_q.chunks_exact(ic).take(oc) {
+        let mut sq = 0u64;
+        for &w in row {
+            let v = i64::from(w);
+            sq += (v * v) as u64;
+        }
+        if sq > max_sq {
+            max_sq = sq;
+        }
+    }
+    (max_sq as f64).sqrt() as f32
+}

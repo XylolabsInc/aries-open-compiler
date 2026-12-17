@@ -164,6 +164,12 @@ impl SimOutput {
 /// Return every signed INT8 output without a float round trip.
 pub fn simulate_outputs(mxq: &MxqFile, input: &TensorF32) -> Result<Vec<SimOutput>, String> {
     let plan = load_sim_plan(mxq)?;
+    if plan.in_act_bits == 16 || plan.out_act_bits == 16 {
+        return Err(
+            "SimPlan plan-engine supports A8->O8 only; use AriesVm (--engine vm) for A16/O16"
+                .into(),
+        );
+    }
     if input.shape != plan.input_shape
         || input.data.len() != plan.input_shape.iter().product::<usize>()
         || input.data.iter().any(|x| !x.is_finite())
@@ -233,7 +239,12 @@ pub fn simulate_outputs(mxq: &MxqFile, input: &TensorF32) -> Result<Vec<SimOutpu
             .ok_or("truncated post-MAC stripes")?;
         let mut decoded = decode_post_mac_params(bytes, oc);
         if plan.paired_shifts {
-            let min_hw = (base + ARIES_POST_MAC_SHIFT_OFFSET).clamp(0, 255) as u8;
+            let o16_delta = if plan.out_act_bits == 16 {
+                mxcc_quant::ARIES_O16_SHIFT_DELTA
+            } else {
+                0
+            };
+            let min_hw = (base + ARIES_POST_MAC_SHIFT_OFFSET + o16_delta).clamp(0, 255) as u8;
             let blocks = bytes.as_chunks::<512>().0;
             let actual_min = blocks.iter().map(|block| block[496]).min();
             if actual_min != Some(min_hw)

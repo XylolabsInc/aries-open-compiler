@@ -27,7 +27,8 @@ use crate::latency::{
     finalize_latency_estimate,
 };
 use crate::numerics::{
-    MacWeightFormat, decode_param_tile_64, mac_accumulate_tile_64x64, mac_finalize_64,
+    MacWeightFormat, decode_param_tile_64, mac_accumulate_tile_64x64,
+    mac_accumulate_tile_a16_64x64, mac_finalize_64, mac_finalize_o16_64,
 };
 use crate::sram::{ClusterSram, LOCAL_PARAM_END, LocalSram};
 
@@ -83,9 +84,27 @@ pub struct VmOutputTensor {
 }
 
 impl VmOutputTensor {
-    /// Dequantize logical INT8 output bytes to FP32 using scalar or per-channel `@OPT` scales.
+    /// Dequantize logical INT8 or O16 `PL_HL_S8S8` output bytes to FP32 using scalar or
+    /// per-channel `@OPT` scales.
     pub fn to_f32(&self) -> Vec<f32> {
         let c = self.logical_shape[2].max(1) as usize;
+        let is_o16_planar = self.logical_shape[0] == 1
+            && self.logical_shape[1] == 1
+            && self.data_i8.len() == 2 * c.div_ceil(64) * 64;
+        if is_o16_planar {
+            let mut out = Vec::with_capacity(c);
+            let s0 = self.scales.first().copied().unwrap_or(1.0);
+            let per_ch = self.scales.len() > 1 && self.scales.len() == c;
+            for i in 0..c {
+                let t = i / 64;
+                let lane = i % 64;
+                let hi = i32::from(self.data_i8[t * 128 + lane]);
+                let lo = i32::from(self.data_i8[t * 128 + 64 + lane]);
+                let sc = if per_ch { self.scales[i] } else { s0 };
+                out.push(((256 * hi + lo) as f32) * sc);
+            }
+            return out;
+        }
         if self.scales.len() > 1 && self.scales.len() == c {
             self.data_i8
                 .iter()
@@ -559,11 +578,21 @@ impl AriesVm {
             let logical_len = (desc.logical_shape[0] as usize)
                 * (desc.logical_shape[1] as usize)
                 * (desc.logical_shape[2] as usize);
-            let mut host_buf = vec![0u8; logical_len];
-            if let Some(map) = &desc.copy_map {
-                let padded_len = (desc.padded_shape[0] as usize)
-                    * (desc.padded_shape[1] as usize)
-                    * (desc.padded_shape[2] as usize);
+            let padded_len = (desc.padded_shape[0] as usize)
+                * (desc.padded_shape[1] as usize)
+                * (desc.padded_shape[2] as usize);
+            let is_o16_planar = desc.logical_shape[0] == 1
+                && desc.logical_shape[1] == 1
+                && padded_len == 2 * logical_len.div_ceil(64) * 64;
+            let host_len = if is_o16_planar {
+                padded_len
+            } else {
+                logical_len
+            };
+            let mut host_buf = vec![0u8; host_len];
+            if is_o16_planar {
+                self.ddr.read_host(*addr, &mut host_buf)?;
+            } else if let Some(map) = &desc.copy_map {
                 let mut ddr_buf = vec![0u8; padded_len.max(logical_len)];
                 self.ddr.read_host(*addr, &mut ddr_buf)?;
                 for ((&src_off, &dst_off), &len) in map
@@ -1566,23 +1595,43 @@ fn execute_mac_exec(
     }
 
     let r = &core.regs;
-    if r[63] != 0 {
+    if (r[63] & !0x0001_0001) != 0 {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
             pc,
             unit: "MAC_EXEC",
-            detail: format!("dual-bank / A16 r63=0x{:08x} is not supported", r[63]),
+            detail: format!("unsupported r63=0x{:08x}", r[63]),
             raw_hi: hi,
             raw_lo: lo,
         });
     }
+    let in_is_16 = (r[63] & 0x0000_0001) != 0;
+    let out_is_16 = (r[63] & 0x0001_0000) != 0;
+    let expected_reg0_width =
+        (if out_is_16 { 0x1000u32 } else { 0 }) | (if in_is_16 { 0x2000u32 } else { 0 });
+    let actual_reg0_width = r[ridx[0]] & 0xf000;
+    if actual_reg0_width != expected_reg0_width {
+        return Err(SimError::MalformedDescriptor {
+            core: core.name.clone(),
+            pc,
+            message: format!(
+                "MAC_EXEC r63=0x{:08x} mismatches regs[0] width bits 0x{actual_reg0_width:04x} (expected 0x{expected_reg0_width:04x})",
+                r[63]
+            ),
+        });
+    }
     let reg9 = r[ridx[9]];
-    if reg9 != 0 && reg9 != 0x0080 {
+    let valid_reg9 = if in_is_16 {
+        reg9 == 0x0000_0080 || reg9 == 0x0001_0080
+    } else {
+        reg9 == 0 || reg9 == 0x0000_0080
+    };
+    if !valid_reg9 {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
             pc,
             unit: "MAC_EXEC",
-            detail: format!("unsupported MAC_EXEC regs[9]=0x{reg9:08x}"),
+            detail: format!("unsupported MAC_EXEC regs[9]=0x{reg9:08x} for in_is_16={in_is_16}"),
             raw_hi: hi,
             raw_lo: lo,
         });
@@ -1600,7 +1649,7 @@ fn execute_mac_exec(
         });
     };
 
-    let param_line = r[ridx[0]] & 0xffff;
+    let param_line = r[ridx[0]] & 0x0fff;
     let reg1 = r[ridx[1]];
     let reg2 = r[ridx[2]];
     let k_acc = r[ridx[3]];
@@ -1627,12 +1676,38 @@ fn execute_mac_exec(
     let tile_bytes = w_fmt.tile_bytes();
 
     let is_conv2d = reg7 != 0 || (reg8 >> 24) != 0 || (reg8 & 0xffff) != 0;
+    if is_conv2d && (in_is_16 || out_is_16) {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: "A16/O16 Conv2D is not implemented".to_string(),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
 
     if !is_conv2d {
         // Linear / 1x1 GEMM tiling
         let k_tiles_pass = ((reg8 >> 16) & 0xff) + 1;
         let m_rows = reg1 as usize;
-        let w_out = if k_tiles_pass > 0 && reg2.is_multiple_of(k_tiles_pass) {
+        let w_out = if in_is_16 {
+            let expect_reg2 = if reg9 == 0x0000_0080 {
+                1
+            } else {
+                2 * k_tiles_pass - 1
+            };
+            if m_rows != 1 || reg2 != expect_reg2 {
+                return Err(SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: format!(
+                        "A16 MAC_EXEC expects m_rows=1 and regs[2]={expect_reg2} (got m_rows={m_rows}, regs[2]={reg2}, k_tiles_pass={k_tiles_pass}, reg9=0x{reg9:08x})"
+                    ),
+                });
+            }
+            1usize
+        } else if k_tiles_pass > 0 && reg2.is_multiple_of(k_tiles_pass) {
             (reg2 / k_tiles_pass) as usize
         } else {
             return Err(SimError::MalformedDescriptor {
@@ -1666,15 +1741,22 @@ fn execute_mac_exec(
         }
 
         let mut act_64 = [0u8; 64];
+        let mut act_128 = [0u8; 128];
         let mut w_tile = vec![0u8; tile_bytes];
+        let in_tile_stride = if in_is_16 { 128usize } else { 64usize };
         for kt in 0..(k_tiles_pass as usize) {
             let w_addr = w_sram_base.wrapping_add((kt * tile_bytes) as u32);
             sram.read(&core.name, w_addr, &mut w_tile)?;
             for row in 0..num_vecs {
-                let x_addr =
-                    in_sram_base.wrapping_add(((row * (k_tiles_pass as usize) + kt) * 64) as u32);
-                sram.read(&core.name, x_addr, &mut act_64)?;
-                mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                let x_addr = in_sram_base
+                    .wrapping_add(((row * (k_tiles_pass as usize) + kt) * in_tile_stride) as u32);
+                if in_is_16 {
+                    sram.read(&core.name, x_addr, &mut act_128)?;
+                    mac_accumulate_tile_a16_64x64(&act_128, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                } else {
+                    sram.read(&core.name, x_addr, &mut act_64)?;
+                    mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                }
             }
         }
 
@@ -1694,19 +1776,35 @@ fn execute_mac_exec(
                 })?;
 
             for row in 0..num_vecs {
-                let out_64 =
-                    mac_finalize_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
-                        SimError::UnsupportedSubOp {
-                            core: core.name.clone(),
-                            pc,
-                            unit: "MAC_EXEC",
-                            detail: msg,
-                            raw_hi: hi,
-                            raw_lo: lo,
-                        }
-                    })?;
-                let dst_addr = out_sram_base.wrapping_add((row * 64) as u32);
-                sram.write(&core.name, dst_addr, &out_64)?;
+                if out_is_16 {
+                    let out_128 =
+                        mac_finalize_o16_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
+                            SimError::UnsupportedSubOp {
+                                core: core.name.clone(),
+                                pc,
+                                unit: "MAC_EXEC",
+                                detail: msg,
+                                raw_hi: hi,
+                                raw_lo: lo,
+                            }
+                        })?;
+                    let dst_addr = out_sram_base.wrapping_add((row * 128) as u32);
+                    sram.write(&core.name, dst_addr, &out_128)?;
+                } else {
+                    let out_64 =
+                        mac_finalize_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
+                            SimError::UnsupportedSubOp {
+                                core: core.name.clone(),
+                                pc,
+                                unit: "MAC_EXEC",
+                                detail: msg,
+                                raw_hi: hi,
+                                raw_lo: lo,
+                            }
+                        })?;
+                    let dst_addr = out_sram_base.wrapping_add((row * 64) as u32);
+                    sram.write(&core.name, dst_addr, &out_64)?;
+                }
             }
         }
 

@@ -34,9 +34,10 @@ pub use latency::{
 };
 pub use numerics::{
     DecodedParamTile64, MacWeightFormat, decode_param_tile_64, encode_param_tile_64_with_lut,
-    eval_inline_pwl_lut, mac_accumulate_tile_64x64, mac_finalize_64, pack_weights_aries_int2,
-    pack_weights_aries_int2_with_interleave, requant_post_mac, requant_post_mac_with_legacy,
-    rounded_div_i8, unpack_weights_aries_int2_with_interleave,
+    eval_inline_pwl_lut, mac_accumulate_tile_64x64, mac_accumulate_tile_a16_64x64, mac_finalize_64,
+    mac_finalize_o16_64, pack_weights_aries_int2, pack_weights_aries_int2_with_interleave,
+    requant_post_mac, requant_post_mac_o16, requant_post_mac_with_legacy, rounded_div_i8,
+    rounded_div_o16, unpack_weights_aries_int2_with_interleave,
 };
 pub use plan::{
     SimOutput, SimTensor, load_sim_plan, runtime_order, simulate_mxq, simulate_outputs,
