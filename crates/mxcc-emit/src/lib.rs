@@ -41,7 +41,8 @@ pub use llm::{
     calibrate_llama_smooth_fp32_chunks_rot, calibrate_llama_smooth_fp32_with_opts,
     compile_llama_to_mxqpack, compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks,
     export_layer0_silicon_probes, forward_llama_fp32_with_calib, fwht_blocks_inplace,
-    hadamard_block_for_dim, parse_layer_spec, parse_proj_spec, verify_llama_mxqpack,
+    hadamard_block_for_dim, parse_a16_proj_spec, parse_layer_spec, parse_proj_spec,
+    verify_llama_mxqpack,
 };
 pub use sim::{load_sim_plan, runtime_order, simulate_mxq, simulate_outputs};
 
@@ -1414,5 +1415,262 @@ mod tests {
             }
             assert_eq!(mxq_checked, sum.subgraphs_emitted);
         }
+    }
+
+    #[test]
+    fn a16_o16_llm_and_gemma4_end_to_end_upgrade_mxqp_v2_and_match_vm_bit_exact() {
+        use crate::gemma4::{
+            Gemma4Config, SyntheticGemma4Model, calibrate_gemma4_fp32_chunks_rot,
+            compile_gemma4_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks,
+        };
+        use crate::sim::CachedAriesLinear;
+        use mxcc_container::MxqFile;
+        use mxcc_ext::{
+            ExtError, FEATURE_A16_S8S8_V1, FLAG_HAS_A16_ACTIVATIONS, MXQP_VERSION_EXTENDED,
+            MxqPackReader,
+        };
+        use mxcc_isa::validate_container;
+        use mxcc_quant::{
+            ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_GUARD_MAX, encode_a16_s8s8_vec,
+        };
+        use mxcc_sim::{AriesVm, VmConfig};
+        use mxcc_target::{AriesGemmIsaKnobs, CoreMode};
+
+        // 1. Synthetic Llama: W8A16->O16, W4A16->O8, and selective --a16-projs sensitive
+        let cfg = LlamaConfig::synthetic_qwen3_tiny();
+        let model = SyntheticLlamaModel::generate(cfg, 0xA160_0001);
+        let tokens = [3usize, 11, 27, 5, 61, 19, 43, 8];
+
+        let opts_a8 = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            ..Default::default()
+        };
+        let (_, calib_a8) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[&tokens[..]],
+            None,
+            opts_a8.effective_smooth_alpha(),
+            8,
+            false,
+            0,
+        )
+        .expect("calib a8");
+        let (pack_a8, _) =
+            compile_llama_to_mxqpack_calibrated(&model, &opts_a8, Some(&calib_a8)).expect("a8");
+        let rep_a8 = eval_llm_mxqpack_chunks(&model, &pack_a8, &[&tokens[..]]).expect("eval a8");
+
+        let opts_a16_o16 = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..Default::default()
+        };
+        assert_eq!(opts_a16_o16.effective_smooth_alpha(), 0.0);
+        let (_, calib_a16) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[&tokens[..]],
+            None,
+            opts_a16_o16.effective_smooth_alpha(),
+            8,
+            false,
+            0,
+        )
+        .expect("calib a16");
+        let (pack_a16_o16, _) =
+            compile_llama_to_mxqpack_calibrated(&model, &opts_a16_o16, Some(&calib_a16))
+                .expect("compile w8a16o16");
+        assert!(matches!(
+            MxqPackReader::parse_v1_only(&pack_a16_o16),
+            Err(ExtError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let r_a16 = MxqPackReader::parse(&pack_a16_o16).expect("parse w8a16o16");
+        assert_ne!(r_a16.header.flags & FLAG_HAS_A16_ACTIVATIONS, 0);
+        assert_eq!(
+            r_a16.manifest.required_features,
+            vec![FEATURE_A16_S8S8_V1.to_string()]
+        );
+
+        // Verify every A16->O16 subgraph validates cleanly AND CachedAriesLinear matches AriesVm bit-exact.
+        let mut checked_subgraphs = 0usize;
+        for ent in &r_a16.manifest.entries {
+            if !ent.name.ends_with(".mxq") {
+                continue;
+            }
+            let raw = r_a16.read_entry(&ent.name).expect("read mxq");
+            let mxq = MxqFile::parse(&raw).expect("parse mxq");
+            let vrep = validate_container(&mxq);
+            assert!(
+                vrep.is_ok() && vrep.warnings().next().is_none(),
+                "{} failed validate_container: {:?}",
+                ent.name,
+                vrep.findings
+            );
+            let lin = CachedAriesLinear::from_mxq(&mxq).expect("CachedAriesLinear A16");
+            let k = mxq.bundles[0].inputs[0].logical_shape[2] as usize;
+            let n = mxq.bundles[0].outputs[0].logical_shape[2] as usize;
+            let in_scale = mxq.bundles[0].inputs[0].scales[0];
+            let x_f32: Vec<f32> = (0..k)
+                .map(|i| {
+                    let base = ((i as f32 * 0.37).sin()) * 0.8;
+                    if i == 7 { base * 12.0 } else { base }
+                })
+                .collect();
+            let sim_out = lin.run_batch_dynamic(std::slice::from_ref(&x_f32));
+
+            // Drive AriesVm with the exact same dynamic PL_HL_S8S8 quantization
+            let amax = x_f32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let l2 = x_f32
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt() as f32;
+            let w_l2 = lin.max_w_l2;
+            let dyn_in = (amax / (ARIES_A16_MAX as f32))
+                .max((l2 * w_l2) / ARIES_ACC_I30_GUARD_MAX)
+                .max(1e-9);
+            let x_q: Vec<i32> = x_f32
+                .iter()
+                .map(|&v| {
+                    (v / dyn_in)
+                        .round()
+                        .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32)
+                        as i32
+                })
+                .collect();
+            let x_raw: Vec<i8> = encode_a16_s8s8_vec(&x_q)
+                .into_iter()
+                .map(|b| b as i8)
+                .collect();
+            let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+            let vm_res = vm.run_mxq_i8(&mxq, &[&x_raw]).expect("VM A16->O16");
+            let vm_bytes: Vec<u8> = vm_res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+            let vm_q = mxcc_quant::decode_a16_s8s8_vec(&vm_bytes, n);
+            let out_scales = &mxq.bundles[0].outputs[0].scales;
+            let inv_ratio = dyn_in / in_scale;
+            for o in 0..n {
+                let os = if out_scales.len() >= n {
+                    out_scales[o]
+                } else {
+                    out_scales[0]
+                };
+                let expected = (vm_q[o] as f32 * os) * inv_ratio;
+                assert!(
+                    (sim_out[0][o] - expected).abs() < 1e-6,
+                    "{} ch={o}: CachedAriesLinear {} != AriesVm {}",
+                    ent.name,
+                    sim_out[0][o],
+                    expected
+                );
+            }
+            checked_subgraphs += 1;
+        }
+        assert!(checked_subgraphs > 0);
+
+        let rep_a16 =
+            eval_llm_mxqpack_chunks(&model, &pack_a16_o16, &[&tokens[..]]).expect("eval w8a16o16");
+        assert!(
+            rep_a16.mean_kl_div < rep_a8.mean_kl_div && rep_a16.rmse < rep_a8.rmse,
+            "W8A16->O16 should beat W8A8->O8: a16 kl={:.6} rmse={:.6} vs a8 kl={:.6} rmse={:.6}",
+            rep_a16.mean_kl_div,
+            rep_a16.rmse,
+            rep_a8.mean_kl_div,
+            rep_a8.rmse
+        );
+
+        // 2. Selective A16 (`--a16-projs sensitive`) mixes A16 and A8 subgraphs in one MXQP v2 bundle
+        let opts_sel = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global4,
+            a16_projs: parse_a16_proj_spec("sensitive").unwrap(),
+            o16_projs: parse_a16_proj_spec("lm_head").unwrap(),
+            ..Default::default()
+        };
+        let (pack_sel, _) =
+            compile_llama_to_mxqpack_calibrated(&model, &opts_sel, Some(&calib_a16))
+                .expect("compile selective a16");
+        let r_sel = MxqPackReader::parse(&pack_sel).expect("parse selective");
+        assert_ne!(r_sel.header.flags & FLAG_HAS_A16_ACTIVATIONS, 0);
+        let q_raw = r_sel.read_entry("layer_00_q_proj.mxq").expect("q_proj");
+        let q_mxq = MxqFile::parse(&q_raw).unwrap();
+        assert_eq!(q_mxq.bundles[0].inputs[0].padded_shape[2], 256); // A8
+        let d_raw = r_sel
+            .read_entry("layer_00_down_proj.mxq")
+            .expect("down_proj");
+        let d_mxq = MxqFile::parse(&d_raw).unwrap();
+        assert_eq!(d_mxq.bundles[0].inputs[0].padded_shape[2], 1024); // A16 (2 * 512)
+        assert_eq!(d_mxq.bundles[0].outputs[0].padded_shape[2], 256); // O8
+        let lm_raw = r_sel.read_entry("lm_head.mxq").expect("lm_head");
+        let lm_mxq = MxqFile::parse(&lm_raw).unwrap();
+        assert_eq!(lm_mxq.bundles[0].inputs[0].padded_shape[2], 512); // A16 (2 * 256)
+        assert_eq!(lm_mxq.bundles[0].outputs[0].padded_shape[2], 1024); // O16 (2 * 512)
+        let rep_sel =
+            eval_llm_mxqpack_chunks(&model, &pack_sel, &[&tokens[..]]).expect("eval selective");
+        assert!(
+            rep_sel.mean_logit_cosine > 0.95,
+            "selective W4+A16 cosine too low: {:.6}",
+            rep_sel.mean_logit_cosine
+        );
+
+        // 3. Synthetic Gemma 4 E2B: W8A16->O16 compiles, upgrades to MXQP v2, and beats W8A8
+        let g4 = SyntheticGemma4Model::generate(Gemma4Config::synthetic_e2b_tiny(), 0x64A1_6001);
+        let g4_toks = [2usize, 17, 53, 101];
+        let g4_opts_a8 = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            ..Default::default()
+        };
+        let (_, g4_cal_a8) = calibrate_gemma4_fp32_chunks_rot(
+            &g4,
+            &[&g4_toks[..]],
+            None,
+            g4_opts_a8.effective_smooth_alpha(),
+            8,
+            false,
+            0,
+        )
+        .expect("g4 cal a8");
+        let (g4_pack_a8, _) =
+            compile_gemma4_to_mxqpack_calibrated(&g4, &g4_opts_a8, Some(&g4_cal_a8))
+                .expect("g4 a8");
+        let g4_rep_a8 =
+            eval_gemma4_mxqpack_chunks(&g4, &g4_pack_a8, &[&g4_toks[..]]).expect("g4 eval a8");
+
+        let g4_opts_a16 = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..Default::default()
+        };
+        let (_, g4_cal_a16) = calibrate_gemma4_fp32_chunks_rot(
+            &g4,
+            &[&g4_toks[..]],
+            None,
+            g4_opts_a16.effective_smooth_alpha(),
+            8,
+            false,
+            0,
+        )
+        .expect("g4 cal a16");
+        let (g4_pack_a16, _) =
+            compile_gemma4_to_mxqpack_calibrated(&g4, &g4_opts_a16, Some(&g4_cal_a16))
+                .expect("g4 a16");
+        let g4_r = MxqPackReader::parse(&g4_pack_a16).expect("g4 parse v2");
+        assert_ne!(g4_r.header.flags & FLAG_HAS_A16_ACTIVATIONS, 0);
+        let g4_rep_a16 =
+            eval_gemma4_mxqpack_chunks(&g4, &g4_pack_a16, &[&g4_toks[..]]).expect("g4 eval a16");
+        assert!(
+            g4_rep_a16.mean_kl_div < g4_rep_a8.mean_kl_div && g4_rep_a16.rmse < g4_rep_a8.rmse,
+            "Gemma 4 W8A16->O16 should beat W8A8: a16 kl={:.6} rmse={:.6} vs a8 kl={:.6} rmse={:.6}",
+            g4_rep_a16.mean_kl_div,
+            g4_rep_a16.rmse,
+            g4_rep_a8.mean_kl_div,
+            g4_rep_a8.rmse
+        );
     }
 }

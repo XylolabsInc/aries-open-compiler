@@ -6,12 +6,17 @@
 pub mod gemm;
 mod layout;
 pub mod probes;
+pub mod probes_a16;
 pub mod probes_p2;
 mod program;
 pub use gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
 pub use probes::{
     GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
     generate_silicon_probe_suite,
+};
+pub use probes_a16::{
+    A16CarrierArtifact, A16CarrierManifest, A16FamilyManifest, A16ProbeFamily, A16SuiteManifest,
+    ActWidthMode, generate_a16_probe_suite, validate_a16_probe_mxq,
 };
 pub use probes_p2::{
     Phase2ManifestEntry, Phase2Probe, generate_phase2_wave1_probes, verify_global_cluster_contract,
@@ -98,6 +103,14 @@ pub trait Target {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AriesMla100;
 
+fn default_act_bits_8() -> u8 {
+    8
+}
+
+fn is_act_bits_8(v: &u8) -> bool {
+    *v == 8
+}
+
 /// Simulation descriptor embedded in `@MMA["mxcc_sim"]` pointing directly into the `.mxq`
 /// container's actual `0xFF4C` packed weights, `0xFF44` post-MAC parameters, and `0xFF48` LUTs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +118,12 @@ pub struct SimPlan {
     /// Earlier mxcc files encoded two sign-specific shifts per channel.
     #[serde(default)]
     pub paired_shifts: bool,
+    /// Input activation bitwidth (`8` or `16`; omitted from JSON when `8` for byte parity).
+    #[serde(default = "default_act_bits_8", skip_serializing_if = "is_act_bits_8")]
+    pub in_act_bits: u8,
+    /// Output activation bitwidth (`8` or `16`; omitted from JSON when `8` for byte parity).
+    #[serde(default = "default_act_bits_8", skip_serializing_if = "is_act_bits_8")]
+    pub out_act_bits: u8,
     pub input_vid: usize,
     pub output_vid: usize,
     #[serde(default)]
@@ -915,6 +934,8 @@ impl Target for AriesMla100 {
 
         let sim_plan = SimPlan {
             paired_shifts: true,
+            in_act_bits: 8,
+            out_act_bits: 8,
             input_vid: inp_vid.0,
             output_vid: out_vid.0,
             output_vids: graph.outputs.iter().map(|v| v.0).collect(),

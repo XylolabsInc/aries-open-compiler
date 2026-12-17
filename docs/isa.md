@@ -197,6 +197,15 @@ A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` c
 3. Cold `u=1` Param SRAM (`0x0090_0000`) DMA transfers (and post-init single-line Param SRAM loads in streams without a prior cold Param load) set `r54 = 0x0060_0040` and load `4096 B` pages (`>= 4096 B` total).
 4. Streams using `single_core_engine_init()` emit adjacent `CTRL_77 r45=0` (`7700002d_00000000`) and `CTRL_77 r44=1` (`7700002c_00000001`) immediately after `engine_init`, followed immediately by `r5=0` whenever standalone `MOVI r5, 0` appears before the first `MAC_EXEC`.
 
+### 16-Bit Activations (`A16` / `O16`) on `MAC_EXEC`
+
+Hardware 16-bit input activations (`A16`) and 16-bit post-MAC outputs (`O16`) match live MLA100 silicon bit-exact across all four width modes (`A8->O8`, `A8->O16`, `A16->O8`, `A16->O16`) for `W8` and `W4` (`30/30` Phase-2A probes in `0.35 s`, `0` faults):
+
+- Encoding (`PL_HL_S8S8`): each 64-channel tile occupies `128 B` as two planar 64-byte signed slices (`bytes[0..64] = hi_s8`, `bytes[64..128] = lo_s8`, both two's-complement `i8`). Each channel decodes as `V = 256 * hi_s8 + lo_s8` over `[-32768, +32639]` (`-32768 = (-128, 0)`, `+32639 = (+127, +127)`). Encoding clamps `V` to `[-32768, +32639]`, sets `hi = ((V + 128) >> 8) as i8`, and `lo = (V - 256 * hi) as i8`. Both `A16` inputs and `O16` outputs share this layout.
+- Control registers (`M = 1` GEMM): `regs[0]` ORs `0x2000` (`A16` input) and `0x1000` (`O16` output) with the 64-byte parameter line offset; `r63 = (out_is_16 ? 0x0001_0000 : 0) | (in_is_16 ? 1 : 0)`; `regs[9] = 0` for `A8`, `0x0000_0080` for single-tile `A16` (`K = 64`, `SRAM_ACT_1A`), and `0x0001_0080` for dual-bank `A16` (`K >= 128`, `SRAM_ACT_2A` / `SRAM_ACT_2B`, `regs[2] = 2 * bank_tiles - 1`).
+- Post-MAC scaling and accumulator limits: `A16` enters the MAC directly (`d_in = 0`); `O16` adds `d_out = +8` to `0xFF44` `byte[496]` (`exp = byte[496] + nib - 15`, unity at `byte[496] = 30`). The accumulator saturates at signed 30-bit bounds `[-2^29, 2^29 - 1]` without wraparound, and `mult_pos` / `mult_neg` selection runs after adding the signed 24-bit bias.
+- `M = 1` decode latency: `256x256` W8/W4 runs in `51 us` (A8) vs `51-52 us` (`A16->O16`), and `1024x1024` W4 runs in `71 us` (A8) vs `72 us` (`A16->O16`).
+
 ### `0x8003` Tensor Boundary Format
 
 Boundary tensors marked `dtype_code = 0x8003` in `@IPT`/`@OPT` encode IEEE-754 binary16 (`f16`, 2 bytes/element, little-endian) rather than scaled INT16, using contiguous `[seq_len, channels]` layout for 1-token/static tensors and 64-channel `tiled64` `[C / 64, seq_len, 64]` (128-byte slices) for multi-token dynamic multimodal tensors.
@@ -215,10 +224,10 @@ Parts of the ARIES ISA not yet reduced to bit-exact compiler formulas:
 
 1. Exact `0xFF48` polynomial coefficient scaling for `VEC fl=0x30` and `SFU fl=0x08/0x48/0x68/0xE0/0xE8/0xF3`: all 6 SFU modes and `VEC fl=0x30` execute cleanly without hanging on live silicon, and their 17-line / 8-line / 9-line `0xFF48` record structures are mapped, while exact polynomial/piecewise coefficient formulas for on-NPU `RMSNorm`, `Softmax`, `SiLU`, and `GELU` remain open.
 2. `fl=0x08` upsample (`p2_05b`) and `regs[6] = 0xC000` (`p2_03e`): stride-2 `MAC_EXEC` (`p2_05a`, `regs[1] = W_in, regs[2] = H_in`, `4x4 -> 2x2`) is confirmed `256/256` exact on silicon; exact tap mapping of `fl=0x08` and weight unpacking of `bits[15:14] = 11` (`0xC000`) are still under investigation.
-3. Dual-bank 16-bit activations on `MAC_EXEC`: `r63 = 0x0001_0001` + `regs[9] = 0x0001_0080` requires paired dual-bank activation loads (`SRAM_ACT_2A` + `SRAM_ACT_2B`) rather than single-bank loads.
+3. Multi-row (`M > 1`) batched `A16`/`O16` prefill scheduling on `MAC_EXEC`: `M = 1` single-tile and dual-bank `A16`/`O16` decode paths are proven bit-exact and supported in `mxcc`, while multi-row `M > 1` `A16` stride schedules are not yet probed.
 4. `0x54` / `0x56` `PARAM_CFG` and `0x30` / `0x32` `LOOP_AGEN`: full sub-opcode and register maps are not yet established.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for `mxcc` emission.
-6. Hardware accumulator rounding corner cases: standard post-MAC scaling matches bit-exact across all GEMM probes and 14 real Layer-0 projections, and inline PWL LUT rounds halves toward +infinity (`p2_02`), while exhaustive 24-bit saturation and negative-multiplier corner sweeps remain open.
+6. Hardware accumulator rounding corner cases: standard post-MAC scaling, `A16`/`O16` `PL_HL_S8S8` rounding, `i30` accumulator saturation, post-bias `pm`/`nm` sign selection, and inline PWL LUT round-half-up (`p2_02`) match live silicon, while exhaustive 24-bit bias saturation corner sweeps remain open.
 
 ## Trademarks
 

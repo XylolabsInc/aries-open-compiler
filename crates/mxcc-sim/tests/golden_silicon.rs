@@ -3074,3 +3074,256 @@ fn phase2_emitted_probes_including_global4_and_global8_match_vm_bit_exact() {
         ]
     );
 }
+
+// =============================================================================
+// 8. PHASE-2A / 2B A16/O16 (PL_HL_S8S8 + i30 ACCUMULATOR) SILICON GOLDENS
+// =============================================================================
+
+#[test]
+fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
+    use mxcc_isa::validate_container;
+    use mxcc_quant::{
+        ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_SHIFT_DELTA,
+        ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET, decode_a16_s8s8_vec,
+        decode_post_mac_params, encode_a16_s8s8_vec,
+    };
+    use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
+
+    // 1. Verbatim MLA100 silicon capture for a16_02b_o16_edges (64-channel boundary & clamp sweep)
+    let suite = mxcc_target::generate_a16_probe_suite();
+    let edges_fam = suite
+        .iter()
+        .find(|f| f.id == "a16_02b_o16_edges")
+        .expect("a16_02b_o16_edges");
+    let edges_carrier = edges_fam
+        .carriers
+        .iter()
+        .find(|c| c.b496_base == 30)
+        .expect("b496=30 carrier");
+    let edges_in_i8: Vec<i8> = edges_fam
+        .raw_input
+        .as_ref()
+        .expect("raw_input")
+        .iter()
+        .map(|&b| b as i8)
+        .collect();
+    let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+    let edges_res = vm
+        .run_mxq_i8(&edges_carrier.mxq, &[&edges_in_i8])
+        .expect("a16_02b_o16_edges VM run");
+    let silicon_edges_hi: [i8; 64] = [
+        0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, 2, 2, -1, -1, -2, 2,
+        2, -2, 4, -4, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 64, 64, 64, 78,
+        -127, -127, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -64, -64, -64, -78,
+    ];
+    let silicon_edges_lo: [i8; 64] = [
+        0, 1, -1, 2, -2, 126, 127, -128, -127, -126, -127, -128, 127, -56, 56, -1, 1, 0, 0, 1, -1,
+        127, -128, -127, -127, -128, 127, -1, 0, 0, -24, 24, -1, 0, 1, 126, 127, 127, 127, 127,
+        127, 127, 127, 127, -1, 0, 1, 32, -127, -128, 127, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, -1,
+        -32,
+    ];
+    let mut silicon_edges = Vec::with_capacity(128);
+    silicon_edges.extend_from_slice(&silicon_edges_hi);
+    silicon_edges.extend_from_slice(&silicon_edges_lo);
+    assert_eq!(
+        edges_res.outputs[0].data_i8, silicon_edges,
+        "AriesVm diverged from live MLA100 silicon on a16_02b_o16_edges"
+    );
+
+    // 2. Verbatim MLA100 silicon capture for a16_20_range1024 (reuses a16_18_w8_a16_o8 with
+    //    x = [-32768; 1024] to prove signed 30-bit saturating accumulator [-2^29, 2^29 - 1])
+    let range_fam = suite
+        .iter()
+        .find(|f| f.id == "a16_18_w8_a16_o8")
+        .expect("a16_18_w8_a16_o8");
+    let range_carrier = range_fam
+        .carriers
+        .iter()
+        .find(|c| c.shift_delta == 0)
+        .expect("shift_delta 0 carrier");
+    let range_in_i8: Vec<i8> = encode_a16_s8s8_vec(&vec![ARIES_A16_MIN; 1024])
+        .into_iter()
+        .map(|b| b as i8)
+        .collect();
+    let mut vm_rng = AriesVm::new(VmConfig::default()).unwrap();
+    let range_res = vm_rng
+        .run_mxq_i8(&range_carrier.mxq, &[&range_in_i8])
+        .expect("a16_20_range1024 VM run");
+    assert_eq!(range_res.outputs[0].data_i8.len(), 1024);
+    assert_eq!(
+        &range_res.outputs[0].data_i8[..16],
+        &[
+            127, 127, -128, -128, 127, 127, 127, -128, -128, 127, 127, -8, -128, -128, 127, 127
+        ],
+        "a16_20_range1024 tile 0 must match live MLA100 silicon"
+    );
+    assert_eq!(
+        &range_res.outputs[0].data_i8[64..80],
+        &[
+            127, -128, -128, 127, 127, -7, -128, -128, 127, 127, -128, -128, -128, 127, 127, -128
+        ],
+        "a16_20_range1024 tile 1 must match live MLA100 silicon"
+    );
+    assert_eq!(
+        &range_res.outputs[0].data_i8[960..976],
+        &[
+            16, -16, 16, -16, 16, -16, 16, -16, 16, -16, 16, -16, 16, -16, 16, -16
+        ],
+        "a16_20_range1024 tile 15 must match live MLA100 silicon i30 saturation (±2^29 / 2^25 = ±16)"
+    );
+
+    // 3. Exhaustive compile_aries_gemm check across all 4 activation modes, W8/W4, Single/Global4/Global8,
+    //    and single-tile (K=64), dual-bank (K=128/256), and multi-super-chunk (K=4096) shapes.
+    let cases: &[(&str, usize, usize, u8, CoreMode)] = &[
+        ("single_64x64_w8", 64, 64, 8, CoreMode::Single),
+        ("single_64x64_w4", 64, 64, 4, CoreMode::Single),
+        ("single_128x64_w8", 128, 64, 8, CoreMode::Single),
+        ("single_128x128_w4", 128, 128, 4, CoreMode::Single),
+        ("single_256x128_w4", 256, 128, 4, CoreMode::Single),
+        ("single_4096x128_w4", 4096, 128, 4, CoreMode::Single),
+        ("global4_256x256_w4", 256, 256, 4, CoreMode::Global4),
+        ("global4_256x256_w8", 256, 256, 8, CoreMode::Global4),
+        ("global8_256x512_w4", 256, 512, 4, CoreMode::Global8),
+    ];
+
+    for &(label, k, n, bits, mode) in cases {
+        let max_w = if bits == 4 { 7i32 } else { 40i32 };
+        let span = 2 * max_w + 1;
+        let w_q: Vec<i8> = (0..(n * k))
+            .map(|i| (((i as i32 * 29 + 11) % span) - max_w) as i8)
+            .collect();
+        let w_scales: Vec<f32> = (0..n).map(|o| 0.015 + ((o % 7) as f32) * 0.0025).collect();
+        let out_scales_a8: Vec<f32> = (0..n).map(|o| 0.18 + ((o % 5) as f32) * 0.03).collect();
+
+        for &(in_b, out_b) in &[(8u8, 8u8), (8, 16), (16, 8), (16, 16)] {
+            let in_scale = if in_b == 16 {
+                1.0 / 32_639.0
+            } else {
+                1.0 / 127.0
+            };
+            let out_scales: Vec<f32> = if out_b == 16 {
+                out_scales_a8
+                    .iter()
+                    .map(|&s| s * (127.0 / 32_639.0))
+                    .collect()
+            } else {
+                out_scales_a8.clone()
+            };
+            let knobs = AriesGemmIsaKnobs::default().with_act_bits(in_b, out_b);
+            let spec = AriesGemmSpec {
+                name: label,
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale,
+                out_scale: out_scales[0],
+                out_scales: Some(&out_scales),
+                mxq_version: 7,
+                core_mode: mode,
+                knobs,
+            };
+            let mxq = compile_aries_gemm(&spec)
+                .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} compile failed: {e}"));
+            let rep = validate_container(&mxq);
+            assert!(
+                rep.is_ok() && rep.warnings().next().is_none(),
+                "{label} A{in_b}O{out_b} failed validate_container: {:?}",
+                rep.findings
+            );
+
+            // Prepare input bytes & integer reference values
+            let (in_raw_i8, x_vals): (Vec<i8>, Vec<i32>) = if in_b == 16 {
+                let vals: Vec<i32> = (0..k)
+                    .map(|i| {
+                        (((i as i32 * 997 + 131) % 24_001) - 12_000)
+                            .clamp(ARIES_A16_MIN, ARIES_A16_MAX)
+                    })
+                    .collect();
+                let packed = encode_a16_s8s8_vec(&vals);
+                let as_i8: Vec<i8> = packed.iter().map(|&b| b as i8).collect();
+                assert_eq!(decode_a16_s8s8_vec(&packed, k), vals);
+                (as_i8, vals)
+            } else {
+                let vals: Vec<i8> = (0..k)
+                    .map(|i| (((i as i32 * 17 + 5) % 61) - 30) as i8)
+                    .collect();
+                let vi: Vec<i32> = vals.iter().map(|&v| i32::from(v)).collect();
+                (vals, vi)
+            };
+
+            // Independent integer reference using decoded 0xFF44 parameters
+            let prm_blob = mxq.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Params)
+                .expect("params blob");
+            let params = decode_post_mac_params(&prm_blob.data, n);
+            let mut exp_vals = vec![0i32; n];
+            for o in 0..n {
+                let mut dot = 0i64;
+                for (i, &xv) in x_vals.iter().enumerate() {
+                    let prod = i64::from(xv) * i64::from(w_q[o * k + i]);
+                    dot = if in_b == 16 {
+                        (dot + prod).clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX)
+                    } else {
+                        dot + prod
+                    };
+                }
+                let p = params[o];
+                let acc = dot + i64::from(p.bias_i24);
+                let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
+                let nib = if acc < 0 { p.shift_hi } else { p.shift_lo };
+                let eff_shift = if out_b == 16 {
+                    i32::from(p.base_shift_hw) + i32::from(nib)
+                        - (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA)
+                } else {
+                    16 + (i32::from(p.base_shift_hw) - ARIES_POST_MAC_SHIFT_OFFSET) + i32::from(nib)
+                };
+                let num = i128::from(acc) * i128::from(mult);
+                let q = if eff_shift > 0 {
+                    let den = 1i128 << eff_shift;
+                    let mag = (num.abs() + den / 2) / den;
+                    num.signum() * mag
+                } else {
+                    num << (-eff_shift)
+                };
+                exp_vals[o] = if out_b == 16 {
+                    q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+                } else {
+                    q.clamp(-128, 127) as i32
+                };
+            }
+            let exp_bytes_i8: Vec<i8> = if out_b == 16 {
+                encode_a16_s8s8_vec(&exp_vals)
+                    .into_iter()
+                    .map(|b| b as i8)
+                    .collect()
+            } else {
+                exp_vals.iter().map(|&v| v as i8).collect()
+            };
+
+            let mut vm_case = AriesVm::new(VmConfig::default()).unwrap();
+            let mut prog = vm_case
+                .load_mxq(&mxq)
+                .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} load failed: {e}"));
+            let cold = vm_case
+                .execute_loaded(&mut prog, &[&in_raw_i8])
+                .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} cold failed: {e}"));
+            let warm = vm_case
+                .execute_loaded(&mut prog, &[&in_raw_i8])
+                .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} warm failed: {e}"));
+            assert_eq!(
+                cold.outputs[0].data_i8, exp_bytes_i8,
+                "{label} A{in_b}O{out_b} cold VM mismatch"
+            );
+            assert_eq!(
+                warm.outputs[0].data_i8, exp_bytes_i8,
+                "{label} A{in_b}O{out_b} warm VM mismatch"
+            );
+        }
+    }
+}

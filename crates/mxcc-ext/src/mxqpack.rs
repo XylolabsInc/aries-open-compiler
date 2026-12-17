@@ -34,9 +34,13 @@ pub const FLAG_HAS_XYLO_EXT: u16 = 1 << 2;
 pub const FLAG_COMPRESSED_CHUNKS: u16 = 1 << 3;
 /// Header flag set on MXQP v2 bundles requiring online block Walsh-Hadamard activation rotation.
 pub const FLAG_HAS_HADAMARD_ROTATION: u16 = 1 << 4;
+/// Header flag set on MXQP v2 bundles containing ARIES 16-bit (`PL_HL_S8S8`) activation subgraphs.
+pub const FLAG_HAS_A16_ACTIVATIONS: u16 = 1 << 5;
 
 /// Manifest `required_features` tag for orthogonal block Walsh-Hadamard rotation.
 pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
+/// Manifest `required_features` tag for ARIES 16-bit (`PL_HL_S8S8`) activations/outputs.
+pub const FEATURE_A16_S8S8_V1: &str = "a16_s8s8_v1";
 
 /// Per-chunk or per-entry compression algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -673,6 +677,12 @@ impl MxqPackBuilder {
         self.require_feature(FEATURE_HADAMARD_BLOCK_V1)
     }
 
+    /// Require `a16_s8s8_v1` 16-bit `PL_HL_S8S8` activation/output support (upgrades header to
+    /// MXQP v2 and sets `FLAG_HAS_A16_ACTIVATIONS`).
+    pub fn require_a16_activations(&mut self) -> &mut Self {
+        self.require_feature(FEATURE_A16_S8S8_V1)
+    }
+
     pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Result<Self> {
         if chunk_bytes == 0 || chunk_bytes > MAX_STREAM_CHUNK_BYTES {
             return Err(ExtError::InvalidChunkSize {
@@ -945,6 +955,10 @@ impl MxqPackBuilder {
         if has_hadamard {
             flags |= FLAG_HAS_HADAMARD_ROTATION;
         }
+        let has_a16 = self.required_features.contains(FEATURE_A16_S8S8_V1);
+        if has_a16 {
+            flags |= FLAG_HAS_A16_ACTIVATIONS;
+        }
         let format_version = if self.required_features.is_empty() {
             MXQP_VERSION
         } else {
@@ -1112,12 +1126,11 @@ impl<'a> MxqPackReader<'a> {
             )));
         }
         if header.version == MXQP_VERSION {
-            if (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0
+            if (header.flags & (FLAG_HAS_HADAMARD_ROTATION | FLAG_HAS_A16_ACTIVATIONS)) != 0
                 || !manifest.required_features.is_empty()
             {
                 return Err(ExtError::Validation(
-                    "MXQP v1 bundle must not declare extended required_features or Hadamard flags"
-                        .into(),
+                    "MXQP v1 bundle must not declare extended required_features or v2 flags".into(),
                 ));
             }
         } else {
@@ -1128,20 +1141,31 @@ impl<'a> MxqPackReader<'a> {
                 )));
             }
             for feat in &manifest.required_features {
-                if feat != FEATURE_HADAMARD_BLOCK_V1 {
+                if feat != FEATURE_HADAMARD_BLOCK_V1 && feat != FEATURE_A16_S8S8_V1 {
                     return Err(ExtError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"
                     )));
                 }
             }
-            if manifest
+            let has_had = manifest
                 .required_features
                 .iter()
-                .any(|f| f == FEATURE_HADAMARD_BLOCK_V1)
-                && (header.flags & FLAG_HAS_HADAMARD_ROTATION) == 0
-            {
+                .any(|f| f == FEATURE_HADAMARD_BLOCK_V1);
+            let flag_had = (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0;
+            if has_had != flag_had {
                 return Err(ExtError::Validation(
-                    "MXQP bundle declares hadamard_block_v1 without FLAG_HAS_HADAMARD_ROTATION"
+                    "MXQP bundle hadamard_block_v1 required_feature and FLAG_HAS_HADAMARD_ROTATION mismatch"
+                        .into(),
+                ));
+            }
+            let has_a16 = manifest
+                .required_features
+                .iter()
+                .any(|f| f == FEATURE_A16_S8S8_V1);
+            let flag_a16 = (header.flags & FLAG_HAS_A16_ACTIVATIONS) != 0;
+            if has_a16 != flag_a16 {
+                return Err(ExtError::Validation(
+                    "MXQP bundle a16_s8s8_v1 required_feature and FLAG_HAS_A16_ACTIVATIONS mismatch"
                         .into(),
                 ));
             }

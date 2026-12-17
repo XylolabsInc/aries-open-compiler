@@ -27,21 +27,24 @@ pub mod vm;
 use thiserror::Error;
 
 pub use ddr::{DDR_BANK_BYTES, DEFAULT_DDR_BANKS, DdrBankStats, DdrMemory, apply_relocations};
-pub use io::{LoadedTensor, load_input_for_desc, parse_npy_bytes, write_npy_i8};
+pub use io::{LoadedTensor, load_input_for_desc, parse_npy_bytes, write_npy_i8, write_npy_i16};
 pub use latency::{
     APPROXIMATE_LATENCY_NOTICE, ApproximateLatencyEstimate, CoreTimeline, LatencyCalibration,
     LatencyExecMode, TraceEvent, write_chrome_trace,
 };
 pub use numerics::{
     DecodedParamTile64, MacWeightFormat, decode_param_tile_64, encode_param_tile_64_with_lut,
-    eval_inline_pwl_lut, mac_accumulate_tile_64x64, mac_finalize_64, pack_weights_aries_int2,
-    pack_weights_aries_int2_with_interleave, requant_post_mac, requant_post_mac_with_legacy,
-    rounded_div_i8, unpack_weights_aries_int2_with_interleave,
+    eval_inline_pwl_lut, mac_accumulate_tile_64x64, mac_accumulate_tile_a16_64x64, mac_finalize_64,
+    mac_finalize_o16_64, pack_weights_aries_int2, pack_weights_aries_int2_with_interleave,
+    requant_post_mac, requant_post_mac_o16, requant_post_mac_with_legacy, rounded_div_i8,
+    rounded_div_o16, unpack_weights_aries_int2_with_interleave,
 };
 pub use plan::{
     SimOutput, SimTensor, load_sim_plan, runtime_order, simulate_mxq, simulate_outputs,
 };
-pub use vm::{AriesVm, LoadedProgram, VmConfig, VmMode, VmOutputTensor, VmRunResult};
+pub use vm::{
+    AriesVm, LoadedProgram, VmConfig, VmMode, VmOutputTensor, VmRunResult, checked_tensor_len,
+};
 
 /// Structured errors returned by `mxcc-sim` (unknown opcodes and malformed descriptors fail loudly).
 #[derive(Debug, Error)]

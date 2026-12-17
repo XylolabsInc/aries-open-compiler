@@ -4,11 +4,15 @@
 //! End-to-end CLI tests for `mxcc sim`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mxcc_sim::{LoadedTensor, parse_npy_bytes, write_npy_i8};
+use mxcc_calib::{generate_synthetic_calib, write_npy_f32};
+use mxcc_container::MxqFile;
+use mxcc_quant::{decode_a16_s8s8_vec, encode_a16_s8s8_vec};
+use mxcc_sim::{AriesVm, LoadedTensor, VmConfig, parse_npy_bytes, write_npy_i8, write_npy_i16};
+use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -199,5 +203,223 @@ fn cli_sim_host_reference_only_auto_vs_vm_loud_error() {
         "unexpected stderr: {stderr}"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const GEMM_DIM: usize = 256;
+const GEMM_SHAPE: [usize; 3] = [1, 1, GEMM_DIM];
+
+fn compile_width_gemm(in_bits: u8, out_bits: u8) -> MxqFile {
+    let mut weights = vec![0; GEMM_DIM * GEMM_DIM];
+    for (i, row) in weights.as_chunks_mut::<GEMM_DIM>().0.iter_mut().enumerate() {
+        row[i] = 1;
+    }
+    let in_scale = if in_bits == 16 {
+        1.0 / 2048.0
+    } else {
+        1.0 / 64.0
+    };
+    let out_scale = if out_bits == 16 {
+        1.0 / 2048.0
+    } else {
+        1.0 / 64.0
+    };
+    let out_scales: Vec<f32> = (0..GEMM_DIM)
+        .map(|channel| out_scale * (1 + channel % 2) as f32)
+        .collect();
+    compile_aries_gemm(&AriesGemmSpec {
+        name: "cli_sim_widths",
+        m: 1,
+        k: GEMM_DIM,
+        n: GEMM_DIM,
+        bits: 8,
+        w_q: &weights,
+        w_scales: &[1.0; GEMM_DIM],
+        bias: None,
+        in_scale,
+        out_scale,
+        out_scales: Some(&out_scales),
+        mxq_version: 7,
+        core_mode: CoreMode::Single,
+        knobs: AriesGemmIsaKnobs::default().with_act_bits(in_bits, out_bits),
+    })
+    .unwrap()
+}
+
+fn vm_output_bytes(mxq: &MxqFile, raw: &[i8]) -> Vec<u8> {
+    let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+    let result = vm.run_mxq_i8(mxq, &[raw]).unwrap();
+    result.outputs[0].data_i8.iter().map(|&v| v as u8).collect()
+}
+
+fn read_gemm_output_npy(path: &Path, dtype: &str, payload_len: usize) -> LoadedTensor {
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..8], b"\x93NUMPY\x01\x00");
+    let data_start = 10 + usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let header = std::str::from_utf8(&bytes[10..data_start]).unwrap();
+    assert!(header.contains(&format!("'descr': '{dtype}'")), "{header}");
+    assert_eq!(bytes.len() - data_start, payload_len);
+    let tensor = parse_npy_bytes(&bytes).unwrap();
+    assert_eq!(tensor.shape(), GEMM_SHAPE);
+    tensor
+}
+
+#[test]
+fn cli_sim_synthetic_input_and_output_files_for_all_widths() {
+    let root = unique_temp_dir("widths");
+    let synthetic = generate_synthetic_calib(&GEMM_SHAPE, 1, 101).pop().unwrap();
+    for (in_bits, out_bits) in [(8, 8), (8, 16), (16, 8), (16, 16)] {
+        let label = format!("a{in_bits}o{out_bits}");
+        let mxq = compile_width_gemm(in_bits, out_bits);
+        let mxq_path = root.join(format!("{label}.mxq"));
+        std::fs::write(&mxq_path, mxq.to_bytes()).unwrap();
+        let out_dir = root.join(&label);
+        let result = Command::new(mxcc_bin())
+            .arg("sim")
+            .arg(&mxq_path)
+            .arg("--outputs")
+            .arg(&out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+
+        let bundle = &mxq.bundles[0];
+        let in_scale = bundle.inputs[0].scales[0];
+        let input: Vec<i8> = if in_bits == 16 {
+            let quantized: Vec<i32> = synthetic
+                .data
+                .iter()
+                .map(|&v| (v / in_scale).round() as i32)
+                .collect();
+            encode_a16_s8s8_vec(&quantized)
+                .into_iter()
+                .map(|v| v as i8)
+                .collect()
+        } else {
+            synthetic
+                .data
+                .iter()
+                .map(|&v| (v / in_scale).round().clamp(-128.0, 127.0) as i8)
+                .collect()
+        };
+        let raw = std::fs::read(out_dir.join("output.bin")).unwrap();
+        assert_eq!(raw, vm_output_bytes(&mxq, &input), "{label}");
+
+        let i8_path = out_dir.join("output.i8.npy");
+        let i16_path = out_dir.join("output.i16.npy");
+        let values: Vec<i16> = if out_bits == 16 {
+            assert!(!i8_path.exists(), "{label}");
+            assert_eq!(raw.len(), 2 * GEMM_DIM);
+            let LoadedTensor::I16 { data, .. } =
+                read_gemm_output_npy(&i16_path, "<i2", 2 * GEMM_DIM)
+            else {
+                panic!("{label}: expected INT16 output");
+            };
+            let decoded: Vec<_> = decode_a16_s8s8_vec(&raw, GEMM_DIM)
+                .into_iter()
+                .map(|v| v as i16)
+                .collect();
+            assert_eq!(data, decoded, "{label}");
+            data
+        } else {
+            assert!(!i16_path.exists(), "{label}");
+            let LoadedTensor::I8 { data, .. } = read_gemm_output_npy(&i8_path, "|i1", GEMM_DIM)
+            else {
+                panic!("{label}: expected INT8 output");
+            };
+            assert!(data.iter().map(|&v| v as u8).eq(raw), "{label}");
+            data.into_iter().map(i16::from).collect()
+        };
+
+        let LoadedTensor::F32 { data, .. } =
+            read_gemm_output_npy(&out_dir.join("output.npy"), "<f4", 4 * GEMM_DIM)
+        else {
+            panic!("{label}: expected FP32 output");
+        };
+        let expected: Vec<_> = values
+            .iter()
+            .zip(&bundle.outputs[0].scales)
+            .map(|(&value, &scale)| f32::from(value) * scale)
+            .collect();
+        assert_eq!(data, expected, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_sim_a16o16_inputs_match_vm_for_float_int16_and_prepacked_bytes() {
+    let root = unique_temp_dir("a16o16_inputs");
+    let mxq = compile_width_gemm(16, 16);
+    let mxq_path = root.join("a16o16.mxq");
+    std::fs::write(&mxq_path, mxq.to_bytes()).unwrap();
+
+    let mut integers: Vec<i16> = (0..GEMM_DIM)
+        .map(|i| (i as i32 * 997 - 129) as i16)
+        .collect();
+    integers[..4].copy_from_slice(&[i16::MIN, i16::MAX, 128, -129]);
+    let scale = mxq.bundles[0].inputs[0].scales[0];
+    let floats: Vec<f32> = integers.iter().map(|&v| f32::from(v) * scale).collect();
+    let vals: Vec<i32> = integers.iter().copied().map(i32::from).collect();
+    let packed = encode_a16_s8s8_vec(&vals);
+    assert_eq!(packed.len(), 512);
+    let input: Vec<i8> = packed.iter().map(|&v| v as i8).collect();
+    let expected = vm_output_bytes(&mxq, &input);
+    assert!(expected.iter().any(|&v| v != 0));
+
+    write_npy_f32(root.join("float.npy"), &GEMM_SHAPE, &floats).unwrap();
+    write_npy_i16(root.join("int16.npy"), &GEMM_SHAPE, &integers).unwrap();
+    let int16_bytes: Vec<u8> = integers.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(root.join("int16.i16"), int16_bytes).unwrap();
+    std::fs::write(root.join("packed.bin"), packed).unwrap();
+
+    for (file, option) in [
+        ("float.npy", "--input"),
+        ("int16.npy", "--inputs"),
+        ("int16.i16", "--inputs"),
+        ("packed.bin", "--inputs"),
+    ] {
+        let raw_path = root.join(format!("{file}.out"));
+        let runtime_path = root.join("runtime_input.f32");
+        let mut cmd = Command::new(mxcc_bin());
+        cmd.arg("sim")
+            .arg(&mxq_path)
+            .arg(option)
+            .arg(root.join(file))
+            .arg("--raw-output")
+            .arg(&raw_path);
+        if file == "packed.bin" {
+            cmd.args(["--raw-i8", "--runtime-input"]).arg(&runtime_path);
+        }
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(raw_path).unwrap(), expected, "{file}");
+        if file == "packed.bin" {
+            let expected_input: Vec<u8> = vals
+                .iter()
+                .flat_map(|&v| (v.clamp(-32_768, 32_639) as f32 * scale).to_le_bytes())
+                .collect();
+            assert_eq!(std::fs::read(runtime_path).unwrap(), expected_input);
+        }
+    }
+
+    let short = root.join("short.i8");
+    std::fs::write(&short, [1; GEMM_DIM]).unwrap();
+    let result = Command::new(mxcc_bin())
+        .arg("sim")
+        .arg(&mxq_path)
+        .args(["--raw-i8", "--inputs"])
+        .arg(short)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("expected 512 PL_HL_S8S8 bytes"));
     let _ = std::fs::remove_dir_all(&root);
 }

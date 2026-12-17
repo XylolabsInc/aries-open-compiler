@@ -21,8 +21,8 @@ use mxcc_emit::{
     export_gemma4_layer0_probes, export_layer0_silicon_probes, forward_gemma4_audio_fp32,
     forward_gemma4_fp32_with_hooks, forward_gemma4_unified_audio_fp32,
     forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32, is_gemma4_config_json,
-    load_sim_plan, parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs,
-    verify_llama_mxqpack,
+    load_sim_plan, parse_a16_proj_spec, parse_layer_spec, parse_proj_spec, runtime_order,
+    simulate_outputs, verify_llama_mxqpack,
 };
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
@@ -31,13 +31,14 @@ use mxcc_ext::{
 };
 use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
-use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod};
+use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod, decode_a16_s8s8_vec};
 use mxcc_sim::{
-    APPROXIMATE_LATENCY_NOTICE, AriesVm, VmConfig, VmMode, load_input_for_desc, write_chrome_trace,
-    write_npy_i8,
+    APPROXIMATE_LATENCY_NOTICE, AriesVm, LoadedTensor, VmConfig, VmMode, checked_tensor_len,
+    load_input_for_desc, write_chrome_trace, write_npy_i8, write_npy_i16,
 };
 use mxcc_target::{
-    CompileTargetOptions, CoreMode, Phase2ManifestEntry, ProbeManifestEntry,
+    A16CarrierManifest, A16FamilyManifest, A16SuiteManifest, CompileTargetOptions, CoreMode,
+    Phase2ManifestEntry, ProbeManifestEntry, generate_a16_probe_suite,
     generate_phase2_wave1_probes, generate_silicon_probe_suite, verify_global_cluster_contract,
     verify_probe_scoreboard,
 };
@@ -131,13 +132,13 @@ enum Command {
     Sim {
         /// Compiled .mxq model file.
         file: PathBuf,
-        /// Input tensor file(s): comma-separated or repeatable (.npy, raw .bin/.i8/.f32, or `-` for stdin).
+        /// Input tensor file(s) (.npy, raw .bin/.i8/.i16/.f32, or `-` for stdin), comma-separated or repeatable.
         #[arg(long = "inputs", value_delimiter = ',')]
         inputs: Vec<String>,
-        /// Optional float32 .npy input tensor (legacy alias for --inputs).
+        /// Optional input tensor file (legacy alias for --inputs).
         #[arg(long)]
         input: Option<PathBuf>,
-        /// Output directory (writes `<name>.npy`, `<name>.i8.npy`, and `<name>.bin` per @OPT tensor).
+        /// Output directory (writes `<name>.npy`, `<name>.bin`, and `<name>.i8.npy` or `<name>.i16.npy` per @OPT tensor).
         #[arg(long = "outputs")]
         outputs_dir: Option<PathBuf>,
         /// Write the input in runtime logical order (unpacked little-endian f32).
@@ -149,7 +150,7 @@ enum Command {
         /// Optional output .npy path (one tensor, in ONNX order).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Interpret raw .bin / stdin inputs as quantized INT8 bytes.
+        /// Interpret raw inputs as quantized INT8 or pre-packed A16 bytes.
         #[arg(long)]
         raw_i8: bool,
         /// Core execution mode: auto, single, global4, global8.
@@ -289,6 +290,13 @@ enum Command {
         out: PathBuf,
     },
 
+    /// Generate the Phase-2A ARIES A16/O16 activation behaviour-and-timing micro-probe suite.
+    ProbeSuiteA16 {
+        /// Output directory for generated A16 .mxq probes, raw vectors, and a16_manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
     /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
     CompileLlm {
         /// Local Hugging Face model directory (config.json + *.safetensors).
@@ -309,6 +317,20 @@ enum Command {
         /// Weight bitwidth for lm_head: 2, 4, or 8.
         #[arg(long, default_value_t = 4)]
         lm_head_bits: u8,
+        /// Input activation bitwidth across all projections: 8 (INT8, default) or 16 (PL_HL_S8S8).
+        /// Emits MXQP v2 (`required_features: ["a16_s8s8_v1"]`) when set to 16.
+        #[arg(long, default_value_t = 8)]
+        act_bits: u8,
+        /// Output activation bitwidth across all projections: 8 (INT8, default) or 16 (PL_HL_S8S8).
+        /// Emits MXQP v2 (`required_features: ["a16_s8s8_v1"]`) when set to 16.
+        #[arg(long, default_value_t = 8)]
+        out_bits: u8,
+        /// Promote selected projections to 16-bit input activations (`none`, `all`, `sensitive`, or CSV roles).
+        #[arg(long)]
+        a16_projs: Option<String>,
+        /// Promote selected projections to 16-bit output activations (`none`, `all`, `sensitive`, or CSV roles).
+        #[arg(long)]
+        o16_projs: Option<String>,
         /// Weight quantization method: mse, minmax, smoothquant, or gptq (chunked activation Hessian).
         #[arg(long, default_value = "mse")]
         weights: String,
@@ -869,49 +891,60 @@ fn main() -> Result<()> {
             }
 
             if use_vm {
-                let bundle = mxq
-                    .bundles
-                    .first()
-                    .ok_or_else(|| anyhow::anyhow!("MXQ has no @BDY bundles"))?;
-                if !input_specs.is_empty() && input_specs.len() != bundle.inputs.len() {
+                let cfg = VmConfig {
+                    mode: vm_mode,
+                    record_trace: trace.is_some(),
+                    ..VmConfig::default()
+                };
+                let mut vm = AriesVm::new(cfg)?;
+                let mut prog = vm.load_mxq(&mxq)?;
+                if !input_specs.is_empty() && input_specs.len() != prog.inputs.len() {
                     bail!(
                         "expected {} input(s) matching @IPT, got {}",
-                        bundle.inputs.len(),
+                        prog.inputs.len(),
                         input_specs.len()
                     );
                 }
 
-                let mut owned_i8: Vec<Vec<i8>> = Vec::with_capacity(bundle.inputs.len());
+                let mut owned_i8: Vec<Vec<i8>> = Vec::with_capacity(prog.inputs.len());
                 let mut first_f32_for_dump: Option<(Vec<usize>, Vec<f32>)> = None;
 
-                for (idx, desc) in bundle.inputs.iter().enumerate() {
+                for (idx, (desc, _)) in prog.inputs.iter().enumerate() {
                     let scale = desc.scales.first().copied().unwrap_or(1.0);
-                    let logical_shape = vec![
-                        desc.logical_shape[0] as usize,
-                        desc.logical_shape[1] as usize,
-                        desc.logical_shape[2] as usize,
-                    ];
-                    if let Some(spec) = input_specs.get(idx) {
-                        let loaded = load_input_for_desc(spec, desc, raw_i8)?;
-                        if idx == 0 && runtime_input.is_some() {
-                            first_f32_for_dump =
-                                Some((loaded.shape().to_vec(), loaded.to_f32(scale)));
-                        }
-                        owned_i8.push(loaded.to_i8(scale));
+                    let logical_shape = desc.logical_shape.map(|dim| dim as usize);
+                    let k = checked_tensor_len(desc.logical_shape, "input logical shape")?;
+                    let loaded = if let Some(spec) = input_specs.get(idx) {
+                        load_input_for_desc(spec, desc, raw_i8)?
                     } else {
+                        checked_tensor_len(desc.padded_shape, "input padded shape")?;
                         let syn = generate_synthetic_calib(&logical_shape, 1, 101 + idx as u64)
                             .pop()
                             .expect("sample");
-                        if idx == 0 && runtime_input.is_some() {
-                            first_f32_for_dump = Some((syn.shape.clone(), syn.data.clone()));
+                        LoadedTensor::F32 {
+                            shape: syn.shape,
+                            data: syn.data,
                         }
-                        let q: Vec<i8> = syn
-                            .data
-                            .iter()
-                            .map(|&v| (v / scale.max(1e-8)).round().clamp(-128.0, 127.0) as i8)
-                            .collect();
-                        owned_i8.push(q);
+                    };
+                    let quantized = if prog.in_act_bits == 16 {
+                        loaded.to_a16_s8s8(scale, k)?
+                    } else {
+                        loaded.to_i8(scale)
+                    };
+                    if idx == 0 && runtime_input.is_some() {
+                        first_f32_for_dump = Some(
+                            if prog.in_act_bits == 16 && matches!(loaded, LoadedTensor::I8 { .. }) {
+                                let packed: Vec<u8> = quantized.iter().map(|&v| v as u8).collect();
+                                let values = decode_a16_s8s8_vec(&packed, k)
+                                    .into_iter()
+                                    .map(|v| v as f32 * scale)
+                                    .collect();
+                                (logical_shape.to_vec(), values)
+                            } else {
+                                (loaded.shape().to_vec(), loaded.to_f32(scale))
+                            },
+                        );
                     }
+                    owned_i8.push(quantized);
                 }
 
                 if let (Some(p), Some((sh, f32s))) = (&runtime_input, &first_f32_for_dump) {
@@ -922,13 +955,6 @@ fn main() -> Result<()> {
                     std::fs::write(p, bytes)?;
                 }
 
-                let cfg = VmConfig {
-                    mode: vm_mode,
-                    record_trace: trace.is_some(),
-                    ..VmConfig::default()
-                };
-                let mut vm = AriesVm::new(cfg)?;
-                let mut prog = vm.load_mxq(&mxq)?;
                 let in_refs: Vec<&[i8]> = owned_i8.iter().map(Vec::as_slice).collect();
                 let cold_res = vm.execute_loaded(&mut prog, &in_refs)?;
                 let warm_res = if warm {
@@ -966,11 +992,20 @@ fn main() -> Result<()> {
                             &shape,
                             &out_t.to_f32(),
                         )?;
-                        write_npy_i8(
-                            dir.join(format!("{safe_name}.i8.npy")),
-                            &shape,
-                            &out_t.data_i8,
-                        )?;
+                        if out_t.out_act_bits == 16 {
+                            let values = out_t.to_i16().context("invalid O16 output layout")?;
+                            write_npy_i16(
+                                dir.join(format!("{safe_name}.i16.npy")),
+                                &shape,
+                                &values,
+                            )?;
+                        } else {
+                            write_npy_i8(
+                                dir.join(format!("{safe_name}.i8.npy")),
+                                &shape,
+                                &out_t.data_i8,
+                            )?;
+                        }
                         let raw_bytes: Vec<u8> = out_t.data_i8.iter().map(|&v| v as u8).collect();
                         std::fs::write(dir.join(format!("{safe_name}.bin")), raw_bytes)?;
                     }
@@ -1674,6 +1709,108 @@ fn main() -> Result<()> {
             );
         }
 
+        Command::ProbeSuiteA16 { out } => {
+            std::fs::create_dir_all(&out)
+                .with_context(|| format!("creating A16 probe dir {}", out.display()))?;
+            let families = generate_a16_probe_suite();
+            let mut total_carriers = 0usize;
+            let mut total_mxq_bytes = 0usize;
+            let mut fam_manifests = Vec::with_capacity(families.len());
+
+            for fam in &families {
+                let mut carrier_manifests = Vec::with_capacity(fam.carriers.len());
+                for c in &fam.carriers {
+                    std::fs::write(out.join(&c.file_name), &c.mxq_bytes)
+                        .with_context(|| format!("writing {}", c.file_name))?;
+                    total_carriers += 1;
+                    total_mxq_bytes += c.mxq_bytes.len();
+                    carrier_manifests.push(A16CarrierManifest {
+                        file_name: c.file_name.clone(),
+                        shift_delta: c.shift_delta,
+                        b496_base: c.b496_base,
+                        mxq_bytes: c.mxq_bytes.len(),
+                    });
+                }
+
+                let raw_input_file = if let Some(ref raw) = fam.raw_input {
+                    let f = format!("{}.in.bin", fam.id);
+                    std::fs::write(out.join(&f), raw)?;
+                    Some(f)
+                } else {
+                    None
+                };
+                let raw_expected_file = if let Some(ref raw) = fam.raw_expected {
+                    let f = format!("{}.exp.bin", fam.id);
+                    std::fs::write(out.join(&f), raw)?;
+                    Some(f)
+                } else {
+                    None
+                };
+
+                let shift_axis = fam
+                    .mode
+                    .map(|m| m.shift_axis())
+                    .unwrap_or("none")
+                    .to_string();
+
+                println!(
+                    "  [G{}] {:<22} carriers={}  in={}B out={}B  diag={:<5} iters={}",
+                    fam.group,
+                    fam.id,
+                    fam.carriers.len(),
+                    fam.in_bytes,
+                    fam.out_bytes,
+                    fam.diagnostic,
+                    fam.iters,
+                );
+
+                fam_manifests.push(A16FamilyManifest {
+                    id: fam.id.clone(),
+                    group: fam.group,
+                    description: fam.description.clone(),
+                    mode: fam.mode,
+                    shift_axis,
+                    weight_bits: fam.weight_bits,
+                    k_dim: fam.k_dim,
+                    n_dim: fam.n_dim,
+                    diagnostic: fam.diagnostic,
+                    iters: fam.iters,
+                    in_bytes: fam.in_bytes,
+                    out_bytes: fam.out_bytes,
+                    carriers: carrier_manifests,
+                    raw_input_file,
+                    raw_expected_file,
+                    logical_input: fam.logical_input.clone(),
+                    logical_expected: fam.logical_expected.clone(),
+                });
+            }
+
+            if total_mxq_bytes > 15_000_000 {
+                bail!(
+                    "A16 probe suite total MXQ bytes {} exceeds 15 MB target",
+                    total_mxq_bytes
+                );
+            }
+
+            let manifest = A16SuiteManifest {
+                version: 1,
+                compiler_rev: "277c94f0+a16-probes".to_string(),
+                total_carriers,
+                total_mxq_bytes,
+                families: fam_manifests,
+            };
+            let manifest_path = out.join("a16_manifest.json");
+            std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            println!(
+                "Generated {} A16 probe families ({} .mxq carriers, {:.2} MiB) in {} (manifest: {})",
+                manifest.families.len(),
+                total_carriers,
+                (total_mxq_bytes as f64) / (1024.0 * 1024.0),
+                out.display(),
+                manifest_path.display()
+            );
+        }
+
         Command::CompileLlm {
             model_dir,
             hf,
@@ -1681,6 +1818,10 @@ fn main() -> Result<()> {
             output,
             bits,
             lm_head_bits,
+            act_bits,
+            out_bits,
+            a16_projs,
+            o16_projs,
             weights,
             core_mode,
             mixed_w8_layers,
@@ -1705,6 +1846,12 @@ fn main() -> Result<()> {
             }
             if !matches!(lm_head_bits, 2 | 4 | 8) {
                 bail!("unsupported --lm-head-bits {lm_head_bits}; expected 2, 4, or 8");
+            }
+            if !matches!(act_bits, 8 | 16) {
+                bail!("unsupported --act-bits {act_bits}; expected 8 or 16");
+            }
+            if !matches!(out_bits, 8 | 16) {
+                bail!("unsupported --out-bits {out_bits}; expected 8 or 16");
             }
             if mxq_version != 7 && mxq_version != 8 {
                 bail!("unsupported --mxq-version {mxq_version}; expected 7 or 8");
@@ -1752,6 +1899,14 @@ fn main() -> Result<()> {
                 Some(ref s) => parse_proj_spec(s)?,
                 None => Default::default(),
             };
+            let parsed_a16_projs = match a16_projs {
+                Some(ref s) => parse_a16_proj_spec(s)?,
+                None => Default::default(),
+            };
+            let parsed_o16_projs = match o16_projs {
+                Some(ref s) => parse_a16_proj_spec(s)?,
+                None => Default::default(),
+            };
             let collect_gptq_inputs = matches!(weight_method, WeightQuantMethod::Gptq { .. });
             let hadamard_max_block = match hadamard_block {
                 Some(b) => b,
@@ -1771,7 +1926,10 @@ fn main() -> Result<()> {
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
                 mixed_w8_projs: parsed_w8_projs,
+                a16_projs: parsed_a16_projs,
+                o16_projs: parsed_o16_projs,
                 hadamard_max_block,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(act_bits, out_bits),
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
@@ -1918,8 +2076,10 @@ fn main() -> Result<()> {
             }
             std::fs::write(&output, &pack_bytes)
                 .with_context(|| format!("writing {}", output.display()))?;
+            let (def_a, def_o) = opts.effective_act_bits_for("q_proj");
+            let (lm_a, lm_o) = opts.effective_act_bits_for("lm_head");
             println!(
-                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A8 / lm_head=W{}A8, mode={:?}, w8_layers={}, w8_projs={})",
+                "Compiled LLM {} -> {} ({} bytes, layers={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB, W{}A{}/O{} | lm_head=W{}A{}/O{}, mode={:?}, w8_layers={}, w8_projs={}, a16_projs={}, o16_projs={})",
                 summary.model_name,
                 output.display(),
                 summary.mxqpack_bytes,
@@ -1928,10 +2088,16 @@ fn main() -> Result<()> {
                 summary.host_tensors_emitted,
                 summary.total_npu_weight_bytes as f64 / (1024.0 * 1024.0),
                 summary.bits,
+                def_a,
+                def_o,
                 summary.lm_head_bits,
+                lm_a,
+                lm_o,
                 opts.core_mode,
                 opts.mixed_w8_layers.len(),
                 opts.mixed_w8_projs.len(),
+                opts.a16_projs.len(),
+                opts.o16_projs.len(),
             );
             if let Some(cos_list) = layer0_cos {
                 println!("  Exported Layer-0 silicon probes:");

@@ -9,8 +9,9 @@
 //! (round-half-up), and `VEC_EXEC` spatial MaxPool / Depthwise Conv2D / AvgPool arithmetic.
 
 use mxcc_quant::{
+    ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_SHIFT_DELTA,
     ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET, PostMacChannelParam,
-    pack_weights_aries_int8, unpack_weights_aries_int8,
+    decode_a16_s8s8_lane, encode_a16_s8s8_lane, pack_weights_aries_int8, unpack_weights_aries_int8,
 };
 
 /// Weight precision mode decoded from `MAC_EXEC regs[6] bits[15:14]`.
@@ -197,6 +198,36 @@ pub fn rounded_div_i8(n: i128, d: i128) -> i8 {
     (n.signum() * mag).clamp(-128, 127) as i8
 }
 
+/// Round `n / d` to nearest integer, ties away from zero, saturating to ARIES O16 `PL_HL_S8S8`
+/// representable range `[-32_768, +32_639]`.
+#[inline]
+pub fn rounded_div_o16(n: i128, d: i128) -> i32 {
+    let mag = (n.abs() + d / 2) / d;
+    (n.signum() * mag).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+}
+
+/// Exact ARIES post-MAC fixed-point requantization for O16 (`d_out = +8`, `PL_HL_S8S8`):
+/// `clamp(round(acc * mult * 2^-(base_shift_hw + shift_nib - 15)), -32_768, 32_639)`.
+#[inline]
+pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
+    let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
+    let exp = i32::from(p.base_shift_hw & 0x7f) + i32::from(p.shift_lo)
+        - ARIES_POST_MAC_HW_Q7_OFFSET
+        - ARIES_O16_SHIFT_DELTA;
+    let n = i128::from(acc) * i128::from(mult);
+    if exp > 0 {
+        if exp >= 126 {
+            return 0;
+        }
+        rounded_div_o16(n, 1i128 << exp)
+    } else if exp == 0 {
+        n.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+    } else {
+        let sh = (-exp).min(62);
+        (n << sh).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+    }
+}
+
 /// Exact ARIES post-MAC fixed-point requantization:
 /// `clamp(round(acc * mult * 2^-(base_shift_hw + shift_nib - 7)), -128, 127)`.
 ///
@@ -327,6 +358,106 @@ pub fn mac_accumulate_tile_64x64(
             }
         }
     }
+}
+
+/// Accumulate one 64x64 `A16` (`128 B` planar high-first `PL_HL_S8S8`) tile into `acc[0..64]`,
+/// applying ARIES's silicon-verified signed 30-bit saturating accumulator clamp (`[-2^29, 2^29 - 1]`).
+pub fn mac_accumulate_tile_a16_64x64(
+    act_128: &[u8; 128],
+    tile_bytes: &[u8],
+    w_fmt: MacWeightFormat,
+    acc: &mut [i64; 64],
+) {
+    match w_fmt {
+        MacWeightFormat::W8 => {
+            for ic in 0..64 {
+                let x = i64::from(decode_a16_s8s8_lane(
+                    act_128[ic] as i8,
+                    act_128[64 + ic] as i8,
+                ));
+                if x == 0 {
+                    continue;
+                }
+                let row = &tile_bytes[ic * 64..(ic + 1) * 64];
+                for (oc, &w_u8) in row.iter().enumerate() {
+                    acc[oc] = (acc[oc] + x * i64::from(w_u8 as i8))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                }
+            }
+        }
+        MacWeightFormat::W4 => {
+            for ic in 0..64 {
+                let x = i64::from(decode_a16_s8s8_lane(
+                    act_128[ic] as i8,
+                    act_128[64 + ic] as i8,
+                ));
+                if x == 0 {
+                    continue;
+                }
+                let row = &tile_bytes[ic * 32..(ic + 1) * 32];
+                for (pair, &b) in row.iter().enumerate() {
+                    let w_lo = (((b & 0x0f) << 4) as i8) >> 4;
+                    let w_hi = ((b & 0xf0) as i8) >> 4;
+                    acc[pair * 2] = (acc[pair * 2] + x * i64::from(w_lo))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                    acc[pair * 2 + 1] = (acc[pair * 2 + 1] + x * i64::from(w_hi))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                }
+            }
+        }
+        MacWeightFormat::W2 => {
+            for ic in 0..64 {
+                let x = i64::from(decode_a16_s8s8_lane(
+                    act_128[ic] as i8,
+                    act_128[64 + ic] as i8,
+                ));
+                if x == 0 {
+                    continue;
+                }
+                let row = &tile_bytes[ic * 16..(ic + 1) * 16];
+                for (quad, &b) in row.iter().enumerate() {
+                    let w0 = (((b & 0x03) << 6) as i8) >> 6;
+                    let w1 = ((((b >> 2) & 0x03) << 6) as i8) >> 6;
+                    let w2 = ((((b >> 4) & 0x03) << 6) as i8) >> 6;
+                    let w3 = ((((b >> 6) & 0x03) << 6) as i8) >> 6;
+                    let base = quad * 4;
+                    acc[base] =
+                        (acc[base] + x * i64::from(w0)).clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                    acc[base + 1] = (acc[base + 1] + x * i64::from(w1))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                    acc[base + 2] = (acc[base + 2] + x * i64::from(w2))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                    acc[base + 3] = (acc[base + 3] + x * i64::from(w3))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                }
+            }
+        }
+    }
+}
+
+/// Apply bias addition and O16 post-MAC requantization (`d_out = +8`, `PL_HL_S8S8`), returning
+/// `128 B` planar high-first `[hi_s8[0..64], lo_s8[0..64]]`.
+pub fn mac_finalize_o16_64(
+    acc: &[i64; 64],
+    params: &DecodedParamTile64,
+    mac_flags: u8,
+) -> Result<[u8; 128], String> {
+    if !matches!(mac_flags, 0x00 | 0x01) {
+        return Err(format!("unsupported O16 MAC_EXEC flags 0x{mac_flags:02x}"));
+    }
+    let mut out = [0u8; 128];
+    for lane in 0..64 {
+        let p = params.channels[lane];
+        let total = acc[lane] + i64::from(p.bias_i24);
+        let mut q = requant_post_mac_o16(total, p);
+        if mac_flags == 0x01 {
+            q = q.max(0);
+        }
+        let (hi, lo) = encode_a16_s8s8_lane(q);
+        out[lane] = hi as u8;
+        out[64 + lane] = lo as u8;
+    }
+    Ok(out)
 }
 
 /// Apply bias addition, post-MAC fixed-point requantization, and fused activation (`fl=0x00/0x01/0x03`)

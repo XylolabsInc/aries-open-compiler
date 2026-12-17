@@ -675,6 +675,27 @@ pub fn parse_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
     Ok(out)
 }
 
+/// Parse an activation-width projection selector: `"none"`, `"all"`, `"sensitive"`
+/// (`down_proj,o_proj,gdn_out_proj,lm_head`), or a comma-separated list of canonical roles.
+pub fn parse_a16_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
+    let trimmed = spec.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "none" {
+        return Ok(BTreeSet::new());
+    }
+    if trimmed == "all" || trimmed == "*" {
+        return Ok(BTreeSet::from(["*".to_string()]));
+    }
+    if trimmed == "sensitive" {
+        return Ok(BTreeSet::from([
+            "down_proj".to_string(),
+            "o_proj".to_string(),
+            "gdn_out_proj".to_string(),
+            "lm_head".to_string(),
+        ]));
+    }
+    parse_proj_spec(spec)
+}
+
 /// Options controlling `compile_llama_to_mxqpack`.
 #[derive(Debug, Clone)]
 pub struct CompileLlmOptions {
@@ -704,6 +725,10 @@ pub struct CompileLlmOptions {
     pub mixed_w8_layers: BTreeSet<usize>,
     /// Projection roles promoted to `W8xA8` across all layers (e.g., `down_proj`, `o_proj`, `v_proj`, `lm_head`).
     pub mixed_w8_projs: BTreeSet<String>,
+    /// Projection roles promoted to 16-bit `PL_HL_S8S8` input activations (`"*"` = all).
+    pub a16_projs: BTreeSet<String>,
+    /// Projection roles promoted to 16-bit `PL_HL_S8S8` output activations (`"*"` = all).
+    pub o16_projs: BTreeSet<String>,
     /// Maximum power-of-2 block size for orthogonal Walsh-Hadamard rotation (`0` = disabled, e.g. `2048`).
     /// Rotates weights (`W_rot = W H`) at compile time and activations (`X_rot = H X`) on host
     /// (`H^T = H, H^2 = I`) to crush activation/weight outlier crest factors with zero NPU overhead.
@@ -728,20 +753,46 @@ impl Default for CompileLlmOptions {
             fuse_qkv_mlp: false,
             mixed_w8_layers: BTreeSet::new(),
             mixed_w8_projs: BTreeSet::new(),
+            a16_projs: BTreeSet::new(),
+            o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
             knobs: AriesGemmIsaKnobs::default(),
         }
     }
 }
 
+fn proj_role_matches(set: &BTreeSet<String>, role: &str) -> bool {
+    if set.contains("*") || set.contains(role) {
+        return true;
+    }
+    if role == "qkv_proj"
+        && (set.contains("q_proj") || set.contains("k_proj") || set.contains("v_proj"))
+    {
+        return true;
+    }
+    if role == "qk_proj" && (set.contains("q_proj") || set.contains("k_proj")) {
+        return true;
+    }
+    if role == "gate_up_proj" && (set.contains("gate_proj") || set.contains("up_proj")) {
+        return true;
+    }
+    if role == "gdn_in_proj" && (set.contains("gdn_qkv_proj") || set.contains("gdn_z_proj")) {
+        return true;
+    }
+    if role == "gdn_out_proj" && set.contains("o_proj") {
+        return true;
+    }
+    false
+}
+
 impl CompileLlmOptions {
     /// Resolve effective SmoothQuant migration exponent (defaults to `0.0` when Hadamard rotation
-    /// is enabled so orthogonal rotation is not distorted by asymmetric column scaling).
+    /// or full A16 activations are enabled so weights are not distorted unnecessarily).
     pub fn effective_smooth_alpha(&self) -> f32 {
         if let Some(a) = self.smooth_alpha {
             return a;
         }
-        if self.hadamard_max_block > 1 {
+        if self.hadamard_max_block > 1 || self.knobs.in_is_16() || self.a16_projs.contains("*") {
             return 0.0;
         }
         match self.bits {
@@ -749,6 +800,29 @@ impl CompileLlmOptions {
             4..=7 => 0.50,
             _ => 0.40,
         }
+    }
+
+    /// Resolve `(in_act_bits, out_act_bits)` (`8` or `16`) for one projection `role`.
+    pub fn effective_act_bits_for(&self, role: &str) -> (u8, u8) {
+        let in_b = if self.knobs.in_is_16() || proj_role_matches(&self.a16_projs, role) {
+            16
+        } else {
+            8
+        };
+        let out_b = if self.knobs.out_is_16() || proj_role_matches(&self.o16_projs, role) {
+            16
+        } else {
+            8
+        };
+        (in_b, out_b)
+    }
+
+    /// Returns true if any projection in this compile requests 16-bit input or output activations.
+    pub fn uses_any_a16(&self) -> bool {
+        self.knobs.in_is_16()
+            || self.knobs.out_is_16()
+            || !self.a16_projs.is_empty()
+            || !self.o16_projs.is_empty()
     }
 
     /// Resolve effective weight bitwidth (`2`, `4`, or `8`) for `(layer, role)` honoring
@@ -2889,12 +2963,37 @@ pub fn compile_llama_to_mxqpack_calibrated(
             });
         }
 
+        let (in_act_bits, out_act_bits) = opts.effective_act_bits_for(role);
+        if in_act_bits == 16 || out_act_bits == 16 {
+            builder.require_a16_activations();
+        }
         let w_row_rms = matrix_row_rms(&w_f32, oc, ic);
         let est_out_rms = (in_rms_hint * w_row_rms).max(1e-4);
-        let in_scale = 1.0f32 / 127.0f32;
-        let fallback_out_scale = fallback_out_override
-            .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
-            .unwrap_or_else(|| (w_row_rms * 3.0 / 127.0).max(1e-6));
+        let in_scale = if in_act_bits == 16 {
+            1.0f32 / 32_639.0f32
+        } else {
+            1.0f32 / 127.0f32
+        };
+        let scaled_per_ch_out: Option<Vec<f32>> = if out_act_bits == 16 {
+            per_ch_out.map(|v| {
+                v.iter()
+                    .map(|&s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                    .collect()
+            })
+        } else {
+            None
+        };
+        let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
+        let fallback_out_scale = if out_act_bits == 16 {
+            fallback_out_override
+                .map(|s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                .or_else(|| eff_per_ch_out.and_then(|v| v.first().copied()))
+                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0).max(1e-8))
+        } else {
+            fallback_out_override
+                .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
+                .unwrap_or_else(|| (w_row_rms * 3.0 / 127.0).max(1e-6))
+        };
 
         let qw = match opts.weight_method {
             WeightQuantMethod::MinMax => quantize_per_channel_minmax(&w_f32, oc, ic, bits),
@@ -2947,7 +3046,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             };
             let w_q_slice = &qw.qdata[oc_start * ic..(oc_start + oc_len) * ic];
             let w_s_slice = &qw.scales[oc_start..oc_start + oc_len];
-            let out_s_slice = per_ch_out.map(|v| &v[oc_start..oc_start + oc_len]);
+            let out_s_slice = eff_per_ch_out.map(|v| &v[oc_start..oc_start + oc_len]);
             let scalar_out = out_s_slice
                 .and_then(|v| v.first().copied())
                 .unwrap_or(fallback_out_scale);
@@ -2966,7 +3065,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 out_scales: out_s_slice,
                 mxq_version: opts.mxq_version,
                 core_mode: opts.core_mode,
-                knobs: opts.knobs,
+                knobs: opts.knobs.with_act_bits(in_act_bits, out_act_bits),
             };
             let mxq = compile_aries_gemm(&spec)?;
             let rep = validate_container(&mxq);
@@ -2996,7 +3095,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         quant_layers.push(LayerQuantMeta {
             name: proj_name.to_string(),
             weight_bits: bits,
-            act_bits: 8,
+            act_bits: in_act_bits,
             group_size: 0,
             method: if smooth_vec.is_some() {
                 QuantMethodTag::SmoothQuant
@@ -4711,10 +4810,15 @@ pub fn verify_llama_mxqpack(
         Ok(out)
     };
 
-    // Per-token homogeneous dynamic activation scaling (exact for zero-bias Llama projections).
+    // Per-token homogeneous dynamic activation scaling (supports A8/A16/O8/O16 via CachedAriesLinear).
     let run_proj_dynamic = |shards: &[MxqFile], inp: &[f32]| -> Result<Vec<f32>> {
         let mut combined = Vec::new();
         for mxq in shards {
+            if let Ok(lin) = CachedAriesLinear::from_mxq(mxq) {
+                let out = lin.run_batch_dynamic(&[inp.to_vec()]);
+                combined.extend_from_slice(&out[0]);
+                continue;
+            }
             let in_scale = mxq.bundles[0].inputs[0]
                 .scales
                 .first()

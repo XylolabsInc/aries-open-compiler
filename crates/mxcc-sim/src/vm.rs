@@ -17,6 +17,7 @@ use mxcc_container::{
     BinBlob, BlobKind, Bundle, MxqFile, RlcPatch, TailSection, TensorDesc,
 };
 use mxcc_isa::{SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0};
+use mxcc_quant::decode_a16_s8s8_lane;
 use serde::{Deserialize, Serialize};
 
 use crate::SimError;
@@ -27,9 +28,59 @@ use crate::latency::{
     finalize_latency_estimate,
 };
 use crate::numerics::{
-    MacWeightFormat, decode_param_tile_64, mac_accumulate_tile_64x64, mac_finalize_64,
+    MacWeightFormat, decode_param_tile_64, mac_accumulate_tile_64x64,
+    mac_accumulate_tile_a16_64x64, mac_finalize_64, mac_finalize_o16_64,
 };
 use crate::sram::{ClusterSram, LOCAL_PARAM_END, LocalSram};
+
+const MAX_VM_TENSOR_BYTES: usize = 256 * 1024 * 1024;
+
+/// Compute the number of bytes in a tensor descriptor's three-dimensional byte shape.
+pub fn checked_tensor_len(shape: [u32; 3], context: &str) -> Result<usize, SimError> {
+    shape
+        .into_iter()
+        .try_fold(1usize, |len, dim| len.checked_mul(dim as usize))
+        .filter(|&len| len <= MAX_VM_TENSOR_BYTES)
+        .ok_or_else(|| {
+            SimError::Io(format!(
+                "{context} {shape:?} exceeds the {MAX_VM_TENSOR_BYTES}-byte tensor limit"
+            ))
+        })
+}
+
+pub(crate) fn checked_s8s8_len(logical_len: usize) -> Result<usize, SimError> {
+    logical_len
+        .div_ceil(64)
+        .checked_mul(128)
+        .filter(|&len| len <= MAX_VM_TENSOR_BYTES)
+        .ok_or_else(|| {
+            SimError::Io(format!(
+                "PL_HL_S8S8 tensor with {logical_len} elements exceeds the {MAX_VM_TENSOR_BYTES}-byte tensor limit"
+            ))
+        })
+}
+
+fn activation_widths(mxq: &MxqFile) -> Result<(u8, u8), SimError> {
+    let Some(mma) = mxq.mma.first() else {
+        return Ok((8, 8));
+    };
+    let json = mma
+        .decode_json()
+        .map_err(|err| SimError::Io(format!("invalid @MMA metadata: {err}")))?;
+    let Some(plan) = json.get("mxcc_sim") else {
+        return Ok((8, 8));
+    };
+    let width = |field| match plan.get(field) {
+        None => Ok(8),
+        Some(value) => match value.as_u64() {
+            Some(bits @ (8 | 16)) => Ok(bits as u8),
+            _ => Err(SimError::Io(format!(
+                "invalid @MMA.mxcc_sim.{field} {value}: expected 8 or 16"
+            ))),
+        },
+    };
+    Ok((width("in_act_bits")?, width("out_act_bits")?))
+}
 
 /// Core execution mode preference for running an `.mxq` container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -72,30 +123,69 @@ impl Default for VmConfig {
     }
 }
 
-/// Raw signed INT8 output tensor gathered from DDR according to `@OPT`.
+/// Quantized output gathered from DDR according to `@OPT`.
 #[derive(Debug, Clone)]
 pub struct VmOutputTensor {
     pub name: String,
     pub logical_shape: [u32; 3],
     pub padded_shape: [u32; 3],
     pub scales: Vec<f32>,
+    pub out_act_bits: u8,
+    /// Logical INT8 values or packed O16 `PL_HL_S8S8` bytes.
     pub data_i8: Vec<i8>,
 }
 
 impl VmOutputTensor {
-    /// Dequantize logical INT8 output bytes to FP32 using scalar or per-channel `@OPT` scales.
+    /// Decode an O16 tensor to its logical signed INT16 values.
+    pub fn to_i16(&self) -> Option<Vec<i16>> {
+        self.o16_values().map(Iterator::collect)
+    }
+
+    fn o16_values(&self) -> Option<impl Iterator<Item = i16> + '_> {
+        if self.out_act_bits != 16 || !matches!(self.logical_shape, [1, 1, _]) {
+            return None;
+        }
+        let logical_len =
+            checked_tensor_len(self.logical_shape, "O16 output logical shape").ok()?;
+        if self.data_i8.len() != checked_s8s8_len(logical_len).ok()? {
+            return None;
+        }
+        Some((0..logical_len).map(move |i| {
+            let tile = (i / 64) * 128;
+            let lane = i % 64;
+            decode_a16_s8s8_lane(self.data_i8[tile + lane], self.data_i8[tile + 64 + lane]) as i16
+        }))
+    }
+
+    /// Dequantize logical INT8 or O16 `PL_HL_S8S8` output bytes to FP32 using scalar or
+    /// per-channel `@OPT` scales.
     pub fn to_f32(&self) -> Vec<f32> {
         let c = self.logical_shape[2].max(1) as usize;
-        if self.scales.len() > 1 && self.scales.len() == c {
-            self.data_i8
-                .iter()
-                .enumerate()
-                .map(|(i, &q)| f32::from(q) * self.scales[i % c])
-                .collect()
-        } else {
-            let s = self.scales.first().copied().unwrap_or(1.0);
-            self.data_i8.iter().map(|&q| f32::from(q) * s).collect()
+        let scalar_scale = self.scales.first().copied().unwrap_or(1.0);
+        let per_channel = self.scales.len() > 1 && self.scales.len() == c;
+        let scale_at = |i: usize| {
+            if per_channel {
+                self.scales[i % c]
+            } else {
+                scalar_scale
+            }
+        };
+        if self.out_act_bits == 16 {
+            return self
+                .o16_values()
+                .map(|values| {
+                    values
+                        .enumerate()
+                        .map(|(i, q)| f32::from(q) * scale_at(i))
+                        .collect()
+                })
+                .unwrap_or_default();
         }
+        self.data_i8
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| f32::from(q) * scale_at(i))
+            .collect()
     }
 }
 
@@ -227,6 +317,8 @@ pub struct LoadedProgram {
     pub mode: LatencyExecMode,
     pub inputs: Vec<(TensorDesc, u64)>,
     pub outputs: Vec<(TensorDesc, u64)>,
+    pub in_act_bits: u8,
+    pub out_act_bits: u8,
     pub has_booted_cold: bool,
 }
 
@@ -293,10 +385,16 @@ impl AriesVm {
             .bundles
             .first()
             .ok_or_else(|| SimError::Container("MXQ file has no @BDY bundles".to_string()))?;
-        self.load_bundle(bundle, self.config.relocate_ddr_base)
+        let (in_act_bits, out_act_bits) = activation_widths(mxq)?;
+        Ok(LoadedProgram {
+            in_act_bits,
+            out_act_bits,
+            ..self.load_bundle(bundle, self.config.relocate_ddr_base)?
+        })
     }
 
     /// Load a specific `.mxq` bundle at an explicit optional DDR base address.
+    /// Activation widths default to 8 when loading a standalone bundle.
     ///
     /// Multiple subgraphs can be loaded simultaneously into distinct DDR regions/banks on the
     /// same `AriesVm` instance to simulate multi-subgraph LLM chains.
@@ -444,11 +542,13 @@ impl AriesVm {
             mode,
             inputs,
             outputs,
+            in_act_bits: 8,
+            out_act_bits: 8,
             has_booted_cold: false,
         })
     }
 
-    /// Execute an already-loaded program with raw signed INT8 inputs (one slice per `@IPT` in order).
+    /// Execute an already-loaded program with quantized input bytes (one slice per `@IPT` in order).
     ///
     /// The first invocation runs cold boot (`0xFF14` -> `0xFF40` cold path); subsequent calls on
     /// the same `LoadedProgram` run warm re-entry (`0xFF40` warm path directly from IMEM!).
@@ -465,23 +565,39 @@ impl AriesVm {
             )));
         }
 
+        let is_o16_planar = prog.out_act_bits == 16;
+        let output_lengths = prog
+            .outputs
+            .iter()
+            .map(|(desc, _)| {
+                let logical_len = checked_tensor_len(desc.logical_shape, "output logical shape")?;
+                let padded_len = checked_tensor_len(desc.padded_shape, "output padded shape")?;
+                if is_o16_planar {
+                    let expected_padded = checked_s8s8_len(logical_len)?;
+                    if !matches!(desc.logical_shape, [1, 1, _]) || padded_len != expected_padded {
+                        return Err(SimError::Io(format!(
+                            "O16 output {:?} requires logical shape [1, 1, N] and {expected_padded} padded bytes, got {:?} and {padded_len} bytes",
+                            desc.name, desc.logical_shape
+                        )));
+                    }
+                }
+                Ok((logical_len, padded_len))
+            })
+            .collect::<Result<Vec<_>, SimError>>()?;
+
         // 1. Scatter host logical INT8 inputs into DDR according to @IPT copy maps
         for ((desc, addr), raw_i8) in prog.inputs.iter().zip(inputs_i8.iter()) {
-            let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v as u8).collect();
-            let logical_len = (desc.logical_shape[0] as usize)
-                * (desc.logical_shape[1] as usize)
-                * (desc.logical_shape[2] as usize);
-            let padded_len = (desc.padded_shape[0] as usize)
-                * (desc.padded_shape[1] as usize)
-                * (desc.padded_shape[2] as usize);
-            if raw_u8.len() != logical_len && raw_u8.len() != padded_len {
+            let logical_len = checked_tensor_len(desc.logical_shape, "input logical shape")?;
+            let padded_len = checked_tensor_len(desc.padded_shape, "input padded shape")?;
+            if raw_i8.len() != logical_len && raw_i8.len() != padded_len {
                 return Err(SimError::Io(format!(
                     "input {:?} length {} does not match logical ({logical_len}) or padded ({padded_len}) shape {:?}",
                     desc.name,
-                    raw_u8.len(),
+                    raw_i8.len(),
                     desc.logical_shape
                 )));
             }
+            let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v as u8).collect();
             // Zero padded region first so trailing padding channels are deterministic zeros
             if padded_len > 0 {
                 self.ddr.write_host(*addr, &vec![0u8; padded_len])?;
@@ -507,8 +623,10 @@ impl AriesVm {
                             raw_u8.len()
                         )));
                     }
-                    self.ddr
-                        .write_host(addr + u64::from(dst_off), &raw_u8[s..end])?;
+                    let dst_addr = addr.checked_add(u64::from(dst_off)).ok_or_else(|| {
+                        SimError::Io("input copy_map DDR address overflow".to_string())
+                    })?;
+                    self.ddr.write_host(dst_addr, &raw_u8[s..end])?;
                 }
             } else {
                 self.ddr.write_host(*addr, &raw_u8)?;
@@ -516,10 +634,7 @@ impl AriesVm {
         }
 
         // 2. Zero output DDR buffers before run so stale outputs cannot mask bugs
-        for (desc, addr) in &prog.outputs {
-            let padded_len = (desc.padded_shape[0] as usize)
-                * (desc.padded_shape[1] as usize)
-                * (desc.padded_shape[2] as usize);
+        for ((_, addr), &(_, padded_len)) in prog.outputs.iter().zip(&output_lengths) {
             if padded_len > 0 {
                 self.ddr.write_host(*addr, &vec![0u8; padded_len])?;
             }
@@ -555,15 +670,16 @@ impl AriesVm {
 
         // 5. Gather @OPT outputs from DDR
         let mut outputs = Vec::with_capacity(prog.outputs.len());
-        for (desc, addr) in &prog.outputs {
-            let logical_len = (desc.logical_shape[0] as usize)
-                * (desc.logical_shape[1] as usize)
-                * (desc.logical_shape[2] as usize);
-            let mut host_buf = vec![0u8; logical_len];
-            if let Some(map) = &desc.copy_map {
-                let padded_len = (desc.padded_shape[0] as usize)
-                    * (desc.padded_shape[1] as usize)
-                    * (desc.padded_shape[2] as usize);
+        for ((desc, addr), (logical_len, padded_len)) in prog.outputs.iter().zip(output_lengths) {
+            let host_len = if is_o16_planar {
+                padded_len
+            } else {
+                logical_len
+            };
+            let mut host_buf = vec![0u8; host_len];
+            if is_o16_planar {
+                self.ddr.read_host(*addr, &mut host_buf)?;
+            } else if let Some(map) = &desc.copy_map {
                 let mut ddr_buf = vec![0u8; padded_len.max(logical_len)];
                 self.ddr.read_host(*addr, &mut ddr_buf)?;
                 for ((&src_off, &dst_off), &len) in map
@@ -575,8 +691,14 @@ impl AriesVm {
                     let s = src_off as usize;
                     let d = dst_off as usize;
                     let l = len as usize;
-                    if s + l <= ddr_buf.len() && d + l <= host_buf.len() {
-                        host_buf[d..d + l].copy_from_slice(&ddr_buf[s..s + l]);
+                    let src_end = s.checked_add(l).ok_or_else(|| {
+                        SimError::Io("output copy_map source range overflow".to_string())
+                    })?;
+                    let dst_end = d.checked_add(l).ok_or_else(|| {
+                        SimError::Io("output copy_map destination range overflow".to_string())
+                    })?;
+                    if src_end <= ddr_buf.len() && dst_end <= host_buf.len() {
+                        host_buf[d..dst_end].copy_from_slice(&ddr_buf[s..src_end]);
                     }
                 }
             } else {
@@ -588,6 +710,7 @@ impl AriesVm {
                 logical_shape: desc.logical_shape,
                 padded_shape: desc.padded_shape,
                 scales: desc.scales.clone(),
+                out_act_bits: prog.out_act_bits,
                 data_i8,
             });
         }
@@ -635,7 +758,7 @@ impl AriesVm {
         })
     }
 
-    /// Convenience one-shot execution: load `.mxq` into this VM and run with raw INT8 inputs.
+    /// Convenience one-shot execution: load `.mxq` into this VM and run with quantized input bytes.
     pub fn run_mxq_i8(
         &mut self,
         mxq: &MxqFile,
@@ -1566,23 +1689,43 @@ fn execute_mac_exec(
     }
 
     let r = &core.regs;
-    if r[63] != 0 {
+    if (r[63] & !0x0001_0001) != 0 {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
             pc,
             unit: "MAC_EXEC",
-            detail: format!("dual-bank / A16 r63=0x{:08x} is not supported", r[63]),
+            detail: format!("unsupported r63=0x{:08x}", r[63]),
             raw_hi: hi,
             raw_lo: lo,
         });
     }
+    let in_is_16 = (r[63] & 0x0000_0001) != 0;
+    let out_is_16 = (r[63] & 0x0001_0000) != 0;
+    let expected_reg0_width =
+        (if out_is_16 { 0x1000u32 } else { 0 }) | (if in_is_16 { 0x2000u32 } else { 0 });
+    let actual_reg0_width = r[ridx[0]] & 0xf000;
+    if actual_reg0_width != expected_reg0_width {
+        return Err(SimError::MalformedDescriptor {
+            core: core.name.clone(),
+            pc,
+            message: format!(
+                "MAC_EXEC r63=0x{:08x} mismatches regs[0] width bits 0x{actual_reg0_width:04x} (expected 0x{expected_reg0_width:04x})",
+                r[63]
+            ),
+        });
+    }
     let reg9 = r[ridx[9]];
-    if reg9 != 0 && reg9 != 0x0080 {
+    let valid_reg9 = if in_is_16 {
+        reg9 == 0x0000_0080 || reg9 == 0x0001_0080
+    } else {
+        reg9 == 0 || reg9 == 0x0000_0080
+    };
+    if !valid_reg9 {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
             pc,
             unit: "MAC_EXEC",
-            detail: format!("unsupported MAC_EXEC regs[9]=0x{reg9:08x}"),
+            detail: format!("unsupported MAC_EXEC regs[9]=0x{reg9:08x} for in_is_16={in_is_16}"),
             raw_hi: hi,
             raw_lo: lo,
         });
@@ -1600,7 +1743,7 @@ fn execute_mac_exec(
         });
     };
 
-    let param_line = r[ridx[0]] & 0xffff;
+    let param_line = r[ridx[0]] & 0x0fff;
     let reg1 = r[ridx[1]];
     let reg2 = r[ridx[2]];
     let k_acc = r[ridx[3]];
@@ -1627,12 +1770,38 @@ fn execute_mac_exec(
     let tile_bytes = w_fmt.tile_bytes();
 
     let is_conv2d = reg7 != 0 || (reg8 >> 24) != 0 || (reg8 & 0xffff) != 0;
+    if is_conv2d && (in_is_16 || out_is_16) {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: "A16/O16 Conv2D is not implemented".to_string(),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
 
     if !is_conv2d {
         // Linear / 1x1 GEMM tiling
         let k_tiles_pass = ((reg8 >> 16) & 0xff) + 1;
         let m_rows = reg1 as usize;
-        let w_out = if k_tiles_pass > 0 && reg2.is_multiple_of(k_tiles_pass) {
+        let w_out = if in_is_16 {
+            let expect_reg2 = if reg9 == 0x0000_0080 {
+                1
+            } else {
+                2 * k_tiles_pass - 1
+            };
+            if m_rows != 1 || reg2 != expect_reg2 {
+                return Err(SimError::MalformedDescriptor {
+                    core: core.name.clone(),
+                    pc,
+                    message: format!(
+                        "A16 MAC_EXEC expects m_rows=1 and regs[2]={expect_reg2} (got m_rows={m_rows}, regs[2]={reg2}, k_tiles_pass={k_tiles_pass}, reg9=0x{reg9:08x})"
+                    ),
+                });
+            }
+            1usize
+        } else if k_tiles_pass > 0 && reg2.is_multiple_of(k_tiles_pass) {
             (reg2 / k_tiles_pass) as usize
         } else {
             return Err(SimError::MalformedDescriptor {
@@ -1666,15 +1835,22 @@ fn execute_mac_exec(
         }
 
         let mut act_64 = [0u8; 64];
+        let mut act_128 = [0u8; 128];
         let mut w_tile = vec![0u8; tile_bytes];
+        let in_tile_stride = if in_is_16 { 128usize } else { 64usize };
         for kt in 0..(k_tiles_pass as usize) {
             let w_addr = w_sram_base.wrapping_add((kt * tile_bytes) as u32);
             sram.read(&core.name, w_addr, &mut w_tile)?;
             for row in 0..num_vecs {
-                let x_addr =
-                    in_sram_base.wrapping_add(((row * (k_tiles_pass as usize) + kt) * 64) as u32);
-                sram.read(&core.name, x_addr, &mut act_64)?;
-                mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                let x_addr = in_sram_base
+                    .wrapping_add(((row * (k_tiles_pass as usize) + kt) * in_tile_stride) as u32);
+                if in_is_16 {
+                    sram.read(&core.name, x_addr, &mut act_128)?;
+                    mac_accumulate_tile_a16_64x64(&act_128, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                } else {
+                    sram.read(&core.name, x_addr, &mut act_64)?;
+                    mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                }
             }
         }
 
@@ -1694,19 +1870,35 @@ fn execute_mac_exec(
                 })?;
 
             for row in 0..num_vecs {
-                let out_64 =
-                    mac_finalize_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
-                        SimError::UnsupportedSubOp {
-                            core: core.name.clone(),
-                            pc,
-                            unit: "MAC_EXEC",
-                            detail: msg,
-                            raw_hi: hi,
-                            raw_lo: lo,
-                        }
-                    })?;
-                let dst_addr = out_sram_base.wrapping_add((row * 64) as u32);
-                sram.write(&core.name, dst_addr, &out_64)?;
+                if out_is_16 {
+                    let out_128 =
+                        mac_finalize_o16_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
+                            SimError::UnsupportedSubOp {
+                                core: core.name.clone(),
+                                pc,
+                                unit: "MAC_EXEC",
+                                detail: msg,
+                                raw_hi: hi,
+                                raw_lo: lo,
+                            }
+                        })?;
+                    let dst_addr = out_sram_base.wrapping_add((row * 128) as u32);
+                    sram.write(&core.name, dst_addr, &out_128)?;
+                } else {
+                    let out_64 =
+                        mac_finalize_64(&core.mac_acc[row], &params, flags).map_err(|msg| {
+                            SimError::UnsupportedSubOp {
+                                core: core.name.clone(),
+                                pc,
+                                unit: "MAC_EXEC",
+                                detail: msg,
+                                raw_hi: hi,
+                                raw_lo: lo,
+                            }
+                        })?;
+                    let dst_addr = out_sram_base.wrapping_add((row * 64) as u32);
+                    sram.write(&core.name, dst_addr, &out_64)?;
+                }
             }
         }
 
@@ -2218,4 +2410,115 @@ fn find_min_ddr_addr(bundle: &Bundle, all_blobs: &[BinBlob]) -> Option<u64> {
         }
     }
     min_addr
+}
+
+#[cfg(test)]
+mod tests {
+    use mxcc_container::MmaEntry;
+    use mxcc_target::{GeneratedProbe, generate_silicon_probe_suite};
+    use serde_json::json;
+
+    use super::*;
+
+    fn probe() -> GeneratedProbe {
+        generate_silicon_probe_suite()
+            .into_iter()
+            .find(|probe| probe.name == "01a_dma_minimal")
+            .unwrap()
+    }
+
+    #[test]
+    fn execute_loaded_rejects_overflowing_output_shape() {
+        let mut probe = probe();
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        for padded_shape in [[65_536, 65_536, 65_536], [u32::MAX, u32::MAX, 2]] {
+            probe.mxq.bundles[0].outputs[0].padded_shape = padded_shape;
+            let mxq = MxqFile::parse(&probe.mxq.to_bytes()).unwrap();
+            let mut prog = vm.load_mxq(&mxq).unwrap();
+            let pages_before = vm.ddr.allocated_pages();
+            let result = vm.execute_loaded(&mut prog, &[&probe.input_i8]);
+            assert!(
+                matches!(result, Err(SimError::Io(msg)) if msg.contains("output padded shape"))
+            );
+            assert_eq!(vm.ddr.allocated_pages(), pages_before);
+        }
+    }
+
+    #[test]
+    fn execute_loaded_rejects_oversized_input_shape() {
+        let mut probe = probe();
+        probe.mxq.bundles[0].inputs[0].padded_shape = [u32::MAX, 4, 4];
+        let mxq = MxqFile::parse(&probe.mxq.to_bytes()).unwrap();
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut prog = vm.load_mxq(&mxq).unwrap();
+        let pages_before = vm.ddr.allocated_pages();
+        let result = vm.execute_loaded(&mut prog, &[&probe.input_i8]);
+        assert!(matches!(result, Err(SimError::Io(msg)) if msg.contains("input padded shape")));
+        assert_eq!(vm.ddr.allocated_pages(), pages_before);
+    }
+
+    #[test]
+    fn load_mxq_defaults_and_validates_activation_widths() {
+        let mut mxq = probe().mxq;
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        mxq.mma.clear();
+        let prog = vm.load_mxq(&mxq).unwrap();
+        assert_eq!((prog.in_act_bits, prog.out_act_bits), (8, 8));
+
+        for (metadata, expected) in [
+            (json!({}), (8, 8)),
+            (json!({"mxcc_sim": {}}), (8, 8)),
+            (json!({"mxcc_sim": {"in_act_bits": 16}}), (16, 8)),
+            (json!({"mxcc_sim": {"out_act_bits": 16}}), (8, 16)),
+            (
+                json!({"mxcc_sim": {"in_act_bits": 8, "out_act_bits": 8}}),
+                (8, 8),
+            ),
+        ] {
+            mxq.mma = vec![MmaEntry::from_json(0x1fe0, &metadata)];
+            let prog = vm.load_mxq(&mxq).unwrap();
+            assert_eq!((prog.in_act_bits, prog.out_act_bits), expected);
+        }
+
+        for metadata in [
+            json!({"mxcc_sim": {"in_act_bits": 12}}),
+            json!({"mxcc_sim": {"out_act_bits": 264}}),
+            json!({"mxcc_sim": {"out_act_bits": null}}),
+            json!({"mxcc_sim": {"in_act_bits": "16"}}),
+        ] {
+            mxq.mma = vec![MmaEntry::from_json(0x1fe0, &metadata)];
+            assert!(
+                matches!(vm.load_mxq(&mxq), Err(SimError::Io(_))),
+                "{metadata}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_loaded_keeps_a8_layout_when_padding_matches_o16() {
+        let mut probe = probe();
+        probe.mxq.bundles[0].outputs[0].padded_shape = [1, 1, 128];
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let result = vm.run_mxq_i8(&probe.mxq, &[&probe.input_i8]).unwrap();
+        let output = &result.outputs[0];
+        assert_eq!(output.out_act_bits, 8);
+        assert_eq!(output.data_i8, probe.expected_i8);
+        assert_eq!(output.to_i16(), None);
+        let expected: Vec<_> = probe.expected_i8.into_iter().map(f32::from).collect();
+        assert_eq!(output.to_f32(), expected);
+    }
+
+    #[test]
+    fn execute_loaded_rejects_mismatched_o16_layout() {
+        let mut probe = probe();
+        probe.mxq.mma[0] = MmaEntry::from_json(0x1fe0, &json!({"mxcc_sim": {"out_act_bits": 16}}));
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        for (logical, padded) in [([1, 1, 64], [1, 1, 64]), ([1, 2, 32], [1, 1, 128])] {
+            let desc = &mut probe.mxq.bundles[0].outputs[0];
+            desc.logical_shape = logical;
+            desc.padded_shape = padded;
+            let result = vm.run_mxq_i8(&probe.mxq, &[&probe.input_i8]);
+            assert!(matches!(result, Err(SimError::Io(msg)) if msg.contains("O16 output")));
+        }
+    }
 }
