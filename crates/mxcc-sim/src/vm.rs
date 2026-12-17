@@ -550,6 +550,8 @@ impl AriesVm {
 
     /// Execute an already-loaded program with quantized input bytes (one slice per `@IPT` in order).
     ///
+    /// A16 input slices must contain the full padded `PL_HL_S8S8` byte layout.
+    ///
     /// The first invocation runs cold boot (`0xFF14` -> `0xFF40` cold path); subsequent calls on
     /// the same `LoadedProgram` run warm re-entry (`0xFF40` warm path directly from IMEM!).
     pub fn execute_loaded(
@@ -565,6 +567,7 @@ impl AriesVm {
             )));
         }
 
+        let is_a16_planar = prog.in_act_bits == 16;
         let is_o16_planar = prog.out_act_bits == 16;
         let output_lengths = prog
             .outputs
@@ -585,10 +588,29 @@ impl AriesVm {
             })
             .collect::<Result<Vec<_>, SimError>>()?;
 
-        // 1. Scatter host logical INT8 inputs into DDR according to @IPT copy maps
+        // 1. Write packed A16 or scatter logical INT8 inputs into DDR
         for ((desc, addr), raw_i8) in prog.inputs.iter().zip(inputs_i8.iter()) {
             let logical_len = checked_tensor_len(desc.logical_shape, "input logical shape")?;
             let padded_len = checked_tensor_len(desc.padded_shape, "input padded shape")?;
+            if is_a16_planar {
+                let expected_padded = checked_s8s8_len(logical_len)?;
+                if !matches!(desc.logical_shape, [1, 1, _]) || padded_len != expected_padded {
+                    return Err(SimError::Io(format!(
+                        "A16 input {:?} requires logical shape [1, 1, K] and {expected_padded} padded bytes, got {:?} and {padded_len} bytes",
+                        desc.name, desc.logical_shape
+                    )));
+                }
+                if raw_i8.len() != padded_len {
+                    return Err(SimError::Io(format!(
+                        "A16 input {:?} requires {padded_len} packed PL_HL_S8S8 bytes, got {}",
+                        desc.name,
+                        raw_i8.len()
+                    )));
+                }
+                let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v as u8).collect();
+                self.ddr.write_host(*addr, &raw_u8)?;
+                continue;
+            }
             if raw_i8.len() != logical_len && raw_i8.len() != padded_len {
                 return Err(SimError::Io(format!(
                     "input {:?} length {} does not match logical ({logical_len}) or padded ({padded_len}) shape {:?}",
@@ -2415,7 +2437,10 @@ fn find_min_ddr_addr(bundle: &Bundle, all_blobs: &[BinBlob]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use mxcc_container::MmaEntry;
-    use mxcc_target::{GeneratedProbe, generate_silicon_probe_suite};
+    use mxcc_target::{
+        AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, GeneratedProbe, compile_aries_gemm,
+        generate_silicon_probe_suite,
+    };
     use serde_json::json;
 
     use super::*;
@@ -2425,6 +2450,26 @@ mod tests {
             .into_iter()
             .find(|probe| probe.name == "01a_dma_minimal")
             .unwrap()
+    }
+
+    fn a16_mxq() -> MxqFile {
+        compile_aries_gemm(&AriesGemmSpec {
+            name: "a16_input",
+            m: 1,
+            k: 256,
+            n: 64,
+            bits: 8,
+            w_q: &[1; 256 * 64],
+            w_scales: &[1.0; 64],
+            bias: None,
+            in_scale: 1.0 / 32_639.0,
+            out_scale: 1.0 / 127.0,
+            out_scales: None,
+            mxq_version: 7,
+            core_mode: CoreMode::Single,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 8),
+        })
+        .unwrap()
     }
 
     #[test]
@@ -2455,6 +2500,40 @@ mod tests {
         let result = vm.execute_loaded(&mut prog, &[&probe.input_i8]);
         assert!(matches!(result, Err(SimError::Io(msg)) if msg.contains("input padded shape")));
         assert_eq!(vm.ddr.allocated_pages(), pages_before);
+    }
+
+    #[test]
+    fn execute_loaded_rejects_truncated_a16_input() {
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut prog = vm.load_mxq(&a16_mxq()).unwrap();
+        prog.inputs[0].0.copy_map = None;
+
+        let result = vm.execute_loaded(&mut prog, &[&[0i8; 256]]);
+        assert!(
+            matches!(&result, Err(SimError::Io(msg)) if msg.contains("requires 512 packed PL_HL_S8S8 bytes, got 256")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn execute_loaded_rejects_mismatched_a16_input_layout() {
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut prog = vm.load_mxq(&a16_mxq()).unwrap();
+        let input = [0i8; 512];
+        for (logical_shape, padded_shape, input_len) in [
+            ([1, 1, 256], [1, 1, 384], 384),
+            ([1, 2, 128], [1, 1, 512], 512),
+        ] {
+            let desc = &mut prog.inputs[0].0;
+            desc.logical_shape = logical_shape;
+            desc.padded_shape = padded_shape;
+
+            let result = vm.execute_loaded(&mut prog, &[&input[..input_len]]);
+            assert!(
+                matches!(&result, Err(SimError::Io(msg)) if msg.contains("requires logical shape [1, 1, K]")),
+                "{result:?}"
+            );
+        }
     }
 
     #[test]
