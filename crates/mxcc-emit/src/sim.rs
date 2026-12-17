@@ -3,6 +3,7 @@
 
 //! Compatibility facade forwarding host simulation APIs to the standalone `mxcc-sim` crate.
 
+use mxcc_calib::TensorF32;
 use mxcc_container::{BlobKind, MxqFile};
 use mxcc_ir::FusedAct;
 use mxcc_quant::{
@@ -12,6 +13,8 @@ use mxcc_quant::{
 };
 use mxcc_target::SimOpKind;
 use rayon::prelude::*;
+
+use crate::EmitError;
 
 pub use mxcc_sim::{
     AriesVm, SimError, SimOutput, SimTensor, VmConfig, VmMode, VmOutputTensor, VmRunResult,
@@ -177,6 +180,14 @@ impl CachedAriesLinear {
     /// Execute a batch of `T` activation vectors with per-token homogeneous dynamic INT8 or
     /// `PL_HL_S8S8` A16 scaling (with Cauchy-Schwarz `i30` guard), matching `AriesVm` bit-for-bit.
     pub(crate) fn run_batch_dynamic(&self, xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        self.run_batch_dynamic_with_w_l2(xs, self.max_w_l2)
+    }
+
+    pub(crate) fn run_batch_dynamic_with_w_l2(
+        &self,
+        xs: &[Vec<f32>],
+        max_w_l2: f32,
+    ) -> Vec<Vec<f32>> {
         let n_tok = xs.len();
         if n_tok == 0 {
             return Vec::new();
@@ -206,8 +217,8 @@ impl CachedAriesLinear {
                         sum_sq += f64::from(v) * f64::from(v);
                     }
                     let l2 = sum_sq.sqrt() as f32;
-                    let guard_min = if self.max_w_l2 > 0.0 {
-                        (l2 * self.max_w_l2) / ARIES_ACC_I30_GUARD_MAX
+                    let guard_min = if max_w_l2 > 0.0 {
+                        (l2 * max_w_l2) / ARIES_ACC_I30_GUARD_MAX
                     } else {
                         0.0
                     };
@@ -350,10 +361,139 @@ impl CachedAriesLinear {
     }
 }
 
+pub(crate) enum SimShard {
+    Fast(CachedAriesLinear),
+    Fallback(MxqFile),
+}
+
+pub(crate) fn run_shards_batch(
+    shards: &[SimShard],
+    xs: &[Vec<f32>],
+) -> crate::Result<Vec<Vec<f32>>> {
+    const LOCAL_CORES: usize = 8;
+    let n_tok = xs.len();
+    if n_tok == 0 {
+        return Ok(Vec::new());
+    }
+    let mut combined = vec![Vec::new(); n_tok];
+    for wave in shards.chunks(LOCAL_CORES) {
+        for shard in wave {
+            match shard {
+                SimShard::Fast(sh) => {
+                    // Compatible A16 shards share an input buffer and its quantization scale.
+                    let wave_w_l2 = if sh.in_act_bits == 16 {
+                        wave.iter()
+                            .filter_map(|c| {
+                                if let SimShard::Fast(c) = c
+                                    && c.in_act_bits == 16
+                                    && c.ic == sh.ic
+                                    && c.in_scale.to_bits() == sh.in_scale.to_bits()
+                                {
+                                    Some(c.max_w_l2)
+                                } else {
+                                    None
+                                }
+                            })
+                            .fold(sh.max_w_l2, f32::max)
+                    } else {
+                        sh.max_w_l2
+                    };
+                    let ys = sh.run_batch_dynamic_with_w_l2(xs, wave_w_l2);
+                    for (dst, y) in combined.iter_mut().zip(ys.iter()) {
+                        dst.extend_from_slice(y);
+                    }
+                }
+                SimShard::Fallback(mxq) => {
+                    let in_scale = mxq.bundles[0].inputs[0]
+                        .scales
+                        .first()
+                        .copied()
+                        .unwrap_or(1.0);
+                    for (dst, inp) in combined.iter_mut().zip(xs.iter()) {
+                        let amax = inp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                        let dyn_in = (amax / 127.0).max(1e-7);
+                        let ratio = in_scale / dyn_in;
+                        let scaled_in: Vec<f32> = inp.iter().map(|&v| v * ratio).collect();
+                        let mut out = simulate_mxq(
+                            mxq,
+                            &TensorF32 {
+                                shape: vec![1, inp.len()],
+                                data: scaled_in,
+                            },
+                        )
+                        .map_err(EmitError::Other)?;
+                        let inv_ratio = dyn_in / in_scale.max(1e-12);
+                        for v in &mut out.data {
+                            *v *= inv_ratio;
+                        }
+                        dst.extend_from_slice(&out.data);
+                    }
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mxcc_quant::ARIES_POST_MAC_SHIFT_OFFSET;
+    use mxcc_quant::{
+        ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET,
+    };
+
+    #[test]
+    fn a16_shards_share_the_i30_guard_within_each_wave() {
+        let ic = 256;
+        let make_shard = |w_q: Vec<i8>| CachedAriesLinear {
+            oc: 1,
+            ic,
+            in_act_bits: 16,
+            out_act_bits: 16,
+            in_scale: 1.0,
+            out_scales: vec![1.0],
+            max_w_l2: max_weight_row_l2(&w_q, 1, ic),
+            w_q,
+            ch_params: vec![mxcc_quant::PostMacChannelParam {
+                bias_i24: 0,
+                mult_pos: 1,
+                mult_neg: 1,
+                shift_hi: 0,
+                shift_lo: 0,
+                base_shift_hw: (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA) as u8,
+            }],
+            base_shift: 0,
+            paired_shifts: true,
+            act: FusedAct::None,
+            lut: None,
+        };
+        let light_shard = || {
+            let mut w_q = vec![0; ic];
+            w_q[0] = 1;
+            make_shard(w_q)
+        };
+        let heavy_shard = make_shard(vec![127; ic]);
+        let xs = vec![vec![1.0; ic]];
+        let wave_scale = (ic as f32).sqrt() * heavy_shard.max_w_l2 / ARIES_ACC_I30_GUARD_MAX;
+        let guarded = (1.0 / wave_scale).round() * wave_scale;
+        let unguarded = light_shard().run_batch_dynamic(&xs)[0][0];
+        assert_ne!(guarded, unguarded);
+
+        let mut other_scale = light_shard();
+        other_scale.in_scale = 2.0;
+        let other_out = other_scale.run_batch_dynamic(&xs)[0][0];
+        let heavy_out = heavy_shard.run_batch_dynamic(&xs)[0][0];
+        let mut shards: Vec<_> = (0..6).map(|_| SimShard::Fast(light_shard())).collect();
+        shards.extend([
+            SimShard::Fast(other_scale),
+            SimShard::Fast(heavy_shard),
+            SimShard::Fast(light_shard()),
+        ]);
+
+        let ys = run_shards_batch(&shards, &xs).unwrap();
+        assert_eq!(&ys[0][..6], &[guarded; 6]);
+        assert_eq!(&ys[0][6..], &[other_out, heavy_out, unguarded]);
+    }
 
     #[test]
     fn signed_requantization_uses_both_stripes_and_rounds_ties_away() {

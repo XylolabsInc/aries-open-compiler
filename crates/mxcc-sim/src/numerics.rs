@@ -198,16 +198,18 @@ pub fn rounded_div_i8(n: i128, d: i128) -> i8 {
     (n.signum() * mag).clamp(-128, 127) as i8
 }
 
-/// Round `n / d` to nearest integer, ties away from zero, saturating to ARIES O16 `PL_HL_S8S8`
-/// representable range `[-32_768, +32_639]`.
+/// Round `n / d` for positive `d`, with ties toward positive infinity and saturation to the
+/// ARIES O16 `PL_HL_S8S8` range `[-32_768, +32_639]`.
 #[inline]
 pub fn rounded_div_o16(n: i128, d: i128) -> i32 {
-    let mag = (n.abs() + d / 2) / d;
-    (n.signum() * mag).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+    assert!(d > 0, "O16 divisor must be positive");
+    // Use the remainder to apply the rounding bias without overflowing the numerator.
+    let q = n.div_euclid(d) + i128::from(n.rem_euclid(d) >= d - (d >> 1));
+    q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
 
 /// Exact ARIES post-MAC fixed-point requantization for O16 (`d_out = +8`, `PL_HL_S8S8`):
-/// `clamp(round(acc * mult * 2^-(base_shift_hw + shift_nib - 15)), -32_768, 32_639)`.
+/// `clamp(round_half_up(acc * mult * 2^-(base_shift_hw + shift_nib - 15)), -32_768, 32_639)`.
 #[inline]
 pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
     let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
@@ -553,6 +555,36 @@ pub fn unpack_weights_aries_int2_with_interleave(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o16_division_rounds_ties_up_and_clamps() {
+        assert_eq!(rounded_div_o16(-3, 2), -1);
+        assert_eq!(rounded_div_o16(-5, 4), -1);
+        assert_eq!(rounded_div_o16(-7, 4), -2);
+        assert_eq!(rounded_div_o16(6, 4), 2);
+        assert_eq!(rounded_div_o16(-5, 3), -2);
+        assert_eq!(rounded_div_o16(-4, 3), -1);
+        assert_eq!(rounded_div_o16(i128::MIN, 1), -32_768);
+        assert_eq!(rounded_div_o16(i128::MAX, 1), 32_639);
+        assert_eq!(rounded_div_o16(i128::MAX, 1i128 << 126), 2);
+    }
+
+    #[test]
+    fn o16_post_mac_rounds_ties_up_and_clamps() {
+        let p = PostMacChannelParam {
+            bias_i24: 0,
+            mult_pos: 1,
+            mult_neg: 1,
+            shift_hi: 0,
+            shift_lo: 0,
+            base_shift_hw: (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA + 2) as u8,
+        };
+        assert_eq!(requant_post_mac_o16(-6, p), -1);
+        assert_eq!(requant_post_mac_o16(-7, p), -2);
+        assert_eq!(requant_post_mac_o16(6, p), 2);
+        assert_eq!(requant_post_mac_o16(-131_076, p), -32_768);
+        assert_eq!(requant_post_mac_o16(130_560, p), 32_639);
+    }
 
     #[test]
     fn inline_pwl_lut_matches_silicon_p2_02_exact() {

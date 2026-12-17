@@ -37,7 +37,7 @@ use mxcc_target::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::sim::CachedAriesLinear;
+use crate::sim::{CachedAriesLinear, SimShard, run_shards_batch};
 use crate::{EmitError, Result, simulate_mxq};
 
 fn default_model_type() -> String {
@@ -4309,10 +4309,6 @@ pub fn eval_llm_mxqpack_chunks(
     }
 
     // Pass 2: Packed .mxqpack ARIES hardware-sim hidden states (bit-exact with simulate_mxq)
-    enum SimShard {
-        Fast(CachedAriesLinear),
-        Fallback(MxqFile),
-    }
     let load_proj_shards = |base: &str| -> Result<Vec<SimShard>> {
         let parse_one = |name: &str| -> Result<SimShard> {
             let raw = reader
@@ -4341,51 +4337,6 @@ pub fn eval_llm_mxqpack_chunks(
             return Err(EmitError::Other(format!("projection '{base}' missing")));
         }
         Ok(out)
-    };
-
-    let run_shards_batch = |shards: &[SimShard], xs: &[Vec<f32>]| -> Result<Vec<Vec<f32>>> {
-        let n_tok = xs.len();
-        if n_tok == 0 {
-            return Ok(Vec::new());
-        }
-        let mut combined: Vec<Vec<f32>> = vec![Vec::new(); n_tok];
-        for sh in shards {
-            match sh {
-                SimShard::Fast(c) => {
-                    let ys = c.run_batch_dynamic(xs);
-                    for (dst, y) in combined.iter_mut().zip(ys.iter()) {
-                        dst.extend_from_slice(y);
-                    }
-                }
-                SimShard::Fallback(mxq) => {
-                    let in_scale = mxq.bundles[0].inputs[0]
-                        .scales
-                        .first()
-                        .copied()
-                        .unwrap_or(1.0);
-                    for (dst, inp) in combined.iter_mut().zip(xs.iter()) {
-                        let amax = inp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                        let dyn_in = (amax / 127.0).max(1e-7);
-                        let ratio = in_scale / dyn_in;
-                        let scaled_in: Vec<f32> = inp.iter().map(|&v| v * ratio).collect();
-                        let mut out = simulate_mxq(
-                            mxq,
-                            &TensorF32 {
-                                shape: vec![1, inp.len()],
-                                data: scaled_in,
-                            },
-                        )
-                        .map_err(EmitError::Other)?;
-                        let inv_ratio = dyn_in / in_scale.max(1e-12);
-                        for v in &mut out.data {
-                            *v *= inv_ratio;
-                        }
-                        dst.extend_from_slice(&out.data);
-                    }
-                }
-            }
-        }
-        Ok(combined)
     };
 
     for l in 0..n_layers {
