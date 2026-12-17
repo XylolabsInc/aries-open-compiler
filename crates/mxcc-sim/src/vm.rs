@@ -337,6 +337,9 @@ pub struct LoadedProgram {
     pub outputs: Vec<(TensorDesc, u64)>,
     pub in_act_bits: u8,
     pub out_act_bits: u8,
+    /// When `true` (selected `M > 1` batched GEMM variant), inputs and outputs use explicit
+    /// padded planar byte buffers rather than 1-row `@IPT`/`@OPT` scatter/gather copy maps.
+    pub batched_planar_io: bool,
     pub has_booted_cold: bool,
 }
 
@@ -465,13 +468,16 @@ impl AriesVm {
         if let Some(rows) = requested_rows
             && rows > 1
         {
+            prog.batched_planar_io = true;
             for (desc, _) in &mut prog.inputs {
                 desc.logical_shape[0] = rows as u32;
                 desc.padded_shape[0] = rows as u32;
+                desc.copy_map = None;
             }
             for (desc, _) in &mut prog.outputs {
                 desc.logical_shape[0] = rows as u32;
                 desc.padded_shape[0] = rows as u32;
+                desc.copy_map = None;
             }
         }
         Ok(prog)
@@ -637,6 +643,7 @@ impl AriesVm {
             outputs,
             in_act_bits: 8,
             out_act_bits: 8,
+            batched_planar_io: false,
             has_booted_cold: false,
         })
     }
@@ -662,6 +669,7 @@ impl AriesVm {
 
         let is_a16_planar = prog.in_act_bits == 16;
         let is_o16_planar = prog.out_act_bits == 16;
+        let is_batched_planar = prog.batched_planar_io;
         let output_lengths = prog
             .outputs
             .iter()
@@ -682,7 +690,7 @@ impl AriesVm {
             })
             .collect::<Result<Vec<_>, SimError>>()?;
 
-        // 1. Write packed A16 or scatter logical INT8 inputs into DDR
+        // 1. Write packed planar (A16 or batched M>1) or scatter logical INT8 inputs into DDR
         for ((desc, addr), raw_i8) in prog.inputs.iter().zip(inputs_i8.iter()) {
             let logical_len = checked_tensor_len(desc.logical_shape, "input logical shape")?;
             let padded_len = checked_tensor_len(desc.padded_shape, "input padded shape")?;
@@ -698,6 +706,19 @@ impl AriesVm {
                     return Err(SimError::Io(format!(
                         "A16 input {:?} requires {padded_len} packed PL_HL_S8S8 bytes, got {}",
                         desc.name,
+                        raw_i8.len()
+                    )));
+                }
+                let raw_u8: Vec<u8> = raw_i8.iter().map(|&v| v as u8).collect();
+                self.ddr.write_host(*addr, &raw_u8)?;
+                continue;
+            }
+            if is_batched_planar {
+                if raw_i8.len() != padded_len {
+                    return Err(SimError::Io(format!(
+                        "batched planar input {:?} requires {padded_len} padded bytes for shape {:?}, got {}",
+                        desc.name,
+                        desc.padded_shape,
                         raw_i8.len()
                     )));
                 }
@@ -787,13 +808,14 @@ impl AriesVm {
         // 5. Gather @OPT outputs from DDR
         let mut outputs = Vec::with_capacity(prog.outputs.len());
         for ((desc, addr), (logical_len, padded_len)) in prog.outputs.iter().zip(output_lengths) {
-            let host_len = if is_o16_planar {
+            let raw_planar_out = is_o16_planar || is_batched_planar;
+            let host_len = if raw_planar_out {
                 padded_len
             } else {
                 logical_len
             };
             let mut host_buf = vec![0u8; host_len];
-            if is_o16_planar {
+            if raw_planar_out {
                 self.ddr.read_host(*addr, &mut host_buf)?;
             } else if let Some(map) = &desc.copy_map {
                 let mut ddr_buf = vec![0u8; padded_len.max(logical_len)];
@@ -3113,6 +3135,424 @@ mod tests {
                 unp_i8, exp_all,
                 "K=6144 M=32 ActSRAM K-reload ({pass}) must match 32x decode_m1 bit-exact"
             );
+        }
+    }
+
+    #[test]
+    fn a16_split_weight_reload_above_m64_matches_decode_bit_exact_across_k_and_m() {
+        // 1. Minimal reproducer from G2 review: M=128, K=2048, N=64, W4 & W8, A16/O16, W[0,64]=1,
+        // x[r,64] = 1 + r % 6 -> first 4 decode & batched outputs must both be [1, 2, 3, 4].
+        for bits in [4u8, 8u8] {
+            let (m, k, n) = (128usize, 2048usize, 64usize);
+            let mut w_q = vec![0i8; n * k];
+            w_q[64] = 1; // W[0, 64] = 1 (K-tile 1 -> odd pass)
+            let w_scales = vec![1.0f32; n];
+            let out_scales = vec![1.0f32; n];
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "a16_split_small",
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0,
+                out_scale: 1.0,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: mxcc_target::CoreMode::Single,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            };
+            let dual = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &[m],
+                mxcc_target::BatchedGemmKnobs::default(),
+            )
+            .expect("compile split small");
+            assert!(mxcc_isa::validate_container(&dual).is_ok());
+
+            let row_in = (k / 64) * 128;
+            let mut all_in = vec![0i8; m * row_in];
+            for r in 0..m {
+                let v = (1 + (r % 6)) as i32;
+                let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v);
+                // K-tile 1, lane 0: tile byte offset = 1*128, HI at +0, LO at +64
+                all_in[r * row_in + 128] = hi;
+                all_in[r * row_in + 128 + 64] = lo;
+            }
+            let all_in_u8: Vec<u8> = all_in.iter().map(|&b| b as u8).collect();
+            let packed_i8: Vec<i8> = mxcc_target::pack_batched_activations_planar_tile_major(
+                &all_in_u8,
+                m,
+                k / 64,
+                true,
+                16,
+            )
+            .into_iter()
+            .map(|b| b as i8)
+            .collect();
+
+            let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+            let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
+            for pass in ["cold", "warm"] {
+                let res = vm_pre.execute_loaded(&mut prog_pre, &[&packed_i8]).unwrap();
+                let got_u8: Vec<u8> = res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+                let unp =
+                    mxcc_target::unpack_batched_output_planar_per_oc_tile(&got_u8, m, 1, true);
+                let first4: Vec<i32> = (0..4)
+                    .map(|r| {
+                        mxcc_quant::decode_a16_s8s8_lane(
+                            unp[r * 128] as i8,
+                            unp[r * 128 + 64] as i8,
+                        )
+                    })
+                    .collect();
+                assert_eq!(first4, vec![1, 2, 3, 4], "W{bits} M=128 variants {pass}");
+            }
+
+            let standalone_spec = mxcc_target::AriesGemmSpec { m, ..spec };
+            let standalone = mxcc_target::compile_aries_gemm_batched(
+                &standalone_spec,
+                &mxcc_target::BatchedGemmKnobs::default(),
+            )
+            .expect("compile split small standalone batched");
+            assert!(mxcc_isa::validate_container(&standalone).is_ok());
+            let mut vm_sb = AriesVm::new(VmConfig::default()).unwrap();
+            let mut prog_sb = vm_sb.load_mxq(&standalone).unwrap();
+            for pass in ["cold", "warm"] {
+                let res = vm_sb.execute_loaded(&mut prog_sb, &[&packed_i8]).unwrap();
+                let got_u8: Vec<u8> = res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+                let unp =
+                    mxcc_target::unpack_batched_output_planar_per_oc_tile(&got_u8, m, 1, true);
+                let first4: Vec<i32> = (0..4)
+                    .map(|r| {
+                        mxcc_quant::decode_a16_s8s8_lane(
+                            unp[r * 128] as i8,
+                            unp[r * 128 + 64] as i8,
+                        )
+                    })
+                    .collect();
+                assert_eq!(first4, vec![1, 2, 3, 4], "W{bits} M=128 batched {pass}");
+            }
+        }
+
+        // 2. Global8 W8/A16/O16 K=2048 N=512 across M in [64, 65, 96, 128] + odd/multi-block
+        // boundaries K in [1088, 2049, 6144] across W4 & W8, cold and warm.
+        let cases: &[(mxcc_target::CoreMode, u8, usize, usize, &[usize])] = &[
+            (
+                mxcc_target::CoreMode::Global8,
+                8,
+                2048,
+                512,
+                &[64, 65, 96, 128],
+            ),
+            (mxcc_target::CoreMode::Global8, 4, 2048, 512, &[65, 128]),
+            (mxcc_target::CoreMode::Single, 8, 1088, 64, &[65, 128]),
+            (mxcc_target::CoreMode::Single, 4, 1088, 64, &[128]),
+            (mxcc_target::CoreMode::Single, 8, 2049, 65, &[65, 128]),
+            (mxcc_target::CoreMode::Global8, 8, 6144, 512, &[65, 96, 128]),
+        ];
+        for &(mode, bits, k, n, ms) in cases {
+            let k_tiles = k.div_ceil(64);
+            let oc_tiles = n.div_ceil(64);
+            let mut w_q = vec![0i8; n * k];
+            let w_mod = if bits == 4 { 7i32 } else { 13i32 };
+            let w_off = if bits == 4 { 3i32 } else { 6i32 };
+            for j in 0..n {
+                for t in 0..k_tiles {
+                    let col = 64 * t + (j % 64);
+                    if col < k {
+                        w_q[j * k + col] = (((5 * j + 11 * t) as i32) % w_mod - w_off) as i8;
+                    }
+                }
+            }
+            let w_scales = vec![1.0f32; n];
+            let out_scales = vec![2.0f32; n];
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "a16_split_matrix",
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0,
+                out_scale: 2.0,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: mode,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            };
+            let dual = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                ms,
+                mxcc_target::BatchedGemmKnobs::default(),
+            )
+            .expect("compile split matrix");
+            assert!(mxcc_isa::validate_container(&dual).is_ok());
+
+            let max_m = *ms.last().unwrap();
+            let row_in = k_tiles * 128;
+            let row_out = oc_tiles * 128;
+            let mut all_in = vec![0i8; max_m * row_in];
+            for r in 0..max_m {
+                for i in 0..k {
+                    let v = ((3 * (r + 1) + 5 * (i / 64) + 13 * (i % 64)) as i32) % 9 - 4;
+                    let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v);
+                    let t = i / 64;
+                    let lane = i % 64;
+                    all_in[r * row_in + t * 128 + lane] = hi;
+                    all_in[r * row_in + t * 128 + 64 + lane] = lo;
+                }
+            }
+            let mut vm_dec = AriesVm::new(VmConfig::default()).unwrap();
+            let mut prog_dec = vm_dec.load_mxq_variant(&dual, 1).unwrap();
+            let mut dec_rows = Vec::with_capacity(max_m * row_out);
+            for r in 0..max_m {
+                let res = vm_dec
+                    .execute_loaded(&mut prog_dec, &[&all_in[r * row_in..(r + 1) * row_in]])
+                    .unwrap();
+                dec_rows.extend_from_slice(&res.outputs[0].data_i8);
+            }
+
+            for &m in ms {
+                let in_u8: Vec<u8> = all_in[..m * row_in].iter().map(|&b| b as u8).collect();
+                let packed_i8: Vec<i8> = mxcc_target::pack_batched_activations_planar_tile_major(
+                    &in_u8, m, k_tiles, true, 32,
+                )
+                .into_iter()
+                .map(|b| b as i8)
+                .collect();
+                let exp_u8: Vec<u8> = dec_rows[..m * row_out].iter().map(|&b| b as u8).collect();
+                let exp_planar: Vec<i8> =
+                    mxcc_target::pack_batched_output_planar_per_oc_tile(&exp_u8, m, oc_tiles, true)
+                        .into_iter()
+                        .map(|b| b as i8)
+                        .collect();
+                let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+                let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
+                for pass in ["cold", "warm"] {
+                    let res = vm_pre.execute_loaded(&mut prog_pre, &[&packed_i8]).unwrap();
+                    assert_eq!(
+                        res.outputs[0].data_i8, exp_planar,
+                        "mismatch mode={mode:?} W{bits} K={k} N={n} M={m} ({pass})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vm_load_mxq_variant_batched_planar_io_all_width_combos_aligned_and_partial() {
+        // 1. Exact review reproducer: W8 M=4 K=N=64, W[0,0]=1, first-column [1,2,3,4],
+        // verifying A8/O16, A16/O8, A8/O8, A16/O16 via public load_mxq_variant + execute_loaded.
+        for &(in_b, out_b) in &[(8u8, 16u8), (16, 8), (8, 8), (16, 16)] {
+            let (m, k, n) = (4usize, 64usize, 64usize);
+            let mut w_q = vec![0i8; n * k];
+            w_q[0] = 1;
+            let w_scales = vec![1.0f32; n];
+            let out_scales = vec![1.0f32; n];
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "vm_planar_small",
+                m: 1,
+                k,
+                n,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0,
+                out_scale: 1.0,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: mxcc_target::CoreMode::Single,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(in_b, out_b),
+            };
+            let dual = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &[m],
+                mxcc_target::BatchedGemmKnobs::default(),
+            )
+            .expect("compile small planar");
+
+            let in_tile_bytes = if in_b == 16 { 128 } else { 64 };
+            let mut row_in = vec![0u8; m * in_tile_bytes];
+            for r in 0..m {
+                let v = (r + 1) as i32;
+                if in_b == 16 {
+                    let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v);
+                    row_in[r * 128] = hi as u8;
+                    row_in[r * 128 + 64] = lo as u8;
+                } else {
+                    row_in[r * 64] = (v as i8) as u8;
+                }
+            }
+            let packed_i8: Vec<i8> = mxcc_target::pack_batched_activations_planar_tile_major(
+                &row_in,
+                m,
+                1,
+                in_b == 16,
+                32,
+            )
+            .into_iter()
+            .map(|b| b as i8)
+            .collect();
+
+            let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+            let mut prog = vm.load_mxq_variant(&dual, m).unwrap();
+            assert!(prog.batched_planar_io);
+            // Truncated input MUST be rejected cleanly.
+            assert!(vm.execute_loaded(&mut prog, &[&packed_i8[..64]]).is_err());
+
+            for pass in ["cold", "warm"] {
+                let res = vm.execute_loaded(&mut prog, &[&packed_i8]).unwrap();
+                let raw_u8: Vec<u8> = res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+                let unp = mxcc_target::unpack_batched_output_planar_per_oc_tile(
+                    &raw_u8,
+                    m,
+                    1,
+                    out_b == 16,
+                );
+                let got: Vec<i32> = (0..m)
+                    .map(|r| {
+                        if out_b == 16 {
+                            mxcc_quant::decode_a16_s8s8_lane(
+                                unp[r * 128] as i8,
+                                unp[r * 128 + 64] as i8,
+                            )
+                        } else {
+                            i32::from(unp[r * 64] as i8)
+                        }
+                    })
+                    .collect();
+                assert_eq!(got, vec![1, 2, 3, 4], "A{in_b}/O{out_b} {pass}");
+            }
+        }
+
+        // 2. All 8 (W4/W8) x (A8/A16) x (O8/O16) combos on aligned (128x128) and partial (65x65)
+        // tiles at M=4, cold & warm, through public load_mxq_variant + execute_loaded.
+        for &(k, n) in &[(128usize, 128usize), (65, 65)] {
+            let k_tiles = k.div_ceil(64);
+            let oc_tiles = n.div_ceil(64);
+            let m = 4usize;
+            for bits in [4u8, 8u8] {
+                let w_q: Vec<i8> = (0..n * k)
+                    .map(|i| {
+                        let m_val = if bits == 4 { 7i32 } else { 11i32 };
+                        let off = if bits == 4 { 3i32 } else { 5i32 };
+                        (((i * 19 + 5) as i32) % m_val - off) as i8
+                    })
+                    .collect();
+                let w_scales = vec![0.05f32; n];
+                let out_scales = vec![0.10f32; n];
+                for in_b in [8u8, 16u8] {
+                    for out_b in [8u8, 16u8] {
+                        let spec = mxcc_target::AriesGemmSpec {
+                            name: "vm_planar_8way",
+                            m: 1,
+                            k,
+                            n,
+                            bits,
+                            w_q: &w_q,
+                            w_scales: &w_scales,
+                            bias: None,
+                            in_scale: 0.04,
+                            out_scale: 0.10,
+                            out_scales: Some(&out_scales),
+                            mxq_version: 8,
+                            core_mode: mxcc_target::CoreMode::Single,
+                            knobs: mxcc_target::AriesGemmIsaKnobs::default()
+                                .with_act_bits(in_b, out_b),
+                        };
+                        let dual = mxcc_target::compile_aries_gemm_variants(
+                            &spec,
+                            &[m],
+                            mxcc_target::BatchedGemmKnobs::default(),
+                        )
+                        .expect("compile 8way");
+
+                        let in_tile_b = if in_b == 16 { 128 } else { 64 };
+                        let out_tile_b = if out_b == 16 { 128 } else { 64 };
+                        let row_in_pad = k_tiles * in_tile_b;
+                        let mut all_in_pad = vec![0u8; m * row_in_pad];
+                        let mut dec_inputs: Vec<Vec<i8>> = Vec::with_capacity(m);
+                        for r in 0..m {
+                            let mut log_row = vec![0i8; k];
+                            for i in 0..k {
+                                let v = ((r * 7 + i * 3 + 1) as i32 % 15) - 7;
+                                if in_b == 16 {
+                                    let (hi, lo) = mxcc_quant::encode_a16_s8s8_lane(v * 3);
+                                    let t = i / 64;
+                                    let lane = i % 64;
+                                    all_in_pad[r * row_in_pad + t * 128 + lane] = hi as u8;
+                                    all_in_pad[r * row_in_pad + t * 128 + 64 + lane] = lo as u8;
+                                } else {
+                                    all_in_pad[r * row_in_pad + i] = (v as i8) as u8;
+                                    log_row[i] = v as i8;
+                                }
+                            }
+                            if in_b == 16 {
+                                dec_inputs.push(
+                                    all_in_pad[r * row_in_pad..(r + 1) * row_in_pad]
+                                        .iter()
+                                        .map(|&b| b as i8)
+                                        .collect(),
+                                );
+                            } else {
+                                dec_inputs.push(log_row);
+                            }
+                        }
+
+                        // Reference: M independent decode runs -> pack padded output rows planar.
+                        let mut vm_dec = AriesVm::new(VmConfig::default()).unwrap();
+                        let mut prog_dec = vm_dec.load_mxq_variant(&dual, 1).unwrap();
+                        let row_out_pad = oc_tiles * out_tile_b;
+                        let mut dec_pad_u8 = vec![0u8; m * row_out_pad];
+                        for (r, inp) in dec_inputs.iter().enumerate() {
+                            let res = vm_dec.execute_loaded(&mut prog_dec, &[inp]).unwrap();
+                            for (idx, &b) in res.outputs[0].data_i8.iter().enumerate() {
+                                dec_pad_u8[r * row_out_pad + idx] = b as u8;
+                            }
+                        }
+                        let exp_planar: Vec<i8> =
+                            mxcc_target::pack_batched_output_planar_per_oc_tile(
+                                &dec_pad_u8,
+                                m,
+                                oc_tiles,
+                                out_b == 16,
+                            )
+                            .into_iter()
+                            .map(|b| b as i8)
+                            .collect();
+
+                        let packed_in_i8: Vec<i8> =
+                            mxcc_target::pack_batched_activations_planar_tile_major(
+                                &all_in_pad,
+                                m,
+                                k_tiles,
+                                in_b == 16,
+                                32,
+                            )
+                            .into_iter()
+                            .map(|b| b as i8)
+                            .collect();
+
+                        let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+                        let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
+                        for pass in ["cold", "warm"] {
+                            let res = vm_pre
+                                .execute_loaded(&mut prog_pre, &[&packed_in_i8])
+                                .unwrap();
+                            assert_eq!(
+                                res.outputs[0].data_i8, exp_planar,
+                                "8-way mismatch K={k} N={n} W{bits}A{in_b}O{out_b} ({pass})"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

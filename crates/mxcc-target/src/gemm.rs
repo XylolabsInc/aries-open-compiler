@@ -181,6 +181,15 @@ const ARIES_DDR_BANK_STRIDE: u64 = 1u64 << 32;
 pub const MAX_PARAM_OC_TILES_PER_CHUNK: usize = 128;
 /// Per-bank packed weight budget for `.mxqpack` chunk-safe GEMM subgraphs (`56 MiB` per DDR bank).
 pub const MAX_BANK_WEIGHT_BYTES: u64 = 56 * 1024 * 1024;
+/// Runtime `BankAllocator` DDR allocation alignment (`64 KiB`).
+pub const ARIES_DDR_ALLOC_ALIGN: u64 = 65_536;
+/// Fixed super-tile K-block count used by `pack_weights_aries_*` when `bank_interleave_fc` is true.
+const PACKED_WEIGHT_SUPER_TILE_K: u32 = 32;
+
+#[inline]
+fn align_up_u64(v: u64, align: u64) -> u64 {
+    v.div_ceil(align).saturating_mul(align)
+}
 
 /// Compute the exact emitted `(total_packed_bytes, max_single_bank_bytes, effective_mode)` for
 /// one `M = 1` GEMM subgraph `(oc, ic, bits)` under `requested_mode`, accounting for 64-channel
@@ -221,6 +230,120 @@ pub fn packed_weight_bank_budget(
     };
     let max_single_bank = (max_bank_tiles as u64).saturating_mul(oc_tile_bytes);
     (total_packed, max_single_bank, effective_mode)
+}
+
+/// Compute a conservative upper bound on the whole-resident `(total_resident_bytes,
+/// max_single_bank_resident_bytes, effective_mode)` for one GEMM subgraph `(oc, ic, bits)` under
+/// `requested_mode` with optional batched `prefill_rows`, including packed weights, aligned
+/// `0xFF44` parameters, all decode+prefill instruction streams on Bank 0, and `64 KiB` runtime
+/// `BankAllocator` rounding per active bank.
+pub fn packed_resident_bank_budget(
+    oc: usize,
+    ic: usize,
+    bits: u8,
+    requested_mode: CoreMode,
+    prefill_rows: &[usize],
+    knobs: AriesGemmIsaKnobs,
+) -> (u64, u64, CoreMode) {
+    let oc_tiles = align_up(oc.max(1), 64) / 64;
+    let k_tiles = align_up(ic.max(1), 64) / 64;
+    let tile_bytes: u64 = match bits {
+        2 => 1024,
+        4 => 2048,
+        _ => 4096,
+    };
+    let oc_tile_bytes = (k_tiles as u64).saturating_mul(tile_bytes);
+    let effective_mode = match requested_mode {
+        CoreMode::Global8 if oc_tiles >= 8 => CoreMode::Global8,
+        CoreMode::Global8 | CoreMode::Global4 if oc_tiles >= 4 => CoreMode::Global4,
+        _ => CoreMode::Single,
+    };
+
+    let p_chunk_max = knobs
+        .max_param_oc_tiles_per_chunk
+        .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
+    let last_chunk_off = ((oc_tiles.saturating_sub(1)) / p_chunk_max) * p_chunk_max * 512;
+    let min_p_bytes = (oc_tiles * 512).max(last_chunk_off + 4096);
+    let param_bytes = align_up_u64(min_p_bytes as u64, 4096);
+
+    let (bank_tiles, max_slice_tiles, n_local_cores, n_global_ctrls): (
+        [usize; 4],
+        usize,
+        u64,
+        u64,
+    ) = match effective_mode {
+        CoreMode::Single | CoreMode::Multi => ([oc_tiles, 0, 0, 0], oc_tiles, 1, 0),
+        CoreMode::Global4 => {
+            let slices = partition_oc_tiles(oc_tiles, 4);
+            let bt = [slices[0].1, slices[1].1, slices[2].1, slices[3].1];
+            let ms = bt.iter().copied().max().unwrap_or(0);
+            (bt, ms, 4, 1)
+        }
+        CoreMode::Global8 | CoreMode::All => {
+            let slices = partition_oc_tiles(oc_tiles, 8);
+            let bt = [
+                slices[0].1 + slices[1].1,
+                slices[2].1 + slices[3].1,
+                slices[4].1 + slices[5].1,
+                slices[6].1 + slices[7].1,
+            ];
+            let ms = slices.iter().map(|&(_, len)| len).max().unwrap_or(0);
+            (bt, ms, 8, 2)
+        }
+    };
+
+    // Estimate instruction bytes across decode (M=1) + every prefill variant (4 KiB-aligned per
+    // local/global blob, strictly bounding actual emitted stream sizes).
+    let in_tile_bytes = knobs.in_tile_bytes();
+    let mut total_inst_bytes = 0u64;
+    let k_tiles_u32 = (k_tiles as u32).max(1);
+    let mut variant_k_chunks: Vec<u64> = Vec::with_capacity(1 + prefill_rows.len());
+    variant_k_chunks.push(k_tiles.div_ceil(PACKED_WEIGHT_SUPER_TILE_K as usize).max(1) as u64);
+    for &m in prefill_rows {
+        if m > 1 {
+            let m_u32 = (m as u32).min(u32::from(u16::MAX));
+            let chunks = build_batched_k_chunks(
+                k_tiles_u32,
+                m_u32,
+                in_tile_bytes,
+                tile_bytes as u32,
+                knobs.max_k_tiles_per_super_chunk,
+            );
+            variant_k_chunks.push(chunks.len().max(1) as u64);
+        }
+    }
+    let param_reloads = max_slice_tiles.div_ceil(p_chunk_max) as u64;
+    for k_chunks in variant_k_chunks {
+        let core_words = 160u64
+            .saturating_add((max_slice_tiles as u64).saturating_mul(36 + k_chunks * 72))
+            .saturating_add(param_reloads.saturating_mul(32));
+        let common_len = align_up_u64(core_words.saturating_mul(8).max(4096), 4096);
+        let var_bytes = n_local_cores
+            .saturating_mul(common_len)
+            .saturating_add(n_global_ctrls.saturating_mul(4096));
+        total_inst_bytes = total_inst_bytes.saturating_add(var_bytes);
+    }
+
+    let n_active_banks = match effective_mode {
+        CoreMode::Single | CoreMode::Multi => 1,
+        CoreMode::Global4 | CoreMode::Global8 | CoreMode::All => 4,
+    };
+    let mut total_resident = 0u64;
+    let mut max_bank_resident = 0u64;
+    for (b, &tiles) in bank_tiles.iter().enumerate().take(n_active_banks) {
+        let w_aligned = align_up_u64((tiles as u64).saturating_mul(oc_tile_bytes), 4096);
+        let raw_span = if b == 0 {
+            w_aligned
+                .saturating_add(param_bytes)
+                .saturating_add(total_inst_bytes)
+        } else {
+            w_aligned
+        };
+        let alloc_span = align_up_u64(raw_span.max(ARIES_DDR_ALLOC_ALIGN), ARIES_DDR_ALLOC_ALIGN);
+        total_resident = total_resident.saturating_add(alloc_span);
+        max_bank_resident = max_bank_resident.max(alloc_span);
+    }
+    (total_resident, max_bank_resident, effective_mode)
 }
 
 struct GemmArena {
@@ -2491,11 +2614,17 @@ pub fn pack_batched_activations_parity_chunk_row(
     let expected = m_rows * k_tiles * tile_bytes;
     assert_eq!(row_major.len(), expected);
     let mut k_chunks = Vec::new();
-    let mut rem = k_tiles;
-    while rem > 0 {
-        let take = rem.min(super_lim.max(2));
-        k_chunks.push(take);
-        rem -= take;
+    let eff_lim = super_lim.clamp(2, PACKED_WEIGHT_SUPER_TILE_K as usize);
+    let mut pack_base = 0usize;
+    while pack_base < k_tiles {
+        let pack_len = (k_tiles - pack_base).min(PACKED_WEIGHT_SUPER_TILE_K as usize);
+        let mut sub_start = 0usize;
+        while sub_start < pack_len {
+            let take = (pack_len - sub_start).min(eff_lim);
+            k_chunks.push(take);
+            sub_start += take;
+        }
+        pack_base += pack_len;
     }
     let mut out = Vec::with_capacity(expected);
     for parity in 0..2usize {
@@ -2517,6 +2646,75 @@ pub fn pack_batched_activations_parity_chunk_row(
     out
 }
 
+/// One execution K-chunk paired cleanly against `pack_weights_aries_*`'s fixed 32-tile packed
+/// super-tile layout (`[even_0..pack_even, odd_0..pack_odd]`).
+#[derive(Clone, Copy, Debug)]
+struct BatchedKChunk {
+    chunk_tiles: u32,
+    even_tiles: u32,
+    odd_tiles: u32,
+    /// Relative byte offset from `r34` (current 32-tile packed block base) to even weight tiles.
+    even_w_rel_bytes: u32,
+    /// Relative byte offset from `r34` to odd weight tiles (unused when `odd_tiles == 0`).
+    odd_w_rel_bytes: u32,
+    /// When `true` (`odd_tiles > 0` and split inside a 32-tile packed block), even and odd weight
+    /// runs are non-adjacent in DDR and must be loaded with two Weight DMAs into Weight SRAM.
+    split_weight_dma: bool,
+    /// Bytes to advance `r34` after this chunk (`pack_len * tile_bytes` on the last sub-chunk of
+    /// each 32-tile packed block, `0` on earlier sub-chunks of the same packed block).
+    advance_w_bytes: u32,
+}
+
+fn build_batched_k_chunks(
+    k_tiles: u32,
+    m_rows: u32,
+    in_tile_bytes: u32,
+    tile_bytes: u32,
+    max_k_tiles_per_super_chunk: usize,
+) -> Vec<BatchedKChunk> {
+    let pack_lim = PACKED_WEIGHT_SUPER_TILE_K;
+    let sub_lim = batched_super_chunk_lim(
+        m_rows,
+        in_tile_bytes,
+        max_k_tiles_per_super_chunk.min(pack_lim as usize),
+    )
+    .min(pack_lim);
+    let mut chunks = Vec::new();
+    let mut pack_base = 0u32;
+    while pack_base < k_tiles {
+        let pack_len = (k_tiles - pack_base).min(pack_lim);
+        let pack_even = pack_len.div_ceil(2);
+        let mut sub_start = 0u32;
+        while sub_start < pack_len {
+            let sub_len = (pack_len - sub_start).min(sub_lim);
+            let even_tiles = sub_len.div_ceil(2);
+            let odd_tiles = sub_len - even_tiles;
+            let even_w_rel_bytes = (sub_start / 2) * tile_bytes;
+            let odd_w_rel_bytes = (pack_even + sub_start / 2) * tile_bytes;
+            let split_weight_dma =
+                odd_tiles > 0 && odd_w_rel_bytes != even_w_rel_bytes + even_tiles * tile_bytes;
+            let is_last_in_pack = sub_start + sub_len == pack_len;
+            let advance_w_bytes = if is_last_in_pack {
+                pack_len * tile_bytes
+            } else {
+                0
+            };
+            chunks.push(BatchedKChunk {
+                chunk_tiles: sub_len,
+                even_tiles,
+                odd_tiles,
+                even_w_rel_bytes,
+                odd_w_rel_bytes,
+                split_weight_dma,
+                advance_w_bytes,
+            });
+            sub_start += sub_len;
+        }
+        pack_base += pack_len;
+    }
+    chunks
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_one_oc_tile_step_batched(
     insts: &mut Vec<Instruction>,
@@ -2526,7 +2724,7 @@ fn emit_one_oc_tile_step_batched(
     out_addr: u64,
     m_rows: u32,
     k_tiles: u32,
-    k_chunks: &[u32],
+    k_chunks: &[BatchedKChunk],
     even_total_bytes: u32,
     act_reload_per_chunk: bool,
     bits: u8,
@@ -2568,12 +2766,12 @@ fn emit_one_oc_tile_step_batched(
     let mut act_off_a = 0u32;
     let mut act_off_b = 0u32;
 
-    for (ci, &chunk_tiles) in k_chunks.iter().enumerate() {
+    for (ci, &chunk) in k_chunks.iter().enumerate() {
         let is_first_chunk = ci == 0;
         let is_last_chunk = ci + 1 == k_chunks.len();
-        let even_tiles = chunk_tiles.div_ceil(2);
-        let odd_tiles = chunk_tiles - even_tiles;
-        let chunk_w_bytes = chunk_tiles * tile_bytes;
+        let chunk_tiles = chunk.chunk_tiles;
+        let even_tiles = chunk.even_tiles;
+        let odd_tiles = chunk.odd_tiles;
         let even_w_bytes = even_tiles * tile_bytes;
         let slice_bytes_a = m_rows * even_tiles * in_tile_bytes;
         let slice_bytes_b = m_rows * odd_tiles * in_tile_bytes;
@@ -2591,43 +2789,123 @@ fn emit_one_oc_tile_step_batched(
         };
 
         let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
-        insts.push(Instruction::movi_pair(
-            41,
-            42,
-            chunk_tiles as u16,
-            tile_bytes as u16,
-        ));
-        insts.push(Instruction::movi(43, w_sram_dst));
-        if is_global {
-            insts.push(Instruction::dep_first(
-                0x0,
-                0,
-                0x0800 | DEP_DMA_SYS_LOAD,
-                DEP_DMA_SYS_LOAD | DEP_MAC1,
+        if !chunk.split_weight_dma {
+            let src_reg = if chunk.even_w_rel_bytes == 0 {
+                34
+            } else {
+                insts.push(Instruction::alu_add_imm(47, 34, chunk.even_w_rel_bytes));
+                47
+            };
+            insts.push(Instruction::movi_pair(
+                41,
+                42,
+                chunk_tiles as u16,
+                tile_bytes as u16,
             ));
-            let w_dma = insts.len();
-            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
-            patches.dma_load(w_addr, w_dma);
-            insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
-            insts.push(Instruction::dep_first(
-                0x0,
-                0,
-                DEP_DMA_SYS_LOAD | DEP_MAC1,
-                0x0800 | DEP_DMA_SYS_LOAD,
-            ));
-            insts.push(Instruction::dma_sync(1));
+            insts.push(Instruction::movi(43, w_sram_dst));
+            if is_global {
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    0x0800 | DEP_DMA_SYS_LOAD,
+                    DEP_DMA_SYS_LOAD | DEP_MAC1,
+                ));
+                let w_dma = insts.len();
+                insts.push(Instruction::dma_load_1d_bank(
+                    src_reg, 43, 41, 42, w_bank_src,
+                ));
+                patches.dma_load(w_addr, w_dma);
+                insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_DMA_SYS_LOAD | DEP_MAC1,
+                    0x0800 | DEP_DMA_SYS_LOAD,
+                ));
+                insts.push(Instruction::dma_sync(1));
+            } else {
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_DMA_SYS_LOAD | DEP_MAC1,
+                    DEP_DMA_SYS_LOAD | DEP_MAC1,
+                ));
+                let w_dma = insts.len();
+                insts.push(Instruction::dma_load_1d_bank(
+                    src_reg, 43, 41, 42, w_bank_src,
+                ));
+                patches.dma_load(w_addr, w_dma);
+            }
         } else {
+            // Activation reload split inside a 32-tile packed weight block: load the even weight
+            // run into Weight SRAM `[0..even_w_bytes)` and the matching odd weight run into
+            // `[even_w_bytes..chunk_tiles*tile_bytes)` so shared decode weights stay untouched.
+            let even_src = if chunk.even_w_rel_bytes == 0 {
+                34
+            } else {
+                insts.push(Instruction::alu_add_imm(47, 34, chunk.even_w_rel_bytes));
+                47
+            };
+            insts.push(Instruction::movi_pair(
+                41,
+                42,
+                even_tiles as u16,
+                tile_bytes as u16,
+            ));
+            insts.push(Instruction::movi(43, w_sram_dst));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
-                DEP_DMA_SYS_LOAD | DEP_MAC1,
+                DEP_DMA_SYS_LOAD,
                 DEP_DMA_SYS_LOAD | DEP_MAC1,
             ));
-            let w_dma = insts.len();
-            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
-            patches.dma_load(w_addr, w_dma);
+            let w_dma_e = insts.len();
+            insts.push(Instruction::dma_load_1d_bank(
+                even_src, 43, 41, 42, w_bank_src,
+            ));
+            patches.dma_load(w_addr, w_dma_e);
+
+            insts.push(Instruction::alu_add_imm(47, 34, chunk.odd_w_rel_bytes));
+            insts.push(Instruction::movi_pair(
+                41,
+                42,
+                odd_tiles as u16,
+                tile_bytes as u16,
+            ));
+            insts.push(Instruction::movi(43, w_sram_dst + even_w_bytes));
+            if is_global {
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    0x0800 | DEP_DMA_SYS_LOAD,
+                    DEP_DMA_SYS_LOAD,
+                ));
+                let w_dma_o = insts.len();
+                insts.push(Instruction::dma_load_1d_bank(47, 43, 41, 42, w_bank_src));
+                patches.dma_load(w_addr, w_dma_o);
+                insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_DMA_SYS_LOAD | DEP_MAC1,
+                    0x0800 | DEP_DMA_SYS_LOAD,
+                ));
+                insts.push(Instruction::dma_sync(1));
+            } else {
+                insts.push(Instruction::dep_first(
+                    0x0,
+                    0,
+                    DEP_DMA_SYS_LOAD | DEP_MAC1,
+                    DEP_DMA_SYS_LOAD,
+                ));
+                let w_dma_o = insts.len();
+                insts.push(Instruction::dma_load_1d_bank(47, 43, 41, 42, w_bank_src));
+                patches.dma_load(w_addr, w_dma_o);
+            }
         }
-        insts.push(Instruction::alu_add_imm(34, 34, chunk_w_bytes));
+        if chunk.advance_w_bytes > 0 {
+            insts.push(Instruction::alu_add_imm(34, 34, chunk.advance_w_bytes));
+        }
 
         // Optional K-chunk ActSRAM reload for Pass A (when total activations > 128 KiB/slot)
         if act_reload_per_chunk {
@@ -2967,15 +3245,14 @@ fn emit_general_gemm_batched_body(
         SRAM_ACT_1B
     };
 
-    let super_lim =
-        batched_super_chunk_lim(m_rows, in_tile_bytes, knobs.max_k_tiles_per_super_chunk);
-    let mut k_chunks = Vec::new();
-    let mut rem_k = k_tiles;
-    while rem_k > 0 {
-        let take = rem_k.min(super_lim);
-        k_chunks.push(take);
-        rem_k -= take;
-    }
+    let (tile_bytes, _, _) = gemm_weight_mode(bits, knobs);
+    let k_chunks = build_batched_k_chunks(
+        k_tiles,
+        m_rows,
+        in_tile_bytes,
+        tile_bytes,
+        knobs.max_k_tiles_per_super_chunk,
+    );
 
     let even_total_bytes = m_rows * total_even_k * in_tile_bytes;
     let act_reload_per_chunk = even_total_bytes > MAX_ACTSRAM_SLOT_BYTES;
@@ -6086,5 +6363,67 @@ mod tests {
             vars[2]["k_super_lim"], 16,
             "M=128 A16 must clamp k_super_lim from 32 down to 16 tiles for 128 KiB ActSRAM slot"
         );
+    }
+
+    #[test]
+    fn a16_split_weight_dma_streams_pass_fifo_scoreboard_cold_and_warm() {
+        use crate::probes_p2::verify_probe_scoreboard;
+        use mxcc_isa::{decode_stream, validate_container};
+
+        for &(mode, k, n, m) in &[
+            (CoreMode::Single, 1088usize, 64usize, 128usize),
+            (CoreMode::Single, 2048, 64, 65),
+            (CoreMode::Global8, 2048, 512, 96),
+            (CoreMode::Global8, 6144, 512, 128),
+        ] {
+            let w_q = vec![1i8; n * k];
+            let w_scales = vec![0.02f32; n];
+            let out_scales = vec![0.05f32; n];
+            let spec = AriesGemmSpec {
+                name: "split_weight_sb",
+                m: 1,
+                k,
+                n,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 0.01,
+                out_scale: 0.05,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: mode,
+                knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            };
+            let dual = compile_aries_gemm_variants(&spec, &[m], BatchedGemmKnobs::default())
+                .expect("compile split weight");
+            let rep = validate_container(&dual);
+            assert!(
+                rep.is_ok(),
+                "validate failed for {mode:?} K={k} N={n} M={m}: {:?}",
+                rep.findings
+            );
+            if let TailSection::V8InbIvg { inb, .. } = &dual.bundles[0].tail {
+                let mut checked_streams = 0usize;
+                for entry in inb {
+                    if entry.variant_id == 1 && entry.blob.kind == BlobKind::Instructions {
+                        let insts = decode_stream(&entry.blob.data).expect("decode_stream");
+                        let is_global = insts
+                            .iter()
+                            .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
+                        verify_probe_scoreboard(&insts, 8, false, is_global).unwrap_or_else(|e| {
+                            panic!("cold scoreboard failed {mode:?} K={k} N={n} M={m}: {e}")
+                        });
+                        verify_probe_scoreboard(&insts, 0, true, is_global).unwrap_or_else(|e| {
+                            panic!("warm scoreboard failed {mode:?} K={k} N={n} M={m}: {e}")
+                        });
+                        checked_streams += 1;
+                    }
+                }
+                assert!(checked_streams > 0);
+            } else {
+                panic!("expected MXQv8 tail");
+            }
+        }
     }
 }

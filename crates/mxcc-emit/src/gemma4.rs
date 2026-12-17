@@ -1922,8 +1922,42 @@ fn effective_bits_for_gemma4(opts: &CompileLlmOptions, layer: Option<usize>, rol
 }
 
 /// Return true iff every OC shard produced by `partition_oc_shards(oc, n_shards)` fits within the
-/// per-bank (`56 MiB`) and total packed weight budget under `core_mode` (accounting for 64-tile
-/// padding, Global8 adjacent-core bank pairing, and Global4/Single fallbacks).
+/// whole-resident per-bank (`56 MiB`) and aggregate (`224 MiB` for 4-bank Global4/Global8, `56 MiB`
+/// for Single) DDR budget under `core_mode`, including packed weights, aligned parameters, all
+/// decode+prefill variant instruction streams, and `64 KiB` runtime `BankAllocator` rounding.
+pub(crate) fn shards_fit_resident_budget(
+    oc: usize,
+    ic: usize,
+    bits: u8,
+    n_shards: usize,
+    core_mode: CoreMode,
+    prefill_rows: &[usize],
+    knobs: mxcc_target::AriesGemmIsaKnobs,
+) -> bool {
+    let ranges = partition_oc_shards(oc, n_shards);
+    for &(_, shard_oc) in &ranges {
+        let (total_resident, max_bank, eff_mode) = mxcc_target::packed_resident_bank_budget(
+            shard_oc,
+            ic,
+            bits,
+            core_mode,
+            prefill_rows,
+            knobs,
+        );
+        let max_total = match eff_mode {
+            CoreMode::Global4 | CoreMode::Global8 | CoreMode::All => {
+                4 * mxcc_target::MAX_BANK_WEIGHT_BYTES
+            }
+            CoreMode::Single | CoreMode::Multi => mxcc_target::MAX_BANK_WEIGHT_BYTES,
+        };
+        if max_bank > mxcc_target::MAX_BANK_WEIGHT_BYTES || total_resident > max_total {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(dead_code)]
 pub(crate) fn shards_fit_bank_budget(
     oc: usize,
     ic: usize,
@@ -1931,33 +1965,31 @@ pub(crate) fn shards_fit_bank_budget(
     n_shards: usize,
     core_mode: CoreMode,
 ) -> bool {
-    let ranges = partition_oc_shards(oc, n_shards);
-    for &(_, shard_oc) in &ranges {
-        let (total_packed, max_bank, eff_mode) =
-            mxcc_target::packed_weight_bank_budget(shard_oc, ic, bits, core_mode);
-        let max_total = match eff_mode {
-            CoreMode::Global4 | CoreMode::Global8 | CoreMode::All => {
-                4 * mxcc_target::MAX_BANK_WEIGHT_BYTES
-            }
-            CoreMode::Single | CoreMode::Multi => mxcc_target::MAX_BANK_WEIGHT_BYTES,
-        };
-        if max_bank > mxcc_target::MAX_BANK_WEIGHT_BYTES || total_packed > max_total {
-            return false;
-        }
-    }
-    true
+    shards_fit_resident_budget(
+        oc,
+        ic,
+        bits,
+        n_shards,
+        core_mode,
+        &[],
+        mxcc_target::AriesGemmIsaKnobs::default(),
+    )
 }
 
 /// Compute tile-safe and chunk-safe OC shard count for a projection, enforcing the exact `56 MiB`
-/// per-bank packed weight budget (and `224 MiB` total for 4-bank Global4/Global8) across every
-/// emitted shard, including Global4/Single fallbacks. Returns `Err` if no valid tile partition fits.
-pub(crate) fn compute_shard_count_for_mode_checked(
+/// per-bank whole-resident DDR budget (and `224 MiB` total for 4-bank Global4/Global8) across
+/// every emitted shard, including packed weights, aligned parameters, all decode+prefill variant
+/// instruction streams, and `64 KiB` runtime allocation rounding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_shard_count_for_mode_resident_checked(
     oc: usize,
     ic: usize,
     bits: u8,
     oc_shards: usize,
     is_lm_head: bool,
     core_mode: CoreMode,
+    prefill_rows: &[usize],
+    knobs: mxcc_target::AriesGemmIsaKnobs,
 ) -> Result<usize> {
     let max_tiles = oc.div_ceil(64).max(1);
     let weight_bytes = ((oc as u64) * (ic as u64) * u64::from(bits)) / 8;
@@ -1970,8 +2002,8 @@ pub(crate) fn compute_shard_count_for_mode_checked(
             (weight_bytes.div_ceil(4 * mxcc_target::MAX_BANK_WEIGHT_BYTES) as usize).max(1);
         base.max(min_for_chunk).min(max_global_shards).max(1)
     } else {
-        // Preserve the legacy Single/Multi partition whenever its packed layout already fits the
-        // 56 MiB per-bank weight budget.
+        // Preserve the legacy Single/Multi partition whenever its whole-resident layout fits the
+        // 56 MiB per-bank budget.
         let legacy_max_tiles = (oc / 64).max(1);
         let legacy_base = oc_shards.max(1).min(legacy_max_tiles);
         let min_for_chunk =
@@ -1982,7 +2014,15 @@ pub(crate) fn compute_shard_count_for_mode_checked(
             legacy_base.max(min_for_chunk)
         };
         let legacy_candidate = legacy_target.min(legacy_max_tiles).max(1);
-        if shards_fit_bank_budget(oc, ic, bits, legacy_candidate, core_mode) {
+        if shards_fit_resident_budget(
+            oc,
+            ic,
+            bits,
+            legacy_candidate,
+            core_mode,
+            prefill_rows,
+            knobs,
+        ) {
             return Ok(legacy_candidate);
         }
         let base = oc_shards.max(1).min(max_tiles);
@@ -1994,7 +2034,7 @@ pub(crate) fn compute_shard_count_for_mode_checked(
         target.min(max_tiles).max(1)
     };
 
-    if shards_fit_bank_budget(oc, ic, bits, candidate, core_mode) {
+    if shards_fit_resident_budget(oc, ic, bits, candidate, core_mode, prefill_rows, knobs) {
         return Ok(candidate);
     }
 
@@ -2004,7 +2044,7 @@ pub(crate) fn compute_shard_count_for_mode_checked(
         if base > 1 {
             let mut mult = candidate.div_ceil(base) * base;
             while mult <= max_tiles {
-                if shards_fit_bank_budget(oc, ic, bits, mult, core_mode) {
+                if shards_fit_resident_budget(oc, ic, bits, mult, core_mode, prefill_rows, knobs) {
                     return Ok(mult);
                 }
                 mult = mult.saturating_add(base);
@@ -2014,14 +2054,35 @@ pub(crate) fn compute_shard_count_for_mode_checked(
 
     while candidate < max_tiles {
         candidate += 1;
-        if shards_fit_bank_budget(oc, ic, bits, candidate, core_mode) {
+        if shards_fit_resident_budget(oc, ic, bits, candidate, core_mode, prefill_rows, knobs) {
             return Ok(candidate);
         }
     }
     Err(EmitError::Other(format!(
-        "projection ({oc}x{ic}, W{bits}, mode={core_mode:?}) cannot satisfy {} MiB per-bank packed weight budget even at {max_tiles} shards",
+        "projection ({oc}x{ic}, W{bits}, mode={core_mode:?}) cannot satisfy {} MiB per-bank whole-resident budget even at {max_tiles} shards",
         mxcc_target::MAX_BANK_WEIGHT_BYTES / (1024 * 1024)
     )))
+}
+
+#[allow(dead_code)]
+pub(crate) fn compute_shard_count_for_mode_checked(
+    oc: usize,
+    ic: usize,
+    bits: u8,
+    oc_shards: usize,
+    is_lm_head: bool,
+    core_mode: CoreMode,
+) -> Result<usize> {
+    compute_shard_count_for_mode_resident_checked(
+        oc,
+        ic,
+        bits,
+        oc_shards,
+        is_lm_head,
+        core_mode,
+        &[],
+        mxcc_target::AriesGemmIsaKnobs::default(),
+    )
 }
 
 /// Compute tile-safe and chunk-safe OC shard count for a Single-mode projection.
@@ -2249,13 +2310,22 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         };
         drop(w_f32);
 
-        let n_shards = compute_shard_count_for_mode_checked(
+        let emit_batched = opts.prefill_batch > 1 && !is_lm_head;
+        let prefill_rows_slice: &[usize] = if emit_batched {
+            std::slice::from_ref(&opts.prefill_batch)
+        } else {
+            &[]
+        };
+        let proj_knobs = opts.knobs.with_act_bits(in_act_bits, out_act_bits);
+        let n_shards = compute_shard_count_for_mode_resident_checked(
             oc,
             ic,
             bits,
             oc_shards,
             is_lm_head,
             opts.core_mode,
+            prefill_rows_slice,
+            proj_knobs,
         )?;
         let shard_ranges = partition_oc_shards(oc, n_shards);
         let is_sharded = shard_ranges.len() > 1;
@@ -2272,7 +2342,6 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 .and_then(|v| v.first().copied())
                 .unwrap_or(fallback_out_scale);
 
-            let emit_batched = opts.prefill_batch > 1 && !is_lm_head;
             if emit_batched {
                 builder.require_batched_gemm();
             }
@@ -4665,10 +4734,65 @@ mod tests {
 
     #[test]
     fn shard_count_enforces_packed_and_max_bank_budget_on_counterexamples() {
-        // Exact 224 MiB / 56 MiB-per-bank boundary fits in 1 Global8 shard.
+        // Distinction test: at 28,672 x 8,192 W8 Global8, packed weights alone are exactly
+        // 224 MiB (56 MiB/bank), whereas whole-resident allocation (weights + params +
+        // decode/prefill instructions + 64 KiB rounding) exceeds 56 MiB on Bank 0 and 224 MiB
+        // total, so resident-aware shard selection MUST split to 2 shards.
+        let (w_total, w_max_bank, w_mode) =
+            mxcc_target::packed_weight_bank_budget(28_672, 8_192, 8, CoreMode::Global8);
+        assert_eq!(w_total, 4 * mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        assert_eq!(w_max_bank, mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        assert_eq!(w_mode, CoreMode::Global8);
+
+        let a16_knobs = mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16);
+        let (res_total_1, res_bank_1, _) = mxcc_target::packed_resident_bank_budget(
+            28_672,
+            8_192,
+            8,
+            CoreMode::Global8,
+            &[64],
+            a16_knobs,
+        );
+        assert!(res_bank_1 > mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        assert!(res_total_1 > 4 * mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        let s_res = compute_shard_count_for_mode_resident_checked(
+            28_672,
+            8_192,
+            8,
+            1,
+            false,
+            CoreMode::Global8,
+            &[64],
+            a16_knobs,
+        )
+        .unwrap();
+        assert_eq!(s_res, 2);
+        for &(_, len) in &partition_oc_shards(28_672, s_res) {
+            let (rtot, rbank, _) = mxcc_target::packed_resident_bank_budget(
+                len,
+                8_192,
+                8,
+                CoreMode::Global8,
+                &[64],
+                a16_knobs,
+            );
+            assert!(rbank <= mxcc_target::MAX_BANK_WEIGHT_BYTES);
+            assert!(rtot <= 4 * mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        }
+        // One step smaller (26,624 x 8,192 W8 Global8) leaves headroom for params + insts + 64 KiB
+        // rounding and still fits cleanly in 1 shard.
         assert_eq!(
-            compute_shard_count_for_mode_checked(28_672, 8_192, 8, 1, false, CoreMode::Global8)
-                .unwrap(),
+            compute_shard_count_for_mode_resident_checked(
+                26_624,
+                8_192,
+                8,
+                1,
+                false,
+                CoreMode::Global8,
+                &[64],
+                a16_knobs,
+            )
+            .unwrap(),
             1
         );
         // Padding counterexample: logical < 224 MiB, packed = 225.75 MiB, max bank = 56.4375 MiB -> must split to 2.

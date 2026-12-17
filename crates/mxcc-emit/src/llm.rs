@@ -3042,18 +3042,34 @@ pub fn compile_llama_to_mxqpack_calibrated(
         };
         drop(w_f32);
 
+        let emit_batched = opts.prefill_batch > 1 && role != "lm_head";
+        let prefill_rows_slice: &[usize] = if emit_batched {
+            std::slice::from_ref(&opts.prefill_batch)
+        } else {
+            &[]
+        };
+        let proj_knobs = opts.knobs.with_act_bits(in_act_bits, out_act_bits);
         let shard_ranges = if matches!(opts.core_mode, CoreMode::Single | CoreMode::Multi)
-            && crate::gemma4::shards_fit_bank_budget(oc, ic, bits, oc_shards, opts.core_mode)
-        {
+            && crate::gemma4::shards_fit_resident_budget(
+                oc,
+                ic,
+                bits,
+                oc_shards,
+                opts.core_mode,
+                prefill_rows_slice,
+                proj_knobs,
+            ) {
             partition_oc_shards(oc, oc_shards)
         } else {
-            let effective_shards = crate::gemma4::compute_shard_count_for_mode_checked(
+            let effective_shards = crate::gemma4::compute_shard_count_for_mode_resident_checked(
                 oc,
                 ic,
                 bits,
                 oc_shards,
                 role == "lm_head",
                 opts.core_mode,
+                prefill_rows_slice,
+                proj_knobs,
             )?;
             partition_oc_shards(oc, effective_shards)
         };
@@ -3071,7 +3087,6 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 .and_then(|v| v.first().copied())
                 .unwrap_or(fallback_out_scale);
 
-            let emit_batched = opts.prefill_batch > 1 && role != "lm_head";
             if emit_batched {
                 builder.require_batched_gemm();
             }

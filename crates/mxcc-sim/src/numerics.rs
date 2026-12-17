@@ -673,4 +673,20 @@ mod tests {
         );
         assert_eq!(MacWeightFormat::decode_reg6(0xC000), None);
     }
+
+    #[test]
+    fn rounded_div_i8_half_up_matches_silicon_signed_ties() {
+        // Live MLA100 O8 post-MAC silicon (g2_01..g2_04, g2_13) rounds exact halves toward +inf
+        // (matching `aries-open-runtime` CpuSim): [-1, -3, 1, 3] / 2 -> [0, -1, 1, 2].
+        let got: Vec<i8> = [-1i128, -3, 1, 3]
+            .into_iter()
+            .map(|n| rounded_div_i8_half_up(n, 2))
+            .collect();
+        assert_eq!(got, vec![0, -1, 1, 2]);
+        assert_eq!(rounded_div_i8_half_up(-255, 2), -127);
+        assert_eq!(rounded_div_i8_half_up(-257, 2), -128);
+        assert_eq!(rounded_div_i8_half_up(-999, 2), -128);
+        assert_eq!(rounded_div_i8_half_up(253, 2), 127);
+        assert_eq!(rounded_div_i8_half_up(999, 2), 127);
+    }
 }
