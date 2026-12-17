@@ -57,12 +57,25 @@ fn default_conv_k() -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, tag = "rope_type", rename = "llama3")]
 pub struct Llama3RopeScaling {
     pub factor: f64,
     pub low_freq_factor: f64,
     pub high_freq_factor: f64,
+    #[serde(serialize_with = "serialize_rope_context_length")]
     pub original_max_position_embeddings: f64,
+}
+
+fn serialize_rope_context_length<S: serde::Serializer>(
+    length: &f64,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    // Hugging Face expects an integer context length. Preserve legacy fractional values.
+    if (0.0..u64::MAX as f64).contains(length) && length.fract() == 0.0 {
+        serializer.serialize_u64(*length as u64)
+    } else {
+        serializer.serialize_f64(*length)
+    }
 }
 
 impl Default for Llama3RopeScaling {
@@ -93,7 +106,12 @@ pub struct LlamaConfig {
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     pub rope_theta: f64,
-    #[serde(default)]
+    #[serde(
+        default,
+        rename = "rope_scaling",
+        alias = "llama3_rope_scaling",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub llama3_rope_scaling: Option<Llama3RopeScaling>,
     #[serde(default = "default_partial_rotary")]
     pub partial_rotary_factor: f64,
@@ -395,7 +413,11 @@ impl LlamaConfig {
             .or_else(|| top.get("bos_token_id"))
             .and_then(serde_json::Value::as_u64)
             .map(|x| x as u32);
-        let eos_val = v.get("eos_token_id").or_else(|| top.get("eos_token_id"));
+        let eos_val = v
+            .get("eos_token_id")
+            .or_else(|| top.get("eos_token_id"))
+            .or_else(|| v.get("eos_token_ids"))
+            .or_else(|| top.get("eos_token_ids"));
         let eos_token_ids = match eos_val {
             Some(serde_json::Value::Number(n)) => {
                 n.as_u64().map(|x| x as u32).into_iter().collect()
@@ -1374,10 +1396,10 @@ pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
 }
 
 fn llama3_inv_freq(rope_theta: f64, exponent: f64, scaling: &Llama3RopeScaling) -> f32 {
-    // Round the power before taking its reciprocal, as Transformers does with FP32 tensors.
+    // Match PyTorch's FP32 rounding of the power and its scalar-over-tensor divisions.
     let theta = f64::from(rope_theta as f32);
-    let base_inv = 1.0_f32 / theta.powf(f64::from(exponent as f32)) as f32;
-    let wavelen = std::f32::consts::TAU / base_inv;
+    let base_inv = (theta.powf(f64::from(exponent as f32)) as f32).recip();
+    let wavelen = std::f32::consts::TAU * base_inv.recip();
     let low_wavelen = (scaling.original_max_position_embeddings / scaling.low_freq_factor) as f32;
     let high_wavelen = (scaling.original_max_position_embeddings / scaling.high_freq_factor) as f32;
     let factor = scaling.factor as f32;
@@ -1386,7 +1408,7 @@ fn llama3_inv_freq(rope_theta: f64, exponent: f64, scaling: &Llama3RopeScaling) 
     } else if wavelen > low_wavelen {
         base_inv / factor
     } else {
-        let smooth = (scaling.original_max_position_embeddings as f32 / wavelen
+        let smooth = (scaling.original_max_position_embeddings as f32 * wavelen.recip()
             - scaling.low_freq_factor as f32)
             / (scaling.high_freq_factor - scaling.low_freq_factor) as f32;
         (1.0 - smooth) * base_inv / factor + smooth * base_inv
@@ -1819,6 +1841,72 @@ pub(crate) fn decode_host_tensor_f32(raw: &[u8], dtype: Option<HostTensorDtype>)
     }
 }
 
+fn load_optional_pack_host_tensor(
+    reader: &MxqPackReader<'_>,
+    name: &str,
+) -> Result<Option<Vec<f32>>> {
+    let Some(meta) = reader.manifest.entries.iter().find(|e| e.name == name) else {
+        return Ok(None);
+    };
+    let raw = reader
+        .read_entry(name)
+        .map_err(|e| EmitError::Other(e.to_string()))?;
+    Ok(Some(decode_host_tensor_f32(&raw, meta.dtype)))
+}
+
+fn load_pack_hadamard_max_block(reader: &MxqPackReader<'_>) -> Result<usize> {
+    let Some(values) = load_optional_pack_host_tensor(reader, "hadamard_max_block")? else {
+        return Ok(0);
+    };
+    let [value] = values.as_slice() else {
+        return Err(EmitError::Other(
+            "hadamard_max_block must contain one value".into(),
+        ));
+    };
+    const MAX_BLOCK: f32 = (1_u32 << 30) as f32;
+    if !(0.0..=MAX_BLOCK).contains(value) {
+        return Err(EmitError::Other(format!(
+            "invalid hadamard_max_block {value}, expected a finite value in 0..={MAX_BLOCK}"
+        )));
+    }
+    Ok(value.round() as usize)
+}
+
+fn embed_token_rows(
+    embed: &[f32],
+    vocab: usize,
+    hidden_size: usize,
+    token_ids: impl Iterator<Item = usize>,
+) -> Result<Vec<Vec<f32>>> {
+    if vocab == 0 || hidden_size == 0 {
+        return Err(EmitError::Other(format!(
+            "embed_tokens requires positive vocab_size and hidden_size, got {vocab} and {hidden_size}"
+        )));
+    }
+    let expected_len = vocab.checked_mul(hidden_size).ok_or_else(|| {
+        EmitError::Other(format!(
+            "embed_tokens size overflows for vocab_size {vocab} and hidden_size {hidden_size}"
+        ))
+    })?;
+    if embed.len() != expected_len {
+        return Err(EmitError::Other(format!(
+            "embed_tokens has {} values, expected {expected_len}",
+            embed.len()
+        )));
+    }
+    token_ids
+        .map(|tid| {
+            if tid >= vocab {
+                return Err(EmitError::Other(format!(
+                    "token id {tid} out of range for vocab_size {vocab}"
+                )));
+            }
+            let start = tid * hidden_size;
+            Ok(embed[start..start + hidden_size].to_vec())
+        })
+        .collect()
+}
+
 /// Per-token logits and per-projection `(in_scale, out_scale)` calibration bounds.
 pub type LlamaCalibResult = (Vec<Vec<f32>>, BTreeMap<String, (f32, f32)>);
 
@@ -1938,18 +2026,15 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
         .min(cfg.num_hidden_layers);
     let (_, embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
 
-    let mut chunk_lens = Vec::with_capacity(chunks.len());
-    let mut total_tok = 0usize;
-    let mut h_states: Vec<Vec<f32>> = Vec::new();
-    for ch in chunks {
-        chunk_lens.push(ch.len());
-        total_tok += ch.len();
-        for &tid in *ch {
-            let t = tid % cfg.vocab_size;
-            h_states.push(embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec());
-        }
-    }
+    let chunk_lens: Vec<usize> = chunks.iter().map(|ch| ch.len()).collect();
+    let mut h_states = embed_token_rows(
+        &embed,
+        cfg.vocab_size,
+        cfg.hidden_size,
+        chunks.iter().flat_map(|ch| ch.iter().copied()),
+    )?;
     drop(embed);
+    let total_tok = h_states.len();
 
     let mut calib = LlamaCalibData::default();
     let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -2429,13 +2514,13 @@ pub fn forward_llama_fp32_with_calib(
         .min(cfg.num_hidden_layers);
     let (_, embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
 
-    let mut h_states: Vec<Vec<f32>> = token_ids
-        .iter()
-        .map(|&tid| {
-            let t = tid % cfg.vocab_size;
-            embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec()
-        })
-        .collect();
+    let mut h_states = embed_token_rows(
+        &embed,
+        cfg.vocab_size,
+        cfg.hidden_size,
+        token_ids.iter().copied(),
+    )?;
+    drop(embed);
 
     // Track per-projection homogeneous peak gain: max_t(max(|y_t|) / max(|x_t|)).
     let mut gain_max: BTreeMap<String, f32> = BTreeMap::new();
@@ -3893,6 +3978,22 @@ pub fn eval_llm_mxqpack_chunks(
     let n_layers = arch.num_hidden_layers.unwrap_or(0) as usize;
     let h = arch.hidden_size.unwrap_or(0) as usize;
     let vocab = arch.vocab_size.unwrap_or(0) as usize;
+    let load_host_opt = |name: &str| load_optional_pack_host_tensor(&reader, name);
+    let load_host = |name: &str| -> Result<Vec<f32>> {
+        load_host_opt(name)?
+            .ok_or_else(|| EmitError::Other(format!("host tensor '{name}' missing")))
+    };
+    let hadamard_blk = load_pack_hadamard_max_block(&reader)?;
+    let tokens = || chunks.iter().flat_map(|ch| ch.iter().copied());
+    let mut h_sim = embed_token_rows(&load_host("embed_tokens")?, vocab, h, tokens())?;
+    let cfg = src.config();
+    let mut h_fp32 = embed_token_rows(
+        &src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?.1,
+        cfg.vocab_size,
+        cfg.hidden_size,
+        tokens(),
+    )?;
+
     let n_heads = arch.num_attention_heads.unwrap_or(1) as usize;
     let n_kv_heads = arch.num_key_value_heads.unwrap_or(n_heads as u32) as usize;
     let head_dim = arch.head_dim.unwrap_or((h / n_heads) as u32) as usize;
@@ -3900,7 +4001,6 @@ pub fn eval_llm_mxqpack_chunks(
     let eps = arch.rms_norm_eps.unwrap_or(1e-5) as f32;
     let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
-    let cfg = src.config();
     let pack_cfg: LlamaConfig = reader
         .read_entry("config.json")
         .ok()
@@ -3916,19 +4016,9 @@ pub fn eval_llm_mxqpack_chunks(
     let verbose = h >= 1024;
 
     let chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
-    let total_tok: usize = chunk_lens.iter().sum();
+    let total_tok = h_sim.len();
 
     // Pass 1: Exact FP32 reference hidden states (layer-by-layer streaming, batched matmuls)
-    let (_, fp32_embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
-    let mut h_fp32: Vec<Vec<f32>> = Vec::with_capacity(total_tok);
-    for ch in chunks {
-        for &tid in *ch {
-            let t = tid % cfg.vocab_size;
-            h_fp32.push(fp32_embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec());
-        }
-    }
-    drop(fp32_embed);
-
     for l in 0..n_layers {
         let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
@@ -4120,28 +4210,6 @@ pub fn eval_llm_mxqpack_chunks(
     }
 
     // Pass 2: Packed .mxqpack ARIES hardware-sim hidden states (bit-exact with simulate_mxq)
-    let load_host = |name: &str| -> Result<Vec<f32>> {
-        let meta = reader
-            .manifest
-            .entries
-            .iter()
-            .find(|e| e.name == name)
-            .ok_or_else(|| EmitError::Other(format!("host tensor '{name}' missing")))?;
-        let raw = reader
-            .read_entry(name)
-            .map_err(|e| EmitError::Other(e.to_string()))?;
-        Ok(decode_host_tensor_f32(&raw, meta.dtype))
-    };
-    let load_host_opt = |name: &str| -> Result<Option<Vec<f32>>> {
-        let Some(meta) = reader.manifest.entries.iter().find(|e| e.name == name) else {
-            return Ok(None);
-        };
-        let raw = reader
-            .read_entry(name)
-            .map_err(|e| EmitError::Other(e.to_string()))?;
-        Ok(Some(decode_host_tensor_f32(&raw, meta.dtype)))
-    };
-
     enum SimShard {
         Fast(CachedAriesLinear),
         Fallback(MxqFile),
@@ -4220,20 +4288,6 @@ pub fn eval_llm_mxqpack_chunks(
         }
         Ok(combined)
     };
-
-    let pack_embed = load_host("embed_tokens")?;
-    let hadamard_blk = load_host_opt("hadamard_max_block")?
-        .and_then(|v| v.first().copied())
-        .map(|v| v.round() as usize)
-        .unwrap_or(0);
-    let mut h_sim: Vec<Vec<f32>> = Vec::with_capacity(total_tok);
-    for ch in chunks {
-        for &tid in *ch {
-            let t = tid % vocab;
-            h_sim.push(pack_embed[t * h..(t + 1) * h].to_vec());
-        }
-    }
-    drop(pack_embed);
 
     for l in 0..n_layers {
         let is_gdn = pack_cfg.is_linear_attn_layer(l);
@@ -4543,7 +4597,7 @@ pub fn eval_llm_mxqpack_chunks(
                     elem_cnt += 1;
                 }
                 if p_idx + 1 < clen {
-                    let target = ch[p_idx + 1] % vocab;
+                    let target = ch[p_idx + 1];
                     fp32_nll_sum += nll_for_target(ref_l, target);
                     sim_nll_sum += nll_for_target(sim_l, target);
                     nll_positions += 1;
@@ -4607,6 +4661,19 @@ pub fn verify_llama_mxqpack(
     let n_layers = arch.num_hidden_layers.unwrap_or(0) as usize;
     let h = arch.hidden_size.unwrap_or(0) as usize;
     let vocab = arch.vocab_size.unwrap_or(0) as usize;
+    let load_host_opt = |name: &str| load_optional_pack_host_tensor(&reader, name);
+    let load_host = |name: &str| -> Result<Vec<f32>> {
+        load_host_opt(name)?
+            .ok_or_else(|| EmitError::Other(format!("host tensor '{name}' missing")))
+    };
+    let hadamard_blk = load_pack_hadamard_max_block(&reader)?;
+    let mut h_states = embed_token_rows(
+        &load_host("embed_tokens")?,
+        vocab,
+        h,
+        token_ids.iter().copied(),
+    )?;
+
     let n_heads = arch.num_attention_heads.unwrap_or(1) as usize;
     let n_kv_heads = arch.num_key_value_heads.unwrap_or(n_heads as u32) as usize;
     let head_dim = arch.head_dim.unwrap_or((h / n_heads) as u32) as usize;
@@ -4614,29 +4681,6 @@ pub fn verify_llama_mxqpack(
     let eps = arch.rms_norm_eps.unwrap_or(1e-5) as f32;
 
     let (ref_logits, _) = forward_llama_fp32_with_calib(src, token_ids, Some(n_layers))?;
-
-    let load_host = |name: &str| -> Result<Vec<f32>> {
-        let meta = reader
-            .manifest
-            .entries
-            .iter()
-            .find(|e| e.name == name)
-            .ok_or_else(|| EmitError::Other(format!("host tensor '{name}' missing")))?;
-        let raw = reader
-            .read_entry(name)
-            .map_err(|e| EmitError::Other(e.to_string()))?;
-        Ok(decode_host_tensor_f32(&raw, meta.dtype))
-    };
-
-    let load_host_opt = |name: &str| -> Result<Option<Vec<f32>>> {
-        let Some(meta) = reader.manifest.entries.iter().find(|e| e.name == name) else {
-            return Ok(None);
-        };
-        let raw = reader
-            .read_entry(name)
-            .map_err(|e| EmitError::Other(e.to_string()))?;
-        Ok(Some(decode_host_tensor_f32(&raw, meta.dtype)))
-    };
 
     let load_proj_shards = |base: &str| -> Result<Vec<MxqFile>> {
         let single = format!("{base}.mxq");
@@ -4693,19 +4737,6 @@ pub fn verify_llama_mxqpack(
         }
         Ok(combined)
     };
-
-    let embed = load_host("embed_tokens")?;
-    let hadamard_blk = load_host_opt("hadamard_max_block")?
-        .and_then(|v| v.first().copied())
-        .map(|v| v.round() as usize)
-        .unwrap_or(0);
-    let mut h_states: Vec<Vec<f32>> = token_ids
-        .iter()
-        .map(|&tid| {
-            let t = tid % vocab;
-            embed[t * h..(t + 1) * h].to_vec()
-        })
-        .collect();
 
     let pack_cfg: LlamaConfig = reader
         .read_entry("config.json")
@@ -4973,13 +5004,12 @@ pub fn export_layer0_silicon_probes(
         .map_err(|e| EmitError::Other(format!("creating {}: {e}", out_dir.display())))?;
     let cfg = src.config();
     let (_, embed) = src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?;
-    let mut h_states: Vec<Vec<f32>> = token_ids
-        .iter()
-        .map(|&tid| {
-            let t = tid % cfg.vocab_size;
-            embed[t * cfg.hidden_size..(t + 1) * cfg.hidden_size].to_vec()
-        })
-        .collect();
+    let mut h_states = embed_token_rows(
+        &embed,
+        cfg.vocab_size,
+        cfg.hidden_size,
+        token_ids.iter().copied(),
+    )?;
     drop(embed);
 
     let in_ln = adjust_zero_centered(
@@ -5075,15 +5105,7 @@ pub fn export_layer0_silicon_probes(
     }
 
     let reader = MxqPackReader::parse(pack_bytes).map_err(|e| EmitError::Other(e.to_string()))?;
-    let load_pack_host_opt = |name: &str| -> Result<Option<Vec<f32>>> {
-        let Some(meta) = reader.manifest.entries.iter().find(|e| e.name == name) else {
-            return Ok(None);
-        };
-        let raw = reader
-            .read_entry(name)
-            .map_err(|e| EmitError::Other(e.to_string()))?;
-        Ok(Some(decode_host_tensor_f32(&raw, meta.dtype)))
-    };
+    let load_pack_host_opt = |name: &str| load_optional_pack_host_tensor(&reader, name);
 
     // Apply the compiled pack's folded layernorms / smooth_inv vectors so exported Layer-0 inputs
     // match what ax31-live-runner feeds into each compiled .mxq subgraph bit-for-bit.
@@ -5091,10 +5113,7 @@ pub fn export_layer0_silicon_probes(
     let pack_post_ln = load_pack_host_opt("layer_00_post_attention_layernorm")?;
     let pack_o_sinv = load_pack_host_opt("layer_00_o_in_smooth_inv")?;
     let pack_d_sinv = load_pack_host_opt("layer_00_down_in_smooth_inv")?;
-    let pack_hblk = load_pack_host_opt("hadamard_max_block")?
-        .and_then(|v| v.first().copied())
-        .map(|v| v.round() as usize)
-        .unwrap_or(0);
+    let pack_hblk = load_pack_hadamard_max_block(&reader)?;
 
     let mut probe_xn1: Vec<f32> = if let Some(ref pln) = pack_in_ln {
         last_xn1
@@ -5300,6 +5319,126 @@ mod rope_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack_with_embeddings(
+        vocab: u32,
+        hidden_size: u32,
+        embed_len: usize,
+        hadamard_block: Option<f32>,
+    ) -> Vec<u8> {
+        let arch = XyloArch {
+            hidden_size: Some(hidden_size),
+            vocab_size: Some(vocab),
+            ..XyloArch::new(ArchFamily::Llama3)
+        };
+        let mut builder = MxqPackBuilder::new("test-llama").with_xylo_ext(XyloExt {
+            xylo_arch: Some(arch),
+            ..XyloExt::default()
+        });
+        builder
+            .add_host_tensor(
+                "embed_tokens",
+                HostTensorDtype::Fp32,
+                vec![embed_len as u64],
+                &vec![0; embed_len * 4],
+            )
+            .unwrap();
+        if let Some(block) = hadamard_block {
+            builder.require_hadamard_rotation();
+            builder
+                .add_host_tensor(
+                    "hadamard_max_block",
+                    HostTensorDtype::Fp32,
+                    vec![1],
+                    &block.to_le_bytes(),
+                )
+                .unwrap();
+        }
+        builder.build_bytes().unwrap()
+    }
+
+    fn assert_pack_input_error(
+        src: &dyn LlamaWeightSource,
+        pack: &[u8],
+        ids: &[usize],
+        expected: &str,
+    ) {
+        let eval_error = eval_llm_mxqpack_chunks(src, pack, &[ids]).unwrap_err();
+        let verify_error = verify_llama_mxqpack(src, pack, ids).unwrap_err();
+        for error in [eval_error, verify_error] {
+            assert!(
+                matches!(&error, EmitError::Other(message) if message.contains(expected)),
+                "expected {expected:?}, got {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_eval_and_verifier_reject_invalid_embedding_inputs() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 41);
+        for (vocab, h, embed_len, tid, expected) in [
+            (2, 4, 8, 2, "token id 2 out of range for vocab_size 2"),
+            (
+                0,
+                4,
+                4,
+                0,
+                "positive vocab_size and hidden_size, got 0 and 4",
+            ),
+            (
+                2,
+                0,
+                4,
+                0,
+                "positive vocab_size and hidden_size, got 2 and 0",
+            ),
+            (2, 4, 7, 1, "embed_tokens has 7 values, expected 8"),
+        ] {
+            let pack = pack_with_embeddings(vocab, h, embed_len, None);
+            assert_pack_input_error(&model, &pack, &[0, tid], expected);
+        }
+    }
+
+    #[test]
+    fn pack_eval_and_verifier_validate_hadamard_max_block() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 41);
+        let max_block = 1 << 30;
+        for block in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.25,
+            max_block as f32 * 2.0,
+        ] {
+            let pack = pack_with_embeddings(2, 4, 8, Some(block));
+            assert_pack_input_error(&model, &pack, &[0, 1], "invalid hadamard_max_block");
+        }
+        let pack = pack_with_embeddings(2, 4, 8, Some(max_block as f32));
+        let reader = MxqPackReader::parse(&pack).unwrap();
+        assert_eq!(load_pack_hadamard_max_block(&reader).unwrap(), max_block);
+    }
+
+    #[test]
+    fn calibration_rejects_out_of_range_tokens() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 41);
+        let vocab = model.config.vocab_size;
+        let ids = [0, vocab];
+        let errors = [
+            forward_llama_fp32_with_calib(&model, &ids, None).unwrap_err(),
+            calibrate_llama_smooth_fp32_chunks(&model, &[&ids], None, 0.5, 8, false).unwrap_err(),
+        ];
+        for error in errors {
+            assert!(matches!(error, EmitError::Other(message)
+                if message == format!("token id {vocab} out of range for vocab_size {vocab}")));
+        }
+    }
+
+    #[test]
+    fn embedding_size_overflow_returns_an_error() {
+        let error = embed_token_rows(&[], usize::MAX, 2, std::iter::empty()).unwrap_err();
+        assert!(matches!(error, EmitError::Other(message)
+            if message.starts_with("embed_tokens size overflows")));
+    }
 
     #[test]
     fn fwht_involution_l2_norm_orthogonality_and_weight_activation_equivalence() {

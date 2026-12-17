@@ -11,6 +11,13 @@ const LLAMA32_ROPE_SCALING: Llama3RopeScaling = Llama3RopeScaling {
     original_max_position_embeddings: 8192.0,
 };
 
+const CUSTOM_ROPE_SCALING: Llama3RopeScaling = Llama3RopeScaling {
+    factor: 7.5,
+    low_freq_factor: 1.2,
+    high_freq_factor: 3.8,
+    original_max_position_embeddings: 10240.0,
+};
+
 // meta-llama/Llama-3.2-1B-Instruct config.json
 const LLAMA32_CONFIG: &str = r#"{
   "architectures": [
@@ -53,23 +60,63 @@ const LLAMA32_CONFIG: &str = r#"{
 }"#;
 
 #[test]
-fn llama32_config_and_pack_round_trip() {
+fn llama32_config_parses_hf_rope_scaling() {
     let cfg = LlamaConfig::from_hf_config_str(LLAMA32_CONFIG, "llama32").unwrap();
     assert_eq!(cfg.head_dim, 64);
     assert_eq!(cfg.rope_theta, 500_000.0);
     assert_eq!(cfg.llama3_rope_scaling, Some(LLAMA32_ROPE_SCALING));
+}
 
-    let mut builder = MxqPackBuilder::new("llama32");
-    builder
-        .add_config("config.json", &serde_json::to_vec(&cfg).unwrap())
-        .unwrap();
-    let pack = builder.build_bytes().unwrap();
+#[test]
+fn fallback_config_round_trips_with_hf_rope_scaling() {
+    let cfg = LlamaConfig {
+        num_hidden_layers: 0,
+        max_position_embeddings: 131072,
+        llama3_rope_scaling: Some(CUSTOM_ROPE_SCALING),
+        ..LlamaConfig::synthetic_tiny()
+    };
+    let model = SyntheticLlamaModel::generate(cfg, 41);
+    let (pack, _) =
+        compile_llama_to_mxqpack_calibrated(&model, &CompileLlmOptions::default(), None).unwrap();
     let reader = MxqPackReader::parse(&pack).unwrap();
-    let embedded = reader.read_entry("config.json").unwrap();
-    let reloaded =
-        LlamaConfig::from_hf_config_str(std::str::from_utf8(&embedded).unwrap(), "llama32")
-            .unwrap();
-    assert_eq!(reloaded.llama3_rope_scaling, Some(LLAMA32_ROPE_SCALING));
+    let raw = reader.read_entry("config.json").unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    let emitted: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        emitted["rope_scaling"],
+        json!({
+            "rope_type": "llama3",
+            "factor": 7.5,
+            "low_freq_factor": 1.2,
+            "high_freq_factor": 3.8,
+            "original_max_position_embeddings": 10240,
+        })
+    );
+    assert!(emitted.get("llama3_rope_scaling").is_none());
+    assert_eq!(text, serde_json::to_string_pretty(&model.config).unwrap());
+    let from_hf = LlamaConfig::from_hf_config_str(text, "fallback").unwrap();
+    let from_serde: LlamaConfig = serde_json::from_str(text).unwrap();
+    assert_eq!(text, serde_json::to_string_pretty(&from_hf).unwrap());
+    assert_eq!(text, serde_json::to_string_pretty(&from_serde).unwrap());
+
+    let mut legacy = emitted;
+    let mut scaling = legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("rope_scaling")
+        .unwrap();
+    scaling.as_object_mut().unwrap().remove("rope_type");
+    legacy["llama3_rope_scaling"] = scaling;
+    let from_hf = LlamaConfig::from_hf_config_str(&legacy.to_string(), "fallback").unwrap();
+    let from_serde: LlamaConfig = serde_json::from_value(legacy).unwrap();
+    assert_eq!(text, serde_json::to_string_pretty(&from_hf).unwrap());
+    assert_eq!(text, serde_json::to_string_pretty(&from_serde).unwrap());
+
+    let mut cfg = model.config;
+    cfg.llama3_rope_scaling = None;
+    let unscaled = serde_json::to_value(cfg).unwrap();
+    assert!(unscaled.get("rope_scaling").is_none());
+    assert!(unscaled.get("llama3_rope_scaling").is_none());
 }
 
 #[test]
@@ -111,6 +158,76 @@ fn malformed_llama3_rope_scaling_is_rejected() {
         );
     }
 }
+
+#[test]
+fn llama3_inverse_frequencies_match_transformers_bits() {
+    for (name, head_dim, scaling, expected_bits) in [
+        (
+            "Llama-3.2-1B",
+            64,
+            LLAMA32_ROPE_SCALING,
+            HF_LLAMA32_BITS.as_slice(),
+        ),
+        (
+            "Llama-3.1-8B",
+            128,
+            Llama3RopeScaling {
+                factor: 8.0,
+                ..LLAMA32_ROPE_SCALING
+            },
+            HF_LLAMA31_BITS.as_slice(),
+        ),
+        (
+            "custom",
+            128,
+            CUSTOM_ROPE_SCALING,
+            HF_CUSTOM_BITS.as_slice(),
+        ),
+    ] {
+        assert_eq!(expected_bits.len(), head_dim / 2);
+        for (lane, &expected) in expected_bits.iter().enumerate() {
+            let exponent = 2.0 * lane as f64 / head_dim as f64;
+            let actual = llama3_inv_freq(500_000.0, exponent, &scaling).to_bits();
+            assert_eq!(
+                actual, expected,
+                "{name} lane {lane}: {actual:#010x} vs {expected:#010x}"
+            );
+        }
+    }
+}
+
+// CPU FP32 inverse frequencies from Transformers 5.27.1.
+#[rustfmt::skip]
+const HF_LLAMA32_BITS: [u32; 32] = [
+    0x3f800000, 0x3f29e1c6, 0x3ee177bc, 0x3e959ee3, 0x3e4693b0, 0x3e03c6a0, 0x3daee4ad, 0x3d681e67,
+    0x3d1a08c8, 0x3ccc6f49, 0x3c87a9c3, 0x3c340d6d, 0x3beef74f, 0x3b9e9402, 0x3b527720, 0x3aa9279b,
+    0x39e13620, 0x38cb98f7, 0x37a3418d, 0x3758ac81, 0x370fc8f8, 0x36bed4f4, 0x367d45c3, 0x3628126b,
+    0x35df10c4, 0x359406cb, 0x35447610, 0x35025f34, 0x34ad07a7, 0x3465a54d, 0x341864a7, 0x33ca41b0,
+];
+
+#[rustfmt::skip]
+const HF_LLAMA31_BITS: [u32; 64] = [
+    0x3f800000, 0x3f508ac1, 0x3f29e1c6, 0x3f0a6384, 0x3ee177bc, 0x3eb7ab7d, 0x3e959ee3, 0x3e73c461,
+    0x3e4693b0, 0x3e21c3a0, 0x3e03c6a0, 0x3dd6b19c, 0x3daee4ad, 0x3d8e7898, 0x3d681e67, 0x3d3d1684,
+    0x3d1a08c8, 0x3cfaf53f, 0x3ccc6f49, 0x3ca68939, 0x3c87a9c3, 0x3c5d06ec, 0x3c340d6d, 0x3c12ac7f,
+    0x3beef74f, 0x3bc2aa76, 0x3b9e9402, 0x3b812e35, 0x3b527720, 0x3b0dfd06, 0x3ab3d11d, 0x3a60979e,
+    0x3a0995d2, 0x39a3f108, 0x393b2dd2, 0x38c86886, 0x38a3418d, 0x3884fdbf, 0x3858ac81, 0x38308199,
+    0x380fc8f8, 0x37ea426f, 0x37bed4f4, 0x379b7475, 0x377d45c3, 0x374e51f5, 0x3728126b, 0x3708ea0f,
+    0x36df10c4, 0x36b5b687, 0x369406cb, 0x36712b80, 0x36447610, 0x36200a69, 0x36025f34, 0x35d46808,
+    0x35ad07a7, 0x358cf400, 0x3565a54d, 0x353b12c7, 0x351864a7, 0x34f848c2, 0x34ca41b0, 0x34a4c2ff,
+];
+
+#[rustfmt::skip]
+const HF_CUSTOM_BITS: [u32; 64] = [
+    0x3f800000, 0x3f508ac1, 0x3f29e1c6, 0x3f0a6384, 0x3ee177bc, 0x3eb7ab7d, 0x3e959ee3, 0x3e73c461,
+    0x3e4693b0, 0x3e21c3a0, 0x3e03c6a0, 0x3dd6b19c, 0x3daee4ad, 0x3d8e7898, 0x3d681e67, 0x3d3d1684,
+    0x3d1a08c8, 0x3cfaf53f, 0x3ccc6f49, 0x3ca68939, 0x3c87a9c3, 0x3c5d06ec, 0x3c340d6d, 0x3c12ac7f,
+    0x3beef74f, 0x3bc2aa76, 0x3b9e9402, 0x3b812e35, 0x3b527720, 0x3b2b72dc, 0x3af8e67e, 0x3a99ebf4,
+    0x3a39f548, 0x39d8f1ea, 0x396f4852, 0x38ee5174, 0x38ae23ca, 0x388ddb76, 0x38671e67, 0x383c45f9,
+    0x38195ee6, 0x37f9e076, 0x37cb8dd1, 0x37a5d18e, 0x37871424, 0x375c1327, 0x373346d9, 0x37120abb,
+    0x36edefc0, 0x36c1d3c3, 0x369de51d, 0x36809fbc, 0x36518f00, 0x362ab5c5, 0x360b1037, 0x35e2911a,
+    0x35b890b2, 0x3596599a, 0x3574f496, 0x35478b7f, 0x35228d7f, 0x35046b12, 0x34d7bd89, 0x34afbeee,
+];
 
 #[test]
 fn rope_matches_transformers_cos_and_sin() {
