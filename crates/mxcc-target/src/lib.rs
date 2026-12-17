@@ -9,7 +9,10 @@ pub mod probes;
 pub mod probes_a16;
 pub mod probes_p2;
 mod program;
-pub use gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
+pub use gemm::{
+    AriesGemmIsaKnobs, AriesGemmSpec, MAX_BANK_WEIGHT_BYTES, MAX_PARAM_OC_TILES_PER_CHUNK,
+    compile_aries_gemm, packed_weight_bank_budget,
+};
 pub use probes::{
     GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
     generate_silicon_probe_suite,

@@ -510,7 +510,7 @@ fn compile_w8_sharded_proj(
         }
     }
     let qw = quantize_per_channel_mse(&w_rot, oc, ic, 8);
-    let n_shards = compute_shard_count(oc, ic, 8, opts.oc_shards, false);
+    let n_shards = compute_shard_count(oc, ic, 8, opts.oc_shards, false)?;
     let ranges = partition_oc_shards(oc, n_shards);
     let in_scale = 1.0f32 / 127.0;
     let mut sim_shards = Vec::with_capacity(ranges.len());

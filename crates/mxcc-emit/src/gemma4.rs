@@ -1921,34 +1921,94 @@ fn effective_bits_for_gemma4(opts: &CompileLlmOptions, layer: Option<usize>, rol
     opts.effective_bits_for(layer, role)
 }
 
-/// Compute tile-safe and chunk-safe OC shard count for a projection (`<= 56 MiB` weight blob per
-/// Single shard or `<= 224 MiB` across 4 banks for Global4/Global8, keeping `>= 8` OC tiles per
-/// Global8 shard and `>= 4` per Global4 shard whenever the projection is wide enough).
-pub(crate) fn compute_shard_count_for_mode(
+/// Return true iff every OC shard produced by `partition_oc_shards(oc, n_shards)` fits within the
+/// per-bank (`56 MiB`) and total packed weight budget under `core_mode` (accounting for 64-tile
+/// padding, Global8 adjacent-core bank pairing, and Global4/Single fallbacks).
+fn shards_fit_bank_budget(
+    oc: usize,
+    ic: usize,
+    bits: u8,
+    n_shards: usize,
+    core_mode: CoreMode,
+) -> bool {
+    let ranges = partition_oc_shards(oc, n_shards);
+    for &(_, shard_oc) in &ranges {
+        let (total_packed, max_bank, eff_mode) =
+            mxcc_target::packed_weight_bank_budget(shard_oc, ic, bits, core_mode);
+        let max_total = match eff_mode {
+            CoreMode::Global4 | CoreMode::Global8 | CoreMode::All => {
+                4 * mxcc_target::MAX_BANK_WEIGHT_BYTES
+            }
+            CoreMode::Single | CoreMode::Multi => mxcc_target::MAX_BANK_WEIGHT_BYTES,
+        };
+        if max_bank > mxcc_target::MAX_BANK_WEIGHT_BYTES || total_packed > max_total {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute tile-safe and chunk-safe OC shard count for a projection, enforcing the exact `56 MiB`
+/// per-bank packed weight budget (and `224 MiB` total for 4-bank Global4/Global8) across every
+/// emitted shard, including Global4/Single fallbacks. Returns `Err` if no valid tile partition fits.
+pub(crate) fn compute_shard_count_for_mode_checked(
     oc: usize,
     ic: usize,
     bits: u8,
     oc_shards: usize,
     is_lm_head: bool,
     core_mode: CoreMode,
-) -> usize {
-    let max_tiles = (oc / 64).max(1);
+) -> Result<usize> {
+    let max_tiles = oc.div_ceil(64).max(1);
     let weight_bytes = ((oc as u64) * (ic as u64) * u64::from(bits)) / 8;
-    if matches!(core_mode, CoreMode::Global4 | CoreMode::Global8) {
+
+    let mut candidate = if matches!(core_mode, CoreMode::Global4 | CoreMode::Global8) {
         let min_tiles_per_shard = if core_mode == CoreMode::Global8 { 8 } else { 4 };
-        let max_shards = (max_tiles / min_tiles_per_shard).max(1);
-        let base = oc_shards.max(1).min(max_shards);
-        let min_for_chunk = (weight_bytes.div_ceil(4 * 56 * 1024 * 1024) as usize).max(1);
-        return base.max(min_for_chunk).min(max_shards).max(1);
-    }
-    let base = oc_shards.max(1).min(max_tiles);
-    let min_for_chunk = (weight_bytes.div_ceil(56 * 1024 * 1024) as usize).max(1);
-    let target = if is_lm_head && base > 1 && min_for_chunk > base {
-        min_for_chunk.div_ceil(base) * base
+        let max_global_shards = (max_tiles / min_tiles_per_shard).max(1);
+        let base = oc_shards.max(1).min(max_global_shards);
+        let min_for_chunk =
+            (weight_bytes.div_ceil(4 * mxcc_target::MAX_BANK_WEIGHT_BYTES) as usize).max(1);
+        base.max(min_for_chunk).min(max_global_shards).max(1)
     } else {
-        base.max(min_for_chunk)
+        let base = oc_shards.max(1).min(max_tiles);
+        let min_for_chunk =
+            (weight_bytes.div_ceil(mxcc_target::MAX_BANK_WEIGHT_BYTES) as usize).max(1);
+        let target = if is_lm_head && base > 1 && min_for_chunk > base {
+            min_for_chunk.div_ceil(base) * base
+        } else {
+            base.max(min_for_chunk)
+        };
+        target.min(max_tiles).max(1)
     };
-    target.min(max_tiles).max(1)
+
+    if shards_fit_bank_budget(oc, ic, bits, candidate, core_mode) {
+        return Ok(candidate);
+    }
+
+    // For Single lm_head with multi-shard alignment, prefer the smallest multiple of `base` first.
+    if matches!(core_mode, CoreMode::Single | CoreMode::Multi) && is_lm_head {
+        let base = oc_shards.max(1).min(max_tiles);
+        if base > 1 {
+            let mut mult = candidate.div_ceil(base) * base;
+            while mult <= max_tiles {
+                if shards_fit_bank_budget(oc, ic, bits, mult, core_mode) {
+                    return Ok(mult);
+                }
+                mult = mult.saturating_add(base);
+            }
+        }
+    }
+
+    while candidate < max_tiles {
+        candidate += 1;
+        if shards_fit_bank_budget(oc, ic, bits, candidate, core_mode) {
+            return Ok(candidate);
+        }
+    }
+    Err(EmitError::Other(format!(
+        "projection ({oc}x{ic}, W{bits}, mode={core_mode:?}) cannot satisfy {} MiB per-bank packed weight budget even at {max_tiles} shards",
+        mxcc_target::MAX_BANK_WEIGHT_BYTES / (1024 * 1024)
+    )))
 }
 
 /// Compute tile-safe and chunk-safe OC shard count for a Single-mode projection.
@@ -1958,8 +2018,8 @@ pub(crate) fn compute_shard_count(
     bits: u8,
     oc_shards: usize,
     is_lm_head: bool,
-) -> usize {
-    compute_shard_count_for_mode(oc, ic, bits, oc_shards, is_lm_head, CoreMode::Single)
+) -> Result<usize> {
+    compute_shard_count_for_mode_checked(oc, ic, bits, oc_shards, is_lm_head, CoreMode::Single)
 }
 
 /// Compile a Gemma 4 model (`E2B`, `E4B`, `12B`, or synthetic) into a verified `.mxqpack` bundle.
@@ -2176,8 +2236,14 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         };
         drop(w_f32);
 
-        let n_shards =
-            compute_shard_count_for_mode(oc, ic, bits, oc_shards, is_lm_head, opts.core_mode);
+        let n_shards = compute_shard_count_for_mode_checked(
+            oc,
+            ic,
+            bits,
+            oc_shards,
+            is_lm_head,
+            opts.core_mode,
+        )?;
         let shard_ranges = partition_oc_shards(oc, n_shards);
         let is_sharded = shard_ranges.len() > 1;
         for (si, &(oc_start, oc_len)) in shard_ranges.iter().enumerate() {
@@ -4566,5 +4632,54 @@ mod tests {
             );
             assert_eq!(ev_s.top1_pct.to_bits(), ev_g8.top1_pct.to_bits());
         }
+    }
+
+    #[test]
+    fn shard_count_enforces_packed_and_max_bank_budget_on_counterexamples() {
+        // Exact 224 MiB / 56 MiB-per-bank boundary fits in 1 Global8 shard.
+        assert_eq!(
+            compute_shard_count_for_mode_checked(28_672, 8_192, 8, 1, false, CoreMode::Global8)
+                .unwrap(),
+            1
+        );
+        // Padding counterexample: logical < 224 MiB, packed = 225.75 MiB, max bank = 56.4375 MiB -> must split to 2.
+        let s1 =
+            compute_shard_count_for_mode_checked(28_667, 8_193, 8, 1, false, CoreMode::Global8)
+                .unwrap();
+        assert_eq!(s1, 2);
+        for &(_, len) in &partition_oc_shards(28_667, s1) {
+            let (_, max_bank, _) =
+                mxcc_target::packed_weight_bank_budget(len, 8_193, 8, CoreMode::Global8);
+            assert!(max_bank <= mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        }
+        // Uneven slice bank-pairing counterexample: packed = 223.875 MiB, Bank 0 = 56.25 MiB -> must split to 2.
+        let s2 =
+            compute_shard_count_for_mode_checked(50_944, 4_608, 8, 1, false, CoreMode::Global8)
+                .unwrap();
+        assert_eq!(s2, 2);
+        for &(_, len) in &partition_oc_shards(50_944, s2) {
+            let (_, max_bank, _) =
+                mxcc_target::packed_weight_bank_budget(len, 4_608, 8, CoreMode::Global8);
+            assert!(max_bank <= mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        }
+        // Global8 -> Single fallback when oc < 256 (3 tiles): must enforce 56 MiB single-bank cap.
+        let s_fb =
+            compute_shard_count_for_mode_checked(192, 350_000, 8, 1, false, CoreMode::Global8)
+                .unwrap();
+        assert_eq!(s_fb, 2);
+        for &(_, len) in &partition_oc_shards(192, s_fb) {
+            let (_, max_bank, _) =
+                mxcc_target::packed_weight_bank_budget(len, 350_000, 8, CoreMode::Global8);
+            assert!(max_bank <= mxcc_target::MAX_BANK_WEIGHT_BYTES);
+        }
+        // Unsatisfiable single-OC-tile projection (> 56 MiB even at 1 OC tile/shard) must return Err.
+        assert!(
+            compute_shard_count_for_mode_checked(64, 1_000_000, 8, 1, false, CoreMode::Global8)
+                .is_err()
+        );
+        assert!(
+            compute_shard_count_for_mode_checked(64, 1_000_000, 8, 1, false, CoreMode::Single)
+                .is_err()
+        );
     }
 }

@@ -168,6 +168,51 @@ pub struct AriesGemmSpec<'a> {
 }
 
 const ARIES_DDR_BANK_STRIDE: u64 = 1u64 << 32;
+/// Hardware Param SRAM (`0x0090_0000`) ceiling in 512-byte OC tiles (`128 * 512 B = 64 KiB`).
+pub const MAX_PARAM_OC_TILES_PER_CHUNK: usize = 128;
+/// Per-bank packed weight budget for `.mxqpack` chunk-safe GEMM subgraphs (`56 MiB` per DDR bank).
+pub const MAX_BANK_WEIGHT_BYTES: u64 = 56 * 1024 * 1024;
+
+/// Compute the exact emitted `(total_packed_bytes, max_single_bank_bytes, effective_mode)` for
+/// one `M = 1` GEMM subgraph `(oc, ic, bits)` under `requested_mode`, accounting for 64-channel
+/// tile padding, Global8/Global4 -> Single fallbacks, and Global8 adjacent-core bank pairing.
+pub fn packed_weight_bank_budget(
+    oc: usize,
+    ic: usize,
+    bits: u8,
+    requested_mode: CoreMode,
+) -> (u64, u64, CoreMode) {
+    let oc_tiles = align_up(oc.max(1), 64) / 64;
+    let k_tiles = align_up(ic.max(1), 64) / 64;
+    let tile_bytes: u64 = match bits {
+        2 => 1024,
+        4 => 2048,
+        _ => 4096,
+    };
+    let oc_tile_bytes = (k_tiles as u64).saturating_mul(tile_bytes);
+    let total_packed = (oc_tiles as u64).saturating_mul(oc_tile_bytes);
+    let effective_mode = match requested_mode {
+        CoreMode::Global8 if oc_tiles >= 8 => CoreMode::Global8,
+        CoreMode::Global8 | CoreMode::Global4 if oc_tiles >= 4 => CoreMode::Global4,
+        _ => CoreMode::Single,
+    };
+    let max_bank_tiles = match effective_mode {
+        CoreMode::Single | CoreMode::Multi => oc_tiles,
+        CoreMode::Global4 => {
+            let slices = partition_oc_tiles(oc_tiles, 4);
+            slices.iter().map(|&(_, len)| len).max().unwrap_or(0)
+        }
+        CoreMode::Global8 | CoreMode::All => {
+            let slices = partition_oc_tiles(oc_tiles, 8);
+            (0..4)
+                .map(|b| slices[2 * b].1 + slices[2 * b + 1].1)
+                .max()
+                .unwrap_or(0)
+        }
+    };
+    let max_single_bank = (max_bank_tiles as u64).saturating_mul(oc_tile_bytes);
+    (total_packed, max_single_bank, effective_mode)
+}
 
 struct GemmArena {
     cursors: [u64; 4],
@@ -182,23 +227,59 @@ impl GemmArena {
         }
     }
 
-    fn alloc(&mut self, size: usize, align: usize, kind: u32) -> u64 {
-        self.alloc_in_bank(0, size, align, kind)
+    fn alloc(&mut self, size: usize, align: usize, kind: u32, node: &str) -> crate::Result<u64> {
+        self.alloc_in_bank(0, size, align, kind, node)
     }
 
-    fn alloc_in_bank(&mut self, bank: usize, size: usize, align: usize, kind: u32) -> u64 {
-        debug_assert!(bank < 4);
+    fn alloc_in_bank(
+        &mut self,
+        bank: usize,
+        size: usize,
+        align: usize,
+        kind: u32,
+        node: &str,
+    ) -> crate::Result<u64> {
+        if bank >= 4 {
+            return Err(TargetError::Lowering {
+                node: node.to_string(),
+                message: format!("DDR bank index {bank} out of range 0..4"),
+            });
+        }
         let a = align.max(64) as u64;
-        let off = self.cursors[bank].div_ceil(a) * a;
-        let sz = (size.max(64) as u64).div_ceil(64) * 64;
-        self.cursors[bank] = off + sz;
+        let off = self.cursors[bank]
+            .checked_add(a - 1)
+            .map(|v| (v / a) * a)
+            .ok_or_else(|| TargetError::Lowering {
+                node: node.to_string(),
+                message: format!("DDR bank {bank} alignment overflow"),
+            })?;
+        let sz = (size.max(64) as u64)
+            .checked_add(63)
+            .map(|v| (v / 64) * 64)
+            .ok_or_else(|| TargetError::Lowering {
+                node: node.to_string(),
+                message: format!("DDR bank {bank} size overflow ({size})"),
+            })?;
+        let end = off.checked_add(sz).ok_or_else(|| TargetError::Lowering {
+            node: node.to_string(),
+            message: format!("DDR bank {bank} region end overflow (0x{off:x} + 0x{sz:x})"),
+        })?;
+        if end > ARIES_DDR_BANK_STRIDE {
+            return Err(TargetError::Lowering {
+                node: node.to_string(),
+                message: format!(
+                    "DDR bank {bank} allocation [0x{off:x}..0x{end:x}) exceeds 4 GiB bank stride"
+                ),
+            });
+        }
+        self.cursors[bank] = end;
         let addr = ARIES_DRAM_BASE_ADDR + (bank as u64) * ARIES_DDR_BANK_STRIDE + off;
         self.regions.push(RlcRegion {
             npu_addr: addr,
             size: sz,
             kind,
         });
-        addr
+        Ok(addr)
     }
 }
 
@@ -1039,7 +1120,9 @@ fn emit_general_gemm_m1_body(
     }
 
     // Partition OC-tiles into <= 128-tile (<= 64 KiB) Param SRAM chunks.
-    let p_chunk_max = knobs.max_param_oc_tiles_per_chunk.max(2);
+    let p_chunk_max = knobs
+        .max_param_oc_tiles_per_chunk
+        .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
     let p_base_movi = insts.len();
     insts.push(Instruction::movi(
         44,
@@ -1509,6 +1592,17 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             ),
         });
     }
+    if spec.knobs.max_param_oc_tiles_per_chunk == 0
+        || spec.knobs.max_param_oc_tiles_per_chunk > MAX_PARAM_OC_TILES_PER_CHUNK
+    {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "max_param_oc_tiles_per_chunk={} out of range 1..={MAX_PARAM_OC_TILES_PER_CHUNK} (64 KiB Param SRAM cap)",
+                spec.knobs.max_param_oc_tiles_per_chunk
+            ),
+        });
+    }
     if spec.m == 0 || spec.k == 0 || spec.n == 0 {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
@@ -1596,7 +1690,10 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
 
     // Pad 0xFF44 params to a 4 KiB page multiple with 4 KiB tail headroom for both Single
     // single-tile / 1-OC-tile loads and Global4/Global8 GCTRL 4 KiB cold broadcast.
-    let p_chunk_max = spec.knobs.max_param_oc_tiles_per_chunk.max(2);
+    let p_chunk_max = spec
+        .knobs
+        .max_param_oc_tiles_per_chunk
+        .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
     let last_chunk_offset = ((oc_tiles.saturating_sub(1)) / p_chunk_max) * p_chunk_max * 512;
     let min_p_bytes = p_bytes.len().max(last_chunk_offset + 4096);
     let padded_p = align_up(min_p_bytes, 4096);
@@ -1605,14 +1702,14 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     let in_elem_bytes = usize::from(spec.knobs.in_act_bits / 8);
     let out_elem_bytes = usize::from(spec.knobs.out_act_bits / 8);
     let mut arena = GemmArena::new();
-    let in_addr = arena.alloc(spec.m * k_pad * in_elem_bytes, 4096, 1);
-    let out_addr = arena.alloc(spec.m * n_pad * out_elem_bytes, 4096, 2);
+    let in_addr = arena.alloc(spec.m * k_pad * in_elem_bytes, 4096, 1, spec.name)?;
+    let out_addr = arena.alloc(spec.m * n_pad * out_elem_bytes, 4096, 2, spec.name)?;
     let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
 
     let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
         CoreMode::Single => {
-            let w_addr = arena.alloc(w_packed.len(), 4096, 5);
-            let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+            let w_addr = arena.alloc(w_packed.len(), 4096, 5, spec.name)?;
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6, spec.name)?;
             (vec![(w_addr, w_packed)], [w_addr; 4], p_addr)
         }
         CoreMode::Global4 | CoreMode::Global8 => {
@@ -1633,11 +1730,11 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                 };
                 let slice_bytes =
                     w_packed[tile_lo * oc_tile_bytes..tile_hi * oc_tile_bytes].to_vec();
-                let addr = arena.alloc_in_bank(b, slice_bytes.len(), 4096, 5);
+                let addr = arena.alloc_in_bank(b, slice_bytes.len(), 4096, 5, spec.name)?;
                 *slot_addr = addr;
                 w_blobs.push((addr, slice_bytes));
             }
-            let p_addr = arena.alloc(p_bytes.len(), 4096, 6);
+            let p_addr = arena.alloc(p_bytes.len(), 4096, 6, spec.name)?;
             (w_blobs, w_addrs, p_addr)
         }
         _ => unreachable!(),
@@ -1671,7 +1768,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                 };
                 let isa_bytes = encode_stream(&insts);
                 let isa_len = isa_bytes.len();
-                let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6);
+                let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6, spec.name)?;
                 let boot_bytes =
                     emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
                         .to_vec();
@@ -1777,7 +1874,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         }
                         let lbytes = encode_stream(&linsts);
                         debug_assert_eq!(lbytes.len(), common_len);
-                        let laddr = arena.alloc(common_len, 4096, 6);
+                        let laddr = arena.alloc(common_len, 4096, 6, spec.name)?;
                         local_addrs[c] = laddr;
                         entries.push(ExecEntry {
                             blob: BinBlob::new(
@@ -1800,7 +1897,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                     );
                     let gbytes = encode_stream(&ginsts);
                     let glen = gbytes.len();
-                    let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6);
+                    let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6, spec.name)?;
                     entries.push(ExecEntry {
                         blob: BinBlob::new(
                             BlobKind::Instructions,
@@ -1864,10 +1961,16 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                 variant_id: 0,
             });
         }
+        let ivg_mode_id: u32 = match effective_mode {
+            CoreMode::Global8 | CoreMode::All => 0x84,
+            CoreMode::Global4 => 0x83,
+            CoreMode::Multi => 0x81,
+            CoreMode::Single => 0x80,
+        };
         TailSection::V8InbIvg {
             inb,
             ivg: vec![IvgMode {
-                mode_id: 0x80,
+                mode_id: ivg_mode_id,
                 variants: vec![IvgVariant {
                     name: "decode_m1".to_string(),
                     variant_idx: 0,
@@ -2848,6 +2951,98 @@ mod tests {
                 seen_banks, [true; 4],
                 "{label} local streams must DMA weights from all 4 DDR banks (8..=11)"
             );
+        }
+    }
+
+    #[test]
+    fn gemm_arena_rejects_bank_stride_overflow() {
+        let mut arena = GemmArena::new();
+        let a0 = arena
+            .alloc_in_bank(0, 4 * 1024 * 1024 * 1024, 4096, 5, "huge")
+            .expect("exact 4 GiB fits bank 0");
+        assert_eq!(a0, ARIES_DRAM_BASE_ADDR);
+        let err = arena
+            .alloc_in_bank(0, 4096, 4096, 6, "overflow")
+            .expect_err("next 4 KiB on bank 0 must not alias bank 1 at 0x9_0000_0000");
+        assert!(
+            err.to_string().contains("exceeds 4 GiB bank stride"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn compile_aries_gemm_rejects_param_chunk_over_64kib() {
+        let k = 64usize;
+        let n = 64usize;
+        let w_q = vec![1i8; n * k];
+        let w_scales = vec![0.01f32; n];
+        for bad in [0usize, MAX_PARAM_OC_TILES_PER_CHUNK + 1] {
+            let knobs = AriesGemmIsaKnobs {
+                max_param_oc_tiles_per_chunk: bad,
+                ..AriesGemmIsaKnobs::default()
+            };
+            let spec = AriesGemmSpec {
+                name: "bad_param_chunk",
+                m: 1,
+                k,
+                n,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0 / 127.0,
+                out_scale: 1.0 / 127.0,
+                out_scales: None,
+                mxq_version: 7,
+                core_mode: CoreMode::Single,
+                knobs,
+            };
+            assert!(
+                compile_aries_gemm(&spec).is_err(),
+                "max_param_oc_tiles_per_chunk={bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_aries_gemm_v8_ivg_emits_effective_core_mode_id() {
+        let k = 64usize;
+        for (req_mode, n, expected_mode_id) in [
+            (CoreMode::Single, 64usize, 0x80u32),
+            (CoreMode::Global4, 256, 0x83),
+            (CoreMode::Global8, 512, 0x84),
+            (CoreMode::Global8, 256, 0x83), // fallback to Global4
+            (CoreMode::Global8, 128, 0x80), // fallback to Single
+        ] {
+            let w_q = vec![1i8; n * k];
+            let w_scales = vec![0.01f32; n];
+            let spec = AriesGemmSpec {
+                name: "v8_mode_id",
+                m: 1,
+                k,
+                n,
+                bits: 8,
+                w_q: &w_q,
+                w_scales: &w_scales,
+                bias: None,
+                in_scale: 1.0 / 127.0,
+                out_scale: 1.0 / 127.0,
+                out_scales: None,
+                mxq_version: 8,
+                core_mode: req_mode,
+                knobs: AriesGemmIsaKnobs::default(),
+            };
+            let mxq = compile_aries_gemm(&spec).expect("compile v8");
+            match &mxq.bundles[0].tail {
+                TailSection::V8InbIvg { ivg, .. } => {
+                    assert_eq!(ivg.len(), 1);
+                    assert_eq!(
+                        ivg[0].mode_id, expected_mode_id,
+                        "req={req_mode:?} n={n} expected @IVG mode_id 0x{expected_mode_id:02x}"
+                    );
+                }
+                other => panic!("expected V8InbIvg tail, got {other:?}"),
+            }
         }
     }
 }

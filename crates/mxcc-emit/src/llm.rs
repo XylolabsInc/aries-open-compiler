@@ -3036,20 +3036,14 @@ pub fn compile_llama_to_mxqpack_calibrated(
         };
         drop(w_f32);
 
-        let effective_shards = if matches!(opts.core_mode, CoreMode::Global4 | CoreMode::Global8) {
-            let max_tiles = (oc / 64).max(1);
-            let min_tiles_per_shard = if opts.core_mode == CoreMode::Global8 {
-                8
-            } else {
-                4
-            };
-            let max_shards = (max_tiles / min_tiles_per_shard).max(1);
-            let weight_bytes = ((oc as u64) * (ic as u64) * u64::from(bits)) / 8;
-            let min_for_chunk = (weight_bytes.div_ceil(4 * 56 * 1024 * 1024) as usize).max(1);
-            oc_shards.max(min_for_chunk).min(max_shards).max(1)
-        } else {
-            oc_shards
-        };
+        let effective_shards = crate::gemma4::compute_shard_count_for_mode_checked(
+            oc,
+            ic,
+            bits,
+            oc_shards,
+            role == "lm_head",
+            opts.core_mode,
+        )?;
         let shard_ranges = partition_oc_shards(oc, effective_shards);
         let is_sharded = shard_ranges.len() > 1;
         for (si, &(oc_start, oc_len)) in shard_ranges.iter().enumerate() {
