@@ -1,4 +1,4 @@
-# LLM Compilation (`skt/A.X-3.1-Light`) and Silicon Micro-Probe Validation
+# LLM compilation (`skt/A.X-3.1-Light`) and silicon micro-probe validation
 
 LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`mxcc probe-suite`), and vision lowering status on `main` (`d900098`) in `aries-open-compiler`.
 
@@ -6,7 +6,7 @@ LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`
 
 `crates/mxcc-emit/src/llm.rs` and `crates/mxcc-target/src/gemm.rs` compile HF `LlamaForCausalLM` `.safetensors` shards directly into a `.mxqpack` (`MXQP` v1) bundle with zero vendor binaries.
 
-### Architecture Target: `skt/A.X-3.1-Light`
+### Architecture target: `skt/A.X-3.1-Light`
 
 | Parameter | Value |
 | --- | ---: |
@@ -18,7 +18,7 @@ LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`
 | `rope_theta` / `rms_norm_eps` | `500,000.0` / `1e-5` |
 | Compiled NPU subgraphs | `225` resident `.mxq` subgraphs in 1-core per-projection builds (`32 x 7 = 224` projections + `1` `lm_head`), or `258` / `516` / `1,032` sharded subgraphs in vertically fused 2/4/8-core builds (`--fuse-qkv-mlp --oc-shards N`), spanning all 4 LPDDR4X banks |
 
-### Compact Hardware Loop Emission (`compile_aries_gemm`)
+### Compact hardware loop emission (`compile_aries_gemm`)
 
 To compile projections up to `102,400 x 4,096` (`lm_head`) without overflowing per-core IMEM, `compile_aries_gemm()` emits `BR_6b` (`BLT`) hardware ping-pong loops:
 
@@ -28,7 +28,7 @@ To compile projections up to `102,400 x 4,096` (`lm_head`) without overflowing p
 - IMEM stays under `6 KiB` even for the `102,400 x 4,096` `lm_head`.
 - Optional `--fuse-qkv-mlp --oc-shards N` (`2`/`4`/`8`) vertically fuses QKV/MLP projections and partitions output channels into 64-aligned shards (`258` / `516` / `1,032` subgraphs; `129` waves x `8` cores at 8-core) for parallel core dispatch.
 
-### NPU vs Host Operator Split and Live MLA100 Results
+### NPU vs host operator split and live MLA100 results
 
 All 7 linear projections per layer (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) and `lm_head` run on ARIES; RMSNorm, RoPE, SwiGLU, and cached attention run on host (SmoothQuant + homogeneous dynamic A8).
 
@@ -43,9 +43,9 @@ Batch-1 greedy measurements on MLA100 (`aries-open-driver@a1bfa28`, `mxcc` v4 an
 | W8A8, 8-core fused + `--mmap-imem` (`1,032` subgraphs) | EN / KO chat (9 / 16 out) | 6,593.31 | 6.51 | 8.37 / 8.36 | 119.48 / 117.87 / 1.60 (119.60 / 117.94 / 1.67) | Clean EOS on EN chat (`Seoul.`); Layer-0 7/7 bit-exact |
 | W8A8, 1-core (`225` subgraphs, `b92a448`) | EN / KO (16 out) | 6,546.94 | 9.30 (`8.57` KO) | 6.56 / 6.54 | 152.37 / 149.42 / 2.95 (152.97 / 149.46 / 3.51) | Answers `Seoul.` on capital prompt; Layer-0 7/7 bit-exact |
 
-Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip attention/norms and `@IVG` prefill/decode splitting (executed by `aries-open-runtime`; see [aries-open-runtime LLM docs](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md)). Moving `mxcc` to fused on-chip MXQv8 graphs requires decoding `VEC_EXEC` (`0x14`), `SFU` (`0x18`), and multi-core coordinator barriers ([isa.md](isa.md#what-is-still-unknown)).
+Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip attention/norms and `@IVG` prefill/decode splitting (executed by `aries-open-runtime`; see [aries-open-runtime LLM docs](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md)). Moving `mxcc` to fused on-chip MXQv8 graphs requires decoding `VEC_EXEC` (`0x14`), `SFU` (`0x18`), and multi-core coordinator barriers ([isa.md](isa.md#what-is-still-open)).
 
-## 17-Probe Silicon Micro-Suite (`mxcc probe-suite`)
+## 17-Probe silicon micro-suite (`mxcc probe-suite`)
 
 `crates/mxcc-target/src/probes.rs` emits 17 self-contained `.mxq` fixtures with reference INT8/FP32 inputs and expected outputs (4 KiB-aligned `@RLC` `kind=1/2/5/6` regions, `4096 B` cold Param SRAM loads, adjacent post-init `CTRL_77` + `MOVI r5, 0`, and `9, a, d, e` `SRAM_08` order):
 
@@ -71,7 +71,7 @@ Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip atten
 
 All 17 micro-probes passed bit-exact against host simulation on MLA100 (`fw 1.2.8`, `max_err = 0`, `cos = 1.000000`, `77.01 ms` total suite wall time including model setup, DMA upload, and dispatch), alongside all 14 real Layer-0 `skt/A.X-3.1-Light` weight projections (`40.03 ms` W4A8 and `73.17 ms` W8A8 end-to-end suite wall times including setup and DMA upload; per-projection NPU compute times are `262..635 us` for W4 and `372..977 us` for W8, as listed in [FORMAT.md](../FORMAT.md)).
 
-## Vision Lowering Status
+## Vision lowering status
 
 `mxcc` supports ONNX import, compact `0xFF48` depthwise packing, residual/SE/Split/Concat/Resize IR lowering, `--yolo-heads`, `decode-yolo` / `score-yolo`, and packed host sim for `ResNet-50`, `MobileNetV2`, `EfficientNet-B0`, and `YOLOv8n`. Because native `VEC_EXEC`, `SFU`, depthwise, and non-1x1 conv opcodes remain open, those vision exports carry `programStatus = host-reference-only` for host-emulated container/transport checks rather than direct NPU execution.
 

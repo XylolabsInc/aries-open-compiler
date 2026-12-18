@@ -1,4 +1,4 @@
-# Mobilint ARIES Open Format Extensions (`@MMA xylo_ext` and `.mxqpack`)
+# Mobilint ARIES Open format extensions (`@MMA xylo_ext` and `.mxqpack`)
 
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 

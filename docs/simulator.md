@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# ARIES Functional Simulator (`crates/mxcc-sim`)
+# ARIES functional simulator (`crates/mxcc-sim`)
 
 `mxcc-sim` is a standalone Rust functional simulator for Mobilint ARIES (MLA100 / `aries-rb`) `.mxq` v7 and v8 binaries. It executes the 64-bit ARIES instruction stream directly against modeled DDR, per-core SRAM, DMA, MAC, VEC, SFU, and multi-cluster barrier state, matching MLA100 silicon outputs bit-for-bit (`max_err = 0`) across the emitted compiler instruction set.
 
@@ -18,7 +18,7 @@
 | `crates/mxcc-sim/src/plan.rs` | Graph-level `@MMA.mxcc_sim` host evaluator for `host-reference-only` containers and `mxcc-emit::sim` callers |
 | `crates/mxcc-sim/src/io.rs` | `.npy` (`f32`, `i8`, `u8`), raw `.bin`/`.i8`/`.f32`, and stdin (`-`) tensor I/O driven by `@IPT` / `@OPT` metadata |
 
-## Fail-Loud Policy
+## Fail-loud policy
 
 `AriesVm` never guesses or silently skips an unimplemented instruction. Any unknown major opcode, unimplemented sub-opcode or flag combination, malformed descriptor, out-of-range SRAM/DDR address, zero-padding execution, or barrier deadlock returns a structured `SimError` carrying the core name, PC, opcode, and raw 32-bit instruction words:
 
@@ -28,7 +28,7 @@
 - `SimError::HostReferenceOnly` (raised when `--engine vm` or `AriesVm::load_mxq` receives a `programStatus=host-reference-only` container)
 - `SimError::DdrOutOfBounds`, `SimError::InvalidSramAddress`, `SimError::InvalidPc`, `SimError::ZeroPadExecuted`, `SimError::Deadlock`, `SimError::StepLimitExceeded`
 
-## Accuracy and Coverage Table
+## Accuracy and coverage table
 
 Silicon parity comparisons below are against recorded MLA100 (`fw 1.2.8`) hardware probe outputs (`crates/mxcc-sim/tests/golden_silicon.rs`). Opcodes use `hi[31:24]` numbering matching [isa.md](isa.md).
 
@@ -65,9 +65,9 @@ Coverage summary across automated suites (`cargo test --workspace`):
 - 19/19 passing Phase-2.5, `Global4`, and `Global8` probes (`p2_01..p2_04`, `p2_06..p2_10`, `p2_12`, `p2_13`, `p2_18..p2_20`): `max_err = 0` against recorded MLA100 silicon outputs.
 - Multi-bank DDR relocation (`4` banks / `16 GiB` sparse address space), MXQv7 `@RLC` and MXQv8 `@INB`, and 4-subgraph sequential chains: `max_err = 0` with low host RAM footprint (`< 2 MiB` resident pages).
 
-## Approximate Calibrated Latency Model
+## Approximate calibrated latency model
 
-All latency values reported by `mxcc-sim` are **approximate** estimates, not cycle-accurate hardware timings. Every CLI printout, JSON object (`approximate: true`), and Chrome Trace file includes an explicit approximate-estimate notice.
+All latency values reported by `mxcc-sim` are approximate estimates, not cycle-accurate hardware timings. Every CLI printout, JSON object (`approximate: true`), and Chrome Trace file includes an explicit approximate-estimate notice.
 
 The model tracks overlapped per-engine clocks (DMA load, DMA store, MAC, VEC, SFU, scalar/barrier) per core and adds a mode-specific launch/bootstrap term. Default `LatencyCalibration` constants are fitted to MLA100 (`fw 1.2.8`) measurements:
 
@@ -82,7 +82,7 @@ The model tracks overlapped per-engine clocks (DMA load, DMA store, MAC, VEC, SF
 | DDR write / on-chip SRAM DMA rate | `28,000 B/us` / `128,000 B/us` | DMA loopback and local IMEM scatter probes |
 | `64x64` MAC tile / post-MAC vector | `0.048 us` / `0.12 us` | Tiled GEMM and Conv2D compute vs bandwidth overlap |
 
-## CLI Usage (`mxcc sim`)
+## CLI usage (`mxcc sim`)
 
 ```sh
 # Execute a compiled .mxq program on AriesVm with raw .bin/.i8 or .npy inputs

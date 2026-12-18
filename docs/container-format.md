@@ -1,8 +1,8 @@
-# `.mxq` v7/v8 Container and `.mxqpack` Bundle Format
+# `.mxq` v7/v8 container and `.mxqpack` bundle format
 
 Reference for `.mxq` v7/v8 containers, `@MMA xylo_ext` metadata, and `.mxqpack` (`MXQP` v1) unified bundles (`crates/mxcc-container/`, `crates/mxcc-ext/`, `FORMAT.md`, `FORMAT_EXT.md`).
 
-## `.mxq` Header, Endianness, and Checksums
+## `.mxq` header, endianness, and checksums
 
 Every inspected public `.mxq` file (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, `DeiT_Tiny_Patch16_224`, `bert-base-uncased`, `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq`) is unencrypted and uncompressed (`flags == 0`), little-endian except big-endian MessagePack in `@MMA`, and delimited by sentinel `0x7856_3412` (`12 34 56 78` on disk).
 
@@ -21,7 +21,7 @@ Every inspected public `.mxq` file (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, 
 
 All internal `.mxq` checksums (header `file_checksum`, `@MMA` payload, `@IPT`/`@OPT` scale/zero-point/scatter-gather, `@BIN` blobs) use wrapping 32-bit unsigned byte sums (`sum(bytes) & 0xFFFF_FFFF`). `mxcc roundtrip` confirms byte-identical parse/serialize across all 6 reference public `.mxq` files (`525.9 MB` total).
 
-## Top-Level and `@BDY` Sections
+## Top-level and `@BDY` sections
 
 Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`bundle_count` subgraph bundles).
 
@@ -40,7 +40,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 | `@INB` | v8 | Variant instruction blobs: `@BIN`-shaped `0xFF40`/`0xFF14` blob + inline `regions`, `patches`, `variant_id: u32` |
 | `@IVG` | v8 | Instruction Variant Graph: maps mode keys (`0x80 = Single`, `0x83 = Global4`, `0x84 = Global8`) to ordered `(variant_id, name, conditions)` predicates over `(S, P)` |
 
-### `@IPT` / `@OPT` Tensor Flags and Data Types
+### `@IPT` / `@OPT` tensor flags and data types
 
 | Field / Bit | Value | Meaning |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 - `tensor_flags` combinations observed in `.mxq` containers: `0x0002` (`ConvNeXt_Tiny` output, scatter-gather only), `0x0003` (`MobileNet_V2` input, per-channel + scatter-gather), `0x2002` (`MobileNet_V2` output, scatter-gather + `i8` zero-point), and `0x0089` / `0x0088` (`bert-base-uncased` dynamic sequence I/O).
 - Reference `.mxq` scale examples: `MobileNet_V2` uses 26 `@RLC` groups; `DeiT_Tiny_Patch16_224` contains 506K 64-bit ISA words; `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq` carries 48 `@CAD` KV descriptors, 180 `@INB` inline-relocated variant blobs, and a 3-mode x 8-variant `@IVG`.
 
-## Backward-Compatible `@MMA xylo_ext` Namespace
+## Backward-compatible `@MMA xylo_ext` namespace
 
 `mxcc ext-attach` adds `"xylo_ext"` inside `@MMA` entry 0 (`schema_version = 1`), updates the `@MMA` entry checksum and header `file_checksum`, and leaves `@GCX` and `@BDY` byte-identical so standard runtimes that ignore unknown keys still load the file.
 
@@ -67,7 +67,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 | `xylo_mesh` | Multi-card (`1..8` MLA100s) TP/PP grid, collectives, per-card DDR budgets |
 | `xylo_hybrid` | Hybrid DAG linking NPU `.mxq` subgraphs with Rust host ops (`RmsNorm`, `RoPE`, `SwiGLU`, `Softmax`, `YoloNms`, `RouterTopK`, etc.) |
 
-## `.mxqpack` (`MXQP` v1) Unified Bundle Format
+## `.mxqpack` (`MXQP` v1) unified bundle format
 
 Packages multi-subgraph models (e.g., 225 compiled LLM projections or VLM vision+text components), host tensors, tokenizers, `xylo_ext`, `<= 64 MiB` streaming chunks, and optional MoE expert tables in one 4 KiB-aligned binary file.
 

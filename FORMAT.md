@@ -1,4 +1,4 @@
-# Mobilint ARIES `.MXQ` Container and ISA Format
+# Mobilint ARIES `.MXQ` container and ISA format
 
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
@@ -122,7 +122,7 @@ Stores 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GEL
 | Vision field | Observations and compiler convention |
 | --- | --- |
 | Image I/O | NCHW at import; logical HWC at `@IPT`/`@OPT`. Width-padded input rows scatter to 64-pixel multiples. Classifier logits gather 1000 of 1024 bytes. |
-| YOLOv8n `@OPT` | In `mobilint/YOLOv8n`, `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by **logical** channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
+| YOLOv8n `@OPT` | In `mobilint/YOLOv8n`, `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by logical channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
 | Classifier `0xFF4C` | `mobilint/MobileNet_V2.tv2_in1k` and `mobilint/EfficientNet_B0` use 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`; `mobilint/ResNet50.tv2_in1k` uses the same order over 32 blocks (`IC >= 128` linear interleaving; Conv tiling stays sequential). |
 | Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`), matching `ResNet50` and `MobileNetV2` to sub-LSB precision. New plans set `paired_shifts=true`. |
 | Depthwise `0xFF48` | Each 64-ch group stores 512 parameter bytes then `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). EfficientNet-B0 SiLU adds 128 reserved bytes before weights (`1216` B 3x3, `2240` B 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
@@ -139,7 +139,7 @@ Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi
 | --- | --- | --- | --- |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target; 371K+ exact matches) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
-| `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Hardware scoreboard dependency descriptor (`lo = (SIGNAL << 16) | WAIT`; channel `hi[23:20]`, flags `hi[19:0]`) |
+| `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Hardware scoreboard dependency descriptor (`lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`), plus `DMA_SYNC` (`lo = 0x0001_0000`) |
 | `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x9..0xe`) | Activation SRAM region hazard/coherency tracker (channels `0x9` ActLoad, `0xa/0xb` Act->MAC, `0xd` MAC out, `0xe` Store) |
 | `0x10..0x13`, `0x14`, `0x18` | `MAC_EXEC`, `VEC_EXEC`, `SFU` | `0x10..0x13` silicon-confirmed on `main` | 10-register `MAC_EXEC` (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong); `VEC_EXEC` and `SFU` major op confirmed on `main` (sub-modes probed on unmerged `feat/isa-truth-global4-mixed-v2`) |
@@ -149,8 +149,8 @@ Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi
 | `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch setup (`0x0090_0000` region; sub-opcode maps not established) |
 | `0x68`, `0x6A`, `0x6B` | `BRANCH` / `NOP_STALL`, `BEQ`, `BLT` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x6800_0040_0000_0000` is stall/NOP; `0x6A`/`0x6B` drive `BR_6b` hardware loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) | wait`) |
-| `0x77` | `CTRL_77` | Silicon-confirmed | Scalar control register op `hi = 0x7700_0000 | (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
+| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) \| wait`) |
+| `0x77` | `CTRL_77` | Silicon-confirmed | Scalar control register op `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
 
 The 128-byte `0xFF14` IMEM bootstrap uses 9 active instructions (`BRANCH`, `MOVI`, `NOP_STALL`, `MOVI_PAIR`, `MOVI`, `DEP u=1`, `DMA_LOAD`, `FENCE`, `BRANCH`) to DMA-load `0xFF40` from DDR into local IMEM (`0x0080_0000` or `0x0880_0000`) and jump to word 1.

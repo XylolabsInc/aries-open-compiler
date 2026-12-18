@@ -1,8 +1,10 @@
-# 64-Bit ARIES Instruction Set Architecture (Decoded Reference)
+# 64-bit ARIES instruction set architecture (decoded reference)
 
-Current state of the decoded 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA, hardware scoreboard, native payload formats (`0xFF4C`, `0xFF44`, `0xFF48`, `0xFF14`, `0x8003`), Single-mode MXQv7 compliance, `Global4`/`Global8` cluster gang-dispatch, relocation patching, and open fields (`crates/mxcc-isa/src/isa.rs`, `crates/mxcc-isa/src/validate.rs`, `crates/mxcc-quant/src/pack.rs`, `crates/mxcc-target/src/{gemm,probes,probes_p2}.rs`).
+Decoded reference for the 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA. It covers the hardware scoreboard, the native payload formats (`0xFF4C`, `0xFF44`, `0xFF48`, `0xFF14`, `0x8003`), Single-mode MXQv7 compliance, `Global4`/`Global8` cluster gang-dispatch, relocation patching, and open fields.
 
-## Word Format and Register File
+Sources: `crates/mxcc-isa/src/isa.rs`, `crates/mxcc-isa/src/validate.rs`, `crates/mxcc-quant/src/pack.rs`, and `crates/mxcc-target/src/{gemm,probes,probes_p2}.rs`.
+
+## Word format and register file
 
 Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` with the major opcode byte in `hi[31:24]`.
 
@@ -16,7 +18,7 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
   - `r5`: hardware-reserved `SRAM_08 ch=0xd` OC-tile slot index consumed by `MAC_OUT`.
 - Program counter: byte-addressed, 8-byte aligned (`BRANCH` / `BEQ` / `BLT` encode `target_byte_pc` directly in `lo`).
 
-## Local and Global Core SRAM Map
+## Local and global core SRAM map
 
 Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/Global8 gate passes) and the 30-probe Phase-2 gate (`20` pass, `10` diagnostic, `0` fail across cold, after-`Global4`, and after-`Global8` passes):
 
@@ -36,7 +38,7 @@ Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/G
 | `0x08C0_0000`, `0x0BC0_0000` | `SRAM_GLOBAL_SCRATCH`, `SRAM_BCAST_SCRATCH` | Cluster Global Core scratch and local-broadcast scratch used on warm gang-dispatch entry |
 | `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster-shared L2 SRAM (internal to cluster; host BAR4 writes are forbidden) |
 
-## Hardware Scoreboard (`0x00`, `0x02`, `0x04`, `0x05`, `0x06`)
+## Hardware scoreboard (`0x00`, `0x02`, `0x04`, `0x05`, `0x06`)
 
 Asynchronous execution units (DMA load/store, MAC engines, VEC, SFU, internal sync units, and `0x70` cluster barrier) synchronize through immediate dependency words `DEP_FIRST` (`0x04`), `DEP_MID` (`0x05`), `DEP_LAST` (`0x06`), and dynamic register-sourced dependency words `DYN_DEP` (`0x00`/`0x02`):
 
@@ -67,14 +69,14 @@ Dynamic DEP (0x00/0x02, silicon-confirmed by p2_06_dyn_dep_00_02_cmov 128/128 ex
 
 On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) selects final INT8 commit to Activation SRAM on the last K-accumulation pass (probes `02a..02c`, `05..06`).
 
-## Opcode Table
+## Opcode table
 
 | Opcode (`hi[31:24]`) | Mnemonic | Status | Decoded Encoding and Semantics |
 | --- | --- | --- | --- |
 | `0x00`, `0x02` | `DYN_DEP` | Silicon-confirmed (`p2_06` 128/128) | Register-sourced scoreboard descriptor: `sig = r[lo[23:18]]`, `wait = r[lo[5:0]]`, `ch = hi[23:20]` |
-| `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Immediate scoreboard dependency descriptor `lo = (SIGNAL << 16) | WAIT`; channel `hi[23:20]`, flags `hi[19:0]` |
-| `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Region coherency tracker: `hi = 0x0800_0000 | (ch<<20) | (r_slot<<14) | (r_um<<8) | (r_z<<2) | (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) | (r_len<<22) | 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
-| `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 | (u<<21) | (r_src<<15) | (r_sstr<<9) | (r_len<<3) | (r_lines>>3)`, `lo = ((r_lines&7)<<29) | (r_dst<<23) | (r_dstr<<17) | (bank_src<<8) | bank_dst`. Banks: `8` = DDR, `0` = local SRAM, `1` = cluster SRAM/IMEM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 | (u<<21)`, `lo = 0x0001_0000` |
+| `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Immediate scoreboard dependency descriptor `lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]` |
+| `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Region coherency tracker: `hi = 0x0800_0000 \| (ch<<20) \| (r_slot<<14) \| (r_um<<8) \| (r_z<<2) \| (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) \| (r_len<<22) \| 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
+| `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 \| (u<<21) \| (r_src<<15) \| (r_sstr<<9) \| (r_len<<3) \| (r_lines>>3)`, `lo = ((r_lines&7)<<29) \| (r_dst<<23) \| (r_dstr<<17) \| (bank_src<<8) \| bank_dst`. Banks: `8` = DDR, `0` = local SRAM, `1` = cluster SRAM/IMEM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 \| (u<<21)`, `lo = 0x0001_0000` |
 | `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 W8/W4/W2, ReLU, PWL LUT, 3x3 s=1/s=2 Conv2D) | 10-register systolic MAC (`bits[63:58] = 0b000100`); details below |
 | `0x14..0x17` | `VEC_EXEC` | Silicon-confirmed (`0x00`, `0x10`, `0x18`, `0x80` bit-exact; `0x30` zero-hang) | 10-register vector/spatial engine (`bits[63:58] = 0b000101`); details below |
 | `0x18..0x1B` | `SFU_EXEC` | Silicon-confirmed (`0x12` bit-exact; `0x08/0x48/0x68/0xe0/0xe8/0xf3` zero-hang) | 10-register special function unit (`bits[63:58] = 0b000110`); details below |
@@ -88,11 +90,11 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Unconditional jump to byte-PC `lo`; `0x6800_0040_0000_0000` is `NOP_STALL` |
 | `0x6A`, `0x6B` | `BEQ`, `BLT` | Silicon-confirmed | Conditional branch (`r[hi[11:6]] == / < r[hi[5:0]]` -> `target_byte_pc = lo`); drives `BR_6b` hardware GEMM loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
-| `0x70` | `GLOBAL_70` | Silicon-confirmed (`p2_17`, `p2_18` 256/256, `p2_19`, `p2_20`) | Cluster barrier: `hi = 0x7000_0000 | sub`, `lo = (sig << 16) | wait`; synchronizes Cluster Global Core with its 4 Local Cores |
-| `0x77` | `CTRL_77` | Silicon-confirmed (`p2_07`, Single cold-start) | Scalar control op `hi = 0x7700_0000 | (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
+| `0x70` | `GLOBAL_70` | Silicon-confirmed (`p2_17`, `p2_18` 256/256, `p2_19`, `p2_20`) | Cluster barrier: `hi = 0x7000_0000 \| sub`, `lo = (sig << 16) \| wait`; synchronizes Cluster Global Core with its 4 Local Cores |
+| `0x77` | `CTRL_77` | Silicon-confirmed (`p2_07`, Single cold-start) | Scalar control op `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive `0x7C00_0000_0000_0000` words on local core; 9 on global core) |
 
-## Unified 3-Engine 10-Register Format (`MAC`, `VEC`, `SFU`)
+## Unified 3-engine 10-register format (`MAC`, `VEC`, `SFU`)
 
 All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SFU_EXEC = 0x18..0x1B`) share one 64-bit encoding: `bits[63:58] = op6` (`0b000100` MAC, `0b000101` VEC, `0b000110` SFU), ten 5-bit register indices `regs[0..9]` packed at `shift = 53 - i * 5` (`r0..r31`), and an 8-bit mode `flags` byte in `lo[7:0]`.
 
@@ -102,15 +104,15 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 
 | Slot | Bits | Register Contents |
 | --- | --- | --- |
-| `regs[0]` | `[57:53]` | `0xFF44` Param SRAM 64 B-line pointer: `(layer_base_line << 16) | cur_oc_tile_line` |
+| `regs[0]` | `[57:53]` | `0xFF44` Param SRAM 64 B-line pointer: `(layer_base_line << 16) \| cur_oc_tile_line` |
 | `regs[1]` | `[52:48]` | `H_out` (`M` for 1-D linear; `W_in` on stride-2 Conv2D, confirmed by `p2_05a`) |
 | `regs[2]` | `[47:43]` | `W_out * K_tiles_this_pass` (`K_tiles_this_pass` for 1-D linear; `H_in` on stride-2 Conv2D, divided by `stride_h` in hardware) |
 | `regs[3]` | `[42:38]` | K-accumulation progress (`0` on Pass 1 / single-pass; `total_K_tiles - 1` on final pass) |
 | `regs[4]` | `[37:33]` | `oc_tile` index (`0 .. N/64 - 1`, or `OC` in single-tile Conv2D) |
 | `regs[5]` | `[32:28]` | Total `K` input channels (multiple of 64) |
-| `regs[6]` | `[27:23]` | Weight SRAM offset and precision (`bits[15:14]` select weight width; bit 13 `0x2000` is ignored on W8/W4 per `p2_03a`/`p2_03c`): W8 = `(byte_off << 10)`; W4 = `(byte_off << 11) | 0x4000`; W2 = `(byte_off << 12) | 0x8000` (`p2_03b/f/g` 100% bit-exact). `0xC000` (`bits[15:14]=11`) executes cleanly without hanging and outputs signed 2-bit-range values distinct from `0x8000` (`p2_03e`) |
-| `regs[7]` | `[22:18]` | Conv2D padding config `(pad_top << 24) | (pad_bottom << 16) | (pad_left << 8) | pad_right` (`0x0101_0101` silicon-confirmed by `p2_04` 1024/1024 exact; `r0 = 0` for 1x1 / linear) |
-| `regs[8]` | `[17:13]` | Linear: `((K_tiles_this_pass - 1) << 16)`. Conv2D: `((KH-1)<<24) | ((KW-1)<<16) | ((SH-1)<<8) | (SW-1)` (`0x0202_0000` silicon-confirmed for 3x3 s=1 by `p2_04` 1024/1024 exact) |
+| `regs[6]` | `[27:23]` | Weight SRAM offset and precision (`bits[15:14]` select weight width; bit 13 `0x2000` is ignored on W8/W4 per `p2_03a`/`p2_03c`): W8 = `(byte_off << 10)`; W4 = `(byte_off << 11) \| 0x4000`; W2 = `(byte_off << 12) \| 0x8000` (`p2_03b/f/g` 100% bit-exact). `0xC000` (`bits[15:14]=11`) executes cleanly without hanging and outputs signed 2-bit-range values distinct from `0x8000` (`p2_03e`) |
+| `regs[7]` | `[22:18]` | Conv2D padding config `(pad_top << 24) \| (pad_bottom << 16) \| (pad_left << 8) \| pad_right` (`0x0101_0101` silicon-confirmed by `p2_04` 1024/1024 exact; `r0 = 0` for 1x1 / linear) |
+| `regs[8]` | `[17:13]` | Linear: `((K_tiles_this_pass - 1) << 16)`. Conv2D: `((KH-1)<<24) \| ((KW-1)<<16) \| ((SH-1)<<8) \| (SW-1)` (`0x0202_0000` silicon-confirmed for 3x3 s=1 by `p2_04` 1024/1024 exact) |
 | `regs[9]` | `[12:8]` | Activation config (`r0 = 0` for INT8; `0x0080` bit-7 alone keeps INT8 behavior per `p2_03d`; full A16 requires dual-bank activation pass) |
 
 ### `VEC_EXEC` (`0x14..0x17`)
@@ -128,9 +130,9 @@ Silicon-confirmed zero-hang across all 6 modes (`p2_13`, `p2_14`, `p2_15`, `p2_1
 - Register slots: `regs[0]` = `0xFF48` 64 B-line index (or `0x0000_FFFF` for zero-fill); `regs[1]` = width / byte count; `regs[2]` = height (`1` for 1-D); `regs[3]` = src ActSRAM; `regs[4]` = dst ActSRAM; `regs[5]` = in stride; `regs[6]` = out stride; `regs[7..9]` = mode/aux (`0` for standard 1-D).
 - Observed `flags` bytes: `0x12` = zero-fill / clear ActSRAM (`p2_13` 64/64 exact); `0xF3` = standalone 17-line `0xFF48` nonlinear/LUT eval (`p2_14`); `0xE0` + `VEC 0x30` + `0xE8` = 3-stage Norm/Softmax reduction pipeline (`p2_15`); `0x08`, `0x48`, `0x68` = Qwen2.5-family elementwise/requant ops (`p2_16a/b/c`; `0x68` writes signed saturated output `-128` on identity test).
 
-## Native Payload Formats
+## Native payload formats
 
-### `0xFF4C` Weight Packing (INT8, W4 Adjacent OC Pairs, and Native W2)
+### `0xFF4C` weight packing (INT8, W4 adjacent OC pairs, and native W2)
 
 Native systolic tile size is `64` output channels x `64` input channels (`crates/mxcc-quant/src/pack.rs`, silicon-confirmed by probes `03..11`, `p2_03b/f/g`):
 
@@ -140,7 +142,7 @@ Native systolic tile size is `64` output channels x `64` input channels (`crates
   - High nibble `(byte >> 4) & 0x0F`: odd output channel `2 * c + 1`
 - INT2 (`W2xA8`, `regs[6] = (byte_off << 12) | 0x8000`): Silicon-confirmed bit-exact on single-tile `64 x 64` (`p2_03f` 64/64) and multi-tile `256 x 128` with Bank B0/B1 double-buffering and K-accumulation (`p2_03g` 128/128). Uses `16` bytes per input-channel lane (`1,024` bytes per `64 x 64` tile, 4x smaller than W8). Byte `ii * 16 + c` (`c in 0..16`) packs 4 consecutive output channels `4*c .. 4*c + 3` from LSB to MSB in 2-bit two's complement (`0b00 = 0`, `0b01 = +1`, `0b10 = -2`, `0b11 = -1`).
 
-### `0xFF44` Post-MAC Parameters (512 B Standard and 640 B Inline PWL LUT)
+### `0xFF44` post-MAC parameters (512 B standard and 640 B inline PWL LUT)
 
 Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte stripes (or `640` bytes / 10 lines when inline PWL LUT is enabled; `crates/mxcc-quant/src/pack.rs`, probes `03..11`, `p2_02`):
 
@@ -149,10 +151,10 @@ Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte str
 | `+0x000 .. +0x0BF` | `0..2` | 24-bit signed two's-complement accumulator bias (`i24`, planar `b0[64]`, `b1[64]`, `b2[64]`) |
 | `+0x0C0 .. +0x13F` | `3..4` | 16-bit unsigned normalized Q0.16 positive multiplier (`[32768..65535]`, planar `lo[64]`, `hi[64]`) |
 | `+0x140 .. +0x1BF` | `5..6` | 16-bit unsigned normalized Q0.16 negative multiplier (`[32768..65535]`, planar `lo[64]`, `hi[64]`) |
-| `+0x1C0 .. +0x1DF` | `7` (`[448..479]`) | Packed 4-bit per-channel relative shift nibbles (`0..15`): byte `448 + lane / 2` stores `(odd_nib << 4) | even_nib` |
+| `+0x1C0 .. +0x1DF` | `7` (`[448..479]`) | Packed 4-bit per-channel relative shift nibbles (`0..15`): byte `448 + lane / 2` stores `(odd_nib << 4) \| even_nib` |
 | `+0x1E0 .. +0x1EF` | `7` (`[480..495]`) | Zero for standard linear/ReLU; packed 2-bit per-channel LUT selector (`0..3`) for 64 channels when bit 7 of `byte[496]` is set |
 | `+0x1F0` (`496`) | `7` (`byte[496]`) | Per-tile hardware base shift `base_shift_hw = blk_min_sh + 23` (`ARIES_POST_MAC_SHIFT_OFFSET = 23`), OR'd with `0x80` to enable inline PWL LUT (`bytes[497..511]` are zero) |
-| `+0x200 .. +0x27F` | `8..9` (optional) | Inline 4 x 16 piecewise-linear activation LUT (`128 B`, enabled with `MAC_EXEC fl=0x03` and `byte[496] | 0x80`). Each 16-bit LE entry encodes `(y0_q2 << 6) | (slope & 0x3F)`, indexed by `idx = ((x_i8 as u8) >> 4) & 0xF` (`0..7` positive, `8..15` negative); hardware interpolates in Q2 and rounds halves toward +infinity (`(y_q2 + 2) >> 2`, confirmed by `p2_02`) |
+| `+0x200 .. +0x27F` | `8..9` (optional) | Inline 4 x 16 piecewise-linear activation LUT (`128 B`, enabled with `MAC_EXEC fl=0x03` and `byte[496] \| 0x80`). Each 16-bit LE entry encodes `(y0_q2 << 6) \| (slope & 0x3F)`, indexed by `idx = ((x_i8 as u8) >> 4) & 0xF` (`0..7` positive, `8..15` negative); hardware interpolates in Q2 and rounds halves toward +infinity (`(y_q2 + 2) >> 2`, confirmed by `p2_02`) |
 
 Silicon-confirmed effective post-MAC scaling equation:
 
@@ -163,7 +165,7 @@ eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)
 
 Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 22` (`32768 * 2^-(22 + 0 - 7) = 32768 * 2^-15 = 1.0`). When per-channel shift exponents within a 64-OC tile span more than `15`, `encode_post_mac_params_per_channel()` clamps `nib` to `15` and rescales `mult_u16` downward by `2^(blk_min_sh + nib - raw_shift)` so extreme channels do not saturate shift encoding.
 
-### `0xFF48` VEC/SFU Coefficient and Depthwise Records
+### `0xFF48` VEC/SFU coefficient and depthwise records
 
 Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 
@@ -171,7 +173,7 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 - 17-line nonlinear records (`VEC fl=0x30`, `SFU fl=0xF3`): `1,088 B` (`17 x 64 B`) observed in `Qwen2.5-0.5B`: lines `+0..+15` store 64-lane-replicated scalar polynomial/piecewise fixed-point coefficients (`+14/+15` hold 16-bit multiplier), and line `+16` holds Stripe-7 (`b[0..31]` shift nibbles, `b[48] = base_shift_hw`).
 - 8-line / 9-line SFU records (`SFU fl=0x08`, `fl=0x48`): `512 B` / `576 B` with `regs[0]` pointing at Stripe-7 (`b[48] = base_shift_hw`) and per-channel multipliers at lines `+4/+6` (`0x08`) or `+5/+7` (`0x48`).
 
-### `0xFF14` IMEM Bootstrap, Engine Priming, and `Global4` / `Global8` Gang-Dispatch
+### `0xFF14` IMEM bootstrap, engine priming, and `Global4` / `Global8` gang-dispatch
 
 - Modern 128-byte `0xFF14` bootstrap (`emit_imem_bootstrap`): 9 active words (`BRANCH 0x40`, `MOVI r8/r4 = ddr_prog`, `NOP_STALL`, `MOVI_PAIR len=0x1000, chunks`, `MOVI dst = 0x0080_0000 / 0x0880_0000`, `DEP`, `DMA_LOAD DDR->IMEM`, `FENCE`, `BRANCH 0x08`) load `0xFF40` into IMEM and jump to word 1 while preserving a re-entry branch for subsequent runs.
 - Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older public models overwrite `0x0880_0000` with the main program without restoring an entry trampoline on `HALT`, requiring the runtime to re-upload the bootstrap before every invocation.
@@ -180,15 +182,17 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 - 1-Doorbell `Global4` / 2-Doorbell `Global8` gang-dispatch (silicon-confirmed by `p2_18_global4_4core_gang` 256/256 exact, `p2_19_global4_4core_gemm_w4` 256/256 exact, and `p2_20_global8_8core_gemm_w2` 512/512 exact):
   - Host rings a single cluster doorbell (`Global4`: `ARIES_IMEM_C0_GLOBAL`; `Global8`: `ARIES_IMEM_C0_GLOBAL` + `ARIES_IMEM_C1_GLOBAL`). `@CRE` lists 5 entries per cluster (local cores `1..4` with `mode_mask = {0x20, 0x40, 0x80, 0x100} | nib`, plus global core `-2` with `mode_mask = nib`), `@BIN` `TargetLoc`s use `cluster_id = 1`, and `@RLC` `blob_slot`s use `0x00/0x14` for Single, `0x03/0x13` for Global4, and `0x04/0x14` for Global8.
   - On cold start (starting with word-8 `DEP(0x0001, 0x0001)`), the Cluster Global Core (`0x0880_0000`) broadcasts 4 KiB-padded `0xFF44` Param SRAM pages to `0x0B90_0000` (when params exist) and loads all 4 Local Core IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages (`r5 = 0x1000`, `r4 = n_pages`, zero-padded 4 KiB local streams) via `dma_2d(u=0, bs=8, bd=1)`.
-  - On every invocation (cold and warm), the Global Core syncs 4 KiB (`r4 = 0x1000`) from `0x08C0_0000 -> 0x0BC0_0000`, kicks all 4 Local Cores via per-core MMIO registers (`((0x10 << 24) | (0x30 << 16) | 0x08) + (c << 8)`), exchanges intra-cluster `0x70` barriers (`0x0021/0x0000`, `0x0010/0x03C8`, `0x03D0/0x0011`, `0x0011/0x03D0`), and rings the cluster completion doorbell (`dma_xfer(0, 0x0101_0801)`). In `Global8`, Cluster 0 and Cluster 1 also exchange inter-cluster `0x0410` barriers at start (`C0: 0x0010/0x0410 -> 0x0410/0x0010`, `C1: 0x0410/0x0010 -> 0x0010/0x0410`) and symmetrically at completion (`0x0410/0x03D0 -> 0x0011/0x0410` on both clusters) so neither cluster rings its doorbell before all 8 local cores finish.
+  - On every invocation (cold and warm), the Global Core syncs 4 KiB (`r4 = 0x1000`) from `0x08C0_0000 -> 0x0BC0_0000`, kicks all 4 Local Cores via per-core MMIO registers (`((0x10 << 24) | (0x30 << 16) | 0x08) + (c << 8)`), exchanges intra-cluster `0x70` barriers (`0x0021/0x0000`, `0x0010/0x03C8`, `0x03D0/0x0011`, `0x0011/0x03D0`), and rings the cluster completion doorbell (`dma_xfer(0, 0x0101_0801)`).
+
+    In `Global8`, Cluster 0 and Cluster 1 also exchange inter-cluster `0x0410` barriers at start (`C0: 0x0010/0x0410 -> 0x0410/0x0010`, `C1: 0x0410/0x0010 -> 0x0010/0x0410`). They exchange them again at completion (`0x0410/0x03D0 -> 0x0011/0x0410` on both clusters), so neither cluster rings its doorbell before all 8 local cores finish.
   - Each Local Core executes the `0x70` start barrier (`0x1800/0x0000`, `0x0820/0x1800`), consumes the `0x0800` barrier token atomically inside `single_core_engine_init_with_wait(0x0a78)` (or `u=0` wait `0x0820` when engine init is omitted), runs its local compute stream on its OC slice, drains `u=4 -> u=1` (`0x0240/0x0200` + `dma_sync(4)`, `0x0040/0x0240` + `dma_sync(1)`) on MAC streams, and exits through the `0x70` completion epilogue (`0x0081_FFC0` + `0x70 0x1840/0x0840` + `0x0081_FFC0` + `FENCE` + 7 `HALT`). Both Cluster 0 and Cluster 1 use identical cluster-relative local addresses.
   - `GLOCAL` `u=1` (`DMA_SYS_LOAD`) synchronization contracts enforced by `mxcc validate`:
     - Every `GLOCAL` Weight SRAM (`0x00B0_0000` / `0x00B2_0000`) load fences through local `CTRL_70` (`04000000_08400042 -> DMA_2D(u=1) -> 70000000_08400840 -> 04000000_00420840 -> DMA_SYNC(u=1)`) rather than `SINGLE`-only `04000000_00420042`.
     - Every `GLOCAL` body Param SRAM (`0x0090_0000`) load drains `u=4` (`wait & 0x0240 == 0x0240`), sets `r54 = 0x0060_0040`, executes under `DEP(0x0040, wait)`, and hands off `u=1 -> u=3` via `04000000_01400040 -> DMA_SYNC(u=1)` followed by `04000000_01000140 -> DMA_SYNC(u=3)`.
 
-### Single-Mode MXQv7 Compliance and `Global4`/`Global8` Transition
+### Single-mode MXQv7 compliance and `Global4`/`Global8` transition
 
-A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` cluster job stalls in `wait_done` (`core_st = 0x001B_0000`, `toggle = 0`) if it skips standard Single-mode cold-start and container invariants, even though the same stream succeeds from a fresh device reset. Root-cause defects observed in an earlier probe (`@RLC` kinds `3`/`4` instead of `5`/`6`, sub-4 KiB I/O offsets, `SRAM_08` output `ch=0xd` declared before input `ch=0x9`, `512 B` cold Param SRAM load, and omitted post-init `CTRL_77` + early `r5=0`) were fixed without driver or runtime changes and confirmed on MLA100 silicon (`85/85` bit-exact 17-probe sweeps and `21/21` `compile-llm` Layer-0 sweeps cold, after `Global4`, and after `Global8`, with zero timeouts).
+A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` cluster job stalls in `wait_done` (`core_st = 0x001B_0000`, `toggle = 0`) if it skips standard Single-mode cold-start and container invariants, even though the same stream succeeds from a fresh device reset. The root-cause defects in an earlier probe were `@RLC` kinds `3`/`4` instead of `5`/`6`, sub-4 KiB I/O offsets, `SRAM_08` output `ch=0xd` declared before input `ch=0x9`, a `512 B` cold Param SRAM load, and an omitted post-init `CTRL_77` + early `r5=0`. They were fixed without driver or runtime changes, and the fix is confirmed on MLA100 silicon (`85/85` bit-exact 17-probe sweeps and `21/21` `compile-llm` Layer-0 sweeps cold, after `Global4`, and after `Global8`, with zero timeouts).
 
 `mxcc validate` (`crates/mxcc-isa/src/validate.rs`) enforces four Single-mode checks without altering Single param-reload barriers:
 
@@ -197,7 +201,7 @@ A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` c
 3. Cold `u=1` Param SRAM (`0x0090_0000`) DMA transfers (and post-init single-line Param SRAM loads in streams without a prior cold Param load) set `r54 = 0x0060_0040` and load `4096 B` pages (`>= 4096 B` total).
 4. Streams using `single_core_engine_init()` emit adjacent `CTRL_77 r45=0` (`7700002d_00000000`) and `CTRL_77 r44=1` (`7700002c_00000001`) immediately after `engine_init`, followed immediately by `r5=0` whenever standalone `MOVI r5, 0` appears before the first `MAC_EXEC`.
 
-### 16-Bit Activations (`A16` / `O16`) on `MAC_EXEC`
+### 16-Bit activations (`A16` / `O16`) on `MAC_EXEC`
 
 Hardware 16-bit input activations (`A16`) and 16-bit post-MAC outputs (`O16`) match live MLA100 silicon bit-exact across all four width modes (`A8->O8`, `A8->O16`, `A16->O8`, `A16->O16`) for `W8` and `W4` (`30/30` Phase-2A probes in `0.35 s`, `0` faults):
 
@@ -207,7 +211,7 @@ Hardware 16-bit input activations (`A16`) and 16-bit post-MAC outputs (`O16`) ma
 - For `exp > 0`, both the O8 and O16 `0xFF44` post-MAC stages use two's-complement round-half-up toward `+infinity` (`(acc * mult + 2^(exp-1)) >> exp`, so `[-1, -3, 1, 3] / 2 -> [0, -1, 1, 2]`). `AriesVm` and runtime `CpuSim` follow this silicon rule (an explicit compatibility exception on exact negative `.5` O8 ties relative to pre-G2 magnitude-first simulator rounding). End-to-end LLM simulation matches live MLA100 silicon at 0 ULP on matching Linux x86-64 hosts (`glibc`); cross-OS hosts such as macOS arm64 differ by 1-ULP platform `libm` transcendentals (`expf`, `tanhf`).
 - `M = 1` decode latency: `256x256` W8/W4 runs in `51 us` (A8) vs `51-52 us` (`A16->O16`), and `1024x1024` W4 runs in `71 us` (A8) vs `72 us` (`A16->O16`).
 
-### `0x8003` Tensor Boundary Format
+### `0x8003` tensor boundary format
 
 Boundary tensors marked `dtype_code = 0x8003` in `@IPT`/`@OPT` encode IEEE-754 binary16 (`f16`, 2 bytes/element, little-endian) rather than scaled INT16, using contiguous `[seq_len, channels]` layout for 1-token/static tensors and 64-channel `tiled64` `[C / 64, seq_len, 64]` (128-byte slices) for multi-token dynamic multimodal tensors.
 
@@ -219,7 +223,7 @@ Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 
 - `L1`: adds `bank_delta` to `DMA_LOAD` (`0x0C`) 4-bit `bank_src` (`lo[11:8]`).
 - `L2`: adds `bank_delta` to `DMA_STORE` (`0x0C`) 4-bit `bank_dst` (`lo[3:0]`).
 
-## What Is Still Open
+## What is still open
 
 Parts of the ARIES ISA not yet reduced to bit-exact compiler formulas:
 
