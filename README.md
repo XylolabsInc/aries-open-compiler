@@ -10,11 +10,11 @@
 
 <h1 align="center">aries-open-compiler</h1>
 
-<p align="center"><b>Rust ONNX-to-MXQ compiler (<code>mxcc</code>) for Mobilint ARIES (MLA100) NPUs</b></p>
+<p align="center"><b>Rust ONNX-to-MXQ and LLM compiler (<code>mxcc</code>) for Mobilint ARIES (MLA100) NPUs</b></p>
 
-<p align="center"><a href="docs/README.md">Docs</a> · <a href="docs/isa.md">ISA</a> · <a href="docs/simulator.md">Simulator</a> · <a href="docs/quantization.md">Quantization</a> · <a href="docs/llm-and-validation.md">LLM &amp; silicon</a> · <a href="docs/gemma4.md">Gemma 4</a> · <a href="FORMAT.md">FORMAT.md</a></p>
+<p align="center"><a href="docs/README.md">Docs</a> · <a href="docs/isa.md">ISA</a> · <a href="docs/simulator.md">Simulator</a> · <a href="docs/quantization.md">Quantization</a> · <a href="docs/llm-and-validation.md">LLM &amp; silicon</a> · <a href="docs/gemma4.md">Gemma 4</a> · <a href="FORMAT.md">FORMAT.md</a> · <a href="https://github.com/XylolabsInc/aries-open-suite">Suite</a></p>
 
-Compiles ONNX models and Hugging Face LLMs to `.MXQ` v7/v8 containers and `.mxqpack` bundles for Mobilint ARIES (MLA100 / `aries-rb`) NPUs in Rust with no vendor compiler binaries. Outputs run on [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver).
+Compiles ONNX models and Hugging Face LLMs (Llama, Qwen3, Qwen3.5, Gemma 4) to `.MXQ` v7/v8 containers and `.mxqpack` (`MXQP` v1/v2) bundles for Mobilint ARIES (MLA100 / `aries-rb`) NPUs in Rust with no vendor compiler binaries. Outputs run on [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver).
 
 ## Workspace layout
 
@@ -25,11 +25,11 @@ Compiles ONNX models and Hugging Face LLMs to `.MXQ` v7/v8 containers and `.mxqp
 | `crates/mxcc-isa` | 64-bit ARIES ISA encoder/decoder, IMEM bootstrap emitter, static validator, container differ |
 | `crates/mxcc-onnx` | ONNX protobuf importer (`prost`) and synthetic graph generator |
 | `crates/mxcc-ir` | SSA IR, shape inference, fusion passes (`Conv+BN+Act`, `RMSNorm`, `SwiGLU`, `GQA`) |
-| `crates/mxcc-quant` | Per-channel INT8/INT4 quantizers (MinMax, MSE clip, SmoothQuant, GPTQ), bias correction, `0xFF4C`/`0xFF44`/`0xFF48` packers |
+| `crates/mxcc-quant` | Per-channel INT8/INT4 quantizers (MinMax, MSE clip, SmoothQuant, GPTQ), block Hadamard, `A16`/`O16` `PL_HL_S8S8`, `0xFF4C`/`0xFF44`/`0xFF48` packers |
 | `crates/mxcc-calib` | FP32 reference evaluator, `.npy` I/O, activation and Hessian calibrator |
-| `crates/mxcc-target` | `Target` trait, `AriesMla100` (`aries-rb`) DDR allocator, multi-core partitioner, ISA lowering |
+| `crates/mxcc-target` | `Target` trait, `AriesMla100` (`aries-rb`) DDR allocator, multi-core partitioner, ISA lowering, probe suites |
 | `crates/mxcc-sim` | 64-bit ARIES ISA VM (`AriesVm`), sparse multi-bank DDR/SRAM/DMA model, latency estimator, Chrome Trace export |
-| `crates/mxcc-emit` | End-to-end compile pipeline, simulator facade, FP32 accuracy comparator |
+| `crates/mxcc-emit` | End-to-end ONNX/LLM/multimodal compile pipelines, simulator facade, FP32 comparator |
 | `crates/mxcc` | `mxcc` CLI binary |
 
 ## Build and CLI
@@ -57,7 +57,7 @@ mxcc sim yolov8n.mxq --input image.npy --runtime-input image.f32 --raw-output ou
 mxcc decode-yolo yolov8n.mxq out.i8 -o decoded.npy
 mxcc score-yolo yolov8n.mxq instances.json manifest.tsv -o detections.json
 
-# Compile a LlamaForCausalLM checkpoint (e.g. skt/A.X-3.1-Light) into a fused 8-core .mxqpack
+# Compile an HF LLM into a fused 8-core .mxqpack (add --hadamard / --act-bits 16 / --prefill-rows 64 for MXQP v2)
 mxcc compile-llm --model-dir ./A.X-3.1-Light -o ax31_w4a8_8c.mxqpack \
   --bits 4 --lm-head-bits 8 --weights mse --smooth-alpha 0.50 --oc-shards 8 --fuse-qkv-mlp
 
@@ -72,12 +72,12 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 
 | Area | Current state |
 | --- | --- |
-| `.MXQ` v7/v8 codec & validator | Byte-identical round-trip and zero validator errors across 6 public `mobilint/*` HF `.mxq` files (525.9 MB, 10.3M 64-bit instructions, 387K relocs) |
-| Weight & bootstrap formats | Silicon-confirmed `0xFF4C` INT8/W4 packing, `0xFF44` planar `i24`/Q0.16 post-MAC stripes, and bit-exact 128-byte `0xFF14` single/global IMEM bootstrap |
-| ONNX compile & vision | Cosine >= 0.999 vs FP32 on synthetic blocks and AlexNet; ResNet-50, MobileNetV2, EfficientNet-B0 (`0xFF48` depthwise, skip adds, SE) and YOLOv8n (`--yolo-heads`, DFL, COCO AP) compile and host-simulate |
-| LLM native GEMM bundles | `compile-llm` compiles streaming HF `LlamaForCausalLM` and Gemma 4 checkpoints ([docs/gemma4.md](docs/gemma4.md)) into SmoothQuant W8A8/W4A8 `.mxqpack` bundles with QKV/MLP fusion and 8-core `--oc-shards` |
-| Functional simulator (`mxcc-sim`) | Bit-exact on supported 64-bit ARIES opcodes (`W8`/`W4`/`W2`, PWL LUT, `3x3` Conv2D, `VEC_EXEC`, `SFU_EXEC`, sparse 4-bank 16 GiB DDR, `Global4`/`Global8` `0x70` barriers; unsupported sub-ops fail with `UnsupportedSubOp`); [docs/simulator.md](docs/simulator.md) |
-| Live MLA100 silicon | Bit-exact on 17/17 micro-probes (DMA, INT8/W4 GEMM up to `10880x4096`), 14/14 `skt/A.X-3.1-Light` Layer-0 projections, and full 32-layer `skt/A.X-3.1-Light` (7.26B) across 1/2/4/8-core (`225`/`258`/`516`/`1,032` subgraphs); general ONNX vision streams stay `host-reference-only` ([docs/llm-and-validation.md](docs/llm-and-validation.md)) |
+| `.MXQ` v7/v8 codec and validator | Byte-identical round-trip and zero validator errors across 6 public `mobilint/*` `.mxq` files (525.9 MB, 10.3M instructions, 387K relocs) |
+| Weight and bootstrap formats | Silicon-confirmed `0xFF4C` W8/W4/W2 packing, `0xFF44` planar `i24`/Q0.16 + 640 B PWL LUT stripes, `PL_HL_S8S8` A16/O16, and 128 B `0xFF14` single/global bootstrap |
+| ONNX compile and vision | Cosine >= 0.999 vs FP32 on synthetic blocks and AlexNet; ResNet-50, MobileNetV2, EfficientNet-B0 (`0xFF48` depthwise, skip adds, SE) and YOLOv8n (`--yolo-heads`, DFL, COCO AP) compile and host-simulate |
+| LLM native GEMM bundles | `compile-llm` compiles streaming HF Llama, Qwen3, Qwen3.5 (GDN), and Gemma 4 ([docs/gemma4.md](docs/gemma4.md)) into W8/W4 `.mxqpack` (`MXQP` v1/v2) bundles with SmoothQuant/GPTQ, `--hadamard`, `A16`/`O16`, batched prefill, QKV/MLP fusion, and 8-core `--oc-shards` |
+| Functional simulator (`mxcc-sim`) | Bit-exact on supported 64-bit ARIES opcodes (`W8`/`W4`/`W2`, `A16`/`O16`, batched `M >= 1`, PWL LUT, `3x3` Conv2D, `VEC_EXEC`, `SFU_EXEC`, sparse 4-bank 16 GiB DDR, `Global4`/`Global8` `0x70` barriers); [docs/simulator.md](docs/simulator.md) |
+| Live MLA100 silicon | Bit-exact on 17/17 Phase-1 probes, 20/20 gated Phase-2 probes, 30/30 `A16`/`O16` probes, 14/14 `skt/A.X-3.1-Light` Layer-0 projections, and full 32-layer `skt/A.X-3.1-Light` across 1/2/4/8 cores; general ONNX vision streams stay `host-reference-only` ([docs/llm-and-validation.md](docs/llm-and-validation.md)) |
 
 Format specs: [docs/container-format.md](docs/container-format.md), [FORMAT.md](FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md).
 
