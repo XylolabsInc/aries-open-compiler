@@ -285,6 +285,59 @@ impl LlamaConfig {
         }
     }
 
+    /// Returns `true` iff at least one projection actually emitted for this model under `opts`
+    /// (honoring `max_layers`, `fuse_qkv_mlp`, and GDN vs standard attention layers) uses 16-bit
+    /// input or output activations.
+    pub fn emits_any_a16(&self, opts: &CompileLlmOptions) -> bool {
+        let role_is_16 = |role: &str| {
+            let (in_b, out_b) = opts.effective_act_bits_for(role);
+            in_b == 16 || out_b == 16
+        };
+        if role_is_16("lm_head") {
+            return true;
+        }
+        let n_layers = opts
+            .max_layers
+            .unwrap_or(self.num_hidden_layers)
+            .min(self.num_hidden_layers);
+        for l in 0..n_layers {
+            if self.is_linear_attn_layer(l) {
+                if opts.fuse_qkv_mlp {
+                    if role_is_16("gdn_in_proj") {
+                        return true;
+                    }
+                } else if role_is_16("gdn_qkv_proj") || role_is_16("gdn_z_proj") {
+                    return true;
+                }
+                if role_is_16("gdn_out_proj") {
+                    return true;
+                }
+            } else {
+                if opts.fuse_qkv_mlp {
+                    if role_is_16("qkv_proj") {
+                        return true;
+                    }
+                } else if role_is_16("q_proj") || role_is_16("k_proj") || role_is_16("v_proj") {
+                    return true;
+                }
+                if role_is_16("o_proj") {
+                    return true;
+                }
+            }
+            if opts.fuse_qkv_mlp {
+                if role_is_16("gate_up_proj") {
+                    return true;
+                }
+            } else if role_is_16("gate_proj") || role_is_16("up_proj") {
+                return true;
+            }
+            if role_is_16("down_proj") {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Tiny deterministic 4-layer Qwen3.5 exercising 3:1 hybrid Gated DeltaNet (`hk=4, hv=8` repeat)
     /// + gated full attention (`q_gate`, partial RoPE `0.25`, zero-centered RMSNorm, tied embeddings).
     pub fn synthetic_qwen35_tiny() -> Self {
@@ -2105,6 +2158,9 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
     collect_inputs: bool,
     hadamard_max_block: usize,
 ) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
+    if chunks.iter().all(|ch| ch.is_empty()) {
+        return Err(EmitError::Other("empty calibration chunks".into()));
+    }
     let cfg = src.config();
     let n_layers = max_layers
         .unwrap_or(cfg.num_hidden_layers)
@@ -2834,13 +2890,14 @@ pub fn forward_llama_fp32_with_calib(
     Ok((all_logits, scales))
 }
 
-/// Fail closed at LLM compiler entry when A16/O16 is requested without calibration data
-/// unless `opts.allow_uncalibrated_a16` is explicitly enabled.
+/// Fail closed at LLM compiler entry when the compiled pack actually emits an A16/O16
+/// projection without calibration data unless `allow_uncalibrated_a16` is explicitly enabled.
 pub(crate) fn check_a16_calib_entry(
-    opts: &CompileLlmOptions,
+    pack_uses_a16: bool,
+    allow_uncalibrated_a16: bool,
     calib: Option<&LlamaCalibData>,
 ) -> Result<()> {
-    if opts.uses_any_a16() && calib.is_none() && !opts.allow_uncalibrated_a16 {
+    if pack_uses_a16 && calib.is_none() && !allow_uncalibrated_a16 {
         return Err(EmitError::Other(
             "A16/O16 LLM compilation requires calibration data (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` (or set `CompileLlmOptions::allow_uncalibrated_a16 = true`) to permit synthetic weight-RMS fallback scales".to_string(),
         ));
@@ -2856,8 +2913,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
     opts: &CompileLlmOptions,
     calib: Option<&LlamaCalibData>,
 ) -> Result<(Vec<u8>, CompileLlmSummary)> {
-    check_a16_calib_entry(opts, calib)?;
     let cfg = src.config();
+    let pack_uses_a16 = cfg.emits_any_a16(opts);
+    check_a16_calib_entry(pack_uses_a16, opts.allow_uncalibrated_a16, calib)?;
     let n_layers = opts
         .max_layers
         .unwrap_or(cfg.num_hidden_layers)
@@ -3012,12 +3070,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
         };
         let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
         let has_calib_out = eff_per_ch_out.is_some() || fallback_out_override.is_some();
-        if (in_act_bits == 16 || out_act_bits == 16)
-            && !has_calib_out
-            && !opts.allow_uncalibrated_a16
-        {
+        if pack_uses_a16 && !has_calib_out && !opts.allow_uncalibrated_a16 {
             return Err(EmitError::Other(format!(
-                "A16/O16 projection '{proj_name}' (role '{role}', A{in_act_bits}->O{out_act_bits}) has no calibrated output scale; provide `--calib-tokens-file <path>` or `--calib-tokens <ids>` (or pass `--allow-uncalibrated-a16` / `allow_uncalibrated_a16 = true` to permit synthetic weight-RMS fallback scales)"
+                "projection '{proj_name}' (role '{role}', A{in_act_bits}->O{out_act_bits}) in an A16/O16 pack has no calibrated output scale; provide `--calib-tokens-file <path>` or `--calib-tokens <ids>` (or pass `--allow-uncalibrated-a16` / `allow_uncalibrated_a16 = true` to permit synthetic weight-RMS fallback scales)"
             )));
         }
         let fallback_out_scale = if out_act_bits == 16 {
@@ -5982,7 +6037,7 @@ mod tests {
             "malformed out_scales length (!= 1 and != oc) must fail closed"
         );
 
-        let mut empty_vec = full_calib;
+        let mut empty_vec = full_calib.clone();
         empty_vec
             .out_scales
             .insert("layer_00_o_proj".to_string(), Vec::new());
@@ -5990,5 +6045,60 @@ mod tests {
             compile_llama_to_mxqpack_calibrated(&model, &opts_unfused, Some(&empty_vec)).is_err(),
             "empty out_scales vec must fail closed"
         );
+
+        // Mixed-precision pack (only lm_head is O16, body is A8/O8): removing an A8/O8 body
+        // projection scale must still fail closed rather than silently falling back to row-RMS.
+        let opts_mixed_lm = CompileLlmOptions {
+            o16_projs: BTreeSet::from(["lm_head".to_string()]),
+            fuse_qkv_mlp: false,
+            ..base.clone()
+        };
+        compile_llama_to_mxqpack_calibrated(&model, &opts_mixed_lm, Some(&full_calib))
+            .expect("fully calibrated mixed lm_head-O16 pack must succeed");
+        let mut missing_body_a8 = full_calib;
+        missing_body_a8.out_scales.remove("layer_00_q_proj");
+        assert!(
+            compile_llama_to_mxqpack_calibrated(&model, &opts_mixed_lm, Some(&missing_body_a8))
+                .is_err(),
+            "mixed pack with O16 lm_head must refuse A8/O8 body row-RMS fallback"
+        );
+        let mut opts_mixed_lm_allow = opts_mixed_lm;
+        opts_mixed_lm_allow.allow_uncalibrated_a16 = true;
+        compile_llama_to_mxqpack_calibrated(&model, &opts_mixed_lm_allow, Some(&missing_body_a8))
+            .expect("mixed pack with allow_uncalibrated_a16=true must succeed");
+
+        // Zero-token calibration must fail closed instead of manufacturing floor scales.
+        assert!(
+            calibrate_llama_smooth_fp32_chunks_rot(&model, &[], Some(1), 0.0, 8, false, 0).is_err()
+        );
+        assert!(
+            calibrate_llama_smooth_fp32_chunks_rot(&model, &[&[], &[]], Some(1), 0.0, 8, false, 0)
+                .is_err()
+        );
+        assert!(calibrate_llama_smooth_fp32(&model, &[], Some(1), 0.0, 8).is_err());
+
+        // Unused 16-bit selectors on an A8/O8-only build must stay allowed and byte-identical.
+        let (a8_plain, _) =
+            compile_llama_to_mxqpack_calibrated(&model, &base, None).expect("plain A8");
+        let opts_unused_qkv = CompileLlmOptions {
+            o16_projs: BTreeSet::from(["qkv_proj".to_string()]),
+            fuse_qkv_mlp: false,
+            ..base.clone()
+        };
+        assert!(!model.config.emits_any_a16(&opts_unused_qkv));
+        let (a8_unused, _) = compile_llama_to_mxqpack_calibrated(&model, &opts_unused_qkv, None)
+            .expect("unused --o16-projs qkv_proj on unfused build must succeed");
+        assert_eq!(
+            a8_plain, a8_unused,
+            "unused 16-bit selector must keep unfused A8/O8 pack byte-identical"
+        );
+        let opts_zero_layers = CompileLlmOptions {
+            max_layers: Some(0),
+            a16_projs: BTreeSet::from(["down_proj".to_string()]),
+            ..base
+        };
+        assert!(!model.config.emits_any_a16(&opts_zero_layers));
+        compile_llama_to_mxqpack_calibrated(&model, &opts_zero_layers, None)
+            .expect("unused layer selector with max_layers=0 must succeed");
     }
 }

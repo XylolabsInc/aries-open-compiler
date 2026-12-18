@@ -2056,24 +2056,6 @@ fn main() -> Result<()> {
                 knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(act_bits, out_bits),
                 ..Default::default()
             };
-            if opts.uses_any_a16()
-                && !synthetic_llama
-                && parsed_calib_tokens.is_none()
-                && !allow_uncalibrated_a16
-            {
-                bail!(
-                    "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
-                );
-            }
-            if opts.uses_any_a16()
-                && !synthetic_llama
-                && parsed_calib_tokens.is_none()
-                && allow_uncalibrated_a16
-            {
-                eprintln!(
-                    "warning: compiling uncalibrated A16/O16 LLM with synthetic weight-RMS fallback scales (--allow-uncalibrated-a16)"
-                );
-            }
             let eff_alpha = opts.effective_smooth_alpha();
 
             let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
@@ -2122,6 +2104,17 @@ fn main() -> Result<()> {
                 };
                 if is_gemma4_config_json(&dir.join("config.json")) {
                     let src = Gemma4SafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && allow_uncalibrated_a16 {
+                        eprintln!(
+                            "warning: compiling uncalibrated A16/O16 LLM with synthetic weight-RMS fallback scales (--allow-uncalibrated-a16)"
+                        );
+                    }
                     let n_layers_eff = max_layers
                         .unwrap_or(src.config().num_hidden_layers)
                         .min(src.config().num_hidden_layers);
@@ -2170,6 +2163,17 @@ fn main() -> Result<()> {
                     (bytes, sum, vrep, l0)
                 } else {
                     let src = SafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && allow_uncalibrated_a16 {
+                        eprintln!(
+                            "warning: compiling uncalibrated A16/O16 LLM with synthetic weight-RMS fallback scales (--allow-uncalibrated-a16)"
+                        );
+                    }
                     let n_layers_eff = max_layers
                         .unwrap_or(src.config().num_hidden_layers)
                         .min(src.config().num_hidden_layers);

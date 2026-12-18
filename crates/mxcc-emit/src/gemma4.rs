@@ -177,6 +177,66 @@ impl Gemma4Config {
         (self.hidden_size as f32).sqrt()
     }
 
+    /// Returns `true` iff at least one projection actually emitted for this Gemma 4 model under
+    /// `opts` (honoring `max_layers`, `fuse_qkv_mlp`, PLE, shared-KV, and `k_eq_v`) uses 16-bit
+    /// input or output activations.
+    pub fn emits_any_a16(&self, opts: &CompileLlmOptions) -> bool {
+        let role_is_16 = |role: &str| {
+            let (in_b, out_b) = opts.effective_act_bits_for(role);
+            in_b == 16 || out_b == 16
+        };
+        if role_is_16("lm_head") {
+            return true;
+        }
+        if self.has_ple() && role_is_16("ple_model_proj") {
+            return true;
+        }
+        let n_layers = opts
+            .max_layers
+            .unwrap_or(self.num_hidden_layers)
+            .min(self.num_hidden_layers);
+        for l in 0..n_layers {
+            let is_shared = self.is_kv_shared_layer(l);
+            let k_eq_v = self.layer_k_eq_v(l);
+            if is_shared {
+                if role_is_16("q_proj") {
+                    return true;
+                }
+            } else if k_eq_v {
+                if opts.fuse_qkv_mlp {
+                    if role_is_16("qk_proj") {
+                        return true;
+                    }
+                } else if role_is_16("q_proj") || role_is_16("k_proj") {
+                    return true;
+                }
+            } else if opts.fuse_qkv_mlp {
+                if role_is_16("qkv_proj") {
+                    return true;
+                }
+            } else if role_is_16("q_proj") || role_is_16("k_proj") || role_is_16("v_proj") {
+                return true;
+            }
+            if role_is_16("o_proj") {
+                return true;
+            }
+            if opts.fuse_qkv_mlp {
+                if role_is_16("gate_up_proj") {
+                    return true;
+                }
+            } else if role_is_16("gate_proj") || role_is_16("up_proj") {
+                return true;
+            }
+            if role_is_16("down_proj") {
+                return true;
+            }
+            if self.has_ple() && (role_is_16("ple_gate") || role_is_16("ple_proj")) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Tiny synthetic E2B-like Gemma 4 model exercising PLE, double-wide MLP, KV sharing,
     /// sliding + full proportional RoPE, tied embeddings, and layer scalar.
     pub fn synthetic_e2b_tiny() -> Self {
@@ -2103,8 +2163,9 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
     opts: &CompileLlmOptions,
     calib: Option<&LlamaCalibData>,
 ) -> Result<(Vec<u8>, CompileLlmSummary)> {
-    check_a16_calib_entry(opts, calib)?;
     let cfg = src.config();
+    let pack_uses_a16 = cfg.emits_any_a16(opts);
+    check_a16_calib_entry(pack_uses_a16, opts.allow_uncalibrated_a16, calib)?;
     let n_layers = opts
         .max_layers
         .unwrap_or(cfg.num_hidden_layers)
@@ -2264,12 +2325,9 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         };
         let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
         let has_calib_out = eff_per_ch_out.is_some() || fallback_out_override.is_some();
-        if (in_act_bits == 16 || out_act_bits == 16)
-            && !has_calib_out
-            && !opts.allow_uncalibrated_a16
-        {
+        if pack_uses_a16 && !has_calib_out && !opts.allow_uncalibrated_a16 {
             return Err(EmitError::Other(format!(
-                "A16/O16 projection '{proj_name}' (role '{role}', A{in_act_bits}->O{out_act_bits}) has no calibrated output scale; provide `--calib-tokens-file <path>` or `--calib-tokens <ids>` (or pass `--allow-uncalibrated-a16` / `allow_uncalibrated_a16 = true` to permit synthetic weight-RMS fallback scales)"
+                "projection '{proj_name}' (role '{role}', A{in_act_bits}->O{out_act_bits}) in an A16/O16 pack has no calibrated output scale; provide `--calib-tokens-file <path>` or `--calib-tokens <ids>` (or pass `--allow-uncalibrated-a16` / `allow_uncalibrated_a16 = true` to permit synthetic weight-RMS fallback scales)"
             )));
         }
         let fallback_out_scale = if out_act_bits == 16 {
@@ -5200,7 +5258,7 @@ mod tests {
             "missing layer_00_k_proj scale must fail closed on fused qkv_proj"
         );
 
-        let mut bad_len = full_calib;
+        let mut bad_len = full_calib.clone();
         bad_len
             .out_scales
             .insert("layer_00_o_proj".to_string(), vec![0.1, 0.2]);
@@ -5208,5 +5266,49 @@ mod tests {
             compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_fused, Some(&bad_len)).is_err(),
             "malformed out_scales length must fail closed"
         );
+
+        // Mixed-precision Gemma 4 pack (O16 lm_head only, A8/O8 body): missing an A8/O8 body
+        // scale must fail closed rather than taking the row-RMS fallback.
+        let opts_mixed_lm = CompileLlmOptions {
+            o16_projs: std::collections::BTreeSet::from(["lm_head".to_string()]),
+            fuse_qkv_mlp: false,
+            ..base.clone()
+        };
+        compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_mixed_lm, Some(&full_calib))
+            .expect("fully calibrated mixed Gemma4 lm_head-O16 pack must succeed");
+        let mut missing_body_a8 = full_calib;
+        missing_body_a8.out_scales.remove("layer_00_q_proj");
+        assert!(
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_mixed_lm, Some(&missing_body_a8))
+                .is_err(),
+            "mixed Gemma4 pack with O16 lm_head must refuse A8/O8 body row-RMS fallback"
+        );
+        let mut opts_mixed_lm_allow = opts_mixed_lm;
+        opts_mixed_lm_allow.allow_uncalibrated_a16 = true;
+        compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_mixed_lm_allow, Some(&missing_body_a8))
+            .expect("mixed Gemma4 pack with allow_uncalibrated_a16=true must succeed");
+
+        // Unused selectors (unfused --o16-projs qkv_proj, or PLE selector on 12B without PLE)
+        // must remain allowed without calibration and byte-identical to plain A8/O8.
+        let (e2b_plain, _) =
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &base, None).expect("e2b plain A8");
+        let opts_unused_qkv = CompileLlmOptions {
+            o16_projs: std::collections::BTreeSet::from(["qkv_proj".to_string()]),
+            fuse_qkv_mlp: false,
+            ..base.clone()
+        };
+        assert!(!e2b.config.emits_any_a16(&opts_unused_qkv));
+        let (e2b_unused, _) = compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_unused_qkv, None)
+            .expect("unused qkv_proj selector on unfused Gemma4 must succeed");
+        assert_eq!(e2b_plain, e2b_unused);
+
+        let m12 = SyntheticGemma4Model::generate(Gemma4Config::synthetic_12b_tiny(), 42);
+        let opts_unused_ple = CompileLlmOptions {
+            a16_projs: std::collections::BTreeSet::from(["ple_model_proj".to_string()]),
+            ..base
+        };
+        assert!(!m12.config.emits_any_a16(&opts_unused_ple));
+        compile_gemma4_to_mxqpack_calibrated(&m12, &opts_unused_ple, None)
+            .expect("unused ple_model_proj selector on 12B without PLE must succeed");
     }
 }

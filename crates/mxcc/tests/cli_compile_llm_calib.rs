@@ -294,7 +294,9 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
         );
     }
 
-    // 3. Default A8/O8 (and explicit --a16-projs none --o16-projs none) still succeeds without calib.
+    // 3. Default A8/O8 (including explicit --a16-projs none --o16-projs none AND unused
+    //    selectors like --o16-projs qkv_proj without --fuse-qkv-mlp) still succeeds without calib
+    //    and stays byte-identical to a plain W8A8/O8 build.
     let a8_pack = base.join("default_a8.mxqpack");
     let out = Command::new(mxcc_bin())
         .args(["compile-llm", "--model-dir"])
@@ -319,6 +321,69 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(a8_pack.exists());
+
+    let qwen_plain = base.join("qwen_plain_a8.mxqpack");
+    let qwen_unused = base.join("qwen_unused_o16_qkv.mxqpack");
+    let out_plain = Command::new(mxcc_bin())
+        .args(["compile-llm", "--model-dir"])
+        .arg(&llama_dir)
+        .args(["--bits", "8", "--lm-head-bits", "8", "-o"])
+        .arg(&qwen_plain)
+        .output()
+        .expect("run plain qwen A8");
+    assert!(
+        out_plain.status.success(),
+        "plain Qwen A8 failed: {}",
+        String::from_utf8_lossy(&out_plain.stderr)
+    );
+    let out_unused = Command::new(mxcc_bin())
+        .args(["compile-llm", "--model-dir"])
+        .arg(&llama_dir)
+        .args([
+            "--bits",
+            "8",
+            "--lm-head-bits",
+            "8",
+            "--o16-projs",
+            "qkv_proj",
+            "-o",
+        ])
+        .arg(&qwen_unused)
+        .output()
+        .expect("run unused o16 qkv_proj");
+    assert!(
+        out_unused.status.success(),
+        "unused --o16-projs qkv_proj on unfused Qwen A8 must succeed: {}",
+        String::from_utf8_lossy(&out_unused.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&qwen_plain).expect("read plain"),
+        std::fs::read(&qwen_unused).expect("read unused"),
+        "unused --o16-projs qkv_proj must stay byte-identical to plain W8A8/O8"
+    );
+    // Turning on --fuse-qkv-mlp makes --o16-projs qkv_proj active, so it must fail closed.
+    let qwen_fused_refused = base.join("qwen_fused_o16_qkv_refused.mxqpack");
+    let out_fused = Command::new(mxcc_bin())
+        .args(["compile-llm", "--model-dir"])
+        .arg(&llama_dir)
+        .args([
+            "--bits",
+            "8",
+            "--lm-head-bits",
+            "8",
+            "--fuse-qkv-mlp",
+            "--o16-projs",
+            "qkv_proj",
+            "-o",
+        ])
+        .arg(&qwen_fused_refused)
+        .output()
+        .expect("run active fused o16 qkv_proj");
+    assert!(
+        !out_fused.status.success(),
+        "active --fuse-qkv-mlp --o16-projs qkv_proj without calib must fail closed"
+    );
+    assert!(!qwen_fused_refused.exists());
 
     // 4. Both --calib-tokens-file and inline --calib-tokens succeed and emit calibrated scales,
     //    while --allow-uncalibrated-a16 succeeds with fallback scales and prints a warning.
