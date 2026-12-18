@@ -738,6 +738,10 @@ pub struct CompileLlmOptions {
     /// carriers sharing one resident weight payload (`lm_head` stays decode-only) and upgrade
     /// `.mxqpack` to MXQP v2 `batched_gemm_v1`.
     pub prefill_batch: usize,
+    /// Opt-in escape hatch allowing A16/O16 compilation without calibration output scales
+    /// (falling back to synthetic weight-RMS scales). Disabled by default (`false`) so
+    /// uncalibrated A16/O16 builds fail closed instead of silently degrading accuracy.
+    pub allow_uncalibrated_a16: bool,
     /// Parameterized ARIES GEMM ISA knobs (single place to update after silicon confirmation).
     pub knobs: AriesGemmIsaKnobs,
 }
@@ -762,6 +766,7 @@ impl Default for CompileLlmOptions {
             o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
             prefill_batch: 0,
+            allow_uncalibrated_a16: false,
             knobs: AriesGemmIsaKnobs::default(),
         }
     }
@@ -2829,6 +2834,20 @@ pub fn forward_llama_fp32_with_calib(
     Ok((all_logits, scales))
 }
 
+/// Fail closed at LLM compiler entry when A16/O16 is requested without calibration data
+/// unless `opts.allow_uncalibrated_a16` is explicitly enabled.
+pub(crate) fn check_a16_calib_entry(
+    opts: &CompileLlmOptions,
+    calib: Option<&LlamaCalibData>,
+) -> Result<()> {
+    if opts.uses_any_a16() && calib.is_none() && !opts.allow_uncalibrated_a16 {
+        return Err(EmitError::Other(
+            "A16/O16 LLM compilation requires calibration data (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` (or set `CompileLlmOptions::allow_uncalibrated_a16 = true`) to permit synthetic weight-RMS fallback scales".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Compile a Llama model (`skt/A.X-3.1-Light`, local HF safetensors dir, or synthetic model) into
 /// a verified `.mxqpack` (`MXQP` v1) bundle with SmoothQuant input migration, per-output-channel
 /// hardware `0xFF44` scales, and optional multi-core output-channel sharding (`opts.oc_shards`).
@@ -2837,6 +2856,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
     opts: &CompileLlmOptions,
     calib: Option<&LlamaCalibData>,
 ) -> Result<(Vec<u8>, CompileLlmSummary)> {
+    check_a16_calib_entry(opts, calib)?;
     let cfg = src.config();
     let n_layers = opts
         .max_layers
@@ -2945,6 +2965,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
                     .map(Vec::as_slice);
                 let fb = calib
                     .and_then(|c| c.out_scales.get(proj_name))
+                    .filter(|v| v.len() == 1 || v.len() == oc)
                     .and_then(|v| v.first().copied());
                 (w, pco, fb)
             }
@@ -2990,6 +3011,15 @@ pub fn compile_llama_to_mxqpack_calibrated(
             None
         };
         let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
+        let has_calib_out = eff_per_ch_out.is_some() || fallback_out_override.is_some();
+        if (in_act_bits == 16 || out_act_bits == 16)
+            && !has_calib_out
+            && !opts.allow_uncalibrated_a16
+        {
+            return Err(EmitError::Other(format!(
+                "A16/O16 projection '{proj_name}' (role '{role}', A{in_act_bits}->O{out_act_bits}) has no calibrated output scale; provide `--calib-tokens-file <path>` or `--calib-tokens <ids>` (or pass `--allow-uncalibrated-a16` / `allow_uncalibrated_a16 = true` to permit synthetic weight-RMS fallback scales)"
+            )));
+        }
         let fallback_out_scale = if out_act_bits == 16 {
             fallback_out_override
                 .map(|s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
@@ -5769,6 +5799,7 @@ mod tests {
             oc_shards: 1,
             fuse_qkv_mlp: true,
             weight_method: WeightQuantMethod::MseClip,
+            allow_uncalibrated_a16: true,
             knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
             ..CompileLlmOptions::default()
         };
@@ -5823,6 +5854,141 @@ mod tests {
         assert!(
             lm_mma["mxcc_sim"].get("gemm_variants_v1").is_none(),
             "lm_head must remain decode-only"
+        );
+    }
+
+    #[test]
+    fn a16_o16_llama_refuses_uncalibrated_and_partial_calib_unless_allowed() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        let tokens = [2usize, 7, 13, 29];
+        let base = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            max_layers: Some(1),
+            core_mode: CoreMode::Single,
+            oc_shards: 1,
+            weight_method: WeightQuantMethod::MseClip,
+            ..CompileLlmOptions::default()
+        };
+
+        // Default A8/O8 without calibration remains allowed.
+        assert!(compile_llama_to_mxqpack_calibrated(&model, &base, None).is_ok());
+
+        let mut cases: Vec<(&str, CompileLlmOptions)> = vec![
+            (
+                "A16->O16",
+                CompileLlmOptions {
+                    knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+                    ..base.clone()
+                },
+            ),
+            (
+                "A16->O8",
+                CompileLlmOptions {
+                    knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 8),
+                    ..base.clone()
+                },
+            ),
+            (
+                "A8->O16",
+                CompileLlmOptions {
+                    knobs: AriesGemmIsaKnobs::default().with_act_bits(8, 16),
+                    ..base.clone()
+                },
+            ),
+            (
+                "selective a16_projs",
+                CompileLlmOptions {
+                    a16_projs: BTreeSet::from(["down_proj".to_string()]),
+                    ..base.clone()
+                },
+            ),
+            (
+                "selective o16_projs",
+                CompileLlmOptions {
+                    o16_projs: BTreeSet::from(["lm_head".to_string()]),
+                    ..base.clone()
+                },
+            ),
+        ];
+
+        let empty_calib = LlamaCalibData::default();
+        for (label, opts) in &mut cases {
+            let err_none = compile_llama_to_mxqpack_calibrated(&model, opts, None).unwrap_err();
+            let msg = err_none.to_string();
+            assert!(
+                msg.contains("--calib-tokens-file") && msg.contains("--allow-uncalibrated-a16"),
+                "{label}: unexpected entry error: {msg}"
+            );
+
+            let err_empty =
+                compile_llama_to_mxqpack_calibrated(&model, opts, Some(&empty_calib)).unwrap_err();
+            assert!(
+                err_empty.to_string().contains("no calibrated output scale"),
+                "{label}: unexpected fallback-site error: {err_empty}"
+            );
+
+            let mut allowed = opts.clone();
+            allowed.allow_uncalibrated_a16 = true;
+            compile_llama_to_mxqpack_calibrated(&model, &allowed, None).unwrap_or_else(|e| {
+                panic!("{label}: allow_uncalibrated_a16=true must succeed: {e}")
+            });
+        }
+
+        // Real calibration passes both unfused and fused, while missing or malformed projection
+        // scales fail closed at the fallback site unless allow_uncalibrated_a16=true.
+        let (_, full_calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[tokens.as_slice()],
+            Some(1),
+            0.0,
+            8,
+            false,
+            0,
+        )
+        .expect("calibrate tiny qwen3");
+
+        let opts_unfused = CompileLlmOptions {
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            fuse_qkv_mlp: false,
+            ..base.clone()
+        };
+        let opts_fused = CompileLlmOptions {
+            fuse_qkv_mlp: true,
+            ..opts_unfused.clone()
+        };
+        compile_llama_to_mxqpack_calibrated(&model, &opts_unfused, Some(&full_calib))
+            .expect("calibrated unfused A16->O16 must succeed");
+        compile_llama_to_mxqpack_calibrated(&model, &opts_fused, Some(&full_calib))
+            .expect("calibrated fused A16->O16 must succeed");
+
+        let mut missing_q = full_calib.clone();
+        missing_q.out_scales.remove("layer_00_q_proj");
+        assert!(
+            compile_llama_to_mxqpack_calibrated(&model, &opts_unfused, Some(&missing_q)).is_err(),
+            "missing layer_00_q_proj scale must fail closed (unfused)"
+        );
+        assert!(
+            compile_llama_to_mxqpack_calibrated(&model, &opts_fused, Some(&missing_q)).is_err(),
+            "missing layer_00_q_proj scale must fail closed (fused qkv_proj)"
+        );
+
+        let mut bad_len = full_calib.clone();
+        bad_len
+            .out_scales
+            .insert("layer_00_o_proj".to_string(), vec![0.1, 0.2]);
+        assert!(
+            compile_llama_to_mxqpack_calibrated(&model, &opts_unfused, Some(&bad_len)).is_err(),
+            "malformed out_scales length (!= 1 and != oc) must fail closed"
+        );
+
+        let mut empty_vec = full_calib;
+        empty_vec
+            .out_scales
+            .insert("layer_00_o_proj".to_string(), Vec::new());
+        assert!(
+            compile_llama_to_mxqpack_calibrated(&model, &opts_unfused, Some(&empty_vec)).is_err(),
+            "empty out_scales vec must fail closed"
         );
     }
 }

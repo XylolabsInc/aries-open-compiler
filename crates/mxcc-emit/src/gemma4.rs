@@ -38,10 +38,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm::{
     CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlmEvalReport, SafetensorEntry,
-    argmax_f32, bf16_to_f32, compute_per_channel_out_scales, compute_smooth_group, cosine_f32,
-    decode_host_tensor_f32, f16_to_f32, f32_slice_to_le_bytes, fwht_blocks_inplace, fwht_vecs,
-    index_safetensors_file, kl_divergence_logits, matmul_batch_f32, matrix_row_rms, matvec_f32,
-    nll_for_target, partition_oc_shards, rms_norm_f32, rms_norm_heads_inplace, rms_vec,
+    argmax_f32, bf16_to_f32, check_a16_calib_entry, compute_per_channel_out_scales,
+    compute_smooth_group, cosine_f32, decode_host_tensor_f32, f16_to_f32, f32_slice_to_le_bytes,
+    fwht_blocks_inplace, fwht_vecs, index_safetensors_file, kl_divergence_logits, matmul_batch_f32,
+    matrix_row_rms, matvec_f32, nll_for_target, partition_oc_shards, rms_norm_f32,
+    rms_norm_heads_inplace, rms_vec,
 };
 use crate::sim::{CachedAriesLinear, SimShard, run_shards_batch};
 use crate::{EmitError, Result, simulate_mxq};
@@ -2102,6 +2103,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
     opts: &CompileLlmOptions,
     calib: Option<&LlamaCalibData>,
 ) -> Result<(Vec<u8>, CompileLlmSummary)> {
+    check_a16_calib_entry(opts, calib)?;
     let cfg = src.config();
     let n_layers = opts
         .max_layers
@@ -2216,6 +2218,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                     .map(Vec::as_slice);
                 let fb = calib
                     .and_then(|c| c.out_scales.get(proj_name))
+                    .filter(|v| v.len() == 1 || v.len() == oc)
                     .and_then(|v| v.first().copied());
                 (w, pco, fb)
             }
@@ -2260,6 +2263,15 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             None
         };
         let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
+        let has_calib_out = eff_per_ch_out.is_some() || fallback_out_override.is_some();
+        if (in_act_bits == 16 || out_act_bits == 16)
+            && !has_calib_out
+            && !opts.allow_uncalibrated_a16
+        {
+            return Err(EmitError::Other(format!(
+                "A16/O16 projection '{proj_name}' (role '{role}', A{in_act_bits}->O{out_act_bits}) has no calibrated output scale; provide `--calib-tokens-file <path>` or `--calib-tokens <ids>` (or pass `--allow-uncalibrated-a16` / `allow_uncalibrated_a16 = true` to permit synthetic weight-RMS fallback scales)"
+            )));
+        }
         let fallback_out_scale = if out_act_bits == 16 {
             fallback_out_override
                 .map(|s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
@@ -4654,6 +4666,7 @@ mod tests {
                 o16_projs: o16_set,
                 core_mode: CoreMode::Single,
                 oc_shards: 1,
+                allow_uncalibrated_a16: in_b == 16 || out_b == 16,
                 ..CompileLlmOptions::default()
             };
             let global8_opts = CompileLlmOptions {
@@ -4951,6 +4964,7 @@ mod tests {
             fuse_qkv_mlp: true,
             mxq_version: 8,
             weight_method: WeightQuantMethod::MseClip,
+            allow_uncalibrated_a16: true,
             knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
             ..CompileLlmOptions::default()
         };
@@ -5080,5 +5094,119 @@ mod tests {
         let ev32 = eval_gemma4_mxqpack_chunks(&m12, &pack_m32, &[tokens.as_slice()]).unwrap();
         assert_eq!(ev1.mean_kl_div.to_bits(), ev32.mean_kl_div.to_bits());
         assert_eq!(ev1.top1_pct.to_bits(), ev32.top1_pct.to_bits());
+    }
+
+    #[test]
+    fn a16_o16_gemma4_refuses_uncalibrated_and_partial_calib_unless_allowed() {
+        let e2b = SyntheticGemma4Model::generate(Gemma4Config::synthetic_e2b_tiny(), 42);
+        let tokens = [2usize, 7, 13, 29];
+        let base = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Single,
+            oc_shards: 1,
+            weight_method: WeightQuantMethod::MseClip,
+            ..CompileLlmOptions::default()
+        };
+
+        // Default A8/O8 without calibration remains allowed.
+        assert!(compile_gemma4_to_mxqpack_calibrated(&e2b, &base, None).is_ok());
+
+        let cases: Vec<(&str, CompileLlmOptions)> = vec![
+            (
+                "A16->O16",
+                CompileLlmOptions {
+                    knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+                    ..base.clone()
+                },
+            ),
+            (
+                "A16->O8",
+                CompileLlmOptions {
+                    knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 8),
+                    ..base.clone()
+                },
+            ),
+            (
+                "A8->O16",
+                CompileLlmOptions {
+                    knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(8, 16),
+                    ..base.clone()
+                },
+            ),
+            (
+                "selective ple_model_proj",
+                CompileLlmOptions {
+                    a16_projs: std::collections::BTreeSet::from(["ple_model_proj".to_string()]),
+                    ..base.clone()
+                },
+            ),
+            (
+                "selective qkv_proj",
+                CompileLlmOptions {
+                    o16_projs: std::collections::BTreeSet::from(["qkv_proj".to_string()]),
+                    fuse_qkv_mlp: true,
+                    ..base.clone()
+                },
+            ),
+        ];
+
+        let empty_calib = LlamaCalibData::default();
+        for (label, opts) in &cases {
+            let err_none = compile_gemma4_to_mxqpack_calibrated(&e2b, opts, None).unwrap_err();
+            let msg = err_none.to_string();
+            assert!(
+                msg.contains("--calib-tokens-file") && msg.contains("--allow-uncalibrated-a16"),
+                "{label}: unexpected entry error: {msg}"
+            );
+
+            let err_empty =
+                compile_gemma4_to_mxqpack_calibrated(&e2b, opts, Some(&empty_calib)).unwrap_err();
+            assert!(
+                err_empty.to_string().contains("no calibrated output scale"),
+                "{label}: unexpected fallback-site error: {err_empty}"
+            );
+
+            let mut allowed = opts.clone();
+            allowed.allow_uncalibrated_a16 = true;
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &allowed, None).unwrap_or_else(|e| {
+                panic!("{label}: allow_uncalibrated_a16=true must succeed: {e}")
+            });
+        }
+
+        let (_, full_calib) =
+            calibrate_gemma4_fp32_chunks_rot(&e2b, &[tokens.as_slice()], None, 0.0, 8, false, 0)
+                .expect("calibrate tiny gemma4 e2b");
+
+        let opts_fused = CompileLlmOptions {
+            knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            fuse_qkv_mlp: true,
+            ..base.clone()
+        };
+        compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_fused, Some(&full_calib))
+            .expect("calibrated fused Gemma4 E2B A16->O16 must succeed");
+
+        let mut missing_ple = full_calib.clone();
+        missing_ple.out_scales.remove("ple_model_proj");
+        assert!(
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_fused, Some(&missing_ple)).is_err(),
+            "missing ple_model_proj scale must fail closed instead of hitting fallback"
+        );
+
+        let mut missing_k = full_calib.clone();
+        missing_k.out_scales.remove("layer_00_k_proj");
+        assert!(
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_fused, Some(&missing_k)).is_err(),
+            "missing layer_00_k_proj scale must fail closed on fused qkv_proj"
+        );
+
+        let mut bad_len = full_calib;
+        bad_len
+            .out_scales
+            .insert("layer_00_o_proj".to_string(), vec![0.1, 0.2]);
+        assert!(
+            compile_gemma4_to_mxqpack_calibrated(&e2b, &opts_fused, Some(&bad_len)).is_err(),
+            "malformed out_scales length must fail closed"
+        );
     }
 }

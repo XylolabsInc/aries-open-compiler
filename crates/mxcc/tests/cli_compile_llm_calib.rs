@@ -1,0 +1,444 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end CLI tests verifying that `mxcc compile-llm` refuses uncalibrated A16/O16 builds
+//! unless `--calib-tokens-file`, `--calib-tokens`, or explicit `--allow-uncalibrated-a16` is given.
+
+use std::path::Path;
+use std::process::Command;
+
+use mxcc_container::MxqFile;
+use mxcc_emit::{
+    Gemma4Config, Gemma4WeightSource, LlamaConfig, SyntheticGemma4Model, SyntheticLlamaModel,
+};
+use mxcc_ext::MxqPackReader;
+
+fn mxcc_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_mxcc")
+}
+
+fn write_safetensors_bf16(path: &Path, tensors: &[(&str, Vec<usize>, Vec<f32>)]) {
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::<u8>::new();
+    for (name, shape, data) in tensors {
+        let start = payload.len();
+        for &v in data {
+            let bits = v.to_bits();
+            let bf16 = ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16;
+            payload.extend_from_slice(&bf16.to_le_bytes());
+        }
+        let end = payload.len();
+        header.insert(
+            (*name).to_string(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": shape,
+                "data_offsets": [start, end],
+            }),
+        );
+    }
+    let hdr_bytes = serde_json::to_vec(&header).expect("serialize safetensors header");
+    let mut out = Vec::with_capacity(8 + hdr_bytes.len() + payload.len());
+    out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hdr_bytes);
+    out.extend_from_slice(&payload);
+    std::fs::write(path, out).expect("write safetensors");
+}
+
+fn write_tiny_llama_dir(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("mkdir llama dir");
+    let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 20261218);
+    let cfg = &model.config;
+    let cfg_json = serde_json::json!({
+        "model_type": "qwen3",
+        "hidden_size": cfg.hidden_size,
+        "intermediate_size": cfg.intermediate_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "head_dim": cfg.head_dim,
+        "vocab_size": cfg.vocab_size,
+        "rope_theta": cfg.rope_theta,
+        "rms_norm_eps": cfg.rms_norm_eps,
+        "tie_word_embeddings": cfg.tie_word_embeddings,
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg_json).expect("cfg json"),
+    )
+    .expect("write llama config.json");
+    let mut tensors = Vec::new();
+    for (name, (shape, data)) in &model.tensors {
+        tensors.push((name.as_str(), shape.clone(), data.clone()));
+    }
+    write_safetensors_bf16(&dir.join("model.safetensors"), &tensors);
+}
+
+fn write_tiny_gemma4_dir(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("mkdir gemma4 dir");
+    let cfg = Gemma4Config::synthetic_e2b_tiny();
+    let model = SyntheticGemma4Model::generate(cfg.clone(), 20261218);
+    let cfg_json = serde_json::json!({
+        "model_type": "gemma4",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "hidden_size": cfg.hidden_size,
+            "intermediate_size": cfg.intermediate_size,
+            "use_double_wide_mlp": cfg.use_double_wide_mlp,
+            "num_hidden_layers": cfg.num_hidden_layers,
+            "layer_types": cfg.layer_types,
+            "num_attention_heads": cfg.num_attention_heads,
+            "num_key_value_heads": cfg.num_key_value_heads,
+            "num_global_key_value_heads": cfg.num_global_key_value_heads,
+            "head_dim": cfg.head_dim,
+            "global_head_dim": cfg.global_head_dim,
+            "attention_k_eq_v": cfg.attention_k_eq_v,
+            "num_kv_shared_layers": cfg.num_kv_shared_layers,
+            "sliding_window": cfg.sliding_window,
+            "hidden_size_per_layer_input": cfg.hidden_size_per_layer_input,
+            "vocab_size": cfg.vocab_size,
+            "vocab_size_per_layer_input": cfg.vocab_size_per_layer_input,
+            "max_position_embeddings": cfg.max_position_embeddings,
+            "rms_norm_eps": cfg.rms_norm_eps,
+            "final_logit_softcapping": cfg.final_logit_softcapping,
+            "tie_word_embeddings": cfg.tie_word_embeddings,
+            "rope_parameters": {
+                "sliding_attention": { "rope_theta": cfg.sliding_rope_theta },
+                "full_attention": {
+                    "rope_theta": cfg.full_rope_theta,
+                    "partial_rotary_factor": cfg.full_partial_rotary_factor,
+                }
+            }
+        }
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg_json).expect("gemma4 cfg json"),
+    )
+    .expect("write gemma4 config.json");
+
+    let mut rel_names: Vec<String> =
+        vec!["embed_tokens.weight".to_string(), "norm.weight".to_string()];
+    if !cfg.tie_word_embeddings {
+        rel_names.push("lm_head.weight".to_string());
+    }
+    if cfg.hidden_size_per_layer_input > 0 {
+        rel_names.extend([
+            "embed_tokens_per_layer.weight".to_string(),
+            "per_layer_model_projection.weight".to_string(),
+            "per_layer_projection_norm.weight".to_string(),
+        ]);
+    }
+    for l in 0..cfg.num_hidden_layers {
+        rel_names.push(format!("layers.{l}.input_layernorm.weight"));
+        rel_names.push(format!("layers.{l}.self_attn.q_proj.weight"));
+        rel_names.push(format!("layers.{l}.self_attn.q_norm.weight"));
+        if !cfg.is_kv_shared_layer(l) {
+            rel_names.push(format!("layers.{l}.self_attn.k_proj.weight"));
+            rel_names.push(format!("layers.{l}.self_attn.k_norm.weight"));
+            if !cfg.layer_k_eq_v(l) {
+                rel_names.push(format!("layers.{l}.self_attn.v_proj.weight"));
+            }
+        }
+        rel_names.extend([
+            format!("layers.{l}.self_attn.o_proj.weight"),
+            format!("layers.{l}.post_attention_layernorm.weight"),
+            format!("layers.{l}.pre_feedforward_layernorm.weight"),
+            format!("layers.{l}.mlp.gate_proj.weight"),
+            format!("layers.{l}.mlp.up_proj.weight"),
+            format!("layers.{l}.mlp.down_proj.weight"),
+            format!("layers.{l}.post_feedforward_layernorm.weight"),
+            format!("layers.{l}.layer_scalar"),
+        ]);
+        if cfg.hidden_size_per_layer_input > 0 {
+            rel_names.extend([
+                format!("layers.{l}.per_layer_input_gate.weight"),
+                format!("layers.{l}.per_layer_projection.weight"),
+                format!("layers.{l}.post_per_layer_input_norm.weight"),
+            ]);
+        }
+    }
+
+    let mut owned: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::with_capacity(rel_names.len());
+    for rel in rel_names {
+        let (shape, data) = model
+            .read_tensor_f32(&rel)
+            .unwrap_or_else(|e| panic!("read synthetic gemma4 tensor '{rel}': {e}"));
+        let full_name = format!("model.language_model.{rel}");
+        owned.push((full_name, shape, data));
+    }
+    let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = owned
+        .iter()
+        .map(|(n, s, d)| (n.as_str(), s.clone(), d.clone()))
+        .collect();
+    write_safetensors_bf16(&dir.join("model.safetensors"), &refs);
+}
+
+#[test]
+fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
+    let base =
+        std::env::temp_dir().join(format!("mxcc_cli_a16_calib_guard_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir base");
+
+    let calib_ok = base.join("calib_ok.txt");
+    std::fs::write(&calib_ok, "2 7 13 29 41 53\n").expect("write calib_ok");
+    let calib_empty = base.join("calib_empty.txt");
+    std::fs::write(&calib_empty, "  \n\t , \n").expect("write calib_empty");
+
+    let llama_dir = base.join("tiny_qwen3");
+    write_tiny_llama_dir(&llama_dir);
+    let gemma4_dir = base.join("tiny_gemma4_e2b");
+    write_tiny_gemma4_dir(&gemma4_dir);
+
+    // 1. All A16/O16 selectors without calibration fail closed on real --model-dir checkpoints.
+    for (tag, mdir) in [("llama", &llama_dir), ("gemma4", &gemma4_dir)] {
+        for (name, extra_args) in [
+            ("a16_o16", vec!["--act-bits", "16", "--out-bits", "16"]),
+            ("a16_o8", vec!["--act-bits", "16"]),
+            ("a8_o16", vec!["--out-bits", "16"]),
+            ("a16_projs", vec!["--a16-projs", "down_proj"]),
+            ("o16_projs", vec!["--o16-projs", "sensitive"]),
+        ] {
+            let out_pack = base.join(format!("refused_{tag}_{name}.mxqpack"));
+            let out = Command::new(mxcc_bin())
+                .args(["compile-llm", "--model-dir"])
+                .arg(mdir)
+                .args(["--bits", "8", "--lm-head-bits", "8", "-o"])
+                .arg(&out_pack)
+                .args(&extra_args)
+                .output()
+                .expect("run mxcc");
+            assert!(
+                !out.status.success(),
+                "{tag}/{name} should fail without calibration; stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("--calib-tokens-file")
+                    && stderr.contains("--allow-uncalibrated-a16"),
+                "{tag}/{name} stderr missing guidance: {stderr}"
+            );
+            assert!(
+                !out_pack.exists(),
+                "{tag}/{name} must not emit an output file"
+            );
+        }
+    }
+
+    // 2. Empty --calib-tokens-file and empty --calib-tokens fail closed even with opt-in flag.
+    for allow in [false, true] {
+        let out_pack = base.join(format!("empty_calib_file_{allow}.mxqpack"));
+        let mut cmd = Command::new(mxcc_bin());
+        cmd.args(["compile-llm", "--model-dir"])
+            .arg(&gemma4_dir)
+            .args([
+                "--bits",
+                "8",
+                "--lm-head-bits",
+                "8",
+                "--act-bits",
+                "16",
+                "--out-bits",
+                "16",
+                "--calib-tokens-file",
+            ])
+            .arg(&calib_empty)
+            .args(["-o"])
+            .arg(&out_pack);
+        if allow {
+            cmd.arg("--allow-uncalibrated-a16");
+        }
+        let out = cmd.output().expect("run empty calib file");
+        assert!(
+            !out.status.success(),
+            "empty calib file (allow={allow}) must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("contains no token IDs"),
+            "unexpected empty calib file stderr: {stderr}"
+        );
+
+        let out_inline = base.join(format!("empty_calib_inline_{allow}.mxqpack"));
+        let mut cmd2 = Command::new(mxcc_bin());
+        cmd2.args(["compile-llm", "--model-dir"])
+            .arg(&gemma4_dir)
+            .args([
+                "--bits",
+                "8",
+                "--lm-head-bits",
+                "8",
+                "--act-bits",
+                "16",
+                "--out-bits",
+                "16",
+                "--calib-tokens",
+                " , ",
+                "-o",
+            ])
+            .arg(&out_inline);
+        if allow {
+            cmd2.arg("--allow-uncalibrated-a16");
+        }
+        let out2 = cmd2.output().expect("run empty inline calib");
+        assert!(
+            !out2.status.success(),
+            "empty inline --calib-tokens (allow={allow}) must fail"
+        );
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(
+            stderr2.contains("contains no token IDs"),
+            "unexpected empty inline calib stderr: {stderr2}"
+        );
+    }
+
+    // 3. Default A8/O8 (and explicit --a16-projs none --o16-projs none) still succeeds without calib.
+    let a8_pack = base.join("default_a8.mxqpack");
+    let out = Command::new(mxcc_bin())
+        .args(["compile-llm", "--model-dir"])
+        .arg(&gemma4_dir)
+        .args([
+            "--bits",
+            "8",
+            "--lm-head-bits",
+            "8",
+            "--a16-projs",
+            "none",
+            "--o16-projs",
+            "none",
+            "-o",
+        ])
+        .arg(&a8_pack)
+        .output()
+        .expect("run default a8");
+    assert!(
+        out.status.success(),
+        "default A8 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(a8_pack.exists());
+
+    // 4. Both --calib-tokens-file and inline --calib-tokens succeed and emit calibrated scales,
+    //    while --allow-uncalibrated-a16 succeeds with fallback scales and prints a warning.
+    for (tag, mdir) in [("llama", &llama_dir), ("gemma4", &gemma4_dir)] {
+        let uncal_pack = base.join(format!("{tag}_uncal.mxqpack"));
+        let out = Command::new(mxcc_bin())
+            .args(["compile-llm", "--model-dir"])
+            .arg(mdir)
+            .args([
+                "--bits",
+                "8",
+                "--lm-head-bits",
+                "8",
+                "--act-bits",
+                "16",
+                "--out-bits",
+                "16",
+                "--fuse-qkv-mlp",
+                "--allow-uncalibrated-a16",
+                "-o",
+            ])
+            .arg(&uncal_pack)
+            .output()
+            .expect("run allow-uncalibrated-a16 model-dir");
+        assert!(
+            out.status.success(),
+            "{tag}: --allow-uncalibrated-a16 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--allow-uncalibrated-a16"),
+            "{tag}: expected warning on stderr when using --allow-uncalibrated-a16"
+        );
+
+        let cal_file_pack = base.join(format!("{tag}_cal_file.mxqpack"));
+        let out = Command::new(mxcc_bin())
+            .args(["compile-llm", "--model-dir"])
+            .arg(mdir)
+            .args([
+                "--bits",
+                "8",
+                "--lm-head-bits",
+                "8",
+                "--act-bits",
+                "16",
+                "--out-bits",
+                "16",
+                "--fuse-qkv-mlp",
+                "--calib-tokens-file",
+            ])
+            .arg(&calib_ok)
+            .args(["--calib-seq-len", "6", "-o"])
+            .arg(&cal_file_pack)
+            .output()
+            .expect("run calibrated file model-dir");
+        assert!(
+            out.status.success(),
+            "{tag}: --calib-tokens-file failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let cal_inline_pack = base.join(format!("{tag}_cal_inline.mxqpack"));
+        let out = Command::new(mxcc_bin())
+            .args(["compile-llm", "--model-dir"])
+            .arg(mdir)
+            .args([
+                "--bits",
+                "8",
+                "--lm-head-bits",
+                "8",
+                "--act-bits",
+                "16",
+                "--out-bits",
+                "16",
+                "--fuse-qkv-mlp",
+                "--calib-tokens",
+                "2,7,13,29,41,53",
+                "-o",
+            ])
+            .arg(&cal_inline_pack)
+            .output()
+            .expect("run calibrated inline model-dir");
+        assert!(
+            out.status.success(),
+            "{tag}: --calib-tokens failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Calibrated file and inline runs with identical tokens must produce byte-identical packs,
+        // and both must carry per-channel scales distinct from the --allow-uncalibrated-a16 fallback.
+        let uncal_bytes = std::fs::read(&uncal_pack).expect("read uncal pack");
+        let cal_file_bytes = std::fs::read(&cal_file_pack).expect("read cal file pack");
+        let cal_inline_bytes = std::fs::read(&cal_inline_pack).expect("read cal inline pack");
+        assert_eq!(
+            cal_file_bytes, cal_inline_bytes,
+            "{tag}: --calib-tokens-file and --calib-tokens with identical tokens must match"
+        );
+        let r_uncal = MxqPackReader::parse(&uncal_bytes).expect("parse uncal pack");
+        let r_cal = MxqPackReader::parse(&cal_file_bytes).expect("parse cal pack");
+        let probe_entry = if tag == "gemma4" {
+            "ple_model_proj.mxq"
+        } else {
+            "layer_00_o_proj.mxq"
+        };
+        let u_mxq = MxqFile::parse(&r_uncal.read_entry(probe_entry).expect("read uncal entry"))
+            .expect("parse uncal mxq");
+        let c_mxq = MxqFile::parse(&r_cal.read_entry(probe_entry).expect("read cal entry"))
+            .expect("parse cal mxq");
+        let u_scales = &u_mxq.bundles[0].outputs[0].scales;
+        let c_scales = &c_mxq.bundles[0].outputs[0].scales;
+        assert_ne!(
+            u_scales, c_scales,
+            "{tag}: calibrated {probe_entry} scales must differ from uncalibrated fallback"
+        );
+        assert!(
+            c_scales.len() > 1,
+            "{tag}: calibrated {probe_entry} must carry per-channel output scales, got len={}",
+            c_scales.len()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

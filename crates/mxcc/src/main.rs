@@ -371,6 +371,10 @@ enum Command {
         /// Causal chunk length when reading --calib-tokens-file (default 256).
         #[arg(long, default_value_t = 256)]
         calib_seq_len: usize,
+        /// Explicitly allow A16/O16 compilation without calibration data (permits synthetic
+        /// weight-RMS fallback output scales; for diagnostics/tests only).
+        #[arg(long)]
+        allow_uncalibrated_a16: bool,
         /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4, 0.0 with --hadamard).
         #[arg(long)]
         smooth_alpha: Option<f32>,
@@ -1935,6 +1939,7 @@ fn main() -> Result<()> {
             calib_tokens,
             calib_tokens_file,
             calib_seq_len,
+            allow_uncalibrated_a16,
             smooth_alpha,
             hadamard,
             hadamard_block,
@@ -1977,10 +1982,16 @@ fn main() -> Result<()> {
                         );
                     }
                 }
-                if out.is_empty() { None } else { Some(out) }
+                if out.is_empty() {
+                    bail!(
+                        "--calib-tokens-file {} contains no token IDs",
+                        path.display()
+                    );
+                }
+                Some(out)
             } else {
                 match calib_tokens {
-                    Some(ref s) if !s.trim().is_empty() => {
+                    Some(ref s) => {
                         let mut out = Vec::new();
                         for tok in s.split(',') {
                             let t = tok.trim();
@@ -1991,9 +2002,12 @@ fn main() -> Result<()> {
                                 );
                             }
                         }
-                        if out.is_empty() { None } else { Some(out) }
+                        if out.is_empty() {
+                            bail!("--calib-tokens contains no token IDs");
+                        }
+                        Some(out)
                     }
-                    _ => None,
+                    None => None,
                 }
             };
             let calib_chunk_len = if calib_tokens_file.is_some() {
@@ -2034,6 +2048,7 @@ fn main() -> Result<()> {
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
                 prefill_batch,
+                allow_uncalibrated_a16,
                 mixed_w8_projs: parsed_w8_projs,
                 a16_projs: parsed_a16_projs,
                 o16_projs: parsed_o16_projs,
@@ -2041,6 +2056,24 @@ fn main() -> Result<()> {
                 knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(act_bits, out_bits),
                 ..Default::default()
             };
+            if opts.uses_any_a16()
+                && !synthetic_llama
+                && parsed_calib_tokens.is_none()
+                && !allow_uncalibrated_a16
+            {
+                bail!(
+                    "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                );
+            }
+            if opts.uses_any_a16()
+                && !synthetic_llama
+                && parsed_calib_tokens.is_none()
+                && allow_uncalibrated_a16
+            {
+                eprintln!(
+                    "warning: compiling uncalibrated A16/O16 LLM with synthetic weight-RMS fallback scales (--allow-uncalibrated-a16)"
+                );
+            }
             let eff_alpha = opts.effective_smooth_alpha();
 
             let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
