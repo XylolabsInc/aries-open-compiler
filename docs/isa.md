@@ -4,6 +4,12 @@ Decoded reference for the 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA. It co
 
 Sources: `crates/mxcc-isa/src/isa.rs`, `crates/mxcc-isa/src/validate.rs`, `crates/mxcc-quant/src/pack.rs`, and `crates/mxcc-target/src/{gemm,probes,probes_p2}.rs`.
 
+## Scope
+
+This is the instruction set of the NPU cores, local and global. It is Mobilint's own 64-bit format, not RISC-V. The die also has a RISC-V CPU block (Mobilint, ISSCC 2026) that this reference does not cover; Mobilint's Linux driver says it flips the per-core done bits in `NPU_DONE_TOGGLE`. The Mobilint material we read does not name that core (the ISSCC die plot labels it only "RISC-V"); SEMIFIVE's 14 nm AI Inference SoC Platform, on which ARIES is built, carries four SiFive U74 cores ([lineage and sources](https://github.com/XylolabsInc/aries-open-suite/blob/main/docs/hardware-architecture.md#soc-lineage-and-ip)).
+
+Mobilint lists 1, 2, 3, 4 and 8-bit weights and 8 and 16-bit activations for its NPU ([NPU architecture](https://www.mobilint.com/products/npu-architecture)). This reference decodes 8, 4 and 2-bit weights and 8 and 16-bit activations; the 1-bit and 3-bit weight encodings are open.
+
 ## Word format and register file
 
 Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` with the major opcode byte in `hi[31:24]`.
@@ -30,13 +36,13 @@ Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/G
 | `0x0030_0000`, `0x0040_0000`, `0x0050_0000` | `SRAM_ACT_0B`, `1B`, `2B` | Activation SRAM Bank B slots (double-buffered ping-pong) |
 | `0x0060_0040` | `SRAM_DUMMY_SCRATCH` | Scratch address used during cold-start drain, engine init, and completion epilogue |
 | `0x0080_0000` | `SRAM_IMEM_BASE` | Local core instruction memory (within a cluster, local cores 0..3 map to `0x0080_0000 + (c << 24)`) |
-| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Local completion doorbell written by the 6-word epilogue so firmware flips `NPU_DONE_TOGGLE` |
+| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Local completion doorbell written by the 6-word epilogue, after which the on-chip RISC-V flips the core's bit in `NPU_DONE_TOGGLE` (comment in Mobilint's Linux driver 1.15, `pci.c`) |
 | `0x0090_0000` | `SRAM_PARAM_BASE` | `0xFF44` post-MAC parameter SRAM (`64 KiB` / `128` 512 B OC-tiles per chunk; inline LUT at `+0x200`) |
 | `0x00A0_0000` | `SRAM_LUT_BASE` | `0xFF48` VEC/SFU coefficient, DWConv weight, and lookup-table SRAM |
 | `0x00B0_0000`, `0x00B2_0000` | `SRAM_WEIGHT_B0`, `SRAM_WEIGHT_B1` | Double-buffered Weight SRAM banks (`B0`/`B1` ping-pong, `128 KiB` stride) |
 | `0x0880_0000` | `SRAM_GLOBAL_IMEM_BASE` | Cluster Global Core instruction memory (host BAR4: Cluster 0 `0x1_0880_0000`, Cluster 1 `0x1_1880_0000`) |
 | `0x08C0_0000`, `0x0BC0_0000` | `SRAM_GLOBAL_SCRATCH`, `SRAM_BCAST_SCRATCH` | Cluster Global Core scratch and local-broadcast scratch used on warm gang-dispatch entry |
-| `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster-shared L2 SRAM (internal to cluster; host BAR4 writes are forbidden) |
+| `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster-shared L2 SRAM, a 16 MiB address window per cluster. Mobilint gives 16 MiB of shared on-chip memory per cluster; that this window is that memory is our inference. The open driver refuses host DMA into it; BAR4 mappings still reach it |
 
 ## Hardware scoreboard (`0x00`, `0x02`, `0x04`, `0x05`, `0x06`)
 
@@ -77,7 +83,7 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Immediate scoreboard dependency descriptor `lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]` |
 | `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Region coherency tracker: `hi = 0x0800_0000 \| (ch<<20) \| (r_slot<<14) \| (r_um<<8) \| (r_z<<2) \| (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) \| (r_len<<22) \| 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 \| (u<<21) \| (r_src<<15) \| (r_sstr<<9) \| (r_len<<3) \| (r_lines>>3)`, `lo = ((r_lines&7)<<29) \| (r_dst<<23) \| (r_dstr<<17) \| (bank_src<<8) \| bank_dst`. Banks: `8` = DDR, `0` = local SRAM, `1` = cluster SRAM/IMEM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 \| (u<<21)`, `lo = 0x0001_0000` |
-| `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 W8/W4/W2, ReLU, PWL LUT, 3x3 s=1/s=2 Conv2D) | 10-register systolic MAC (`bits[63:58] = 0b000100`); details below |
+| `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 W8/W4/W2, ReLU, PWL LUT, 3x3 s=1/s=2 Conv2D) | 10-register MAC (`bits[63:58] = 0b000100`); details below |
 | `0x14..0x17` | `VEC_EXEC` | Silicon-confirmed (`0x00`, `0x10`, `0x18`, `0x80` bit-exact; `0x30` zero-hang) | 10-register vector/spatial engine (`bits[63:58] = 0b000101`); details below |
 | `0x18..0x1B` | `SFU_EXEC` | Silicon-confirmed (`0x12` bit-exact; `0x08/0x48/0x68/0xe0/0xe8/0xf3` zero-hang) | 10-register special function unit (`bits[63:58] = 0b000110`); details below |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
@@ -134,7 +140,7 @@ Silicon-confirmed zero-hang across all 6 modes (`p2_13`, `p2_14`, `p2_15`, `p2_1
 
 ### `0xFF4C` weight packing (INT8, W4 adjacent OC pairs, and native W2)
 
-Native systolic tile size is `64` output channels x `64` input channels (`crates/mxcc-quant/src/pack.rs`, silicon-confirmed by probes `03..11`, `p2_03b/f/g`):
+Native weight tile size is `64` output channels x `64` input channels (`crates/mxcc-quant/src/pack.rs`, silicon-confirmed by probes `03..11`, `p2_03b/f/g`); this reference has not established how the physical MAC array behind it is organized:
 
 - INT8 (`W8xA8`, `regs[6] = byte_off << 10`): `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (`4,096` bytes per `64 x 64` tile; innermost 64 bytes hold 64 output channels for one input channel). Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving (`[0, 2, 4, ..., 1, 3, 5, ...]`) within each up-to-32-block (`2,048` IC) super-tile so Pass 1 reads Bank A (even K-tiles) and Pass 2 reads Bank B (odd K-tiles).
 - INT4 (`W4xA8`, `OC_pair_B32`, `regs[6] = (byte_off << 11) | 0x4000`): `32` bytes per input-channel lane (`2,048` bytes per `64 x 64` tile). Byte `ii * 32 + c` (`c in 0..32`) packs adjacent output-channel pair `(2*c, 2*c + 1)` as signed 4-bit two's complement (`[-8, 7]` wire format; `mxcc-quant` clamps emitted weights to `[-7, 7]`):
@@ -178,7 +184,7 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 - Modern 128-byte `0xFF14` bootstrap (`emit_imem_bootstrap`): 9 active words (`BRANCH 0x40`, `MOVI r8/r4 = ddr_prog`, `NOP_STALL`, `MOVI_PAIR len=0x1000, chunks`, `MOVI dst = 0x0080_0000 / 0x0880_0000`, `DEP`, `DMA_LOAD DDR->IMEM`, `FENCE`, `BRANCH 0x08`) load `0xFF40` into IMEM and jump to word 1 while preserving a re-entry branch for subsequent runs.
 - Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older public models overwrite `0x0880_0000` with the main program without restoring an entry trampoline on `HALT`, requiring the runtime to re-upload the bootstrap before every invocation.
 - 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus one `VEC` (`0x14`) and one `SFU` (`0x18`) init cycle, drains scoreboard tokens (`0x0278`), and primes `ch=0x9`. Single streams immediately follow it with `CTRL_77` (`7700002d_00000000`, `7700002c_00000001`) and `MOVI r5, 0`.
-- 6-word `single_core_done_epilogue()`: drains pending DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words so on-card firmware toggles `NPU_DONE_TOGGLE`.
+- 6-word `single_core_done_epilogue()`: drains pending DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words; `NPU_DONE_TOGGLE` then flips.
 - 1-Doorbell `Global4` / 2-Doorbell `Global8` gang-dispatch (silicon-confirmed by `p2_18_global4_4core_gang` 256/256 exact, `p2_19_global4_4core_gemm_w4` 256/256 exact, and `p2_20_global8_8core_gemm_w2` 512/512 exact):
   - Host rings a single cluster doorbell (`Global4`: `ARIES_IMEM_C0_GLOBAL`; `Global8`: `ARIES_IMEM_C0_GLOBAL` + `ARIES_IMEM_C1_GLOBAL`). `@CRE` lists 5 entries per cluster (local cores `1..4` with `mode_mask = {0x20, 0x40, 0x80, 0x100} | nib`, plus global core `-2` with `mode_mask = nib`), `@BIN` `TargetLoc`s use `cluster_id = 1`, and `@RLC` `blob_slot`s use `0x00/0x14` for Single, `0x03/0x13` for Global4, and `0x04/0x14` for Global8.
   - On cold start (starting with word-8 `DEP(0x0001, 0x0001)`), the Cluster Global Core (`0x0880_0000`) broadcasts 4 KiB-padded `0xFF44` Param SRAM pages to `0x0B90_0000` (when params exist) and loads all 4 Local Core IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages (`r5 = 0x1000`, `r4 = n_pages`, zero-padded 4 KiB local streams) via `dma_2d(u=0, bs=8, bd=1)`.
@@ -233,6 +239,7 @@ Parts of the ARIES ISA not yet reduced to bit-exact compiler formulas:
 4. `0x54` / `0x56` `PARAM_CFG` and `0x30` / `0x32` `LOOP_AGEN`: full sub-opcode and register maps are not yet established.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for `mxcc` emission.
 6. Hardware accumulator rounding corner cases: standard post-MAC scaling, `A16`/`O16` `PL_HL_S8S8` rounding, `i30` accumulator saturation, post-bias `pm`/`nm` sign selection, and inline PWL LUT round-half-up (`p2_02`) match live silicon, while exhaustive 24-bit bias saturation corner sweeps remain open.
+7. Encodings for the 1-bit and 3-bit weights Mobilint lists, and the `MAC_EXEC` rate at 4 and 2 bits relative to INT8 (the [MLA100 guide](https://docs.mobilint.com/manuals/mla100-pcie-card/Mobilint_MLA100_User_Guide_v3.1_EN.pdf) labels 80 TOPS as INT8, the [MLA10 M.2 guide](https://docs.mobilint.com/manuals/mla10-m2/Mobilint_MLA10_M.2_User_Guide_v2_EN.pdf) labels the same 80 TOPS at the same clock as INT4, and the [architecture page](https://www.mobilint.com/products/npu-architecture) gives 160 TOPS without a precision).
 
 ## Trademarks
 
