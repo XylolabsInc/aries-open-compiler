@@ -41,8 +41,8 @@ use crate::llm::{
     argmax_f32, bf16_to_f32, check_a16_calib_entry, compute_per_channel_out_scales,
     compute_smooth_group, cosine_f32, decode_host_tensor_f32, f16_to_f32, f32_slice_to_le_bytes,
     fwht_blocks_inplace, fwht_vecs, index_safetensors_file, kl_divergence_logits, matmul_batch_f32,
-    matrix_row_rms, matvec_f32, nll_for_target, o16_out_step, partition_oc_shards, rms_norm_f32,
-    rms_norm_heads_inplace, rms_vec,
+    matrix_row_rms, matvec_f32, nll_for_target, o16_fallback_step, o16_out_step,
+    partition_oc_shards, rms_norm_f32, rms_norm_heads_inplace, rms_vec,
 };
 use crate::sim::{CachedAriesLinear, SimShard, run_shards_batch};
 use crate::{EmitError, Result, simulate_mxq};
@@ -2334,7 +2334,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             fallback_out_override
                 .map(|s| o16_out_step(s, opts.o16_out_headroom))
                 .or_else(|| eff_per_ch_out.and_then(|v| v.first().copied()))
-                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0 * opts.o16_out_headroom).max(1e-8))
+                .unwrap_or_else(|| o16_fallback_step(w_row_rms, opts.o16_out_headroom))
         } else {
             fallback_out_override
                 .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
@@ -2386,7 +2386,10 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         } else {
             &[]
         };
-        let proj_knobs = opts.knobs.with_act_bits(in_act_bits, out_act_bits);
+        let proj_knobs = opts
+            .knobs
+            .with_act_bits(in_act_bits, out_act_bits)
+            .with_o16_headroom_log2(opts.o16_out_headroom.log2());
         let n_shards = compute_shard_count_for_mode_resident_checked(
             oc,
             ic,
@@ -2433,7 +2436,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                     opts.mxq_version
                 },
                 core_mode: opts.core_mode,
-                knobs: opts.knobs.with_act_bits(in_act_bits, out_act_bits),
+                knobs: proj_knobs,
             };
             let mxq = if emit_batched {
                 mxcc_target::compile_aries_gemm_variants(

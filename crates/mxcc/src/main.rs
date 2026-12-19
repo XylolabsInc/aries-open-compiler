@@ -14,7 +14,7 @@ use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     CompileGemma4MmOptions, CompileLlmOptions, Gemma4AudioConfig, Gemma4SafetensorsDir,
     Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, LlamaConfig, LlamaWeightSource,
-    SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
+    O16Headroom, SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
     calibrate_llama_smooth_fp32_chunks_rot, check_accuracy, compile_file_with_outputs,
     compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
     compile_llama_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
@@ -24,6 +24,11 @@ use mxcc_emit::{
     load_sim_plan, parse_a16_proj_spec, parse_layer_spec, parse_proj_spec, runtime_order,
     simulate_outputs, verify_llama_mxqpack,
 };
+
+/// Parse `--o16-out-headroom` (1, 2 or 4).
+fn parse_o16_headroom(s: &str) -> Result<O16Headroom, String> {
+    s.parse::<O16Headroom>()
+}
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
@@ -375,11 +380,11 @@ enum Command {
         /// weight-RMS fallback output scales; for diagnostics/tests only).
         #[arg(long)]
         allow_uncalibrated_a16: bool,
-        /// Output range of 16-bit-output projections relative to the calibrated range (1 = the
-        /// O8 headroom). 4 keeps tokens outside the calibration set from clipping at ~13-bit
-        /// resolution.
-        #[arg(long, default_value_t = 1.0)]
-        o16_out_headroom: f32,
+        /// Output range of 16-bit-output projections relative to the calibrated range: 1, 2 or
+        /// 4 (1 = the calibrated O8 range). 4 keeps tokens outside the calibration set from
+        /// clipping at about 13-bit resolution
+        #[arg(long, default_value_t = O16Headroom::X1, value_parser = parse_o16_headroom)]
+        o16_out_headroom: O16Headroom,
         /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4, 0.0 with --hadamard).
         #[arg(long)]
         smooth_alpha: Option<f32>,
@@ -2041,8 +2046,11 @@ fn main() -> Result<()> {
                 None if hadamard => 2048,
                 None => 0,
             };
-            if !(o16_out_headroom.is_finite() && o16_out_headroom > 0.0) {
-                bail!("--o16-out-headroom must be a positive number, got {o16_out_headroom}");
+            if o16_out_headroom != O16Headroom::X1 && out_bits != 16 && parsed_o16_projs.is_empty()
+            {
+                eprintln!(
+                    "warning: --o16-out-headroom {o16_out_headroom} has no effect: no projection has 16-bit outputs (--out-bits 16 or --o16-projs)"
+                );
             }
             let mut opts = CompileLlmOptions {
                 bits,
@@ -2255,6 +2263,12 @@ fn main() -> Result<()> {
                 opts.a16_projs.len(),
                 opts.o16_projs.len(),
             );
+            if o16_out_headroom != O16Headroom::X1 {
+                let (tiles, folded) = mxcc_target::o16_tile_stats();
+                println!(
+                    "  O16 headroom {o16_out_headroom}: {folded} of {tiles} O16 post-MAC tiles kept the shift in their multipliers"
+                );
+            }
             if let Some(cos_list) = layer0_cos {
                 println!("  Exported Layer-0 silicon probes:");
                 for (name, cos) in cos_list {
@@ -2598,4 +2612,37 @@ fn parse_name_path(spec: &str) -> Result<(String, PathBuf)> {
         bail!("invalid `name=path` argument {spec:?}");
     }
     Ok((name.to_owned(), PathBuf::from(path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn o16_out_headroom_accepts_only_1_2_and_4() {
+        for (arg, want) in [
+            ("1", O16Headroom::X1),
+            ("2", O16Headroom::X2),
+            ("4", O16Headroom::X4),
+        ] {
+            assert_eq!(parse_o16_headroom(arg), Ok(want));
+        }
+        for bad in ["0", "-1", "nan", "inf", "0.5", "3", "8", "4.0", ""] {
+            let err = parse_o16_headroom(bad).unwrap_err();
+            assert!(err.contains("must be 1, 2 or 4"), "{bad}: {err}");
+        }
+        let parse = |h: &str| {
+            Cli::try_parse_from([
+                "mxcc",
+                "compile-llm",
+                "--synthetic-llama",
+                "-o",
+                "x.mxqpack",
+                "--o16-out-headroom",
+                h,
+            ])
+        };
+        assert!(parse("4").is_ok(), "clap must accept 4");
+        assert!(parse("3").is_err(), "clap must refuse 3");
+    }
 }

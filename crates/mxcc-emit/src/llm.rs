@@ -791,11 +791,11 @@ pub struct CompileLlmOptions {
     /// carriers sharing one resident weight payload (`lm_head` stays decode-only) and upgrade
     /// `.mxqpack` to MXQP v2 `batched_gemm_v1`.
     pub prefill_batch: usize,
-    /// Output range of 16-bit (`O16`) projections relative to the calibrated range (`1.0` =
-    /// the same `1.85x` headroom as `O8`). Each factor of 2 moves one of the 16 output bits from
-    /// resolution to range, so tokens outside the calibration set do not clip; `4.0` keeps about
-    /// 13 bits of resolution.
-    pub o16_out_headroom: f32,
+    /// Output range of 16-bit-output (`O16`) projections relative to the calibrated range
+    /// ([`O16Headroom::X1`] = the calibrated `O8` range: `1.85x` for body projections, less for
+    /// `lm_head`). Each factor of 2 moves one of the 16 output bits from resolution to range, so
+    /// tokens outside the calibration set do not clip; `X4` keeps about 13 bits of resolution.
+    pub o16_out_headroom: O16Headroom,
     /// Opt-in escape hatch allowing A16/O16 compilation without calibration output scales
     /// (falling back to synthetic weight-RMS scales). Disabled by default (`false`) so
     /// uncalibrated A16/O16 builds fail closed instead of silently degrading accuracy.
@@ -824,7 +824,7 @@ impl Default for CompileLlmOptions {
             o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
             prefill_batch: 0,
-            o16_out_headroom: 1.0,
+            o16_out_headroom: O16Headroom::X1,
             allow_uncalibrated_a16: false,
             knobs: AriesGemmIsaKnobs::default(),
         }
@@ -2097,10 +2097,71 @@ pub(crate) fn compute_smooth_group(
         .collect()
 }
 
+/// Output range of 16-bit-output projections relative to the calibrated range: 1, 2 or 4. Each
+/// factor of 2 widens the output step by one bit; a post-MAC tile that cannot take the higher
+/// shift keeps it in its multipliers instead (see the compiler docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum O16Headroom {
+    /// The calibrated range (no change).
+    #[default]
+    X1,
+    /// Twice the calibrated range.
+    X2,
+    /// Four times the calibrated range.
+    X4,
+}
+
+impl O16Headroom {
+    /// `log2` of the factor (`0`, `1` or `2`).
+    pub const fn log2(self) -> u8 {
+        match self {
+            Self::X1 => 0,
+            Self::X2 => 1,
+            Self::X4 => 2,
+        }
+    }
+
+    /// The factor (`1.0`, `2.0` or `4.0`).
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::X1 => 1.0,
+            Self::X2 => 2.0,
+            Self::X4 => 4.0,
+        }
+    }
+}
+
+impl std::str::FromStr for O16Headroom {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim() {
+            "1" => Ok(Self::X1),
+            "2" => Ok(Self::X2),
+            "4" => Ok(Self::X4),
+            other => Err(format!(
+                "O16 output headroom must be 1, 2 or 4 (got {other:?})"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for O16Headroom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", 1u8 << self.log2())
+    }
+}
+
 /// Step of a 16-bit output for a calibrated 8-bit output scale `int8_scale`, widened by
-/// `headroom` (`1.0` = the same range as `O8`).
-pub(crate) fn o16_out_step(int8_scale: f32, headroom: f32) -> f32 {
-    (int8_scale * (127.0f32 / 32_639.0f32) * headroom).max(1e-9)
+/// `headroom`. The floor applies before the headroom, so every step scales by exactly the
+/// factor.
+pub(crate) fn o16_out_step(int8_scale: f32, headroom: O16Headroom) -> f32 {
+    (int8_scale * (127.0f32 / 32_639.0f32)).max(1e-9) * headroom.factor()
+}
+
+/// Weight-RMS O16 output step used without calibration, widened by `headroom` after its floor.
+pub(crate) fn o16_fallback_step(w_row_rms: f32, headroom: O16Headroom) -> f32 {
+    (w_row_rms * 3.0 / 32_639.0).max(1e-8) * headroom.factor()
 }
 
 pub(crate) fn compute_per_channel_out_scales(
@@ -3091,7 +3152,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
             fallback_out_override
                 .map(|s| o16_out_step(s, opts.o16_out_headroom))
                 .or_else(|| eff_per_ch_out.and_then(|v| v.first().copied()))
-                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0 * opts.o16_out_headroom).max(1e-8))
+                .unwrap_or_else(|| o16_fallback_step(w_row_rms, opts.o16_out_headroom))
         } else {
             fallback_out_override
                 .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
@@ -3145,7 +3206,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
         } else {
             &[]
         };
-        let proj_knobs = opts.knobs.with_act_bits(in_act_bits, out_act_bits);
+        let proj_knobs = opts
+            .knobs
+            .with_act_bits(in_act_bits, out_act_bits)
+            .with_o16_headroom_log2(opts.o16_out_headroom.log2());
         let shard_ranges = if matches!(opts.core_mode, CoreMode::Single | CoreMode::Multi)
             && crate::gemma4::shards_fit_resident_budget(
                 oc,
@@ -3205,7 +3269,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
                     opts.mxq_version
                 },
                 core_mode: opts.core_mode,
-                knobs: opts.knobs.with_act_bits(in_act_bits, out_act_bits),
+                knobs: proj_knobs,
             };
             let mxq = if emit_batched {
                 mxcc_target::compile_aries_gemm_variants(
@@ -5524,17 +5588,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn o16_out_headroom_widens_the_output_step() {
-        for &s in &[1e-3f32, 0.05, 2.5] {
-            // Headroom 1 keeps the original O8-equivalent range.
+    fn o16_out_headroom_scales_the_step_by_exactly_its_factor() {
+        for &s in &[1e-9f32, 1e-7, 1e-3, 0.05, 2.5] {
+            // Headroom 1 keeps the original O8-equivalent step, floor included.
             assert_eq!(
-                o16_out_step(s, 1.0),
+                o16_out_step(s, O16Headroom::X1),
                 (s * (127.0f32 / 32_639.0f32)).max(1e-9)
             );
-            let ratio = o16_out_step(s, 4.0) / o16_out_step(s, 1.0);
-            assert!((ratio - 4.0).abs() < 1e-5, "ratio {ratio}");
+            for h in [O16Headroom::X2, O16Headroom::X4] {
+                assert_eq!(
+                    o16_out_step(s, h),
+                    h.factor() * o16_out_step(s, O16Headroom::X1),
+                    "{s} {h}"
+                );
+            }
         }
-        assert!(CompileLlmOptions::default().o16_out_headroom == 1.0);
+        for &r in &[0.0f32, 1e-6, 0.3] {
+            assert_eq!(
+                o16_fallback_step(r, O16Headroom::X1),
+                (r * 3.0 / 32_639.0).max(1e-8)
+            );
+            assert_eq!(
+                o16_fallback_step(r, O16Headroom::X4),
+                4.0 * o16_fallback_step(r, O16Headroom::X1)
+            );
+        }
+        assert_eq!(
+            CompileLlmOptions::default().o16_out_headroom,
+            O16Headroom::X1
+        );
+        for (s, h) in [
+            ("1", O16Headroom::X1),
+            ("2", O16Headroom::X2),
+            ("4", O16Headroom::X4),
+        ] {
+            assert_eq!(s.parse::<O16Headroom>(), Ok(h));
+            assert_eq!(h.to_string(), s);
+        }
+        for bad in ["0", "3", "8", "0.5", "-1", "nan", "inf", ""] {
+            assert!(bad.parse::<O16Headroom>().is_err(), "{bad}");
+        }
     }
 
     fn pack_with_embeddings(
@@ -5832,6 +5925,281 @@ mod tests {
         assert!(q35.is_linear_attn_layer(2));
         assert!(!q35.is_linear_attn_layer(3));
         assert_eq!(q35.gdn_qkv_dim(), 2 * 256 + 512);
+    }
+
+    /// The O16 packs whose bytes the default headroom must keep: calibrated and uncalibrated
+    /// A16/O16 Qwen3 (Single), calibrated Qwen3 Global8 with an M32 prefill variant, and an
+    /// uncalibrated Gemma 4 E2B Global8 M32 pack.
+    fn o16_reference_packs() -> Vec<(&'static str, Vec<u8>)> {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        let tokens = [2usize, 7, 13, 29];
+        let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[tokens.as_slice()],
+            Some(1),
+            0.0,
+            8,
+            false,
+            0,
+        )
+        .expect("calibrate tiny qwen3");
+        let base = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            max_layers: Some(1),
+            core_mode: CoreMode::Single,
+            oc_shards: 1,
+            weight_method: WeightQuantMethod::MseClip,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        let (cal, _) = compile_llama_to_mxqpack_calibrated(&model, &base, Some(&calib))
+            .expect("calibrated A16/O16");
+        let uncal_opts = CompileLlmOptions {
+            allow_uncalibrated_a16: true,
+            ..base.clone()
+        };
+        let (uncal, _) = compile_llama_to_mxqpack_calibrated(&model, &uncal_opts, None)
+            .expect("uncalibrated A16/O16");
+        let g8_opts = CompileLlmOptions {
+            core_mode: CoreMode::Global8,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            prefill_batch: 32,
+            ..base.clone()
+        };
+        let (cal_g8, _) = compile_llama_to_mxqpack_calibrated(&model, &g8_opts, Some(&calib))
+            .expect("calibrated A16/O16 Global8 M32");
+        let gemma = crate::gemma4::SyntheticGemma4Model::generate(
+            crate::gemma4::Gemma4Config::synthetic_e2b_tiny(),
+            77,
+        );
+        let gemma_opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            prefill_batch: 32,
+            weight_method: WeightQuantMethod::MseClip,
+            allow_uncalibrated_a16: true,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        let (gem, _) =
+            crate::gemma4::compile_gemma4_to_mxqpack_calibrated(&gemma, &gemma_opts, None)
+                .expect("uncalibrated Gemma 4 E2B A16/O16");
+        vec![
+            ("qwen3_a16o16_calibrated", cal),
+            ("qwen3_a16o16_uncalibrated", uncal),
+            ("qwen3_a16o16_calibrated_g8_m32", cal_g8),
+            ("gemma4_e2b_a16o16_g8_m32", gem),
+        ]
+    }
+
+    /// The default headroom keeps O16 packs byte-identical to `784be93`, before the option.
+    #[test]
+    fn o16_default_headroom_keeps_packs_byte_identical() {
+        let golden = [
+            (
+                "qwen3_a16o16_calibrated",
+                1_479_360,
+                "604a3b0e1937afdee5c665f53e4820d89f76297a2456b66240fa47c3147925ff",
+            ),
+            (
+                "qwen3_a16o16_uncalibrated",
+                1_462_976,
+                "4a4ed712a45f6bf10ba6d7fa19e3095fe8f62e7430ee83fbb58877cc05f526bf",
+            ),
+            (
+                "qwen3_a16o16_calibrated_g8_m32",
+                1_716_928,
+                "281f807169d82afc7701edb9640e13afa17ddcce91eda52f0cd5c6692c2c25e9",
+            ),
+            (
+                "gemma4_e2b_a16o16_g8_m32",
+                4_293_559,
+                "1ded86afbe69df7efc7c2c6f0f17a0d212106af7d132de0d9e7f4c632aa12731",
+            ),
+        ];
+        for ((name, pack), (want_name, want_len, want_sha)) in
+            o16_reference_packs().into_iter().zip(golden)
+        {
+            assert_eq!(name, want_name);
+            assert_eq!(pack.len(), want_len, "{name}");
+            assert_eq!(
+                mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&pack)),
+                want_sha,
+                "{name} must stay byte-identical to 784be93 at the default headroom"
+            );
+        }
+    }
+
+    /// Check a pack built with headroom `2^log2` against the same pack at headroom 1: instruction,
+    /// weight and LUT blobs and input scales identical; O16 subgraphs differ only in each
+    /// post-MAC tile's base (`+log2`) or, for a tile without room, its multipliers (`/2^log2`),
+    /// and in output scales (exactly `2^log2` times); every other subgraph is byte-identical.
+    /// Returns `(O16 tiles, folded tiles)`.
+    fn assert_widened_pack(x1: &[u8], xh: &[u8], log2: u8) -> (usize, usize) {
+        let r1 = MxqPackReader::parse(x1).expect("parse x1");
+        let rh = MxqPackReader::parse(xh).expect("parse xh");
+        let factor = f32::from(1u8 << log2);
+        let (mut tiles, mut folded) = (0usize, 0usize);
+        for e in r1
+            .manifest
+            .entries
+            .iter()
+            .filter(|e| e.name.ends_with(".mxq"))
+        {
+            let raw1 = r1.read_entry(&e.name).expect("entry x1");
+            let rawh = rh.read_entry(&e.name).expect("entry xh");
+            let m1 = MxqFile::parse(&raw1).expect("mxq x1");
+            let mh = MxqFile::parse(&rawh).expect("mxq xh");
+            let o16 = crate::sim::load_sim_plan(&m1).is_ok_and(|p| p.out_act_bits == 16);
+            if !o16 {
+                assert_eq!(raw1, rawh, "{}: non-O16 subgraph must not change", e.name);
+                continue;
+            }
+            assert_eq!(m1.bundles.len(), mh.bundles.len());
+            for (b1, bh) in m1.bundles.iter().zip(&mh.bundles) {
+                for (t1, th) in b1.inputs.iter().zip(&bh.inputs) {
+                    assert_eq!(t1.scales, th.scales, "{}: input scale", e.name);
+                }
+                for (t1, th) in b1.outputs.iter().zip(&bh.outputs) {
+                    assert_eq!(t1.scales.len(), th.scales.len());
+                    for (a, b) in t1.scales.iter().zip(&th.scales) {
+                        assert_eq!(*b, factor * *a, "{}: output scale", e.name);
+                    }
+                }
+                assert_eq!(b1.blobs.len(), bh.blobs.len());
+                for (x, y) in b1.blobs.iter().zip(&bh.blobs) {
+                    assert_eq!(x.kind, y.kind);
+                    if x.kind != mxcc_container::BlobKind::Params {
+                        assert_eq!(x.data, y.data, "{}: {:?} blob", e.name, x.kind);
+                        continue;
+                    }
+                    for (a, b) in x
+                        .data
+                        .as_chunks::<512>()
+                        .0
+                        .iter()
+                        .zip(y.data.as_chunks::<512>().0)
+                    {
+                        if a == b && a.iter().all(|&v| v == 0) {
+                            continue;
+                        }
+                        tiles += 1;
+                        assert_eq!(a[..192], b[..192], "{}: bias", e.name);
+                        assert_eq!(a[448..496], b[448..496], "{}: nibbles", e.name);
+                        assert_eq!(a[497..], b[497..], "{}", e.name);
+                        if b[496] == a[496] + log2 {
+                            assert_eq!(a[192..448], b[192..448], "{}: multipliers", e.name);
+                        } else {
+                            assert_eq!(b[496], a[496], "{}: folded base", e.name);
+                            folded += 1;
+                            for lane in 0..64 {
+                                for (lo, hi) in [(192, 256), (320, 384)] {
+                                    let m = |t: &[u8; 512]| {
+                                        u32::from(t[lo + lane]) | (u32::from(t[hi + lane]) << 8)
+                                    };
+                                    let round = 1u32 << (log2 - 1);
+                                    assert_eq!(m(b), (m(a) + round) >> log2, "{}", e.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (tiles, folded)
+    }
+
+    /// An O16 tile outside the hardware limits (bit 6 of the base, or a lane shift above 48) is
+    /// refused by the host simulator and by the static validator.
+    #[test]
+    fn o16_tiles_outside_the_limits_are_refused() {
+        let (_, pack) = o16_reference_packs()
+            .into_iter()
+            .next()
+            .expect("reference pack");
+        let reader = MxqPackReader::parse(&pack).expect("parse");
+        let entry = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.name.ends_with(".mxq"))
+            .expect("a subgraph");
+        let good = MxqFile::parse(&reader.read_entry(&entry.name).expect("entry")).expect("mxq");
+        assert!(crate::sim::CachedAriesLinear::from_mxq(&good).is_ok());
+        assert_eq!(mxcc_isa::validate_container(&good).errors().count(), 0);
+        for (base, nib) in [(0x48u8, 0u8), (52, 0xff)] {
+            let mut bad = good.clone();
+            let params = bad.bundles[0]
+                .blobs
+                .iter_mut()
+                .find(|b| b.kind == mxcc_container::BlobKind::Params)
+                .expect("params");
+            params.data[496] = base;
+            params.data[448] = nib;
+            let sim = crate::sim::CachedAriesLinear::from_mxq(&bad)
+                .map(|_| ())
+                .unwrap_err();
+            assert!(sim.contains("O16 tile 0"), "{sim}");
+            let report = mxcc_isa::validate_container(&bad);
+            assert!(
+                report.errors().any(|f| f.message.contains("O16 limits")),
+                "validator must refuse base 0x{base:02x} nibble 0x{nib:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn o16_headroom_4_changes_only_o16_scales_and_bases() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        let tokens = [2usize, 7, 13, 29];
+        let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[tokens.as_slice()],
+            Some(1),
+            0.0,
+            8,
+            false,
+            0,
+        )
+        .expect("calibrate tiny qwen3");
+        let base = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            max_layers: Some(1),
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            prefill_batch: 32,
+            weight_method: WeightQuantMethod::MseClip,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        // Fully A16/O16, and A16 everywhere with O16 only on down_proj and lm_head.
+        let mixed = CompileLlmOptions {
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 8),
+            o16_projs: BTreeSet::from(["down_proj".to_string(), "lm_head".to_string()]),
+            ..base.clone()
+        };
+        for opts in [base, mixed] {
+            let (x1, _) = compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib))
+                .expect("headroom 1");
+            let x4_opts = CompileLlmOptions {
+                o16_out_headroom: O16Headroom::X4,
+                ..opts.clone()
+            };
+            let (x4, _) = compile_llama_to_mxqpack_calibrated(&model, &x4_opts, Some(&calib))
+                .expect("headroom 4");
+            assert_ne!(x1, x4);
+            let (tiles, _) = assert_widened_pack(&x1, &x4, 2);
+            assert!(tiles > 0, "the pack has O16 tiles");
+        }
     }
 
     #[test]
