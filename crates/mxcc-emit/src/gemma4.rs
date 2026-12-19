@@ -41,7 +41,7 @@ use crate::llm::{
     argmax_f32, bf16_to_f32, check_a16_calib_entry, compute_per_channel_out_scales,
     compute_smooth_group, cosine_f32, decode_host_tensor_f32, f16_to_f32, f32_slice_to_le_bytes,
     fwht_blocks_inplace, fwht_vecs, index_safetensors_file, kl_divergence_logits, matmul_batch_f32,
-    matrix_row_rms, matvec_f32, nll_for_target, partition_oc_shards, rms_norm_f32,
+    matrix_row_rms, matvec_f32, nll_for_target, o16_out_step, partition_oc_shards, rms_norm_f32,
     rms_norm_heads_inplace, rms_vec,
 };
 use crate::sim::{CachedAriesLinear, SimShard, run_shards_batch};
@@ -2317,7 +2317,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         let scaled_per_ch_out: Option<Vec<f32>> = if out_act_bits == 16 {
             per_ch_out.map(|v| {
                 v.iter()
-                    .map(|&s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                    .map(|&s| o16_out_step(s, opts.o16_out_headroom))
                     .collect()
             })
         } else {
@@ -2332,9 +2332,9 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         }
         let fallback_out_scale = if out_act_bits == 16 {
             fallback_out_override
-                .map(|s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                .map(|s| o16_out_step(s, opts.o16_out_headroom))
                 .or_else(|| eff_per_ch_out.and_then(|v| v.first().copied()))
-                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0).max(1e-8))
+                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0 * opts.o16_out_headroom).max(1e-8))
         } else {
             fallback_out_override
                 .or_else(|| per_ch_out.and_then(|v| v.first().copied()))

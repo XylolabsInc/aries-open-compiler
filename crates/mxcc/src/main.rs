@@ -375,6 +375,11 @@ enum Command {
         /// weight-RMS fallback output scales; for diagnostics/tests only).
         #[arg(long)]
         allow_uncalibrated_a16: bool,
+        /// Output range of 16-bit-output projections relative to the calibrated range (1 = the
+        /// O8 headroom). 4 keeps tokens outside the calibration set from clipping at ~13-bit
+        /// resolution.
+        #[arg(long, default_value_t = 1.0)]
+        o16_out_headroom: f32,
         /// Optional SmoothQuant migration exponent (default: auto 0.85 for W8, 0.50 for W4, 0.0 with --hadamard).
         #[arg(long)]
         smooth_alpha: Option<f32>,
@@ -1940,6 +1945,7 @@ fn main() -> Result<()> {
             calib_tokens_file,
             calib_seq_len,
             allow_uncalibrated_a16,
+            o16_out_headroom,
             smooth_alpha,
             hadamard,
             hadamard_block,
@@ -2035,6 +2041,9 @@ fn main() -> Result<()> {
                 None if hadamard => 2048,
                 None => 0,
             };
+            if !(o16_out_headroom.is_finite() && o16_out_headroom > 0.0) {
+                bail!("--o16-out-headroom must be a positive number, got {o16_out_headroom}");
+            }
             let mut opts = CompileLlmOptions {
                 bits,
                 lm_head_bits,
@@ -2049,6 +2058,7 @@ fn main() -> Result<()> {
                 fuse_qkv_mlp,
                 prefill_batch,
                 allow_uncalibrated_a16,
+                o16_out_headroom,
                 mixed_w8_projs: parsed_w8_projs,
                 a16_projs: parsed_a16_projs,
                 o16_projs: parsed_o16_projs,

@@ -791,6 +791,11 @@ pub struct CompileLlmOptions {
     /// carriers sharing one resident weight payload (`lm_head` stays decode-only) and upgrade
     /// `.mxqpack` to MXQP v2 `batched_gemm_v1`.
     pub prefill_batch: usize,
+    /// Output range of 16-bit (`O16`) projections relative to the calibrated range (`1.0` =
+    /// the same `1.85x` headroom as `O8`). Each factor of 2 moves one of the 16 output bits from
+    /// resolution to range, so tokens outside the calibration set do not clip; `4.0` keeps about
+    /// 13 bits of resolution.
+    pub o16_out_headroom: f32,
     /// Opt-in escape hatch allowing A16/O16 compilation without calibration output scales
     /// (falling back to synthetic weight-RMS scales). Disabled by default (`false`) so
     /// uncalibrated A16/O16 builds fail closed instead of silently degrading accuracy.
@@ -819,6 +824,7 @@ impl Default for CompileLlmOptions {
             o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
             prefill_batch: 0,
+            o16_out_headroom: 1.0,
             allow_uncalibrated_a16: false,
             knobs: AriesGemmIsaKnobs::default(),
         }
@@ -2091,6 +2097,12 @@ pub(crate) fn compute_smooth_group(
         .collect()
 }
 
+/// Step of a 16-bit output for a calibrated 8-bit output scale `int8_scale`, widened by
+/// `headroom` (`1.0` = the same range as `O8`).
+pub(crate) fn o16_out_step(int8_scale: f32, headroom: f32) -> f32 {
+    (int8_scale * (127.0f32 / 32_639.0f32) * headroom).max(1e-9)
+}
+
 pub(crate) fn compute_per_channel_out_scales(
     xs: &[Vec<f32>],
     ys: &[Vec<f32>],
@@ -3062,7 +3074,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         let scaled_per_ch_out: Option<Vec<f32>> = if out_act_bits == 16 {
             per_ch_out.map(|v| {
                 v.iter()
-                    .map(|&s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                    .map(|&s| o16_out_step(s, opts.o16_out_headroom))
                     .collect()
             })
         } else {
@@ -3077,9 +3089,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
         }
         let fallback_out_scale = if out_act_bits == 16 {
             fallback_out_override
-                .map(|s| (s * (127.0f32 / 32_639.0f32)).max(1e-9))
+                .map(|s| o16_out_step(s, opts.o16_out_headroom))
                 .or_else(|| eff_per_ch_out.and_then(|v| v.first().copied()))
-                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0).max(1e-8))
+                .unwrap_or_else(|| (w_row_rms * 3.0 / 32_639.0 * opts.o16_out_headroom).max(1e-8))
         } else {
             fallback_out_override
                 .or_else(|| per_ch_out.and_then(|v| v.first().copied()))
@@ -5510,6 +5522,20 @@ mod rope_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o16_out_headroom_widens_the_output_step() {
+        for &s in &[1e-3f32, 0.05, 2.5] {
+            // Headroom 1 keeps the original O8-equivalent range.
+            assert_eq!(
+                o16_out_step(s, 1.0),
+                (s * (127.0f32 / 32_639.0f32)).max(1e-9)
+            );
+            let ratio = o16_out_step(s, 4.0) / o16_out_step(s, 1.0);
+            assert!((ratio - 4.0).abs() < 1e-5, "ratio {ratio}");
+        }
+        assert!(CompileLlmOptions::default().o16_out_headroom == 1.0);
+    }
 
     fn pack_with_embeddings(
         vocab: u32,
