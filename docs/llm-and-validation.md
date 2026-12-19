@@ -28,6 +28,10 @@ To compile projections up to `102,400 x 4,096` (`lm_head`) without overflowing p
 - IMEM stays under `6 KiB` even for the `102,400 x 4,096` `lm_head`.
 - Optional `--fuse-qkv-mlp --oc-shards N` (`2`/`4`/`8`) vertically fuses QKV/MLP projections and partitions output channels into 64-aligned shards (`258` / `516` / `1,032` subgraphs; `129` waves x `8` cores at 8-core) for parallel core dispatch.
 
+### 16-bit activations and outputs
+
+`--act-bits 16 --out-bits 16` (or `--a16-projs` / `--o16-projs`) emits `A16`/`O16` projections, and `--o16-out-headroom 1|2|4` widens the O16 output range of those projections; see [quantization.md](quantization.md#16-bit-activations-and-outputs-a16--o16).
+
 ### NPU vs host operator split and live MLA100 results
 
 All 7 linear projections per layer (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) and `lm_head` run on ARIES; RMSNorm, RoPE, SwiGLU, and cached attention run on host (SmoothQuant + homogeneous dynamic A8).

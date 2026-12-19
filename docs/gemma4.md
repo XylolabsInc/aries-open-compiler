@@ -36,12 +36,21 @@ mxcc compile-llm --model-dir /path/to/gemma-4-E2B-it \
   --calib-tokens-file calib.txt --calib-seq-len 256 \
   -o gemma4_e2b.mxqpack
 
-# 16-bit activations and outputs with 4x output headroom (see below)
+# W8A16 with 4x O16 output headroom (see below)
 mxcc compile-llm --model-dir /path/to/gemma-4-E2B-it \
-  --bits 8 --act-bits 16 --out-bits 16 --o16-out-headroom 4 \
-  --core-mode global8 --prefill-batch 64 --fuse-qkv-mlp \
+  --bits 8 --lm-head-bits 8 --weights mse --act-bits 16 --out-bits 16 --o16-out-headroom 4 \
+  --core-mode global8 --oc-shards 1 --prefill-batch 64 --fuse-qkv-mlp --mxq-version 8 \
   --calib-tokens-file calib.txt --calib-seq-len 256 \
   -o gemma4_e2b_w8a16.mxqpack
+
+# W4A16 with W8 edge layers and projections, 4x O16 output headroom
+mxcc compile-llm --model-dir /path/to/gemma-4-E2B-it \
+  --bits 4 --lm-head-bits 8 --mixed-w8-layers edges \
+  --mixed-w8-projs v_proj,qk_proj,o_proj,down_proj,lm_head --weights gptq --hadamard \
+  --act-bits 16 --out-bits 16 --o16-out-headroom 4 \
+  --core-mode global8 --oc-shards 1 --prefill-batch 128 --fuse-qkv-mlp --mxq-version 8 \
+  --calib-tokens-file calib.txt --calib-seq-len 256 \
+  -o gemma4_e2b_w4a16.mxqpack
 
 # Host-simulated held-out KL divergence and perplexity vs FP32 safetensors
 mxcc eval-llm-kl --model-dir /path/to/gemma-4-E2B-it \
@@ -59,9 +68,11 @@ mxcc check-gemma4-mm-golden --model-dir /path/to/gemma-4-E2B-it \
 
 ## O16 output headroom
 
-`--o16-out-headroom H` (default `1`) widens the O16 output step of every projection by `H`, so the 16-bit output holds `H` times the calibrated range before it clips. With the default, packs are byte-identical to earlier builds. In `W8A16`/`W4A16` Gemma 4 `E2B` packs, outputs beyond the calibrated range clip at the O16 limit, mostly in the double-wide MLP layers. `H = 4` gives up 2 bits of output resolution and removes almost all of that clipping. The instruction streams stay byte-identical; only the output scales and the per-channel requant parameters change.
+`--o16-out-headroom H` (`1`, `2` or `4`; default `1`) widens the output step of every O16-output projection by `H`, so the 16-bit output holds `H` times the calibrated range before it clips. With the default, packs are byte-identical to builds without the option. In `W8A16`/`W4A16` Gemma 4 `E2B` packs, outputs beyond the calibrated range clip at the O16 limit, mostly in the double-wide MLP layers. `H = 4` gives up 2 bits of output resolution and removes almost all of that clipping. The option works the same way for Llama/Qwen packs ([quantization.md](quantization.md#16-bit-activations-and-outputs-a16--o16)).
 
-KL divergence to FP32 over 8 chat sequences and 8 x 511 WikiText-2 rows, on the runtime's CPU simulator (bit-exact to MLA100 silicon):
+The instruction streams stay byte-identical. Each O16 post-MAC tile raises its `byte[496]` base by `log2(H)`; a tile without room for that (base above `63`, or a lane shift `base + nibble - 15` above `48`) keeps its base and divides its multipliers by `H`, which keeps every lane's scale. The `@OPT` output scales, the `@MMA` simulator plan scales and the `xylo_ext` quant scales grow by exactly `H`. `compile-llm` prints how many tiles took the multiplier path; for the three `H = 4` packs below it was `0` of `18,944`.
+
+KL divergence to FP32 over 8 chat sequences and 8 x 511 WikiText-2 rows, from logits of the `aries-open-runtime` CPU simulator (`aries-rt pack-llm --cpu-sim --eval-logits-out`) on packs compiled with the two commands above (`gemma-4-E2B` for the base rows):
 
 | Pack | `H` | Chat KL | WikiText KL |
 |---|---|---|---|

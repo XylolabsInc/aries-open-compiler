@@ -44,14 +44,19 @@ Llama linear projections have zero bias (`Y = X @ W^T`), so `(c * X) @ W^T = c *
 3. At runtime, before each token projection, the host computes `a_t = max(|x_t|)`, normalizes `x_norm = x_t / a_t` across `[-127, +127]`, runs the fixed `0xFF44` NPU GEMM, and multiplies the output by `a_t`.
 4. `lm_head` uses one uniform scalar `out_scale` across all `102,400` logits to avoid inter-channel shift clipping while preserving logit order; hidden projections use per-channel `0xFF44` `out_scales` (`encode_post_mac_params_per_channel`) with automatic shift-headroom rescaling when a 64-channel block's exponent span exceeds `15`.
 
+## 16-bit activations and outputs (`A16` / `O16`)
+
+`mxcc compile-llm --act-bits 16 --out-bits 16` compiles `W8A16`/`W4A16` projections with 16-bit `PL_HL_S8S8` inputs and outputs (encoding in [isa.md](isa.md)); `--a16-projs` and `--o16-projs` select them per projection. 16-bit builds need calibrated output scales (`--calib-tokens-file`) unless `--allow-uncalibrated-a16` is passed.
+
+`--o16-out-headroom` (`1`, `2` or `4`; default `1`) widens the output step of every O16-output projection by that factor, trading one output bit of resolution per factor of 2 for range, so values outside the calibrated range do not clip. The instruction streams do not change. Each O16 post-MAC tile raises its `byte[496]` base by `log2` of the factor; a tile without room (base above `63`, or a lane shift `base + nibble - 15` above `48`) keeps its base and divides its multipliers by the factor instead, which keeps every lane's scale. The compiler, the simulator and `mxcc validate` refuse O16 tiles outside these limits. Measured effect on Gemma 4 `E2B`: [gemma4.md](gemma4.md).
+
 ## What is not supported yet
 
 Quantization features not yet implemented in `aries-open-compiler`:
 
-1. 16-bit activations (`W4A16`, `W8A16`, internal FP16 MAC activations): `MAC_EXEC regs[9]` (16-bit activation mode) is undecoded for compiler emission. `aries-open-runtime` handles `0x8003` IEEE-754 FP16 boundary tensors on precompiled vendor `.mxq` files, while `mxcc` emits INT8 (`A8`) activations only.
-2. `W4V8`-style mixed-precision vision/multimodal schedules: automated per-layer mixed precision across vision encoders, DeepStack projectors, and audio frontends (as in `Qwen3-VL` `*-W4V8.mxq` bundles) is not implemented in `mxcc`.
-3. `weightGrid` / sub-channel group quantization (`group_size < K`): `mxcc-quant` uses one scale per output channel across full `K` via `0xFF44`; sub-channel scales (`g32`/`g64`/`g128`) are not supported yet.
-4. Orthogonal rotations (Hadamard / QuaRot / SpinQuant-style transforms): online or offline rotation matrices folded into weights and activations are not implemented.
+1. `W4V8`-style mixed-precision vision/multimodal schedules: automated per-layer mixed precision across vision encoders, DeepStack projectors, and audio frontends (as in `Qwen3-VL` `*-W4V8.mxq` bundles) is not implemented in `mxcc`.
+2. `weightGrid` / sub-channel group quantization (`group_size < K`): `mxcc-quant` uses one scale per output channel across full `K` via `0xFF44`; sub-channel scales (`g32`/`g64`/`g128`) are not supported yet.
+3. Orthogonal rotations (Hadamard / QuaRot / SpinQuant-style transforms): online or offline rotation matrices folded into weights and activations are not implemented.
 
 ## Trademarks
 
