@@ -185,6 +185,8 @@ jq -e '.platform' "$fit" > "$PLATFORM_JSON"
 mxcc sim "$MODEL_MXQ" --inputs "$INPUT" --cycle "$fit" --cycle-platform "$PLATFORM_JSON"
 ```
 
+This calibration predicts LLM dispatches faster than the silicon runs them. On silicon dispatch traces of three `Global8` packs (Qwen3-1.7B, Gemma-4-E2B-it and Gemma-4-12B-it, 3.49 M dispatches), the median absolute error per dispatch is 16–20 % and the p90 is 20–31 % in five of the six pack and phase (prefill, decode) pairs. Gemma-4-12B `M = 128` prefill is the exception, at 2 % median and 7 % p90. Two gaps explain most of it: the chip DDR read cap was never measured and is set to 80 GB/s, while the silicon reads at 57–64 GB/s, and the model has no term for a fixed host submit cost of about 19–24 µs per dispatch. A refit is pending.
+
 ## License
 
 `Apache-2.0`. Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.

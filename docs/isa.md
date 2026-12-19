@@ -171,6 +171,8 @@ exp = max(0, (byte[496] & 63) + nib - d) & 63
 
 For `exp = 0` the shifted value equals `P`. For `1 <= exp <= 48` the value is `(P + 2^(exp-1)) >> exp`, with ties toward positive infinity. For shifts 49–63 the value is −1 when `P` is negative and bit `exp-17` of `P` is clear, and zero otherwise. Apply the output clamp after shifting.
 
+The cached O8 evaluator (`SimPlan` and `CachedAriesLinear`) still rounds exact negative `.5` ties away from zero for `exp >= 1`, as the simulator did before the G2 probes, so those ties come out one below the silicon result. For `exp <= 0` it applies no scale, like the hardware. The compiler emits no O8 or O16 lane shift above 48.
+
 Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 22` (`32768 * 2^-(22 + 0 - 7) = 32768 * 2^-15 = 1.0`). When per-channel shift exponents within a 64-OC tile span more than `15`, `encode_post_mac_params_per_channel()` clamps `nib` to `15` and rescales `mult_u16` downward by `2^(blk_min_sh + nib - raw_shift)` so extreme channels do not saturate shift encoding.
 
 ### `0xFF48` VEC/SFU coefficient and depthwise records
