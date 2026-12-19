@@ -99,8 +99,9 @@ impl Replay {
             .collect()
     }
 
-    /// Read an output dump only if it resolves to a file below the run directory with no
-    /// excluded directory in between, so an excluded or symlinked `outputs/` is refused.
+    /// Read an output dump through [`under_root`] on the run directory: it must resolve to a
+    /// regular file below the run directory, and neither the dump path nor its resolved target
+    /// may pass through a directory listed in `MLA100_EXCLUDED_DIRS`.
     pub fn read_output(&self, path: &Path) -> Result<Vec<u8>> {
         let file = under_root(&self.run, path)?;
         fs::read(&file).map_err(|e| format!("{}: {e}", path.display()).into())
@@ -322,12 +323,21 @@ pub(super) fn collect(root: &Path, windows: &[&str]) -> Result<Vec<Replay>> {
 }
 
 /// Resolve `path` and require a regular file below the canonical `root` (a stage or run
-/// directory) with no excluded directory between them.
+/// directory). Neither `path` as given nor its resolved target may pass through a directory
+/// below `root` listed in `MLA100_EXCLUDED_DIRS`, so a listed directory is refused even when
+/// it is a symlink into an unlisted one.
 fn under_root(root: &Path, path: &Path) -> Result<PathBuf> {
+    let list = std::env::var(mxcc_sim::io::EXCLUDED_DIRS_ENV).unwrap_or_default();
+    under_root_excluding(root, path, &list)
+}
+
+/// [`under_root`] with the excluded directory names given as a comma-separated `list`.
+fn under_root_excluding(root: &Path, path: &Path, list: &str) -> Result<PathBuf> {
     let resolved = canonical(path)?;
     if !resolved.starts_with(root)
         || !resolved.is_file()
-        || mxcc_sim::io::is_excluded_path(root, &resolved)
+        || mxcc_sim::io::path_has_listed_dir(root, path, list)
+        || mxcc_sim::io::path_has_listed_dir(root, &resolved, list)
     {
         return Err(format!("{} is not a file within {}", path.display(), root.display()).into());
     }
@@ -630,6 +640,22 @@ mod tests {
             assert!(err.to_string().contains("not a file within"), "{err}");
         }
         assert!(under_root(&run, &run.join("real")).is_err());
+
+        // A listed `outputs` that is a symlink into an unlisted directory of the same run
+        // directory is refused; unlisted, the same file is read.
+        let run_b = dir.join("run_b");
+        fs::create_dir_all(run_b.join("data"))?;
+        fs::write(run_b.join("data/r0_probe.out0.bin"), [3])?;
+        std::os::unix::fs::symlink("data", run_b.join("outputs"))?;
+        let run_b = canonical(&run_b)?;
+        let dump = run_b.join("outputs/r0_probe.out0.bin");
+        assert!(under_root_excluding(&run_b, &dump, "").is_ok());
+        assert!(under_root_excluding(&run_b, &dump, "private").is_ok());
+        let err = under_root_excluding(&run_b, &dump, "outputs")
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("not a file within"), "{err}");
+        assert!(under_root_excluding(&run_b, &dump, "data").is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }
