@@ -3420,7 +3420,8 @@ fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
                     let mag = (num.abs() + den / 2) / den;
                     num.signum() * mag
                 } else {
-                    num << (-eff_shift)
+                    // The hardware shifts right only: no scale below exponent 0.
+                    num
                 };
                 exp_vals[o] = if out_b == 16 {
                     q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32

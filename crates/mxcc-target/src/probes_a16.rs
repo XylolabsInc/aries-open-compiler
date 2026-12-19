@@ -247,10 +247,11 @@ fn eval_lane_wide(
         i128::from(nm)
     };
     let exp = i32::from(b496_d0) + i32::from(nib) - ARIES_POST_MAC_HW_Q7_OFFSET;
+    // The hardware shifts right only: a lane exponent below 0 applies no scale.
     let scaled = if exp >= 0 {
         round_half_away(z * mult, 1i128 << exp)
     } else {
-        (z * mult * (1i128 << (-exp))) as i64
+        (z * mult) as i64
     };
     if out_is_16 {
         scaled.clamp(-32_768, 32_639) as i32

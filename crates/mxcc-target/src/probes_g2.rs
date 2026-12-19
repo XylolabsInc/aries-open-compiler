@@ -159,10 +159,9 @@ fn eval_post_mac_lane(acc_i30: i64, bias: i32, b496: u8, out_is_16: bool) -> i32
         let d = 1i128 << exp;
         let q = total.div_euclid(d) + i128::from(total.rem_euclid(d) >= d - (d >> 1));
         q.clamp(lo_clamp, hi_clamp) as i32
-    } else if exp == 0 {
-        total.clamp(lo_clamp, hi_clamp) as i32
     } else {
-        (total << (-exp).min(62)).clamp(lo_clamp, hi_clamp) as i32
+        // The hardware shifts right only: a lane exponent below 0 applies no scale.
+        total.clamp(lo_clamp, hi_clamp) as i32
     }
 }
 

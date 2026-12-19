@@ -6176,6 +6176,40 @@ mod tests {
         );
     }
 
+    /// `mxcc validate` warns about an active O16 lane whose exponent is below 0 (the card
+    /// applies no scale there) without refusing the file, and stays quiet on the real tiles.
+    #[test]
+    fn validate_warns_about_active_o16_lanes_below_zero() {
+        let (_, pack) = o16_reference_packs()
+            .into_iter()
+            .next()
+            .expect("reference pack");
+        let reader = MxqPackReader::parse(&pack).expect("parse");
+        let entry = reader
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.name.ends_with(".mxq"))
+            .expect("a subgraph");
+        let good = MxqFile::parse(&reader.read_entry(&entry.name).expect("entry")).expect("mxq");
+        let below_zero =
+            |r: &mxcc_isa::ValidationReport| r.warnings().any(|f| f.message.contains("below 0"));
+        assert!(!below_zero(&mxcc_isa::validate_container(&good)));
+        let mut bad = good.clone();
+        let params = bad.bundles[0]
+            .blobs
+            .iter_mut()
+            .find(|b| b.kind == mxcc_container::BlobKind::Params)
+            .expect("params");
+        // Lane 0: base 0, nibble 0, multiplier 1 -> exponent -15.
+        params.data[496] = 0;
+        params.data[448] &= 0xf0;
+        params.data[192] = 1;
+        let report = mxcc_isa::validate_container(&bad);
+        assert!(below_zero(&report));
+        assert_eq!(report.errors().count(), 0);
+    }
+
     #[test]
     fn o16_headroom_4_changes_only_o16_scales_and_bases() {
         let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);

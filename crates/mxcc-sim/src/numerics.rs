@@ -263,7 +263,8 @@ fn post_mac_scaled(acc: i64, p: PostMacChannelParam, offset: i32) -> i128 {
     (product + (1i128 << (exp - 1))) >> exp
 }
 
-/// O16 uses a shift offset of 15 and the signed high/low byte output range.
+/// O16 uses a shift offset of 15 and the signed high/low byte output range. Silicon probes
+/// cover O16 exponents -8..=30; -9..=-15 follow the same floor by extrapolation.
 #[inline]
 pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
     post_mac_scaled(acc, p, ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA)
@@ -280,7 +281,8 @@ pub fn rounded_div_i8_half_up(n: i128, d: i128) -> i8 {
 }
 
 /// O8 uses a shift offset of 7. Shifts 1..=48 round half up, including negative
-/// products (MLA100 g2_01..04, g2_13 and W3a2 N1 *_ties).
+/// products (MLA100 g2_01..04, g2_13 and W3a2 N1 *_ties). Exponents at or below 0 apply no
+/// scale; silicon probes cover O8 exponents -7..=30.
 #[inline]
 pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
     post_mac_scaled(acc, p, ARIES_POST_MAC_HW_Q7_OFFSET).clamp(-128, 127) as i8
