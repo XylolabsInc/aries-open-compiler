@@ -720,57 +720,93 @@ pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Check one 512-byte O8 `0xFF44` tile: without the inline PWL LUT (bit 7 of `byte[496]`
+/// clear) the hardware reads a 6-bit base, so `byte[496]` must be at most
+/// [`ARIES_POST_MAC_BASE_MAX`]. Tiles that enable the LUT are not checked here.
+pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
+    if tile.len() < 512 {
+        return Err(format!(
+            "O8 post-MAC tile is {} B, expected 512",
+            tile.len()
+        ));
+    }
+    let b = tile[496];
+    if b & 0x80 == 0 && b > ARIES_POST_MAC_BASE_MAX {
+        return Err(format!(
+            "O8 post-MAC base byte 0x{b:02x} exceeds {ARIES_POST_MAC_BASE_MAX} (6-bit base without the PWL LUT)"
+        ));
+    }
+    Ok(())
+}
+
 /// Largest supported `log2` of the O16 output headroom (a factor of 4).
 pub const ARIES_O16_HEADROOM_LOG2_MAX: u8 = 2;
 
-/// Widen one calibrated (headroom 1) 512-byte O16 tile by `2^log2`: raise its base by `log2`
-/// when the base and every lane shift still fit ([`ARIES_POST_MAC_BASE_MAX`],
-/// [`ARIES_O16_EXP_MAX`]); otherwise keep the base and divide both multiplier planes by
-/// `2^log2`, rounding half up, so each lane keeps its scale with `log2` fewer multiplier bits.
-/// Returns `true` when the multipliers took the factor. Fails for `log2` above
-/// [`ARIES_O16_HEADROOM_LOG2_MAX`] or when a nonzero multiplier would round to zero.
+/// Largest relative error a widened O16 multiplier may carry: `|q * 2^d - m| <= m / 64`.
+pub const ARIES_O16_FOLD_REL_ERR_MAX: f64 = 1.0 / 64.0;
+
+/// Widen one calibrated (headroom 1) 512-byte O16 tile by `2^log2`. The base rises by the
+/// largest `k <= log2` for which the base and every lane shift still fit
+/// ([`ARIES_POST_MAC_BASE_MAX`], [`ARIES_O16_EXP_MAX`]); both multiplier planes take the rest,
+/// divided by `2^(log2 - k)` with half-up rounding. When `k == log2` only the base changes.
+///
+/// The tile must pass [`check_o16_param_tile`] first. Fails for `log2` above
+/// [`ARIES_O16_HEADROOM_LOG2_MAX`], when a nonzero multiplier would round to zero, or when a
+/// divided multiplier is off by more than [`ARIES_O16_FOLD_REL_ERR_MAX`] of its value. Returns
+/// `true` when the multipliers were divided.
 pub fn widen_o16_param_tile(tile: &mut [u8], log2: u8) -> Result<bool, String> {
     if log2 > ARIES_O16_HEADROOM_LOG2_MAX {
         return Err(format!(
             "O16 headroom 2^{log2} is unsupported (1, 2 or 4 only)"
         ));
     }
-    if tile.len() < 512 {
-        return Err(format!(
-            "O16 post-MAC tile is {} B, expected 512",
-            tile.len()
-        ));
-    }
+    check_o16_param_tile(tile)?;
     if log2 == 0 {
         return Ok(false);
     }
     let base = i32::from(tile[496]);
+    let exp = o16_tile_max_exp(tile);
     let h = i32::from(log2);
-    if base + h <= i32::from(ARIES_POST_MAC_BASE_MAX)
-        && o16_tile_max_exp(tile) + h <= ARIES_O16_EXP_MAX
-    {
-        tile[496] += log2;
-        return Ok(false);
-    }
-    let round = 1u32 << (log2 - 1);
-    for lane in 0..ARIES_TILE_OC {
-        for (lo, hi) in [(192, 256), (320, 384)] {
-            let m = u32::from(tile[lo + lane]) | (u32::from(tile[hi + lane]) << 8);
-            if m == 0 {
-                continue;
+    let k = (0..=h)
+        .rev()
+        .find(|&k| base + k <= i32::from(ARIES_POST_MAC_BASE_MAX) && exp + k <= ARIES_O16_EXP_MAX)
+        .unwrap_or(0);
+    let d = (h - k) as u32;
+    // Divide into a copy first, so a refused tile is left unchanged.
+    let mut out = [0u8; 512];
+    out.copy_from_slice(&tile[..512]);
+    if d > 0 {
+        let round = 1u32 << (d - 1);
+        for lane in 0..ARIES_TILE_OC {
+            for (lo, hi) in [(192, 256), (320, 384)] {
+                let m = u32::from(tile[lo + lane]) | (u32::from(tile[hi + lane]) << 8);
+                if m == 0 {
+                    continue;
+                }
+                let q = (m + round) >> d;
+                if q == 0 {
+                    return Err(format!(
+                        "O16 lane {lane}: multiplier {m} rounds to zero after dividing by {}; use a lower headroom",
+                        1u32 << d
+                    ));
+                }
+                let err = f64::from((q << d).abs_diff(m)) / f64::from(m);
+                if err > ARIES_O16_FOLD_REL_ERR_MAX {
+                    return Err(format!(
+                        "O16 lane {lane}: multiplier {m} divided by {} becomes {q}, {:.1}% off (at most {:.2}%); use a lower headroom",
+                        1u32 << d,
+                        100.0 * err,
+                        100.0 * ARIES_O16_FOLD_REL_ERR_MAX
+                    ));
+                }
+                out[lo + lane] = (q & 0xff) as u8;
+                out[hi + lane] = (q >> 8) as u8;
             }
-            let q = (m + round) >> log2;
-            if q == 0 {
-                return Err(format!(
-                    "O16 lane {lane}: multiplier {m} rounds to zero after dividing by {}",
-                    1u32 << log2
-                ));
-            }
-            tile[lo + lane] = (q & 0xff) as u8;
-            tile[hi + lane] = (q >> 8) as u8;
         }
     }
-    Ok(true)
+    out[496] = (base + k) as u8;
+    tile[..512].copy_from_slice(&out);
+    Ok(d > 0)
 }
 
 /// Split a signed integer into ARIES balanced signed-signed radix-256 `(hi_s8, lo_s8)` bytes

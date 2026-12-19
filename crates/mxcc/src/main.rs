@@ -2265,7 +2265,7 @@ fn main() -> Result<()> {
                     );
                 } else {
                     println!(
-                        "  O16 headroom {o16_out_headroom}: {folded} of {tiles} O16 post-MAC tiles took it in their multipliers"
+                        "  O16 headroom {o16_out_headroom}: {folded} of {tiles} O16 post-MAC tiles took part or all of it in their multipliers"
                     );
                 }
             }

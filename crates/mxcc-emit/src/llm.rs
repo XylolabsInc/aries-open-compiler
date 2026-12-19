@@ -6038,9 +6038,9 @@ mod tests {
 
     /// Check a pack built with headroom `2^log2` against the same pack at headroom 1: instruction,
     /// weight and LUT blobs and input scales identical; O16 subgraphs differ only in each
-    /// post-MAC tile's base (`+log2`) or, for a tile without room, its multipliers (`/2^log2`),
-    /// and in output scales (exactly `2^log2` times); every other subgraph is byte-identical.
-    /// Returns `(O16 tiles, folded tiles)`.
+    /// post-MAC tile's base (`+k`, `k <= log2`) and, when `k < log2`, its multipliers
+    /// (`/2^(log2 - k)`), and in output scales (exactly `2^log2` times); every other subgraph is
+    /// byte-identical. Returns `(O16 tiles, tiles whose multipliers were divided)`.
     fn assert_widened_pack(x1: &[u8], xh: &[u8], log2: u8) -> (usize, usize) {
         let r1 = MxqPackReader::parse(x1).expect("parse x1");
         let rh = MxqPackReader::parse(xh).expect("parse xh");
@@ -6094,18 +6094,21 @@ mod tests {
                         assert_eq!(a[..192], b[..192], "{}: bias", e.name);
                         assert_eq!(a[448..496], b[448..496], "{}: nibbles", e.name);
                         assert_eq!(a[497..], b[497..], "{}", e.name);
-                        if b[496] == a[496] + log2 {
+                        // The base takes k of the log2 and the multipliers the rest.
+                        let k = b[496].checked_sub(a[496]).expect("the base never falls");
+                        assert!(k <= log2, "{}: base +{k}", e.name);
+                        let d = log2 - k;
+                        if d == 0 {
                             assert_eq!(a[192..448], b[192..448], "{}: multipliers", e.name);
                         } else {
-                            assert_eq!(b[496], a[496], "{}: folded base", e.name);
                             folded += 1;
                             for lane in 0..64 {
                                 for (lo, hi) in [(192, 256), (320, 384)] {
                                     let m = |t: &[u8; 512]| {
                                         u32::from(t[lo + lane]) | (u32::from(t[hi + lane]) << 8)
                                     };
-                                    let round = 1u32 << (log2 - 1);
-                                    assert_eq!(m(b), (m(a) + round) >> log2, "{}", e.name);
+                                    let round = 1u32 << (d - 1);
+                                    assert_eq!(m(b), (m(a) + round) >> d, "{}", e.name);
                                 }
                             }
                         }
@@ -6117,7 +6120,8 @@ mod tests {
     }
 
     /// An O16 tile outside the hardware limits (bit 6 of the base, or a lane shift above 48) is
-    /// refused by the host simulator and by the static validator.
+    /// refused by the host simulator and by the static validator, also when no `@MMA` marks the
+    /// file as O16 and only the output shape says so.
     #[test]
     fn o16_tiles_outside_the_limits_are_refused() {
         let (_, pack) = o16_reference_packs()
@@ -6152,7 +6156,22 @@ mod tests {
                 report.errors().any(|f| f.message.contains("O16 limits")),
                 "validator must refuse base 0x{base:02x} nibble 0x{nib:02x}"
             );
+            let mut no_mma = bad.clone();
+            no_mma.mma.clear();
+            assert!(
+                mxcc_isa::validate_container(&no_mma)
+                    .errors()
+                    .any(|f| f.message.contains("O16 limits")),
+                "validator must infer O16 from the output shape (base 0x{base:02x})"
+            );
         }
+        let mut good_no_mma = good.clone();
+        good_no_mma.mma.clear();
+        assert!(
+            !mxcc_isa::validate_container(&good_no_mma)
+                .errors()
+                .any(|f| f.message.contains("O16 limits"))
+        );
     }
 
     #[test]
@@ -6201,6 +6220,95 @@ mod tests {
             let (tiles, _) = assert_widened_pack(&x1, &x4, 2);
             assert!(tiles > 0, "the pack has O16 tiles");
         }
+    }
+
+    /// Smallest room any O16 post-MAC tile of `pack` has left: `min(63 - base, 48 - lane shift)`.
+    fn o16_pack_room(pack: &[u8]) -> i32 {
+        let r = MxqPackReader::parse(pack).expect("parse");
+        let mut room = i32::MAX;
+        for e in r
+            .manifest
+            .entries
+            .iter()
+            .filter(|e| e.name.ends_with(".mxq"))
+        {
+            let m = MxqFile::parse(&r.read_entry(&e.name).expect("entry")).expect("mxq");
+            if !crate::sim::load_sim_plan(&m).is_ok_and(|p| p.out_act_bits == 16) {
+                continue;
+            }
+            for b in &m.bundles {
+                for blob in b
+                    .blobs
+                    .iter()
+                    .filter(|x| x.kind == mxcc_container::BlobKind::Params)
+                {
+                    for t in blob.data.as_chunks::<512>().0 {
+                        if t.iter().all(|&v| v == 0) {
+                            continue;
+                        }
+                        room = room
+                            .min(63 - i32::from(t[496]))
+                            .min(mxcc_quant::ARIES_O16_EXP_MAX - mxcc_quant::o16_tile_max_exp(t));
+                    }
+                }
+            }
+        }
+        room
+    }
+
+    /// A pack whose tightest O16 tile has no room left (every base raised by that room through
+    /// `param_shift_offset`) takes the headroom in that tile's multipliers, and the widened pack
+    /// still differs from the headroom-1 pack only as [`assert_widened_pack`] allows.
+    #[test]
+    fn o16_headroom_divides_the_multipliers_of_a_pack_tile_without_room() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        let tokens = [2usize, 7, 13, 29];
+        let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[tokens.as_slice()],
+            Some(1),
+            0.0,
+            8,
+            false,
+            0,
+        )
+        .expect("calibrate tiny qwen3");
+        let base = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            max_layers: Some(1),
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            prefill_batch: 32,
+            weight_method: WeightQuantMethod::MseClip,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        let (x1, _) =
+            compile_llama_to_mxqpack_calibrated(&model, &base, Some(&calib)).expect("headroom 1");
+        let room = o16_pack_room(&x1);
+        assert!((0..63).contains(&room), "room {room}");
+        let tight = CompileLlmOptions {
+            knobs: AriesGemmIsaKnobs {
+                param_shift_offset: base.knobs.param_shift_offset + room,
+                ..base.knobs
+            },
+            ..base
+        };
+        let (y1, _) = compile_llama_to_mxqpack_calibrated(&model, &tight, Some(&calib))
+            .expect("headroom 1, no room");
+        assert_eq!(o16_pack_room(&y1), 0);
+        let y4_opts = CompileLlmOptions {
+            o16_out_headroom: O16Headroom::X4,
+            ..tight.clone()
+        };
+        let (y4, _) = compile_llama_to_mxqpack_calibrated(&model, &y4_opts, Some(&calib))
+            .expect("headroom 4, no room");
+        let (tiles, folded) = assert_widened_pack(&y1, &y4, 2);
+        assert!(tiles > 0, "the pack has O16 tiles");
+        assert!(folded > 0, "a tile without room divides its multipliers");
     }
 
     #[test]

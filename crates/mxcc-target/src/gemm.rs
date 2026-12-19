@@ -24,9 +24,9 @@ use mxcc_isa::{
 };
 use mxcc_quant::{
     ARIES_O16_HEADROOM_LOG2_MAX, ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_SHIFT_OFFSET, align_up,
-    check_o16_param_tile, encode_post_mac_params, encode_post_mac_params_per_channel,
-    pack_weights_aries_int2_with_interleave, pack_weights_aries_int4_with_interleave,
-    pack_weights_aries_int8, widen_o16_param_tile,
+    check_o8_param_tile, check_o16_param_tile, encode_post_mac_params,
+    encode_post_mac_params_per_channel, pack_weights_aries_int2_with_interleave,
+    pack_weights_aries_int4_with_interleave, pack_weights_aries_int8, widen_o16_param_tile,
 };
 
 use crate::{CoreMode, SimOp, SimOpKind, SimPlan, TargetError};
@@ -59,8 +59,8 @@ pub struct AriesGemmIsaKnobs {
     pub out_act_bits: u8,
     /// `log2` of the O16 output headroom (`0..=2`; `0` = none). The spec's output scales are the
     /// widened ones; the parameters are encoded at the calibrated scales and each tile then takes
-    /// the headroom in its base, or in its multipliers when the base has no room (see
-    /// [`fit_o16_param_tiles`]). O8 outputs ignore it.
+    /// the headroom in its base as far as the limits allow and in its multipliers for the rest
+    /// (see [`fit_post_mac_param_tiles`]). O8 outputs ignore it.
     pub o16_headroom_log2: u8,
 }
 
@@ -211,7 +211,7 @@ pub fn reset_o16_tile_stats() {
 /// Output scales the post-MAC parameters are encoded at: for an O16 output with headroom `2^h`
 /// (`knobs.o16_headroom_log2`) the spec carries the widened scales (for `@OPT` and the host), and
 /// the parameters are encoded at the calibrated ones, `scale / 2^h` (exact for powers of two).
-/// The headroom is applied per tile afterwards by [`fit_o16_param_tiles`].
+/// The headroom is applied per tile afterwards by [`fit_post_mac_param_tiles`].
 fn calibrated_param_scales<'a>(
     spec: &AriesGemmSpec<'a>,
 ) -> crate::Result<(f32, Option<std::borrow::Cow<'a, [f32]>>)> {
@@ -259,26 +259,36 @@ fn encode_spec_params(spec: &AriesGemmSpec<'_>, bias: &[f32]) -> crate::Result<(
     Ok((p_bytes, nominal_shift))
 }
 
-/// Check every O16 post-MAC tile of `p_bytes` (encoded at the calibrated scales, `+8` O16 delta
-/// included) against the hardware limits, then apply the headroom `2^h`
-/// (`knobs.o16_headroom_log2`) per tile: the base rises by `h` where the base and every lane shift
-/// still fit, and otherwise the base stays and the multipliers are divided by `2^h`
-/// ([`widen_o16_param_tile`]). A calibrated tile already outside the limits is an error.
-fn fit_o16_param_tiles(
+/// Check the first `oc_tiles` post-MAC tiles of `p_bytes` against the hardware limits and, for
+/// O16, apply the headroom. An O8 tile without the PWL LUT needs a base of at most 63
+/// ([`check_o8_param_tile`]). An O16 tile (encoded at the calibrated scales, `+8` O16 delta
+/// included) must be inside the O16 limits; it then takes the headroom `2^h`
+/// (`knobs.o16_headroom_log2`) in its base as far as the limits allow and in its multipliers for
+/// the rest ([`widen_o16_param_tile`]). A tile already outside the limits is an error.
+fn fit_post_mac_param_tiles(
     p_bytes: &mut [u8],
     oc_tiles: usize,
     knobs: AriesGemmIsaKnobs,
     name: &str,
 ) -> crate::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
-    if !knobs.out_is_16() {
-        return Ok(());
-    }
-    let h = knobs.o16_headroom_log2;
     let err = |message: String| TargetError::Lowering {
         node: name.to_string(),
         message,
     };
+    if !knobs.out_is_16() {
+        for (t, tile) in p_bytes
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .take(oc_tiles)
+            .enumerate()
+        {
+            check_o8_param_tile(tile).map_err(|m| err(format!("O8 tile {t}: {m}")))?;
+        }
+        return Ok(());
+    }
+    let h = knobs.o16_headroom_log2;
     for (t, tile) in p_bytes
         .as_chunks_mut::<512>()
         .0
@@ -1962,7 +1972,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             blk[496] = shifted as u8;
         }
     }
-    fit_o16_param_tiles(&mut p_bytes, oc_tiles, spec.knobs, spec.name)?;
+    fit_post_mac_param_tiles(&mut p_bytes, oc_tiles, spec.knobs, spec.name)?;
 
     // Pad 0xFF44 params to a 4 KiB page multiple with 4 KiB tail headroom for both Single
     // single-tile / 1-OC-tile loads and Global4/Global8 GCTRL 4 KiB cold broadcast.
@@ -4340,7 +4350,10 @@ pub fn compile_aries_gemm_batched(
                     .to_string(),
             });
         }
-        (raw_p.clone(), i32::from(raw_p[496]))
+        // Final parameters still have to be inside the hardware limits.
+        let mut pb = raw_p.clone();
+        fit_post_mac_param_tiles(&mut pb, oc_tiles, spec.knobs, spec.name)?;
+        (pb, i32::from(raw_p[496]))
     } else {
         let bias_vec: Vec<f32> = match spec.bias {
             Some(b) => b.to_vec(),
@@ -4366,7 +4379,7 @@ pub fn compile_aries_gemm_batched(
                 blk[496] = shifted as u8;
             }
         }
-        fit_o16_param_tiles(&mut pb, oc_tiles, spec.knobs, spec.name)?;
+        fit_post_mac_param_tiles(&mut pb, oc_tiles, spec.knobs, spec.name)?;
         (pb, bs)
     };
 
@@ -5076,7 +5089,7 @@ pub fn compile_aries_gemm_variants(
             blk[496] = shifted as u8;
         }
     }
-    fit_o16_param_tiles(&mut p_bytes, oc_tiles, spec.knobs, spec.name)?;
+    fit_post_mac_param_tiles(&mut p_bytes, oc_tiles, spec.knobs, spec.name)?;
     let p_chunk_max = spec
         .knobs
         .max_param_oc_tiles_per_chunk
@@ -6581,25 +6594,26 @@ mod tests {
             assert_eq!(t1[..496], t4[..496], "{label}: only the base may change");
             assert_eq!(t1[497..], t4[497..], "{label}");
 
-            // (a) A base of 62 + 2 exceeds 63: base stays, multipliers / 4.
+            // (a) A base of 62 + 2 exceeds 63: the base takes 1 (to 63), the multipliers / 2.
             let t1 = o16_tile_with(62, 0, 0, f).expect("H=1 at 62");
-            let t4 = o16_tile_with(62, 0, 2, f).expect("H=4 folds");
-            assert_eq!(t4[496], 62, "{label}");
+            let t4 = o16_tile_with(62, 0, 2, f).expect("H=4 splits");
+            assert_eq!(t4[496], 63, "{label}");
             for lane in 0..64 {
                 for (lo, hi) in [(192, 256), (320, 384)] {
                     let m1 = mult(&t1, lane, lo, hi);
                     assert_eq!(
                         mult(&t4, lane, lo, hi),
-                        (m1 + 2) >> 2,
+                        (m1 + 1) >> 1,
                         "{label} lane {lane}"
                     );
                 }
             }
 
-            // (c) Lane shift 49 + 15 - 15 > 48 at H=4: folds back to 47.
-            let t4 = o16_tile_with(47, 15, 2, f).expect("H=4 folds the nibble-15 tile");
-            assert_eq!(t4[496], 47, "{label}");
-            assert_eq!(mult(&t4, 0, 192, 256), 49152 >> 2, "{label}");
+            // (c) Lane shift 47 + 15 - 15 + 2 > 48 at H=4: the base takes 1 (shift 48), the
+            // multipliers / 2.
+            let t4 = o16_tile_with(47, 15, 2, f).expect("H=4 splits the nibble-15 tile");
+            assert_eq!(t4[496], 48, "{label}");
+            assert_eq!(mult(&t4, 0, 192, 256), 49152 >> 1, "{label}");
 
             // Accepted maxima: base 61 + 2 = 63 with lane shift 48.
             let t4 = o16_tile_with(61, 0, 2, f).expect("H=4 at the base maximum");
@@ -6618,9 +6632,17 @@ mod tests {
             );
 
             // A multiplier that would round to zero refuses the tile: lane 1 sits 31 shifts
-            // below lane 0, so its multiplier is 1 after the nibble clamp, and 47 + 2 > 48.
-            let e = o16_tile_with(47, 31, 2, f).unwrap_err().to_string();
+            // below lane 0, so its multiplier is 1 after the nibble clamp, and at base 48 its
+            // shift already sits at 48, so all of H=4 goes into the multipliers.
+            let e = o16_tile_with(48, 31, 2, f).unwrap_err().to_string();
             assert!(e.contains("rounds to zero"), "{label}: {e}");
+            // A clamped multiplier that would lose more than 1/64 refuses the tile: lane 1's
+            // multiplier is 3 after the clamp, and 3 / 2 rounds to 2 (+33 %).
+            let e = o16_tile_with(47, 29, 2, f).unwrap_err().to_string();
+            assert!(
+                e.contains("lower headroom") && e.contains("off"),
+                "{label}: {e}"
+            );
 
             // (d) Already outside the limits at H=1: an error, not a silent wrap.
             let e = o16_tile_with(50, 15, 0, f).unwrap_err().to_string();
@@ -6639,6 +6661,93 @@ mod tests {
                 let t = o16_tile_with(b1, nib, h, f).expect("in limits");
                 assert_eq!(t[496] & 0xC0, 0, "{label} {b1} {nib} {h}");
                 check_o16_param_tile(&t).expect("tile within limits");
+            }
+        }
+    }
+
+    /// O8 tiles without the PWL LUT need a 6-bit base in every lowerer, and final parameters
+    /// given through `raw_params_override` are checked like encoded ones, O16 at H=1 included.
+    #[test]
+    fn post_mac_limits_hold_for_o8_bases_and_raw_overrides() {
+        let (k, n) = (64usize, 64usize);
+        let w_q = vec![1i8; n * k];
+        let w_scales = vec![1.0f32; n];
+        // eff = 0.75 * 2^-sh puts an O8 tile's base at sh + 23.
+        let o8_spec = |out_scale: f32| AriesGemmSpec {
+            name: "o8_base_case",
+            m: 1,
+            k,
+            n,
+            bits: 8,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale: 1.0,
+            out_scale,
+            out_scales: None,
+            mxq_version: 8,
+            core_mode: CoreMode::Single,
+            knobs: AriesGemmIsaKnobs::default(),
+        };
+        let at = |sh: i32| (1.0 / (0.75 * 2f64.powi(-sh))) as f32;
+        let decode = |s: &AriesGemmSpec<'_>| compile_aries_gemm(s);
+        let variants = |s: &AriesGemmSpec<'_>| {
+            compile_aries_gemm_variants(s, &[32], BatchedGemmKnobs::default())
+        };
+        let batched = |s: &AriesGemmSpec<'_>| {
+            let spec = AriesGemmSpec { m: 32, ..*s };
+            compile_aries_gemm_batched(&spec, &BatchedGemmKnobs::default())
+        };
+        for (label, f) in [
+            (
+                "decode",
+                &decode as &dyn Fn(&AriesGemmSpec<'_>) -> crate::Result<MxqFile>,
+            ),
+            ("variants", &variants),
+            ("batched", &batched),
+        ] {
+            let ok = f(&o8_spec(at(40))).expect("base 63");
+            let tile = &ok.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Params)
+                .expect("params")
+                .data[..512];
+            assert_eq!(tile[496], 63, "{label}");
+            let e = f(&o8_spec(at(41))).unwrap_err().to_string();
+            assert!(
+                e.contains("O8 tile 0") && e.contains("6-bit base"),
+                "{label}: {e}"
+            );
+        }
+
+        // raw_params_override: O8 base 64 and an O16 tile outside the limits at H=1 are refused;
+        // zero tiles pass.
+        let o16 = || AriesGemmSpec {
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..o8_spec(at(40))
+        };
+        for (spec, base, want) in [
+            (o8_spec(at(40)), 64u8, Some("O8 tile 0")),
+            (o8_spec(at(40)), 0, None),
+            (o16(), 0x48, Some("O16 tile 0")),
+            (o16(), 0, None),
+        ] {
+            let mut raw = vec![0u8; 512];
+            raw[496] = base;
+            let knobs = BatchedGemmKnobs {
+                raw_params_override: Some(raw),
+                ..BatchedGemmKnobs::default()
+            };
+            let res = compile_aries_gemm_batched(&AriesGemmSpec { m: 32, ..spec }, &knobs);
+            match want {
+                Some(w) => {
+                    let e = res.unwrap_err().to_string();
+                    assert!(e.contains(w), "base 0x{base:02x}: {e}");
+                }
+                None => {
+                    res.expect("a zero override tile is inside the limits");
+                }
             }
         }
     }

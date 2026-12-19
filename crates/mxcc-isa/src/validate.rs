@@ -1507,10 +1507,21 @@ fn check_o16_params(b: &mxcc_container::Bundle, btag: &str, report: &mut Validat
     }
 }
 
+/// Whether a bundle's first output is laid out as O16: two bytes per channel, padded to 64
+/// channels (`padded_shape[2] == 2 * align64(logical_shape[2])`), the rule the cached simulator
+/// uses when no plan says so.
+fn output_shape_is_o16(b: &mxcc_container::Bundle) -> bool {
+    b.outputs.first().is_some_and(|t| {
+        let c = t.logical_shape[2] as usize;
+        c > 0 && t.padded_shape[2] as usize == 2 * c.div_ceil(64) * 64
+    })
+}
+
 pub fn validate_container(file: &MxqFile) -> ValidationReport {
     let mut report = ValidationReport::default();
-    // `@MMA["mxcc_sim"].out_act_bits` marks a 16-bit-output (O16) subgraph.
-    let out_is_16 = file
+    // `@MMA["mxcc_sim"].out_act_bits` marks a 16-bit-output (O16) subgraph; without it, a
+    // bundle whose output shape is O16 is checked as one.
+    let mma_o16 = file
         .mma
         .first()
         .and_then(|m| m.decode_json().ok())
@@ -1555,7 +1566,7 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
             }
         }
 
-        if out_is_16 {
+        if mma_o16 || output_shape_is_o16(b) {
             check_o16_params(b, &btag, &mut report);
         }
 

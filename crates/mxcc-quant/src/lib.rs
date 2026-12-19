@@ -32,23 +32,54 @@ mod tests {
         assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(false));
         assert_eq!((t[496], m(&t, 0), m(&t, 1)), (42, 49153, 3));
         // No room: halve with odd multipliers rounding half up (49153 / 2 = 24576.5 -> 24577).
-        let mut t = tile_with(63, 49153, 3);
+        let mut t = tile_with(63, 49153, 6);
         assert_eq!(widen_o16_param_tile(&mut t, 1), Ok(true));
-        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (63, 24577, 2));
+        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (63, 24577, 3));
+        // Partial room: base 62 takes 1 of the 2, the multipliers halve for the rest.
         let mut t = tile_with(62, 49154, 6);
         assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(true));
-        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (62, 12289, 2));
+        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (63, 24577, 3));
+        // The lane shift limits the raise the same way: nibble 15 at base 47 has room for 1.
+        let mut t = tile_with(47, 49152, 6);
+        t[448] = 0xf0;
+        assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(true));
+        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (48, 24576, 3));
         // A nonzero multiplier that would round to zero.
-        let mut t = tile_with(62, 49152, 1);
+        let mut t = tile_with(63, 49152, 1);
         assert!(
             widen_o16_param_tile(&mut t, 2)
                 .unwrap_err()
                 .contains("rounds to zero")
         );
+        // A divided multiplier more than 1/64 off is refused, and the tile is left unchanged:
+        // 3 / 4 rounds to 1 (+33 %); 65 / 2 rounds to 33 (+1.5 %) and passes.
+        let mut t = tile_with(63, 49152, 3);
+        let before = t.clone();
+        let e = widen_o16_param_tile(&mut t, 2).unwrap_err();
+        assert!(e.contains("lane 1") && e.contains("lower headroom"), "{e}");
+        assert_eq!(t, before);
+        let mut t = tile_with(63, 49152, 65);
+        assert_eq!(widen_o16_param_tile(&mut t, 1), Ok(true));
+        assert_eq!(m(&t, 1), 33);
+        let mut t = tile_with(63, 49152, 63);
+        assert!(widen_o16_param_tile(&mut t, 1).is_err());
         // Unsupported factors are errors, never a shift overflow.
         for bad in [3u8, 33, 255] {
             let mut t = tile_with(80, 49152, 49152);
             assert!(widen_o16_param_tile(&mut t, bad).is_err(), "{bad}");
+        }
+        // The input must already be inside the limits: bit 7 or 6 of the base, or a lane shift
+        // above 48, is refused instead of widened.
+        for (base, nib) in [(0x80u8, 0u8), (0x40, 0), (49, 0xf0)] {
+            let mut t = tile_with(base, 49152, 49152);
+            t[448] = nib;
+            let before = t.clone();
+            assert!(widen_o16_param_tile(&mut t, 2).is_err(), "0x{base:02x}");
+            assert!(
+                widen_o16_param_tile(&mut t, 0).is_err(),
+                "0x{base:02x} at H=1"
+            );
+            assert_eq!(t, before);
         }
         // The limit check.
         assert!(check_o16_param_tile(&tile_with(63, 1, 1)).is_ok());
@@ -56,6 +87,21 @@ mod tests {
         let mut t = tile_with(49, 1, 1);
         t[448] = 0xf0;
         assert!(check_o16_param_tile(&t).unwrap_err().contains("exceeds 48"));
+    }
+
+    #[test]
+    fn o8_tiles_need_a_six_bit_base_without_the_lut() {
+        let mut t = vec![0u8; 512];
+        t[496] = 63;
+        assert!(check_o8_param_tile(&t).is_ok());
+        t[496] = 64;
+        assert!(check_o8_param_tile(&t).unwrap_err().contains("6-bit base"));
+        t[496] = 127;
+        assert!(check_o8_param_tile(&t).is_err());
+        // Bit 7 enables the PWL LUT; those tiles are not checked here.
+        t[496] = 0x80 | 40;
+        assert!(check_o8_param_tile(&t).is_ok());
+        assert!(check_o8_param_tile(&t[..511]).is_err());
     }
 
     #[test]

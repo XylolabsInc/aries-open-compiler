@@ -704,4 +704,215 @@ mod tests {
         }
         assert_eq!(tested, 15);
     }
+
+    /// W8 64x64 A16/O16 GEMM spec whose calibrated O16 tile base is `b1` (`+8` delta included),
+    /// with lane 1 `nib` shifts below lane 0, compiled with its output scales widened by
+    /// `2^log2` (the shape of `o16_tile_with` in mxcc-target's tests).
+    fn o16_case_scales(b1: u8, nib: u8, log2: u8, n: usize) -> Vec<f32> {
+        let sh = i32::from(b1) - 31;
+        (0..n)
+            .map(|c| {
+                let lane_sh = sh + if c == 1 { i32::from(nib) } else { 0 };
+                (1.0 / (0.75 * 2f64.powi(-lane_sh)) * f64::from(1u32 << log2)) as f32
+            })
+            .collect()
+    }
+
+    /// Tiles that take part of the headroom in their multipliers (base 62 and a nibble-15 lane
+    /// at base 47, H=4) compile to the same parameters through the decode, variants and batched
+    /// lowerers; every lowerer runs the same in `AriesVm`; `CachedAriesLinear` agrees with the
+    /// VM bit for bit; and the outputs stay within one widened LSB plus the multiplier rounding
+    /// of the H=1 build's.
+    #[test]
+    fn divided_o16_multipliers_agree_in_vm_cache_and_every_lowerer() {
+        use mxcc_target::{
+            AriesGemmIsaKnobs, AriesGemmSpec, BatchedGemmKnobs, CoreMode, compile_aries_gemm,
+            compile_aries_gemm_batched, compile_aries_gemm_variants,
+            pack_batched_activations_planar_tile_major, unpack_batched_output_planar_per_oc_tile,
+        };
+        let (k, n, rows) = (64usize, 64usize, 32usize);
+        let w_q = vec![1i8; n * k];
+        let w_scales = vec![1.0f32; n];
+        let xs: Vec<Vec<f32>> = (0..rows)
+            .map(|r| {
+                (0..k)
+                    .map(|i| ((r * 7 + i * 3) as f32 * 0.37).sin() * (1.0 + r as f32))
+                    .collect()
+            })
+            .collect();
+        let params = |m: &MxqFile| {
+            m.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Params)
+                .expect("params")
+                .data[..512]
+                .to_vec()
+        };
+        let mult = |t: &[u8], lane: usize, lo: usize, hi: usize| {
+            u32::from(t[lo + lane]) | (u32::from(t[hi + lane]) << 8)
+        };
+        for (b1, nib) in [(62u8, 0u8), (47, 15)] {
+            // Per headroom: parameter tile, cache outputs, widened output scales, inverse ratios.
+            let mut runs = Vec::new();
+            for log2 in [0u8, 2] {
+                let out_scales = o16_case_scales(b1, nib, log2, n);
+                let spec = AriesGemmSpec {
+                    name: "divided_o16_case",
+                    m: 1,
+                    k,
+                    n,
+                    bits: 8,
+                    w_q: &w_q,
+                    w_scales: &w_scales,
+                    bias: None,
+                    in_scale: 1.0,
+                    out_scale: out_scales[0],
+                    out_scales: Some(&out_scales),
+                    mxq_version: 8,
+                    core_mode: CoreMode::Single,
+                    knobs: AriesGemmIsaKnobs::default()
+                        .with_act_bits(16, 16)
+                        .with_o16_headroom_log2(log2),
+                };
+                let decode = compile_aries_gemm(&spec).expect("decode");
+                let variants =
+                    compile_aries_gemm_variants(&spec, &[rows], BatchedGemmKnobs::default())
+                        .expect("variants");
+                let batched = compile_aries_gemm_batched(
+                    &AriesGemmSpec { m: rows, ..spec },
+                    &BatchedGemmKnobs::default(),
+                )
+                .expect("batched");
+                let tile = params(&decode);
+                assert_eq!(params(&variants), tile, "{b1}/{nib} H={log2}: variants");
+                assert_eq!(params(&batched), tile, "{b1}/{nib} H={log2}: batched");
+
+                let lin = CachedAriesLinear::from_mxq(&decode).expect("cache");
+                let cache = lin.run_batch_dynamic(&xs);
+                // The cache's A16 quantization of each row, fed to the VM unchanged.
+                let mut inv_ratios = Vec::with_capacity(rows);
+                let mut x_rows: Vec<u8> = Vec::with_capacity(rows * 128);
+                for x in &xs {
+                    let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let l2 = x
+                        .iter()
+                        .map(|&v| f64::from(v) * f64::from(v))
+                        .sum::<f64>()
+                        .sqrt() as f32;
+                    let dyn_in = (amax / (ARIES_A16_MAX as f32))
+                        .max((l2 * lin.max_w_l2) / ARIES_ACC_I30_GUARD_MAX)
+                        .max(1e-9);
+                    inv_ratios.push(dyn_in / spec.in_scale);
+                    let q: Vec<i32> = x
+                        .iter()
+                        .map(|&v| {
+                            (v / dyn_in)
+                                .round()
+                                .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32)
+                                as i32
+                        })
+                        .collect();
+                    x_rows.extend(mxcc_quant::encode_a16_s8s8_vec(&q));
+                }
+                let as_i8 = |v: &[u8]| v.iter().map(|&b| b as i8).collect::<Vec<i8>>();
+                let codes = |raw: &[i8]| {
+                    let bytes: Vec<u8> = raw.iter().map(|&b| b as u8).collect();
+                    mxcc_quant::decode_a16_s8s8_vec(&bytes, n)
+                };
+
+                // Decode lowerer and the variants file's M=1 variant, one row at a time.
+                let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+                let mut p1 = vm.load_mxq_variant(&variants, 1).expect("variant m1");
+                let mut per_row = Vec::with_capacity(rows * n);
+                for r in 0..rows {
+                    let row = as_i8(&x_rows[r * 128..(r + 1) * 128]);
+                    let mut vm_d = AriesVm::new(VmConfig::default()).unwrap();
+                    let d = codes(
+                        &vm_d
+                            .run_mxq_i8(&decode, &[&row])
+                            .expect("vm decode")
+                            .outputs[0]
+                            .data_i8,
+                    );
+                    let v = codes(
+                        &vm.execute_loaded(&mut p1, &[&row]).expect("vm m1").outputs[0].data_i8,
+                    );
+                    assert_eq!(v, d, "{b1}/{nib} H={log2} row {r}: variants m1 vs decode");
+                    for o in 0..n {
+                        let want = (d[o] as f32) * (out_scales[o] * inv_ratios[r]);
+                        assert_eq!(
+                            cache[r][o].to_bits(),
+                            want.to_bits(),
+                            "{b1}/{nib} H={log2} row {r} ch {o}: cache {} vs VM {want}",
+                            cache[r][o]
+                        );
+                    }
+                    per_row.extend(d);
+                }
+                // The variants file's M=32 variant and the batched lowerer, all rows at once.
+                let packed = as_i8(&pack_batched_activations_planar_tile_major(
+                    &x_rows, rows, 1, true, 32,
+                ));
+                let mut vm32 = AriesVm::new(VmConfig::default()).unwrap();
+                let mut p32 = vm32.load_mxq_variant(&variants, rows).expect("variant m32");
+                let mut vmb = AriesVm::new(VmConfig::default()).unwrap();
+                for (label, raw) in [
+                    (
+                        "variants m32",
+                        vm32.execute_loaded(&mut p32, &[&packed])
+                            .expect("vm m32")
+                            .outputs[0]
+                            .data_i8
+                            .clone(),
+                    ),
+                    (
+                        "batched",
+                        vmb.run_mxq_i8(&batched, &[&packed])
+                            .expect("vm batched")
+                            .outputs[0]
+                            .data_i8
+                            .clone(),
+                    ),
+                ] {
+                    let bytes: Vec<u8> = raw.iter().map(|&b| b as u8).collect();
+                    let unpacked = unpack_batched_output_planar_per_oc_tile(&bytes, rows, 1, true);
+                    let got: Vec<i32> = unpacked
+                        .chunks(128)
+                        .flat_map(|row| mxcc_quant::decode_a16_s8s8_vec(row, n))
+                        .collect();
+                    assert_eq!(got, per_row, "{b1}/{nib} H={log2}: {label}");
+                }
+                runs.push((tile, cache, out_scales, inv_ratios));
+            }
+            let (t1, y1, _, inv) = &runs[0];
+            let (t4, y4, os4, _) = &runs[1];
+            let raise = t4[496] - t1[496];
+            assert!(raise < 2, "{b1}/{nib}: the multipliers take part of H=4");
+            let d = 2 - u32::from(raise);
+            for o in 0..n {
+                // Relative multiplier rounding of this lane, both planes.
+                let rel = [(192, 256), (320, 384)]
+                    .iter()
+                    .map(|&(lo, hi)| {
+                        let (m1, m4) = (mult(t1, o, lo, hi), mult(t4, o, lo, hi));
+                        if m1 == 0 {
+                            0.0
+                        } else {
+                            f64::from((m4 << d).abs_diff(m1)) / f64::from(m1)
+                        }
+                    })
+                    .fold(0.0f64, f64::max);
+                for r in 0..rows {
+                    let lsb4 = f64::from(os4[o]) * f64::from(inv[r]);
+                    let (a, b) = (f64::from(y1[r][o]), f64::from(y4[r][o]));
+                    let tol = lsb4 + a.abs() * rel + 1e-6 * a.abs();
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "{b1}/{nib} row {r} ch {o}: H=1 {a} vs H=4 {b} (tol {tol})"
+                    );
+                }
+            }
+        }
+    }
 }
