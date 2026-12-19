@@ -140,12 +140,6 @@ impl CachedAriesLinear {
             .get(*param_byte_offset..)
             .and_then(|s| s.get(..oc.div_ceil(64) * 512))
             .ok_or("truncated post-MAC stripes")?;
-        let o16_plan = plan.out_act_bits == 16;
-        if o16_plan {
-            for (t, tile) in p_slice.as_chunks::<512>().0.iter().enumerate() {
-                mxcc_quant::check_o16_param_tile(tile).map_err(|m| format!("O16 tile {t}: {m}"))?;
-            }
-        }
         let mut ch_params = decode_post_mac_params(p_slice, *oc);
         if !plan.paired_shifts {
             for (i, p) in ch_params.iter_mut().enumerate() {
@@ -200,6 +194,13 @@ impl CachedAriesLinear {
         } else {
             8
         };
+        // O16 tiles must sit inside the hardware limits, whether the plan or the output shape
+        // marks the output as 16-bit.
+        if out_act_bits == 16 {
+            for (t, tile) in p_slice.as_chunks::<512>().0.iter().enumerate() {
+                mxcc_quant::check_o16_param_tile(tile).map_err(|m| format!("O16 tile {t}: {m}"))?;
+            }
+        }
         let max_w_l2 = if in_act_bits == 16 {
             max_weight_row_l2(&w_q, *oc, *ic)
         } else {

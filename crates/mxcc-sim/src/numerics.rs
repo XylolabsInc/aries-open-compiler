@@ -10,9 +10,9 @@
 
 use mxcc_quant::{
     ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_EXP_MAX,
-    ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET,
-    PostMacChannelParam, decode_a16_s8s8_lane, encode_a16_s8s8_lane, pack_weights_aries_int8,
-    unpack_weights_aries_int8,
+    ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_BASE_MAX, ARIES_POST_MAC_HW_Q7_OFFSET,
+    ARIES_POST_MAC_SHIFT_OFFSET, PostMacChannelParam, decode_a16_s8s8_lane, encode_a16_s8s8_lane,
+    pack_weights_aries_int8, unpack_weights_aries_int8,
 };
 
 /// Weight precision mode decoded from `MAC_EXEC regs[6] bits[15:14]`.
@@ -74,6 +74,8 @@ pub struct DecodedParamTile64 {
     pub channels: [PostMacChannelParam; 64],
     /// True when bit 7 (`0x80`) of `byte[496]` enables the 128 B inline 4x16 PWL activation LUT.
     pub inline_lut_enabled: bool,
+    /// `byte[496]` as stored, before the 6-bit base is taken from it.
+    pub raw_b496: u8,
     /// Per-channel 2-bit LUT table selector (`0..=3`) decoded from `bytes[480..496]`.
     pub lut_sel: [u8; 64],
     /// Four 16-entry piecewise-linear tables `(y0_q2, slope)` from `+0x200..+0x280`, if present.
@@ -150,6 +152,7 @@ pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
     };
 
     Some(DecodedParamTile64 {
+        raw_b496,
         channels,
         inline_lut_enabled,
         lut_sel,
@@ -250,8 +253,8 @@ pub fn rounded_div_i8_half_up(n: i128, d: i128) -> i8 {
 #[inline]
 pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
     let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
-    let exp =
-        i32::from(p.base_shift_hw & 0x7f) + i32::from(p.shift_lo) - ARIES_POST_MAC_HW_Q7_OFFSET;
+    let exp = i32::from(p.base_shift_hw & ARIES_POST_MAC_BASE_MAX) + i32::from(p.shift_lo)
+        - ARIES_POST_MAC_HW_Q7_OFFSET;
     let n = i128::from(acc) * i128::from(mult);
     if exp > 0 {
         if exp >= 126 {
@@ -279,7 +282,11 @@ pub fn requant_post_mac_with_legacy(
     } else {
         (p.mult_pos, p.shift_lo)
     };
-    let eff_base = if paired || (p.base_shift_hw & 0x7f) > 0 {
+    // Paired (current) files carry the 6-bit wire base, the same the VM decodes; older
+    // unpaired files keep their 7-bit reading.
+    let eff_base = if paired {
+        i32::from(p.base_shift_hw & ARIES_POST_MAC_BASE_MAX) - ARIES_POST_MAC_SHIFT_OFFSET
+    } else if (p.base_shift_hw & 0x7f) > 0 {
         i32::from(p.base_shift_hw & 0x7f) - ARIES_POST_MAC_SHIFT_OFFSET
     } else {
         base
@@ -459,6 +466,12 @@ pub fn mac_finalize_o16_64(
     if !matches!(mac_flags, 0x00 | 0x01) {
         return Err(format!("unsupported O16 MAC_EXEC flags 0x{mac_flags:02x}"));
     }
+    if params.raw_b496 > ARIES_POST_MAC_BASE_MAX {
+        return Err(format!(
+            "O16 post-MAC base byte 0x{:02x} sets bit 6 or 7",
+            params.raw_b496
+        ));
+    }
     for (lane, p) in params.channels.iter().enumerate() {
         let exp = i32::from(p.base_shift_hw & 0x3f) + i32::from(p.shift_lo)
             - ARIES_POST_MAC_HW_Q7_OFFSET
@@ -589,6 +602,28 @@ mod tests {
         assert_eq!(rounded_div_o16(i128::MIN, 1), -32_768);
         assert_eq!(rounded_div_o16(i128::MAX, 1), 32_639);
         assert_eq!(rounded_div_o16(i128::MAX, 1i128 << 126), 2);
+    }
+
+    /// The VM and the cached evaluator read the same 6-bit base for paired O8 tiles: raw base
+    /// `0x40` (bit 6 set), nibble 0, multiplier 32,768 and accumulator 1 give 127 in both.
+    #[test]
+    fn paired_o8_base_reads_six_bits_in_vm_and_cache() {
+        let mut tile = vec![0u8; 512];
+        tile[192] = 0x00;
+        tile[256] = 0x80;
+        tile[320] = 0x00;
+        tile[384] = 0x80;
+        tile[496] = 0x40;
+        let vm = decode_param_tile_64(&tile).expect("decode");
+        assert_eq!(vm.channels[0].base_shift_hw, 0);
+        assert_eq!(vm.raw_b496, 0x40);
+        let cache = mxcc_quant::decode_post_mac_params(&tile, 64)[0];
+        let vm_q = requant_post_mac(1, vm.channels[0]);
+        let cache_q = requant_post_mac_with_legacy(1, cache, 0, true);
+        assert_eq!((vm_q, cache_q), (127, 127));
+        // An O16 tile with bit 6 set is refused before any lane is evaluated.
+        let acc = [0i64; 64];
+        assert!(mac_finalize_o16_64(&acc, &vm, 0).is_err());
     }
 
     #[test]
