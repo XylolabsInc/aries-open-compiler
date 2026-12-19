@@ -59,6 +59,8 @@ pub(super) struct Calls {
 pub(super) struct Replay {
     pub run_suffix: &'static str,
     pub entry: Arc<Entry>,
+    /// Canonical run directory holding `results.jsonl` and `outputs/`.
+    pub run: PathBuf,
     pub dump: PathBuf,
     pub record: Record,
     pub context: String,
@@ -85,7 +87,7 @@ impl Replay {
                     "r{}_{}.out{id}.bin",
                     self.record.round, self.entry.id
                 ));
-                let bytes = read(&path).map_err(|err| self.error(err))?;
+                let bytes = self.read_output(&path).map_err(|err| self.error(err))?;
                 let signed: Vec<_> = bytes.into_iter().map(|b| b as i8).collect();
                 if hash(&signed) != *expected {
                     return Err(
@@ -95,6 +97,13 @@ impl Replay {
                 Ok(signed)
             })
             .collect()
+    }
+
+    /// Read an output dump only if it resolves to a file below the run directory with no
+    /// excluded directory in between, so an excluded or symlinked `outputs/` is refused.
+    pub fn read_output(&self, path: &Path) -> Result<Vec<u8>> {
+        let file = under_root(&self.run, path)?;
+        fs::read(&file).map_err(|e| format!("{}: {e}", path.display()).into())
     }
 
     pub fn error(&self, msg: impl std::fmt::Display) -> Box<dyn Error + Send + Sync> {
@@ -287,18 +296,18 @@ pub(super) fn collect(root: &Path, windows: &[&str]) -> Result<Vec<Replay>> {
         let stage = canonical(&directory.join(format!("stage-{window}")))?;
         let work = directory.join(format!("{name}-work"));
         for &spec in runs(window)? {
-            let dir = work.join(format!("run{}", spec.suffix));
+            let dir = canonical(&work.join(format!("run{}", spec.suffix)))?;
             let manifest = if spec.suffix.is_empty() {
                 stage.join("char_manifest.json")
             } else {
                 stage.join(format!("manifest{}.json", spec.suffix))
             };
-            let data: Manifest = serde_json::from_slice(&read(&under_stage(&stage, &manifest)?)?)
+            let data: Manifest = serde_json::from_slice(&read(&under_root(&stage, &manifest)?)?)
                 .map_err(|err| format!("{}: {err}", manifest.display()))?;
             let entries = manifest_entries(&stage, data, spec)
                 .map_err(|err| format!("{}: {err}", manifest.display()))?;
             let results = dir.join("results.jsonl");
-            let file = File::open(canonical(&results)?)
+            let file = File::open(under_root(&dir, &results)?)
                 .map_err(|err| format!("{}: {err}", results.display()))?;
             jobs.extend(read_records(
                 BufReader::new(file),
@@ -312,18 +321,15 @@ pub(super) fn collect(root: &Path, windows: &[&str]) -> Result<Vec<Replay>> {
     Ok(jobs)
 }
 
-fn under_stage(stage: &Path, path: &Path) -> Result<PathBuf> {
+/// Resolve `path` and require a regular file below the canonical `root` (a stage or run
+/// directory) with no excluded directory between them.
+fn under_root(root: &Path, path: &Path) -> Result<PathBuf> {
     let resolved = canonical(path)?;
-    if !resolved.starts_with(stage)
+    if !resolved.starts_with(root)
         || !resolved.is_file()
-        || mxcc_sim::io::is_excluded_path(stage, &resolved)
+        || mxcc_sim::io::is_excluded_path(root, &resolved)
     {
-        return Err(format!(
-            "{} is not a file within {}",
-            path.display(),
-            stage.display()
-        )
-        .into());
+        return Err(format!("{} is not a file within {}", path.display(), root.display()).into());
     }
     Ok(resolved)
 }
@@ -380,7 +386,7 @@ fn manifest_entries(
                 }
                 // A stopped capture can omit the faulting program's files.
                 if Some(entry.id.as_str()) != spec.fault {
-                    *path = under_stage(stage, &stage.join(&path))?;
+                    *path = under_root(stage, &stage.join(&path))?;
                 }
             }
             entries.insert(entry.id.clone(), Arc::new(entry));
@@ -522,6 +528,7 @@ fn read_records(
             results.with_file_name(format!("outputs/r{}_{}.out0.bin", record.round, record.id));
         jobs.push(Replay {
             run_suffix: spec.suffix,
+            run: results.parent().unwrap_or(Path::new("")).to_path_buf(),
             entry: Arc::clone(entry),
             dump,
             record,
@@ -599,6 +606,30 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("not a file within"), "{err}");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn results_and_outputs_cannot_escape_the_run_dir_via_symlink() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("archive-run-{}", std::process::id()));
+        let run = dir.join("run_a");
+        let outside = dir.join("outside");
+        fs::create_dir_all(run.join("real"))?;
+        fs::create_dir_all(&outside)?;
+        fs::write(run.join("real/r0_probe.out0.bin"), [1])?;
+        fs::write(outside.join("r0_probe.out0.bin"), [2])?;
+        fs::write(outside.join("results.jsonl"), [])?;
+        std::os::unix::fs::symlink("../outside", run.join("outputs"))?;
+        std::os::unix::fs::symlink("../outside/results.jsonl", run.join("results.jsonl"))?;
+        let run = canonical(&run)?;
+        assert!(under_root(&run, &run.join("real/r0_probe.out0.bin")).is_ok());
+        for escaped in ["outputs/r0_probe.out0.bin", "results.jsonl"] {
+            let err = under_root(&run, &run.join(escaped)).err().unwrap();
+            assert!(err.to_string().contains("not a file within"), "{err}");
+        }
+        assert!(under_root(&run, &run.join("real")).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

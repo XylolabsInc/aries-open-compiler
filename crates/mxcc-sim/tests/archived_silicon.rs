@@ -34,7 +34,7 @@ impl Repeatability {
         self.records += 1;
         self.stable += usize::from(r.calls.distinct_outputs == 1);
         let rounds = self.cold.entry(r.id.clone()).or_default();
-        let dump = archive::read(&job.dump).map_err(|err| job.error(err))?;
+        let dump = job.read_output(&job.dump).map_err(|err| job.error(err))?;
         rounds.insert(r.round, dump);
         Ok(())
     }
