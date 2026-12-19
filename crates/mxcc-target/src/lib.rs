@@ -14,9 +14,9 @@ pub use gemm::{
     ARIES_DDR_ALLOC_ALIGN, AriesGemmIsaKnobs, AriesGemmSpec, BatchedActLayout, BatchedGemmKnobs,
     MAX_ACTSRAM_SLOT_BYTES, MAX_BANK_WEIGHT_BYTES, MAX_PARAM_OC_TILES_PER_CHUNK,
     batched_super_chunk_lim, compile_aries_gemm, compile_aries_gemm_batched,
-    compile_aries_gemm_variants, pack_batched_activations_parity_chunk_row,
+    compile_aries_gemm_variants, o16_tile_stats, pack_batched_activations_parity_chunk_row,
     pack_batched_activations_planar_tile_major, pack_batched_output_planar_per_oc_tile,
-    packed_resident_bank_budget, packed_weight_bank_budget,
+    packed_resident_bank_budget, packed_weight_bank_budget, reset_o16_tile_stats,
     unpack_batched_output_planar_per_oc_tile,
 };
 pub use probes::{

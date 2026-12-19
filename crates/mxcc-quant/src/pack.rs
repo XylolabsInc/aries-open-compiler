@@ -676,6 +676,89 @@ pub const ARIES_ACC_I30_GUARD_MAX: f32 = 500_000_000.0;
 /// Extra `byte[496]` right-shift offset required by ARIES hardware when emitting O16 (`d_out = +8`).
 pub const ARIES_O16_SHIFT_DELTA: i32 = 8;
 
+/// Largest post-MAC base the compiler writes into `byte[496]`. The hardware reads the base from
+/// the low 6 bits; bit 7 enables the inline PWL LUT and bit 6 must stay clear.
+pub const ARIES_POST_MAC_BASE_MAX: u8 = 63;
+
+/// Largest O16 lane right shift `base + nibble - 15` the compiler emits.
+pub const ARIES_O16_EXP_MAX: i32 = 48;
+
+/// Largest O16 lane right shift of one 512-byte `0xFF44` tile: `byte[496] + max_nibble - 15`.
+pub fn o16_tile_max_exp(tile: &[u8]) -> i32 {
+    let max_nib = tile[448..480]
+        .iter()
+        .flat_map(|&b| [b & 0x0f, b >> 4])
+        .max()
+        .unwrap_or(0);
+    i32::from(tile[496] & ARIES_POST_MAC_BASE_MAX) + i32::from(max_nib)
+        - ARIES_POST_MAC_HW_Q7_OFFSET
+        - ARIES_O16_SHIFT_DELTA
+}
+
+/// Check one 512-byte O16 `0xFF44` tile against the hardware limits: base at most
+/// [`ARIES_POST_MAC_BASE_MAX`] with bits 6 and 7 clear, and every lane shift at most
+/// [`ARIES_O16_EXP_MAX`].
+pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
+    if tile.len() < 512 {
+        return Err(format!(
+            "O16 post-MAC tile is {} B, expected 512",
+            tile.len()
+        ));
+    }
+    let b = tile[496];
+    if b > ARIES_POST_MAC_BASE_MAX {
+        return Err(format!(
+            "O16 post-MAC base byte 0x{b:02x} exceeds {ARIES_POST_MAC_BASE_MAX} (6-bit base, bits 6 and 7 clear)"
+        ));
+    }
+    let exp = o16_tile_max_exp(tile);
+    if exp > ARIES_O16_EXP_MAX {
+        return Err(format!(
+            "O16 post-MAC lane shift {exp} (base {b}) exceeds {ARIES_O16_EXP_MAX}"
+        ));
+    }
+    Ok(())
+}
+
+/// Move `log2` bits of right shift from the base of one 512-byte O16 tile into its multipliers:
+/// the base drops by `log2` and every multiplier is divided by `2^log2`, rounding half up, so
+/// each lane keeps its scale with `log2` fewer multiplier bits. Fails if a nonzero multiplier
+/// would round to zero or the base is smaller than `log2`.
+pub fn fold_o16_tile_shift_into_multipliers(tile: &mut [u8], log2: u8) -> Result<(), String> {
+    if log2 == 0 {
+        return Ok(());
+    }
+    if tile.len() < 512 {
+        return Err(format!(
+            "O16 post-MAC tile is {} B, expected 512",
+            tile.len()
+        ));
+    }
+    if tile[496] < log2 {
+        return Err(format!("O16 post-MAC base {} is below {log2}", tile[496]));
+    }
+    let round = 1u32 << (log2 - 1);
+    for lane in 0..ARIES_TILE_OC {
+        for (lo, hi) in [(192, 256), (320, 384)] {
+            let m = u32::from(tile[lo + lane]) | (u32::from(tile[hi + lane]) << 8);
+            if m == 0 {
+                continue;
+            }
+            let q = (m + round) >> log2;
+            if q == 0 {
+                return Err(format!(
+                    "O16 lane {lane}: multiplier {m} rounds to zero after dividing by {}",
+                    1u32 << log2
+                ));
+            }
+            tile[lo + lane] = (q & 0xff) as u8;
+            tile[hi + lane] = (q >> 8) as u8;
+        }
+    }
+    tile[496] -= log2;
+    Ok(())
+}
+
 /// Split a signed integer into ARIES balanced signed-signed radix-256 `(hi_s8, lo_s8)` bytes
 /// where `V = 256 * hi_s8 + lo_s8` and `V` is clamped to `[-32_768, +32_639]`.
 #[inline]
