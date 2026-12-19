@@ -149,7 +149,7 @@ pub(super) fn write(path: &Path, input: Inputs<'_>) -> Result<()> {
         )
         .unwrap();
     }
-    writeln!(out, "\nJoint replay rank {}/4 from {} equality rows and {} upper bounds ({} slope rows). Within one timer tick of the completion lattice, replayable training W3c/W3c3 and W4 measurement points contribute whole-program evidence. First-bin rows penalize predicted HALT time above the bin ceiling. {} bootstrap refits resample each run's rounds and paired contiguous warm-call blocks. Replay factors use a fixed Jacobian and policy.",
+    writeln!(out, "\nJoint replay rank {}/4 from {} equality rows and {} upper bounds ({} slope rows). Within one timer tick of the completion lattice, replayable training W3c/W3c3/W3c4 and W4 measurement points contribute whole-program evidence. First-bin rows penalize predicted HALT time above the bin ceiling. {} bootstrap refits resample each run's rounds and paired contiguous warm-call blocks. Replay factors use a fixed Jacobian and policy.",
         input.joint_rank, input.rows.iter().filter(|r| !r.upper_only).count(),
         input.rows.iter().filter(|r| r.upper_only).count(),
         input.datums.iter().filter(|d| d.point.is_none()).count(), input.draws.len()).unwrap();
@@ -381,7 +381,7 @@ fn window_scores(cases: &[CaseScore]) -> Vec<WindowScore> {
 
 fn window_table(out: &mut String, windows: &[WindowScore]) {
     writeln!(out, "\n## W3c/W4/W5 per-entry timing\n").unwrap();
-    writeln!(out, "Observed columns show the median of entry medians in µs. Error uses only compatible native replays. W3c and W3c3 have N=0 or N=1 per geometry, so they contribute absolute timings and conditional completion bounds.\n").unwrap();
+    writeln!(out, "Observed columns show the median of entry medians in µs. Error uses only compatible native replays. W3c and W3c3 have N=0 or N=1 per geometry, so they contribute absolute timings and conditional completion bounds. W3c4 reruns W3c3 programs at N=2 to 1024 (C2) and N=4 to 256 (C4, C5), so its ladders also enter the C-series slope scores.\n").unwrap();
     writeln!(out, "| Window / run | Fold | Call | Entries | Paired / total calls | Observed ring / profiler µs | Ring scored / median / p90 APE | Profiler scored / median / p90 APE |\n|---|---|---|---:|---:|---:|---:|---:|").unwrap();
     let observed = |value: Option<f64>| value.map_or("—".to_owned(), |v| format!("{v:.2}"));
     let score = |s: Option<&Score>| {
