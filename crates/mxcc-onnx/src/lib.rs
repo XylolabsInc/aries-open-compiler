@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clean-room ONNX protobuf importer and synthetic test-model generator.
+//! ONNX protobuf importer and synthetic test-model generator.
 
 mod heads;
 pub mod proto;

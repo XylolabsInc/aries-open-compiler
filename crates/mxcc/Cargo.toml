@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Clean-room Mobilint ARIES MLA100 open compiler CLI"
+description = "Open compiler CLI for the Mobilint ARIES MLA100"
 
 [[bin]]
 name = "mxcc"

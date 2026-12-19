@@ -2389,7 +2389,7 @@ pub struct BatchedGemmKnobs {
     /// Optional explicit override for MAC `r61` output stride (defaults to `M * 64`).
     pub r61_override: Option<u32>,
     /// Optional pre-encoded `0xFF44` parameter tiles (`oc_tiles * 512` bytes) for deterministic
-    /// black-box micro-probes.
+    /// micro-probes.
     pub raw_params_override: Option<Vec<u8>>,
 }
 

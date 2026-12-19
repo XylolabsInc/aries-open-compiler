@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase G2.0 black-box micro-probe generator for batched (`M > 1`) ARIES / MLA100 GEMM,
+//! Phase G2.0 micro-probe generator for batched (`M > 1`) ARIES / MLA100 GEMM,
 //! multi-row `A16/O16` (`PL_HL_S8S8`) stride & layout discrimination, multi-pass accumulator
 //! depth, `Global8` 4-bank multi-row output scatter, and 6-slot ActSRAM physical capacity /
 //! aliasing measurement.
