@@ -226,11 +226,9 @@ pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
             return 0;
         }
         rounded_div_o16(n, 1i128 << exp)
-    } else if exp == 0 {
-        n.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
     } else {
-        let sh = (-exp).min(62);
-        (n << sh).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+        // The hardware shifts right only: a lane exponent below 0 applies no scale.
+        n.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
     }
 }
 
@@ -260,11 +258,9 @@ pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
             return 0;
         }
         rounded_div_i8_half_up(n, 1i128 << exp)
-    } else if exp == 0 {
-        n.clamp(-128, 127) as i8
     } else {
-        let sh = (-exp).min(62);
-        (n << sh).clamp(-128, 127) as i8
+        // The hardware shifts right only: a lane exponent below 0 applies no scale.
+        n.clamp(-128, 127) as i8
     }
 }
 
@@ -298,8 +294,8 @@ pub fn requant_post_mac_with_legacy(
         }
         rounded_div_i8(n, 1i128 << bits)
     } else {
-        let sh = (-bits).min(62);
-        (n << sh).clamp(-128, 127) as i8
+        // The hardware shifts right only: a lane exponent below 0 applies no scale.
+        n.clamp(-128, 127) as i8
     }
 }
 
@@ -636,6 +632,33 @@ mod tests {
                 .lut_tables
                 .is_some()
         );
+    }
+
+    /// The hardware shifts right only: a lane exponent below 0 applies no scale, in the O8 VM, the
+    /// cached O8 path and O16 alike, so the product passes through to the clamp.
+    #[test]
+    fn negative_lane_exponents_apply_no_scale() {
+        let p = |base: u8| PostMacChannelParam {
+            bias_i24: 0,
+            mult_pos: 3,
+            mult_neg: 3,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: base,
+        };
+        // O8: exp = base - 7 = -3.
+        assert_eq!(requant_post_mac(5, p(4)), 15);
+        assert_eq!(requant_post_mac(-5, p(4)), -15);
+        assert_eq!(requant_post_mac(100, p(4)), 127);
+        // Cached O8, paired file: 16 + (base - 23) = -3.
+        assert_eq!(requant_post_mac_with_legacy(5, p(4), 0, true), 15);
+        // O16: exp = base - 15 = -3.
+        let o16 = |base| PostMacChannelParam {
+            base_shift_hw: base,
+            ..p(0)
+        };
+        assert_eq!(requant_post_mac_o16(5, o16(12)), 15);
+        assert_eq!(requant_post_mac_o16(20_000, o16(12)), ARIES_A16_MAX);
     }
 
     #[test]

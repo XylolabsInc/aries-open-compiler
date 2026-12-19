@@ -90,6 +90,20 @@ mod tests {
     }
 
     #[test]
+    fn o16_min_active_exp_ignores_lanes_without_a_multiplier() {
+        let mut t = vec![0u8; 512];
+        t[496] = 12;
+        assert_eq!(o16_tile_min_active_exp(&t), None);
+        // Lane 3: nibble 2, multiplier 1 -> 12 + 2 - 15 = -1; lane 4: nibble 9 -> 6.
+        t[448 + 1] = 2 << 4;
+        t[192 + 3] = 1;
+        t[448 + 2] = 9;
+        t[320 + 4] = 1;
+        assert_eq!(o16_tile_min_active_exp(&t), Some(-1));
+        assert!(check_o16_param_tile(&t).is_ok());
+    }
+
+    #[test]
     fn o8_tiles_need_a_six_bit_base_without_the_lut() {
         let mut t = vec![0u8; 512];
         t[496] = 63;

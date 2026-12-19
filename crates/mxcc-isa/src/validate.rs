@@ -1502,6 +1502,24 @@ fn check_o16_params(b: &mxcc_container::Bundle, btag: &str, report: &mut Validat
                     ),
                 );
             }
+            // Lanes with a nonzero multiplier (bytes 192..448 hold the four multiplier planes).
+            let min_active = (0..64)
+                .filter(|&lane| (192..448).step_by(64).any(|plane| tile[plane + lane] != 0))
+                .map(|lane| {
+                    let nib = (tile[448 + lane / 2] >> (4 * (lane % 2))) & 0x0f;
+                    i32::from(base & O16_PARAM_BASE_MAX) + i32::from(nib) - 15
+                })
+                .min();
+            if let Some(min) = min_active
+                && min < 0
+            {
+                report.warn(
+                    format!("{btag}.@BIN[{bi}] O16 tile {t}"),
+                    format!(
+                        "lane shift {min} is below 0: the hardware shifts right only, so that lane gets no scale"
+                    ),
+                );
+            }
         }
     }
 }

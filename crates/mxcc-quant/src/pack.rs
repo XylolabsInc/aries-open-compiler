@@ -695,9 +695,24 @@ pub fn o16_tile_max_exp(tile: &[u8]) -> i32 {
         - ARIES_O16_SHIFT_DELTA
 }
 
+/// Smallest lane exponent `base + nibble - 15` among the lanes of one 512-byte O16 tile that have
+/// a nonzero multiplier (`None` when every multiplier is zero, as in padding).
+pub fn o16_tile_min_active_exp(tile: &[u8]) -> Option<i32> {
+    (0..64)
+        .filter(|&lane| (192..=384).step_by(64).any(|plane| tile[plane + lane] != 0))
+        .map(|lane| {
+            let nib = (tile[448 + lane / 2] >> (4 * (lane % 2))) & 0x0f;
+            i32::from(tile[496] & ARIES_POST_MAC_BASE_MAX) + i32::from(nib)
+                - ARIES_POST_MAC_HW_Q7_OFFSET
+                - ARIES_O16_SHIFT_DELTA
+        })
+        .min()
+}
+
 /// Check one 512-byte O16 `0xFF44` tile against the hardware limits: base at most
 /// [`ARIES_POST_MAC_BASE_MAX`] with bits 6 and 7 clear, and every lane shift at most
-/// [`ARIES_O16_EXP_MAX`].
+/// [`ARIES_O16_EXP_MAX`]. A lane shift below 0 is allowed; the hardware applies no scale there
+/// ([`o16_tile_min_active_exp`]).
 pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
     if tile.len() < 512 {
         return Err(format!(
