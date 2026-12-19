@@ -45,7 +45,7 @@ The historical A16 numerical fixtures include 28 carriers without a clean rule 5
 
 #### Archived replay gate
 
-Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus. To keep the corpus and pack readers out of some directories, set `MLA100_EXCLUDED_DIRS` to a comma-separated list of directory names; paths through them are refused or skipped. It is empty by default.
+Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus. To keep the corpus and pack readers out of some directories, set `MLA100_EXCLUDED_DIRS` to a comma-separated list of directory names. Directories with those names below a capture's stage or run directory, or below a directory the census scans, are refused or skipped. Directories above that root and file names never match, and pack files named in `MLA100_RULE5_PACKS` are read as given. It is empty by default.
 
 ```sh
 (
@@ -187,7 +187,7 @@ mxcc sim "$MODEL_MXQ" --inputs "$INPUT" --cycle "$fit" --cycle-platform "$PLATFO
 
 This calibration predicts LLM dispatches faster than the silicon runs them. On silicon dispatch traces of three `Global8` packs (Qwen3-1.7B, Gemma-4-E2B-it and Gemma-4-12B-it, 3.49 M dispatches), the median absolute error per dispatch is 16–20 % and the p90 is 20–31 % in five of the six pack and phase (prefill, decode) pairs. Gemma-4-12B `M = 128` prefill is the exception, at 2 % median and 7 % p90. Two gaps explain most of it: the chip DDR read cap was never measured and is set to 80 GB/s, while the silicon reads at 57–64 GB/s, and the model has no term for a fixed host submit cost of about 19–24 µs per dispatch. A refit is pending.
 
-`mxcc sim-fit --corpus DIR --split SPLIT.json` refuses an archive whose manifests differ from the frozen split. The checked-in calibration was fitted on `mla100_fw128_split.json`. An archive that also holds the W3c4 loop-count ladders needs `mla100_fw128_split_w3c4.json`, which adds their two manifest digests and leaves every shape's fold unchanged.
+`mxcc sim-fit --corpus DIR --split SPLIT.json` refuses an archive whose manifests differ from the frozen split. The checked-in calibration was fitted on `mla100_fw128_split.json`. An archive that also holds the W3c4 loop-count ladders needs `mla100_fw128_split_w3c4.json`, which adds their two manifest digests and leaves every shape's fold unchanged. W3c4 records join their shapes' folds. Every W3c4 program except the C5 8 × 8 copy has a training shape; that one is a validation shape and has no prediction yet, so the validation C-series slope score stays at 37.26 %. Like W3c and W3c3, W3c4 is scored per window and kept out of the pooled train and validation rows. Its training records still enter the host submit residual, which moves the `Single` residual from 3.39 to 3.47 µs and the validation submit/wait p90 from 68.51 to 69.05 % warm and from 53.39 to 53.89 % cold.
 
 ## License
 

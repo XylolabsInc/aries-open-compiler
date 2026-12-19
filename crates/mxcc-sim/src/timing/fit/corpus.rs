@@ -23,8 +23,9 @@ const BASE_WINDOWS: &[(&str, &[&str])] = &[
 const REFIT_WINDOWS: &[(&str, &[&str])] = &[
     ("w3c", &["run_c"]),
     ("w3c3", &["run_c"]),
-    // Loop-count ladders of W3c3 programs. Every shape is already frozen, so
-    // these records join their shapes' folds and only the manifest list grows.
+    // Loop-count ladders of W3c3 programs. Every shape is already frozen, so these
+    // records join their shapes' folds: most are training shapes, and the C5 8x8 copy
+    // ladder is a validation shape. Only the manifest list grows.
     ("w3c4", &["run_c", "run_a"]),
     ("w4", &["run_c", "run_a"]),
     ("w4b", &["run_c", "run_a"]),
@@ -34,8 +35,10 @@ const REFIT_WINDOWS: &[(&str, &[&str])] = &[
     ("w5b2", &["run_c", "run_a"]),
 ];
 
+/// W3c4 reruns W3c3 programs at other loop counts, so it takes the same standalone treatment
+/// and per-window scores rather than joining the pooled train and validation rows.
 pub(super) fn is_extension(window: &str) -> bool {
-    matches!(window, "w3c" | "w3c3")
+    matches!(window, "w3c" | "w3c3" | "w3c4")
 }
 
 pub(super) fn is_numerics(window: &str) -> bool {
@@ -69,7 +72,7 @@ pub(super) fn data_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     if relative
         .components()
         .any(|c| !matches!(c, Component::Normal(_)))
-        || is_excluded_path(relative)
+        || is_excluded_path(root, relative)
     {
         return Err(invalid(format!(
             "invalid archive path {}",
@@ -77,7 +80,7 @@ pub(super) fn data_path(root: &Path, relative: &Path) -> Result<PathBuf> {
         )));
     }
     let path = root.join(relative).canonicalize()?;
-    if !path.starts_with(root) || is_excluded_path(&path) {
+    if !path.starts_with(root) || is_excluded_path(root, &path) {
         return Err(invalid(format!("archive path escaped {}", root.display())));
     }
     if !path.is_file() {
@@ -496,7 +499,7 @@ impl Corpus {
             {
                 if let Some((hash, name)) = line.split_once("  ") {
                     let name = name.strip_prefix("./").unwrap_or(name);
-                    if !name.starts_with("bin/") && !is_excluded_path(Path::new(name)) {
+                    if !name.starts_with("bin/") && !is_excluded_path(&stage, Path::new(name)) {
                         sums.insert(PathBuf::from(name), hash.to_owned());
                     }
                 }

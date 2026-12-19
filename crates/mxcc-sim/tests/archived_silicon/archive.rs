@@ -314,7 +314,10 @@ pub(super) fn collect(root: &Path, windows: &[&str]) -> Result<Vec<Replay>> {
 
 fn under_stage(stage: &Path, path: &Path) -> Result<PathBuf> {
     let resolved = canonical(path)?;
-    if !resolved.starts_with(stage) || !resolved.is_file() {
+    if !resolved.starts_with(stage)
+        || !resolved.is_file()
+        || mxcc_sim::io::is_excluded_path(stage, &resolved)
+    {
         return Err(format!(
             "{} is not a file within {}",
             path.display(),
@@ -366,7 +369,7 @@ fn manifest_entries(
             {
                 if path.as_os_str().is_empty()
                     || !path.components().all(|c| matches!(c, Component::Normal(_)))
-                    || mxcc_sim::io::is_excluded_path(path)
+                    || mxcc_sim::io::is_excluded_path(stage, path)
                 {
                     return Err(format!(
                         "{} has invalid relative path {}",

@@ -4,6 +4,7 @@
 //! Tensor I/O helpers supporting `.npy` (`f32`, `i8`, `u8`, `i16`), raw `.bin`/`.i8`/`.i16`/`.f32`,
 //! and stdin, using shape and quantization metadata from `.mxq` `@IPT` / `@OPT` descriptors.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
 
@@ -377,24 +378,44 @@ fn parse_npy_shape(header: &str) -> Result<Vec<usize>, SimError> {
     Ok(dims)
 }
 
-/// Environment variable holding a comma-separated list of path component names that the
-/// corpus and pack readers refuse or skip. Unset or empty excludes nothing.
+/// Environment variable holding a comma-separated list of directory names that the corpus and
+/// pack readers refuse or skip. Only directories below the root being read match: the root's
+/// own parents and file names never do. Unset or empty excludes nothing.
 pub const EXCLUDED_DIRS_ENV: &str = "MLA100_EXCLUDED_DIRS";
 
-/// Whether any component of `path` is one of the comma-separated names in `list`.
-pub fn path_has_listed_component(path: &Path, list: &str) -> bool {
-    let names: Vec<_> = list
-        .split(',')
+/// Whether `name` is one of the comma-separated names in `list`.
+pub fn name_is_listed(name: &OsStr, list: &str) -> bool {
+    list.split(',')
         .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect();
-    path.components()
-        .any(|c| names.iter().any(|&name| c.as_os_str() == name))
+        .any(|listed| !listed.is_empty() && name == listed)
 }
 
-/// Whether any component of `path` is named in [`EXCLUDED_DIRS_ENV`].
-pub fn is_excluded_path(path: &Path) -> bool {
-    std::env::var(EXCLUDED_DIRS_ENV).is_ok_and(|list| path_has_listed_component(path, &list))
+/// Whether a directory between `root` and the file `path` is one of the comma-separated names
+/// in `list`. `path` is relative to `root` or an absolute path below it. The components of
+/// `root` and the file name never match, and a path outside `root` matches nothing.
+pub fn path_has_listed_dir(root: &Path, path: &Path, list: &str) -> bool {
+    let below = if path.is_absolute() {
+        match path.strip_prefix(root) {
+            Ok(rest) => rest,
+            Err(_) => return false,
+        }
+    } else {
+        path
+    };
+    below.parent().is_some_and(|dirs| {
+        dirs.components()
+            .any(|c| name_is_listed(c.as_os_str(), list))
+    })
+}
+
+/// Whether the directory `name` is listed in [`EXCLUDED_DIRS_ENV`].
+pub fn is_excluded_dir(name: &OsStr) -> bool {
+    std::env::var(EXCLUDED_DIRS_ENV).is_ok_and(|list| name_is_listed(name, &list))
+}
+
+/// Whether a directory between `root` and the file `path` is listed in [`EXCLUDED_DIRS_ENV`].
+pub fn is_excluded_path(root: &Path, path: &Path) -> bool {
+    std::env::var(EXCLUDED_DIRS_ENV).is_ok_and(|list| path_has_listed_dir(root, path, &list))
 }
 
 #[cfg(test)]
@@ -402,14 +423,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn excluded_paths_match_whole_components() {
-        let path = Path::new("corpus/private/run0/a.mxq");
-        assert!(path_has_listed_component(path, "private"));
-        assert!(path_has_listed_component(path, " other , private "));
-        assert!(path_has_listed_component(path, "a.mxq"));
-        for list in ["", " , ", "priv", "corpus/private", "run"] {
-            assert!(!path_has_listed_component(path, list), "{list:?}");
+    fn excluded_dirs_match_only_directories_below_the_root() {
+        let root = Path::new("/data/private/corpus");
+        for path in [
+            Path::new("run0/private/a.mxq"),
+            Path::new("/data/private/corpus/run0/private/a.mxq"),
+        ] {
+            assert!(path_has_listed_dir(root, path, "private"), "{path:?}");
+            assert!(path_has_listed_dir(root, path, " other , private "));
+            assert!(path_has_listed_dir(root, path, "run0"));
         }
+        let file = Path::new("/data/private/corpus/run0/a.mxq");
+        // Parents of the root, the root itself, the file name and partial names never match.
+        for list in [
+            "",
+            " , ",
+            "priv",
+            "data",
+            "private",
+            "corpus",
+            "a.mxq",
+            "run0/a.mxq",
+        ] {
+            assert!(!path_has_listed_dir(root, file, list), "{list:?}");
+        }
+        assert!(!path_has_listed_dir(root, Path::new("a.mxq"), "a.mxq"));
+        assert!(!path_has_listed_dir(
+            root,
+            Path::new("/elsewhere/run0/a.mxq"),
+            "run0"
+        ));
+        assert!(name_is_listed(OsStr::new("run0"), "x, run0"));
+        assert!(!name_is_listed(OsStr::new("run"), "run0"));
+        assert!(!name_is_listed(OsStr::new(""), " , "));
     }
 
     #[test]
