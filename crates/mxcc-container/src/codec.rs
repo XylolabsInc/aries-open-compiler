@@ -263,7 +263,9 @@ impl<'a> Reader<'a> {
                 });
             }
 
-            let copy_map = if (tensor_flags & 0x0002) != 0 {
+            // Some tensors advertise the map flag with an empty payload, ending at the
+            // tensor sentinel immediately after the zero-point checksum.
+            let copy_map = if (tensor_flags & 0x0002) != 0 && self.peek_u32()? != SENTINEL {
                 let map_count = self.u32()?;
                 let seg_count = self.u32()? as usize;
                 let map_off = self.pos;

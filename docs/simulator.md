@@ -3,7 +3,7 @@
 
 # ARIES functional simulator (`crates/mxcc-sim`)
 
-`mxcc-sim` is a standalone Rust functional simulator for Mobilint ARIES (MLA100 / `aries-rb`) `.mxq` v7 and v8 binaries. It executes the 64-bit ARIES instruction stream directly against modeled DDR, per-core SRAM, DMA, MAC, VEC, SFU, and multi-cluster barrier state, matching MLA100 silicon outputs bit-for-bit (`max_err = 0`) across the emitted compiler instruction set.
+`mxcc-sim` is a standalone Rust functional simulator for Mobilint ARIES (MLA100 / `aries-rb`) `.mxq` v7 and v8 binaries. It executes the 64-bit ARIES instruction stream directly against modeled DDR, per-core SRAM, DMA, MAC, VEC, SFU, and multi-cluster barrier state, with bit-exact comparisons against the MLA100 captures listed below.
 
 ## Architecture
 
@@ -15,6 +15,7 @@
 | `crates/mxcc-sim/src/dma.rs` | Strict 64-bit DMA decoder and transfer engine for 1D/2D strided DDR <-> SRAM copies (including 4 KiB Single Param SRAM page loads), local-core IMEM loads, `DMA_SYNC`, local/global completion doorbells, and cluster kickoff MMIO |
 | `crates/mxcc-sim/src/vm.rs` | `AriesVm` 64-bit instruction-stream executor supporting cold `0xFF14` boot, warm `0xFF40` re-entry, `Single` / `Global4` / `Global8` cooperative scheduling, `0x70` intra-cluster and `0x0410` inter-cluster barriers, and deadlock detection |
 | `crates/mxcc-sim/src/latency.rs` | Approximate calibrated latency estimator (`approximate = true`) and Chrome Trace / Perfetto JSON exporter (`--trace`) |
+| `crates/mxcc-sim/src/timing/` | Execution capture, hazard checking, cycle replay and offline calibration (`--cycle`, `sim-fit`) |
 | `crates/mxcc-sim/src/plan.rs` | Graph-level `@MMA.mxcc_sim` host evaluator for `host-reference-only` containers and `mxcc-emit::sim` callers |
 | `crates/mxcc-sim/src/io.rs` | `.npy` (`f32`, `i8`, `u8`), raw `.bin`/`.i8`/`.f32`, and stdin (`-`) tensor I/O driven by `@IPT` / `@OPT` metadata |
 
@@ -27,6 +28,65 @@
 - `SimError::MalformedDescriptor { core, pc, message }`
 - `SimError::HostReferenceOnly` (raised when `--engine vm` or `AriesVm::load_mxq` receives a `programStatus=host-reference-only` container)
 - `SimError::DdrOutOfBounds`, `SimError::InvalidSramAddress`, `SimError::InvalidPc`, `SimError::ZeroPadExecuted`, `SimError::Deadlock`, `SimError::StepLimitExceeded`
+
+## Silicon rules and archived replay
+
+`mxcc validate` and the probe validator run the same five MLA100 rules on runnable bootstrap and instruction streams in MXQv7 and MXQv8. The VM checks the rules as it executes.
+
+1. A counted loop cannot contain a reachable `FENCE`.
+2. A DMA transfer with multiple lines under 64 bytes requires contiguous source and destination strides. DMA controls such as controller kicks have no transfer geometry.
+3. `SRAM_08` accepts 1 MiB slot bases and `0x101000` on channels 3 and 0xE.
+4. A counted loop cannot contain a reachable unit-0 `DMA_SYNC`.
+5. An independent unit-1 weight fill at a MAC and a replayed MAC with `r51 = 0` require an observed descriptor or geometry, respectively.
+
+The validator traces each FF14 bootstrap to its IMEM load and checks the loaded FF40 at the next PC with the bootstrap register values. It checks warm entry at word zero separately. The static DMA and SRAM checks follow scalar writes and branches and reject geometry they cannot prove safe. The replay also checks the original MXQ streams and documented call ordering.
+
+The historical A16 numerical fixtures include 28 carriers without a clean rule 5b precedent. The `probe-suite-a16` command checks all 60 carriers before it writes anything. It exports the other 32, leaves the 28 out of the manifest and lists them by name. Any other validation or layout fault refuses the whole export.
+
+#### Archived replay gate
+
+Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus.
+
+```sh
+(
+  : "${MLA100_CORPUS_DIR:?set the unpacked corpus directory}"
+  export MLA100_CORPUS_DIR
+  cargo test -p mxcc-sim --release --test archived_silicon -- --nocapture
+)
+```
+
+The gate requires every designated run and checks each recorded ID, round, mode, call list and dump. Only the two recorded cold faults are permitted. It compares 16,263 defined records including the 35 fitted initial-state observations, plus 29 W4c records reported separately. A named check requires the 25 W4 and 13 W4b records whose FF44 tiles exceed the compiler's post-MAC limits (raw bases 70, 78, 126 and 127, lane shifts 49–71 before the 6-bit wrap) to replay bit-exact. W1 P2 and the W5-family captures replay in order. W3 power soaks use cold calls. W5b stops after 39 completed canaries and the recorded fault. W5b2 replays 114 canaries and 4,521 measurements. W5c replays 53 canaries and 2,525 measurements. Its five shifted-preload carriers are unverified diagnostics, accounting for five canary and 13 measurement entries outside the capture. W5d adds 134 canaries and 262 ordered triples of seed, pipeline and readback, with 31 calls per entry. All 262 pipeline results match the measured outputs. See [W5 format](char-suite/w5-format.md) for state handling and the distinction between byte and hash comparisons.
+
+#### Rule 5 pack gate
+
+Set `MLA100_RULE5_PACKS` to the 12 silicon-run pack paths separated by the platform's search-path delimiter. Set `MLA100_RULE5_PACK_INVENTORY` to the reviewed private inventory with one SHA-256 fingerprint of the first MiB of each pack per line. The gate verifies the inventory and runs every subgraph variant cold and warm with production rule 5 enforcement. It fails unless 2,038 subgraphs and 3,391 variants each complete both runs.
+
+```sh
+(
+  : "${MLA100_RULE5_PACKS:?set the reviewed pack list}"
+  : "${MLA100_RULE5_PACK_INVENTORY:?set the reviewed pack inventory}"
+  export MLA100_RULE5_PACKS MLA100_RULE5_PACK_INVENTORY
+  cargo test -p mxcc-sim --release --test rule5_packs -- --nocapture
+)
+```
+
+Workspace tests print a skip message when the corresponding inputs are unset. Empty or partially configured inputs fail. The `--ignored` entry points require their inputs even when the environment is empty.
+
+The census checks the replay manifests and results plus the W3c and W3c3 prefixes through their recorded cold faults. If these two captures are in a supplemental archive, set `MLA100_RULE5_EXTRA_CORPUS_DIR` to its parent. Regeneration requires the same pack list and inventory. It refuses to drop any pair or geometry from the compiled data or an existing output file and lists the missing keys.
+
+```sh
+cargo run -p mxcc-sim --release --example rule5_census -- --write-clean "$RULE5_OUTPUT"
+```
+
+### W4b numerical model
+
+For A16 GEMM, add each 64-input dot to the running sum and clamp to signed i30. Carry the sum across passes. Within each pass of `n` tiles, move zero-based slot `floor((n-1)/2)` to the front, or to the end when the pass writes the output. Keep the other slots in order. The two odd passes of `N11_w8a16o16_w4b_m4_kt64_block{0,1}_n1` distinguish these directions. Shorter moves still fit the captures.
+
+For FF44, select the gain by the sign after adding the i24 bias. Let `P` be the signed product and `d` be 7 for O8 or 15 for O16. The shift count is `e = max(0, (byte[496] & 63) + nibble - d) & 63`. Keep `P` at zero shift and round half up through shift 48. For shifts 49–63 the result is −1 when `P` is negative and bit `e-17` of `P` is clear, otherwise zero. The W4b N9 programs test products on both sides of −2³⁷, −2³⁸ and −2³⁹.
+
+The VM evaluates every FF44 tile this way. The compiler, `mxcc validate` and the cached evaluator keep the hardware limits (base at most 63, O16 lane shift at most 48). The W4 and W4b N9 probes exceed them on purpose: `probe-suite-char` compiles those tiles with a zero base, writes the recorded base bytes back, and accepts only the O16 limit findings during validation.
+
+`mxcc probe-suite-char --w4c --out <directory>` generates nine probes that distinguish the remaining distance models. The manifest lists the model first (`.exp.bin`), then alternatives in `.alt1.bin`, `.alt2.bin` order. The 64-tile N11 case distinguishes all candidates. `limit2` through `limit7` cap the move at that many slots. `reset_after_two` leaves the first two reset slots in place. `interior_exchange` moves the middle slot just one place earlier on passes with both incoming and outgoing carry.
 
 ## Accuracy and coverage table
 
@@ -43,12 +103,12 @@ Silicon parity comparisons below are against recorded MLA100 (`fw 1.2.8`) hardwa
 | `MAC_EXEC` fused ReLU | `0x10..0x13`, `fl=0x01` | Supported (`max(0, x)`) | `max_err = 0` (`p2_01`, 64/64 exact) |
 | `MAC_EXEC` inline 640 B PWL LUT | `0x10..0x13`, `fl=0x03`, `byte[496]\|0x80` | Supported (4x16 bins, round-half-up) | `max_err = 0` (`p2_02`, 64/64 exact) |
 | `MAC_EXEC` 2D Conv2D `3x3` `s=1, p=1` | `0x10..0x13`, `regs[7]=0x01010101`, `regs[8]=0x02020000` | Supported (`W8`/`W4`/`W2`, multi-pass K-accum) | `max_err = 0` (`p2_04`, 1024/1024 exact) |
-| `MAC_EXEC` `regs[6]=0xC000`, `fl=0x08` upsample, `r63!=0` | `0x10..0x13` unmodeled flags | Fails loudly (`UnsupportedSubOp`) | Out of v1 scope |
+| `MAC_EXEC` `regs[6]=0xC000/0xE000` and `fl=0x08` upsample | `0x10..0x13` selected descriptors | Resident signed bytes and two-bit aliases, horizontal expansion | W1 P2, W5W and W5b2 weight tags |
 | `VEC_EXEC` 1x1 copy, vertical MaxPool, 2D strided copy | `0x14..0x17`, `fl=0x00` | Supported (including kernel-bounds guard) | `max_err = 0` (`p2_08a` 64/64, `p2_08b` 256/256, `p2_12` 256/256 active) |
 | `VEC_EXEC` 3x3 DWConv and AvgPool (`0xFF48`) | `0x14..0x17`, `fl=0x18` | Supported (17-line DWConv and 12-line AvgPool headers) | `max_err = 0` (`p2_09` 256/256, `p2_10` 64/64) |
-| `VEC_EXEC` elementwise (`fl=0x30`) and other flags | `0x14..0x17`, `fl!=0x00/0x18` | Fails loudly (`UnsupportedSubOp`) | Out of v1 scope (`0xFF48` coeff format open) |
+| `VEC_EXEC` `fl=0x30` | `0x14..0x17` | Two observed P2-11 output values and a constrained P2-15 zero response. Unresolved intermediate reads fail loudly. | W1 P2 and W5 through W5d |
 | `SFU_EXEC` ActSRAM zero-fill and engine-init prime | `0x18..0x1B`, `fl=0x12`, `fl=0x10` | Supported | `max_err = 0` (`p2_13`, 64/64 exact) |
-| `SFU_EXEC` Norm / Softmax / LUT (`0x08/48/68/e0/e8/f3`) | `0x18..0x1B` other flags | Fails loudly (`UnsupportedSubOp`) | Out of v1 scope (`0xFF48` coeff format open) |
+| `SFU_EXEC` add, multiply and PWL (`0x08/48/68/e0/e8/f3`) | `0x18..0x1B` selected flags | Selected 64-lane geometries. Active E8 products other than the five measured W5d (shift, Mx, My) tuples require `--experimental-e8`. | W1 P2 and [W5 through W5d](char-suite/w5-format.md) |
 | `MOVI` / `MOVI_PAIR` / `MOV_PAIR` / `MOV_REG` | `0x20`, `0x24`, `0x2C`, `0x2E` | Supported (`r0=0`, `r1=1` hardware constants) | `max_err = 0` (all probes) |
 | Scalar ALU (`ALU_IMM`, `ALU_REG`) | `0x48`, `0x49`, `0x4C`, `0x4D` | Supported (`add`, `sub`, `mul`, `and`, `shl`, `shr`) | `max_err = 0` (`p2_07`, 64/64 exact) |
 | `BRANCH` / `NOP_STALL` / `BEQ` / `BLT` / `FENCE` | `0x68`, `0x6A`, `0x6B`, `0x6C` | Supported (cold `0xFF14` + warm `0xFF40` re-entry) | `max_err = 0` (`07..11`, `p2_06`, all probes) |
@@ -109,9 +169,21 @@ Supported flags:
 - `--warm` runs a second warm re-entry pass (`0xFF40` resident) after cold boot.
 - `--json` prints structured JSON on stdout (`outputs`, `ddr_allocated_pages`, `approximate_latency`).
 - `--trace <PATH.json>` writes a Chrome Trace / Perfetto JSON timeline (`approximate: true`).
+- `--cycle <CAL.json>` captures and replays native execution using a cycle calibration; `--cycle-trace <PATH.json>` exports its timeline. W5 SFU/VEC and P2 upsample operations have no fitted affine timing costs yet and return an error with those calibrations. `mxcc sim-fit` fits the archived timing corpus.
+- `--experimental-e8` permits extrapolated E8 products outside the [W5d measurements](char-suite/w5-format.md#e0-and-e8). The CLI labels affected outputs and sets `extrapolated_e8` in JSON if either the cold or warm dispatch used extrapolation.
 - `--engine auto|vm|plan` selects the ISA VM (`vm`), `@MMA.mxcc_sim` graph evaluator (`plan`), or automatic routing (`auto`).
 - `--mode auto|single|global4|global8` selects the cluster execution topology.
 - Legacy flags `--input`, `-o/--output`, `--raw-output`, and `--runtime-input` remain supported.
+
+### Replay with the fitted cycle calibration
+
+Pass the fitted platform explicitly. The default device-only platform applies to the seed calibration. The fitted calibration records the identity used for the archived fit.
+
+```sh
+fit=crates/mxcc-sim/src/timing/calibration/mla100_fw128_fit.json
+jq -e '.platform' "$fit" > "$PLATFORM_JSON"
+mxcc sim "$MODEL_MXQ" --inputs "$INPUT" --cycle "$fit" --cycle-platform "$PLATFORM_JSON"
+```
 
 ## License
 

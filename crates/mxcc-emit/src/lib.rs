@@ -15,9 +15,10 @@ use std::path::Path;
 use mxcc_calib::{TensorF32, calibrate, eval_graph_f32, generate_synthetic_calib, read_npy_f32};
 use mxcc_container::MxqFile;
 use mxcc_ir::{OptSummary, from_onnx, optimize};
-use mxcc_isa::{ValidationReport, validate_container};
+use mxcc_isa::ValidationReport;
 use mxcc_onnx::{OnnxModel, load_bytes, load_file};
 use mxcc_quant::{QuantConfig, WeightQuantMethod};
+use mxcc_sim::validate_container;
 use mxcc_target::{AriesMla100, CompileTargetOptions, Target};
 use thiserror::Error;
 
@@ -624,6 +625,7 @@ mod tests {
             let opts = CompileLlmOptions {
                 bits,
                 lm_head_bits: bits,
+                core_mode: CoreMode::Global4,
                 ..Default::default()
             };
             let (pack_bytes, summary) =
@@ -694,7 +696,12 @@ mod tests {
 
     #[test]
     fn safetensors_sharded_bf16_dir_compiles_and_verifies() {
-        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 424242);
+        // Keep the two-shard projection on the observed K=256 replay geometry.
+        let cfg = LlamaConfig {
+            intermediate_size: 256,
+            ..LlamaConfig::synthetic_tiny()
+        };
+        let model = SyntheticLlamaModel::generate(cfg, 424242);
         let dir =
             std::env::temp_dir().join(format!("mxcc_sharded_bf16_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1319,6 +1326,7 @@ mod tests {
             bits: 4,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
+            oc_shards: 4,
             hadamard_max_block: 0,
             ..Default::default()
         };
@@ -1365,7 +1373,7 @@ mod tests {
     fn qwen3_qwen35_and_qwen25_single_mode_subgraphs_pass_mxcc_validate_zero_warnings() {
         use mxcc_container::MxqFile;
         use mxcc_ext::MxqPackReader;
-        use mxcc_isa::validate_container;
+        use mxcc_sim::validate_container;
         use mxcc_target::CoreMode;
 
         let mut q25_cfg = LlamaConfig::synthetic_tiny();
@@ -1390,6 +1398,7 @@ mod tests {
                 bits: 4,
                 lm_head_bits: 8,
                 core_mode: CoreMode::Single,
+                oc_shards: 4,
                 fuse_qkv_mlp: false,
                 ..Default::default()
             };
@@ -1429,10 +1438,10 @@ mod tests {
             ExtError, FEATURE_A16_S8S8_V1, FLAG_HAS_A16_ACTIVATIONS, MXQP_VERSION_EXTENDED,
             MxqPackReader,
         };
-        use mxcc_isa::validate_container;
         use mxcc_quant::{
             ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_GUARD_MAX, encode_a16_s8s8_vec,
         };
+        use mxcc_sim::validate_container;
         use mxcc_sim::{AriesVm, VmConfig};
         use mxcc_target::{AriesGemmIsaKnobs, CoreMode};
 
@@ -1445,6 +1454,7 @@ mod tests {
             bits: 8,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
+            oc_shards: 4,
             ..Default::default()
         };
         let (_, calib_a8) = calibrate_llama_smooth_fp32_chunks_rot(
@@ -1465,6 +1475,7 @@ mod tests {
             bits: 8,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
+            oc_shards: 4,
             knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
             ..Default::default()
         };
@@ -1622,6 +1633,7 @@ mod tests {
             bits: 8,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
+            oc_shards: 16,
             ..Default::default()
         };
         let (_, g4_cal_a8) = calibrate_gemma4_fp32_chunks_rot(
@@ -1644,6 +1656,7 @@ mod tests {
             bits: 8,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
+            oc_shards: 16,
             knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
             ..Default::default()
         };

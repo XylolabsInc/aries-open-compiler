@@ -22,3 +22,6 @@ rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+mxcc-sim = { workspace = true, features = ["test-numerics"] }

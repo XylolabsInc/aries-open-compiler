@@ -24,12 +24,12 @@ use mxcc_isa::{
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
     MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_ACT_2A,
     SRAM_ACT_2B, SRAM_DUMMY_SCRATCH, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, decode_stream,
-    validate_container,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_HW_Q7_OFFSET, align_up, encode_post_mac_params_direct,
     pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
 };
+use mxcc_sim::validate_container;
 use serde::{Deserialize, Serialize};
 
 use crate::probes::{
@@ -857,7 +857,7 @@ fn extract_ff40_bytes(mxq: &MxqFile) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// Static safety validator enforcing every §6 A16 Single-mode contract rule on a serialized `.mxq`.
+/// Static safety validator enforcing the A16 Single-mode contract rule on a serialized `.mxq`.
 pub fn validate_a16_probe_mxq(
     mxq: &MxqFile,
     expected_mode: Option<ActWidthMode>,
@@ -865,13 +865,7 @@ pub fn validate_a16_probe_mxq(
     k_dim: usize,
     n_dim: usize,
 ) -> std::result::Result<(), String> {
-    // 1. Container serialization roundtrip + standard MXQv7 Single validation (0 errors, 0 warnings)
-    let raw = mxq.to_bytes();
-    let reparsed = MxqFile::parse(&raw).map_err(|e| format!("reparse failed: {e}"))?;
-    if reparsed.to_bytes() != raw {
-        return Err("MxqFile::parse -> to_bytes roundtrip mismatch".to_string());
-    }
-    let report = validate_container(&reparsed);
+    let report = validate_container(mxq);
     let errs: Vec<_> = report.errors().collect();
     let warns: Vec<_> = report.warnings().collect();
     if !errs.is_empty() || !warns.is_empty() {
@@ -880,6 +874,52 @@ pub fn validate_a16_probe_mxq(
         ));
     }
 
+    validate_a16_layout(mxq, expected_mode, weight_bits, k_dim, n_dim)
+}
+
+/// Export check for one carrier of [`generate_a16_probe_suite`]. `Ok(None)` exports it.
+/// `Ok(Some(reason))` withholds a historical carrier whose only findings are rule 5b
+/// replay-geometry errors. Any other finding or layout fault is `Err`.
+pub fn a16_probe_export_check(
+    mxq: &MxqFile,
+    expected_mode: Option<ActWidthMode>,
+    weight_bits: u8,
+    k_dim: usize,
+    n_dim: usize,
+) -> std::result::Result<Option<String>, String> {
+    let report = validate_container(mxq);
+    let errs: Vec<_> = report.errors().collect();
+    let warns: Vec<_> = report.warnings().collect();
+    if !warns.is_empty()
+        || errs
+            .iter()
+            .any(|e| !e.message.contains("rule 5b replay geometry"))
+    {
+        return Err(format!(
+            "validate_container failed: errors={errs:?}, warnings={warns:?}"
+        ));
+    }
+    validate_a16_layout(mxq, expected_mode, weight_bits, k_dim, n_dim)?;
+    Ok(errs
+        .first()
+        .map(|e| format!("{}: {}", e.location, e.message)))
+}
+
+// Historical numerical fixtures include MACs outside the rule 5 inventory.
+// Check their layout during construction. The public validator also checks dispatch safety.
+fn validate_a16_layout(
+    mxq: &MxqFile,
+    expected_mode: Option<ActWidthMode>,
+    weight_bits: u8,
+    k_dim: usize,
+    n_dim: usize,
+) -> std::result::Result<(), String> {
+    // 1. Container serialization roundtrip
+    let raw = mxq.to_bytes();
+    let reparsed = MxqFile::parse(&raw).map_err(|e| format!("reparse failed: {e}"))?;
+    if reparsed.to_bytes() != raw {
+        return Err("MxqFile::parse -> to_bytes roundtrip mismatch".to_string());
+    }
     let ff40 = extract_ff40_bytes(&reparsed);
     if ff40.is_empty() || !ff40.len().is_multiple_of(8) {
         return Err("missing or misaligned 0xFF40 blob".to_string());
@@ -1316,7 +1356,7 @@ fn build_variants(
             weights_blob.to_vec(),
             params_blob,
         );
-        validate_a16_probe_mxq(&mxq, Some(mode), weight_bits, k_dim, n_dim)
+        validate_a16_layout(&mxq, Some(mode), weight_bits, k_dim, n_dim)
             .unwrap_or_else(|e| panic!("A16 static validation failed for {file_name}: {e}"));
         let ff40 = extract_ff40_bytes(&mxq);
         if let Some(ref first_ff40) = ref_ff40 {
@@ -1340,7 +1380,7 @@ fn build_variants(
     carriers
 }
 
-/// Build the §5 arithmetic limit weights, inputs, and per-tile params for `K=64` (`a16_10`) or
+/// Build the arithmetic limit weights, inputs, and per-tile params for `K=64` (`a16_10`) or
 /// `K=256` (`a16_14`).
 fn build_range_fixture(k_dim: usize) -> (Vec<i32>, Vec<i8>, TileParamSpec, Vec<i32>) {
     let t_tiles = k_dim / 64;
@@ -1462,7 +1502,7 @@ fn build_range_fixture(k_dim: usize) -> (Vec<i32>, Vec<i8>, TileParamSpec, Vec<i
     (x, w, tp, expected)
 }
 
-/// Build the §5 dual-bank routing fixture for `K=256`, `N in {64, 128}`.
+/// Build the dual-bank routing fixture for `K=256`, `N in {64, 128}`.
 fn build_split_routing_fixture(
     k_dim: usize,
     n_dim: usize,
@@ -1527,7 +1567,7 @@ fn build_split_routing_fixture(
     (x, w, tile_params, expected)
 }
 
-/// Build the §6 matched timing fixture (`256x256` or `1024x1024`, W8 or W4, gain `1/64`).
+/// Build the matched timing fixture (`256x256` or `1024x1024`, W8 or W4, gain `1/64`).
 /// For `1024x1024` W8, OC tile `t = 15` embeds the `a16_20` 32-bit vs 40-bit discriminator rows.
 fn build_timing_fixture(
     k_dim: usize,
@@ -1588,8 +1628,9 @@ fn build_timing_fixture(
     (x, w, tile_params, expected)
 }
 
-/// Generate the complete, statically validated Phase-2A ARIES A16 probe suite (26 active carrier
-/// families, 59 prebuilt `.mxq` files, native `K=128` intentionally excluded).
+/// Generate the historical Phase-2A fixtures for numerical comparison.
+/// These include replay geometries outside the rule 5 inventory. Use
+/// [`validate_a16_probe_mxq`] before exporting a carrier for execution.
 pub fn generate_a16_probe_suite() -> Vec<A16ProbeFamily> {
     let mut families = Vec::new();
     let id_w8 = pack_weights_for_bits(&identity_weights_64(), 64, 64, 8);
@@ -2266,6 +2307,7 @@ mod tests {
         assert_eq!(total_carriers, 60, "expected 60 prebuilt .mxq files");
 
         let mut total_bytes = 0usize;
+        let mut rejected = 0;
         for (f1, f2) in s1.iter().zip(s2.iter()) {
             assert_eq!(f1.id, f2.id);
             assert_eq!(f1.carriers.len(), f2.carriers.len());
@@ -2276,16 +2318,32 @@ mod tests {
                     "non-deterministic serialization on {}",
                     c1.file_name
                 );
+                let report = validate_container(&c1.mxq);
+                if !report.is_ok() {
+                    assert!(
+                        report
+                            .errors()
+                            .all(|e| e.message.contains("rule 5b replay geometry")),
+                        "{:?}",
+                        report.findings
+                    );
+                    rejected += 1;
+                }
+                let export =
+                    a16_probe_export_check(&c1.mxq, f1.mode, f1.weight_bits, f1.k_dim, f1.n_dim)
+                        .unwrap_or_else(|e| panic!("{}: {e}", c1.file_name));
+                assert_eq!(export.is_some(), !report.is_ok(), "{}", c1.file_name);
                 total_bytes += c1.mxq_bytes.len();
             }
         }
+        assert_eq!(rejected, 28, "historical carriers outside rule 5 precedent");
         assert!(
             total_bytes < 15_000_000,
             "total A16 suite MXQ bytes {} exceeds 15 MB target",
             total_bytes
         );
 
-        // Verify exact reference first-4-lane values from A16_PROBE_DESIGN.md
+        // Check the leading lanes against the reference values.
         let find_exp = |id: &str| -> Vec<i32> {
             s1.iter()
                 .find(|f| f.id == id)

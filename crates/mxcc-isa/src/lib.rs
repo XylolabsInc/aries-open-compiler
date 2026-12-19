@@ -5,6 +5,8 @@
 
 pub mod diff;
 pub mod isa;
+pub mod scalar;
+pub mod silicon;
 pub mod validate;
 
 pub use diff::{DiffEntry, diff_containers};
@@ -17,7 +19,12 @@ pub use isa::{
     SRAM_GLOBAL_SCRATCH, SRAM_IMEM_BASE, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0,
     SRAM_WEIGHT_B1, decode_stream, emit_imem_bootstrap, encode_stream,
 };
-pub use validate::{Finding, Severity, ValidationReport, validate_container};
+pub use validate::{
+    Finding, SRAM_REGION_MIN_ALIGN, Severity, ValidationReport, dma_sync_u0_in_counted_loop,
+    fence_in_counted_loop, find_sub_line_strided_dmas, find_unaligned_sram_regions,
+    find_unprecedented_sram_regions, is_dma_sync_u0, sram_region_precedented, sub_line_strided,
+    validate_container,
+};
 
 #[cfg(test)]
 mod tests {

@@ -150,7 +150,7 @@ pub struct TensorDesc {
     pub u0: u32,
     pub u1: u32,
     /// Bit 0: per-channel scales (`logical_shape[2]`) vs scalar (1).
-    /// Bit 1: scatter-gather host copy map present.
+    /// Bit 1: scatter-gather host copy map, which can be omitted when empty.
     /// Bit 13 (`0x2000`): per-tensor `i8` zero-point byte present.
     pub tensor_flags: u32,
     pub dtype_code: u16,

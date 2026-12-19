@@ -28,7 +28,7 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 
 Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/Global8 gate passes) and the 30-probe Phase-2 gate (`20` pass, `10` diagnostic, `0` fail across cold, after-`Global4`, and after-`Global8` passes):
 
-- Diagnostic-only Phase-2 probes (`10` probes marked `diag=true` that complete without hanging but do not enforce a full-buffer cosine gate): `p2_03e_mac_r6_c000` (exploratory `regs[6] = 0xC000` weight mode), `p2_05b_mac_upsample_fl08` (`MAC_EXEC fl=0x08` upsample tap mapping open), `p2_11_vec_elem_fl30` (`VEC fl=0x30` scaling open), `p2_12_vec_strided_copy_fl00` (`256` active strided bytes match exact while `256` untouched gap bytes retain prior SRAM values), `p2_13_sfu_fill_fl12` (`64/64` exact all-zero fill where cosine similarity is `0.0`), `p2_14_sfu_lut_flf3`, `p2_15_sfu_norm_fle0_vec30_fle8`, and `p2_16a/b/c_sfu_llm_fl{08,48,68}` (exploratory `0xFF48` `SFU` scaling modes without golden output formulas).
+- Ten Phase-2 diagnostics skip the full-buffer cosine gate. These include P2-03e and P2-05b (resident MAC and horizontal expansion), P2-11 (VEC `0x30`), P2-12 (strided copy with retained gaps), P2-13 (zero fill), P2-14, P2-15 and P2-16a/b/c. See [ordered replay](char-suite/w5-format.md) for byte-level coverage.
 
 | Core address | Constant | Role |
 | --- | --- | --- |
@@ -84,8 +84,8 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Region coherency tracker: `hi = 0x0800_0000 \| (ch<<20) \| (r_slot<<14) \| (r_um<<8) \| (r_z<<2) \| (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) \| (r_len<<22) \| 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 \| (u<<21) \| (r_src<<15) \| (r_sstr<<9) \| (r_len<<3) \| (r_lines>>3)`, `lo = ((r_lines&7)<<29) \| (r_dst<<23) \| (r_dstr<<17) \| (bank_src<<8) \| bank_dst`. Banks: `8` = DDR, `0` = local SRAM, `1` = cluster SRAM/IMEM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 \| (u<<21)`, `lo = 0x0001_0000` |
 | `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 W8/W4/W2, ReLU, PWL LUT, 3x3 s=1/s=2 Conv2D) | 10-register MAC (`bits[63:58] = 0b000100`); details below |
-| `0x14..0x17` | `VEC_EXEC` | Silicon-confirmed (`0x00`, `0x10`, `0x18`, `0x80` bit-exact; `0x30` zero-hang) | 10-register vector/spatial engine (`bits[63:58] = 0b000101`); details below |
-| `0x18..0x1B` | `SFU_EXEC` | Silicon-confirmed (`0x12` bit-exact; `0x08/0x48/0x68/0xe0/0xe8/0xf3` zero-hang) | 10-register special function unit (`bits[63:58] = 0b000110`); details below |
+| `0x14..0x17` | `VEC_EXEC` | W1 `0x00` and `0x18` exact, `0x30` partially decoded | 10-register vector/spatial engine (`bits[63:58] = 0b000101`) |
+| `0x18..0x1B` | `SFU_EXEC` | W1 and W5-family replay exact for defined outputs | 10-register special function unit (`bits[63:58] = 0b000110`) |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` |
 | `0x2C`, `0x2E` | `MOV_PAIR`, `MOV_REG` | Silicon-confirmed | Register-to-register move (`0x2E`: `rd = hi[5:0], rs = lo[31:26]`; `0x2C`: dual move) |
@@ -116,7 +116,7 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 | `regs[3]` | `[42:38]` | K-accumulation progress (`0` on Pass 1 / single-pass; `total_K_tiles - 1` on final pass) |
 | `regs[4]` | `[37:33]` | `oc_tile` index (`0 .. N/64 - 1`, or `OC` in single-tile Conv2D) |
 | `regs[5]` | `[32:28]` | Total `K` input channels (multiple of 64) |
-| `regs[6]` | `[27:23]` | Weight SRAM offset and precision (`bits[15:14]` select weight width; bit 13 `0x2000` is ignored on W8/W4 per `p2_03a`/`p2_03c`): W8 = `(byte_off << 10)`; W4 = `(byte_off << 11) \| 0x4000`; W2 = `(byte_off << 12) \| 0x8000` (`p2_03b/f/g` 100% bit-exact). `0xC000` (`bits[15:14]=11`) executes cleanly without hanging and outputs signed 2-bit-range values distinct from `0x8000` (`p2_03e`) |
+| `regs[6]` | `[27:23]` | Bits 15–14 select precision. W8 = `byte_off << 10`, W4 = `(byte_off << 11) \| 0x4000` and W2 = `(byte_off << 12) \| 0x8000`. Bit 13 has no effect on the W5W pairs. `0xC000` and `0xE000` on the P2-03e geometry use [resident lines 96–127](char-suite/w5-format.md#mac-r26). |
 | `regs[7]` | `[22:18]` | Conv2D padding config `(pad_top << 24) \| (pad_bottom << 16) \| (pad_left << 8) \| pad_right` (`0x0101_0101` silicon-confirmed by `p2_04` 1024/1024 exact; `r0 = 0` for 1x1 / linear) |
 | `regs[8]` | `[17:13]` | Linear: `((K_tiles_this_pass - 1) << 16)`. Conv2D: `((KH-1)<<24) \| ((KW-1)<<16) \| ((SH-1)<<8) \| (SW-1)` (`0x0202_0000` silicon-confirmed for 3x3 s=1 by `p2_04` 1024/1024 exact) |
 | `regs[9]` | `[12:8]` | Activation config (`r0 = 0` for INT8; `0x0080` bit-7 alone keeps INT8 behavior per `p2_03d`; full A16 requires dual-bank activation pass) |
@@ -127,14 +127,14 @@ Silicon-confirmed across `p2_08a` (1x1 copy 64/64), `p2_08b` (3x1 s=2 MaxPool 25
 
 - Hardware bounds contract: `regs[1] = W_in` and `regs[2] = H_in` must satisfy `W_in >= KW` and `H_in >= KH` (where `KW = ((regs[8] >> 24) & 0xFF) + 1`, `KH = ((regs[8] >> 16) & 0xFF) + 1`). Passing `H_out < KH` causes an unsigned hardware loop underflow and hangs `core_st=0x001b0000` (statically guarded in `verify_probe_scoreboard`).
 - Register slots: `regs[0]` = `0xFF48` line / mode (`(mode << 12) | lut_line`, e.g., `0x2000` MaxPool, `0x0000` DWConv/copy, `0x3000` `fl=0x30`); `regs[1] = W_in`; `regs[2] = H_in`; `regs[3] = src_sram`; `regs[4] = dst_sram`; `regs[5] = in_row_stride_tiles`; `regs[6] = out_row_stride_tiles`; `regs[7]` = padding / shift (`0x0000_0009` for AvgPool div-4); `regs[8] = ((KW-1)<<24) | ((KH-1)<<16) | ((SW-1)<<8) | (SH-1)`; `regs[9]` = aux mode / multiplier (`0x1` AvgPool mult=1; `0x0a00_0001` `fl=0x30`).
-- Observed `flags` bytes: `0x00` = 2-D strided copy (`p2_12`); `0x10` = MaxPool (`p2_08a/b` 100% exact); `0x18` = AvgPool (`p2_10` 64/64 exact); `0x80` = 3x3 Depthwise Conv2D reading `0xFF48` (`p2_09` 256/256 exact); `0x30` = elementwise/reduction step (`p2_11`, paired with 17-line `0xFF48` record and `r63 = 0x0001_0001`).
+- P2-08a/b and P2-12 use `0x00` for copy, MaxPool and strided copy. P2-09 and P2-10 use `0x18` for depthwise Conv2D and AvgPool. P2-11 `0x30` has a measured [two-value response](char-suite/w5-format.md#vec-30) with `r63 = 0x0001_0001`. It loads four LUT lines. Resident lines 5 and 7 also affect the result.
 
 ### `SFU_EXEC` (`0x18..0x1B`)
 
-Silicon-confirmed zero-hang across all 6 modes (`p2_13`, `p2_14`, `p2_15`, `p2_16a/b/c`):
+The W1 P2-13 through P2-16c carriers exercise the following modes.
 
-- Register slots: `regs[0]` = `0xFF48` 64 B-line index (or `0x0000_FFFF` for zero-fill); `regs[1]` = width / byte count; `regs[2]` = height (`1` for 1-D); `regs[3]` = src ActSRAM; `regs[4]` = dst ActSRAM; `regs[5]` = in stride; `regs[6]` = out stride; `regs[7..9]` = mode/aux (`0` for standard 1-D).
-- Observed `flags` bytes: `0x12` = zero-fill / clear ActSRAM (`p2_13` 64/64 exact); `0xF3` = standalone 17-line `0xFF48` nonlinear/LUT eval (`p2_14`); `0xE0` + `VEC 0x30` + `0xE8` = 3-stage Norm/Softmax reduction pipeline (`p2_15`); `0x08`, `0x48`, `0x68` = Qwen2.5-family elementwise/requant ops (`p2_16a/b/c`; `0x68` writes signed saturated output `-128` on identity test).
+- `regs[0]` selects the first 64-byte `0xFF48` line (or `0x0000_FFFF` for zero-fill). For measured binary descriptors, `regs[1..2]` are width and height, `regs[3..4]` are X and destination, `regs[5..6]` are strides, and `regs[7..8]` select Y and its stride. Y aliases the destination.
+- `0x12` clears ActSRAM. `0xF3` applies a piecewise linear table. `0x08/48/68` multiply with different plane counts. The P2-15 sequence adds with `0xE0`, runs VEC `0x30` and finishes with `0xE8`. [W5b2 and W5c](char-suite/w5-format.md#e0-and-e8) constrain the E0 recurrence and final bias. W5d confirms E8 products within its measured gain and shift ranges. General row normalization remains open.
 
 ## Native payload formats
 
@@ -159,15 +159,17 @@ Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte str
 | `+0x140 .. +0x1BF` | `5..6` | 16-bit unsigned normalized Q0.16 negative multiplier (`[32768..65535]`, planar `lo[64]`, `hi[64]`) |
 | `+0x1C0 .. +0x1DF` | `7` (`[448..479]`) | Packed 4-bit per-channel relative shift nibbles (`0..15`): byte `448 + lane / 2` stores `(odd_nib << 4) \| even_nib` |
 | `+0x1E0 .. +0x1EF` | `7` (`[480..495]`) | Zero for standard linear/ReLU; packed 2-bit per-channel LUT selector (`0..3`) for 64 channels when bit 7 of `byte[496]` is set |
-| `+0x1F0` (`496`) | `7` (`byte[496]`) | Per-tile hardware base shift `base_shift_hw = blk_min_sh + 23` (`ARIES_POST_MAC_SHIFT_OFFSET = 23`), OR'd with `0x80` to enable inline PWL LUT (`bytes[497..511]` are zero) |
+| `+0x1F0` (`496`) | `7` (`byte[496]`) | Bits 5–0 carry the hardware base shift used by the native shift calculation. Bit 6 is ignored by that calculation. Bit 7 enables the inline PWL LUT (`bytes[497..511]` are zero) |
 | `+0x200 .. +0x27F` | `8..9` (optional) | Inline 4 x 16 piecewise-linear activation LUT (`128 B`, enabled with `MAC_EXEC fl=0x03` and `byte[496] \| 0x80`). Each 16-bit LE entry encodes `(y0_q2 << 6) \| (slope & 0x3F)`, indexed by `idx = ((x_i8 as u8) >> 4) & 0xF` (`0..7` positive, `8..15` negative); hardware interpolates in Q2 and rounds halves toward +infinity (`(y_q2 + 2) >> 2`, confirmed by `p2_02`) |
 
-Silicon-confirmed effective post-MAC scaling equation:
+Select the multiplier by the sign after adding the signed i24 bias. Let `P` be that biased accumulator times the selected unsigned gain. Apply the lane nibble before flooring the shift at zero, then wrap the count to six bits.
 
 ```text
-eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)
-          = (mult_u16 / 65536) * 2^-(byte[496] + nib - 23)
+d = 7 (O8) or 15 (O16)
+exp = max(0, (byte[496] & 63) + nib - d) & 63
 ```
+
+For `exp = 0` the shifted value equals `P`. For `1 <= exp <= 48` the value is `(P + 2^(exp-1)) >> exp`, with ties toward positive infinity. For shifts 49–63 the value is −1 when `P` is negative and bit `exp-17` of `P` is clear, and zero otherwise. Apply the output clamp after shifting.
 
 Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 22` (`32768 * 2^-(22 + 0 - 7) = 32768 * 2^-15 = 1.0`). When per-channel shift exponents within a 64-OC tile span more than `15`, `encode_post_mac_params_per_channel()` clamps `nib` to `15` and rescales `mult_u16` downward by `2^(blk_min_sh + nib - raw_shift)` so extreme channels do not saturate shift encoding.
 
@@ -175,9 +177,9 @@ Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 
 
 Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 
-- Depthwise Conv2D (`VEC fl=0x80`, silicon-confirmed by `p2_09` 256/256 exact): `512 B` post-MAC parameter stripes (or `640 B` with 128 B inline PWL LUT for SiLU DWConv) followed immediately by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights.
-- 17-line nonlinear records (`VEC fl=0x30`, `SFU fl=0xF3`): `1,088 B` (`17 x 64 B`) observed in `Qwen2.5-0.5B`: lines `+0..+15` store 64-lane-replicated scalar polynomial/piecewise fixed-point coefficients (`+14/+15` hold 16-bit multiplier), and line `+16` holds Stripe-7 (`b[0..31]` shift nibbles, `b[48] = base_shift_hw`).
-- 8-line / 9-line SFU records (`SFU fl=0x08`, `fl=0x48`): `512 B` / `576 B` with `regs[0]` pointing at Stripe-7 (`b[48] = base_shift_hw`) and per-channel multipliers at lines `+4/+6` (`0x08`) or `+5/+7` (`0x48`).
+- P2-09 depthwise Conv2D (`VEC fl=0x18`, 256/256 exact) uses 512 bytes of post-MAC parameters followed by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights. Inline PWL adds 128 bytes before the taps.
+- SFU headers start at H (`regs[0]`). Byte 48 gives the base shift. F3 uses H+11…H+16 for 128 packed 24-bit PWL entries. The P2-11 VEC `0x30` load covers four lines. Its general transfer function remains open.
+- Binary SFU offsets follow H, followed by bias and two little-endian gains. For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
 
 ### `0xFF14` IMEM bootstrap, engine priming, and `Global4` / `Global8` gang-dispatch
 
@@ -213,8 +215,7 @@ Hardware 16-bit input activations (`A16`) and 16-bit post-MAC outputs (`O16`) ma
 
 - Encoding (`PL_HL_S8S8`): each 64-channel tile occupies `128 B` as two planar 64-byte signed slices (`bytes[0..64] = hi_s8`, `bytes[64..128] = lo_s8`, both two's-complement `i8`). Each channel decodes as `V = 256 * hi_s8 + lo_s8` over `[-32768, +32639]` (`-32768 = (-128, 0)`, `+32639 = (+127, +127)`). Encoding clamps `V` to `[-32768, +32639]`, sets `hi = ((V + 128) >> 8) as i8`, and `lo = (V - 256 * hi) as i8`. Both `A16` inputs and `O16` outputs share this layout.
 - Control registers (`M = 1` GEMM): `regs[0]` ORs `0x2000` (`A16` input) and `0x1000` (`O16` output) with the 64-byte parameter line offset; `r63 = (out_is_16 ? 0x0001_0000 : 0) | (in_is_16 ? 1 : 0)`; `regs[9] = 0` for `A8`, `0x0000_0080` for single-tile `A16` (`K = 64`, `SRAM_ACT_1A`), and `0x0001_0080` for dual-bank `A16` (`K >= 128`, `SRAM_ACT_2A` / `SRAM_ACT_2B`, `regs[2] = 2 * bank_tiles - 1`).
-- Post-MAC scaling and accumulator limits: `A16` enters the MAC directly (`d_in = 0`); `O16` adds `d_out = +8` to `0xFF44` `byte[496]` (`exp = byte[496] + nib - 15`, unity at `byte[496] = 30`). The accumulator saturates at signed 30-bit bounds `[-2^29, 2^29 - 1]` without wraparound, and `mult_pos` / `mult_neg` selection runs after adding the signed 24-bit bias.
-- For `exp > 0`, both the O8 and O16 `0xFF44` post-MAC stages use two's-complement round-half-up toward `+infinity` (`(acc * mult + 2^(exp-1)) >> exp`, so `[-1, -3, 1, 3] / 2 -> [0, -1, 1, 2]`). `AriesVm` and runtime `CpuSim` follow this silicon rule (an explicit compatibility exception on exact negative `.5` O8 ties relative to pre-G2 magnitude-first simulator rounding). For `exp <= 0` the hardware shifts right only, so a lane with a negative exponent gets no scale: the product goes straight to the clamp. The simulator does the same, and `mxcc validate` warns about active O16 lanes below 0. End-to-end LLM simulation matches live MLA100 silicon at 0 ULP on matching Linux x86-64 hosts (`glibc`); cross-OS hosts such as macOS arm64 differ by 1-ULP platform `libm` transcendentals (`expf`, `tanhf`).
+- Post-MAC scaling and accumulator limits. A16 enters the MAC directly. O16 uses `d = 15` in the FF44 shift above, with unity at `byte[496] = 30` and gain 32768. The accumulator saturates at signed 30-bit bounds `[-2^29, 2^29 - 1]`, and gain selection follows the signed 24-bit bias addition. `mxcc validate` warns about active O16 lanes whose exponent is below 0; those lanes get no scale.
 - `M = 1` decode latency: `256x256` W8/W4 runs in `51 us` (A8) vs `51-52 us` (`A16->O16`), and `1024x1024` W4 runs in `71 us` (A8) vs `72 us` (`A16->O16`).
 
 ### `0x8003` tensor boundary format
@@ -233,8 +234,8 @@ Relocation tables patch 64-bit instruction words at `byte_offset = word_index * 
 
 Parts of the ARIES ISA not yet reduced to bit-exact compiler formulas:
 
-1. Exact `0xFF48` polynomial coefficient scaling for `VEC fl=0x30` and `SFU fl=0x08/0x48/0x68/0xE0/0xE8/0xF3`: all 6 SFU modes and `VEC fl=0x30` execute cleanly without hanging on live silicon, and their 17-line / 8-line / 9-line `0xFF48` record structures are mapped, while exact polynomial/piecewise coefficient formulas for on-NPU `RMSNorm`, `Softmax`, `SiLU`, and `GELU` remain open.
-2. `fl=0x08` upsample (`p2_05b`) and `regs[6] = 0xC000` (`p2_03e`): stride-2 `MAC_EXEC` (`p2_05a`, `regs[1] = W_in, regs[2] = H_in`, `4x4 -> 2x2`) is confirmed `256/256` exact on silicon; exact tap mapping of `fl=0x08` and weight unpacking of `bits[15:14] = 11` (`0xC000`) are still under investigation.
+1. The general VEC `0x30` transfer, E8 outside the measured ranges, and their relationship to normalization. [W5d](char-suite/w5-format.md#data-only-follow-up-on-clean-streams) tests E8 arithmetic and single-lane bias changes on the W5b2 pipeline with both gains inside the LUT load.
+2. Upsample and resident MAC descriptors beyond the W1 geometries. W5b2 locates all C000/E000 rows for P2-03e. P2-05b uses horizontal taps 1 then 0 and two retained input rows.
 3. Multi-row (`M > 1`) batched `A16`/`O16` prefill scheduling on `MAC_EXEC`: `M = 1` single-tile and dual-bank `A16`/`O16` decode paths are proven bit-exact and supported in `mxcc`, while multi-row `M > 1` `A16` stride schedules are not yet probed.
 4. `0x54` / `0x56` `PARAM_CFG` and `0x30` / `0x32` `LOOP_AGEN`: full sub-opcode and register maps are not yet established.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for `mxcc` emission.

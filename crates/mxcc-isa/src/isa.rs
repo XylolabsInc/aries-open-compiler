@@ -283,6 +283,12 @@ impl Instruction {
         Self::new(hi, lo)
     }
 
+    /// Six-bit address selector of an `SRAM_08` word. The other low bits of
+    /// `hi` belong to the adjacent zero-register selector.
+    pub const fn sram_region_address_register(self) -> usize {
+        (((self.hi & 3) << 4) | (self.lo >> 28)) as usize
+    }
+
     /// Encode a `DMA_SYNC` barrier on DMA/sync unit `unit` (`0, 1, 3, 4, 5`).
     pub const fn dma_sync(unit: u8) -> Self {
         Self::new(0x0c00_0000 | (((unit as u32) & 0x7) << 21), 0x0001_0000)

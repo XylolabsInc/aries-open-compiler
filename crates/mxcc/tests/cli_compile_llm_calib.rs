@@ -301,6 +301,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
     let out = Command::new(mxcc_bin())
         .args(["compile-llm", "--model-dir"])
         .arg(&gemma4_dir)
+        .args(["--oc-shards", "16"])
         .args([
             "--bits",
             "8",
@@ -327,6 +328,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
     let out_plain = Command::new(mxcc_bin())
         .args(["compile-llm", "--model-dir"])
         .arg(&llama_dir)
+        .args(["--oc-shards", "4"])
         .args(["--bits", "8", "--lm-head-bits", "8", "-o"])
         .arg(&qwen_plain)
         .output()
@@ -339,6 +341,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
     let out_unused = Command::new(mxcc_bin())
         .args(["compile-llm", "--model-dir"])
         .arg(&llama_dir)
+        .args(["--oc-shards", "4"])
         .args([
             "--bits",
             "8",
@@ -366,6 +369,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
     let out_fused = Command::new(mxcc_bin())
         .args(["compile-llm", "--model-dir"])
         .arg(&llama_dir)
+        .args(["--oc-shards", "4"])
         .args([
             "--bits",
             "8",
@@ -392,6 +396,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
         let out = Command::new(mxcc_bin())
             .args(["compile-llm", "--model-dir"])
             .arg(mdir)
+            .args(["--oc-shards", if tag == "llama" { "4" } else { "16" }])
             .args([
                 "--bits",
                 "8",
@@ -422,6 +427,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
         let out = Command::new(mxcc_bin())
             .args(["compile-llm", "--model-dir"])
             .arg(mdir)
+            .args(["--oc-shards", if tag == "llama" { "4" } else { "16" }])
             .args([
                 "--bits",
                 "8",
@@ -449,6 +455,7 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
         let out = Command::new(mxcc_bin())
             .args(["compile-llm", "--model-dir"])
             .arg(mdir)
+            .args(["--oc-shards", if tag == "llama" { "4" } else { "16" }])
             .args([
                 "--bits",
                 "8",
@@ -484,9 +491,9 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
         let r_uncal = MxqPackReader::parse(&uncal_bytes).expect("parse uncal pack");
         let r_cal = MxqPackReader::parse(&cal_file_bytes).expect("parse cal pack");
         let probe_entry = if tag == "gemma4" {
-            "ple_model_proj.mxq"
+            "ple_model_proj_s0.mxq"
         } else {
-            "layer_00_o_proj.mxq"
+            "layer_00_o_proj_s0.mxq"
         };
         let u_mxq = MxqFile::parse(&r_uncal.read_entry(probe_entry).expect("read uncal entry"))
             .expect("parse uncal mxq");

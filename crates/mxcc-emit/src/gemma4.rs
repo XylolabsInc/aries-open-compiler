@@ -27,11 +27,11 @@ use mxcc_ext::{
     LayerQuantMeta, MxqPackBuilder, MxqPackReader, QuantMethodTag, QuantScheme, TensorLayout,
     XyloArch, XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints, XyloQuant,
 };
-use mxcc_isa::validate_container;
 use mxcc_quant::{
     WeightQuantMethod, quantize_gptq_from_activations, quantize_per_channel_minmax,
     quantize_per_channel_mse,
 };
+use mxcc_sim::validate_container;
 use mxcc_target::{AriesGemmSpec, CoreMode, ProbeManifestEntry, compile_aries_gemm};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -4622,7 +4622,7 @@ mod tests {
             bits: 4,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
-            oc_shards: 2,
+            oc_shards: 16,
             fuse_qkv_mlp: true,
             hadamard_max_block: 0,
             ..Default::default()
@@ -4726,12 +4726,13 @@ mod tests {
                 a16_projs: a16_set,
                 o16_projs: o16_set,
                 core_mode: CoreMode::Single,
-                oc_shards: 1,
+                oc_shards: 16,
                 allow_uncalibrated_a16: in_b == 16 || out_b == 16,
                 ..CompileLlmOptions::default()
             };
             let global8_opts = CompileLlmOptions {
                 core_mode: CoreMode::Global8,
+                oc_shards: 1,
                 ..single_opts.clone()
             };
 
@@ -5165,7 +5166,7 @@ mod tests {
             bits: 8,
             lm_head_bits: 8,
             core_mode: CoreMode::Single,
-            oc_shards: 1,
+            oc_shards: 16,
             weight_method: WeightQuantMethod::MseClip,
             ..CompileLlmOptions::default()
         };

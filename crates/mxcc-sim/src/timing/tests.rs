@@ -1,0 +1,810 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use mxcc_container::{BlobKind, MxqFile};
+use mxcc_isa::{Instruction, decode_stream};
+use mxcc_target::probes_p2::{ProbeScoreboardState, inspect_probe_scoreboard};
+use mxcc_target::{
+    emit_ax31_shape_probes, generate_g2_probe_suite, generate_phase2_wave1_probes,
+    generate_silicon_probe_suite,
+};
+
+use super::*;
+use crate::{AriesVm, LatencyExecMode, SimError, VmConfig};
+
+fn output_bytes(run: &crate::VmRunResult) -> Vec<&[i8]> {
+    run.outputs.iter().map(|o| o.data_i8.as_slice()).collect()
+}
+
+fn probe(
+    name: &str,
+    mxq: &MxqFile,
+    input: &[i8],
+    diagnostic: bool,
+    errors: &mut Vec<String>,
+) -> bool {
+    let boot = mxq.bundles[0]
+        .blobs
+        .iter()
+        .filter(|b| b.kind == BlobKind::Bootstrap)
+        .filter_map(|b| decode_stream(&b.data).ok())
+        .collect::<Vec<_>>();
+    let code = mxq.bundles[0]
+        .blobs
+        .iter()
+        .filter(|b| b.kind == BlobKind::Instructions)
+        .filter_map(|b| decode_stream(&b.data).ok())
+        .collect::<Vec<_>>();
+    let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+    let mut reference = AriesVm::new(VmConfig::default()).unwrap();
+    let mut prog = vm.load_mxq(mxq).unwrap();
+    let mut plain = reference.load_mxq(mxq).unwrap();
+    let cal = Calibration::unit();
+    let mut completed = 0;
+    for cold in [true, false] {
+        let expected = reference.execute_loaded(&mut plain, &[input]);
+        let captured = capture(&mut vm, &mut prog, &[input], &Dispatch::default());
+        let (expected, run, trace) = match (expected, captured) {
+            (Ok(expected), Ok((run, trace))) => (expected, run, trace),
+            (Err(expected), Err(captured)) if diagnostic => {
+                assert_eq!(expected.to_string(), captured.to_string(), "{name}");
+                assert!(
+                    matches!(captured, SimError::UnsupportedSubOp { .. }),
+                    "{name}: {captured}"
+                );
+                for stream in &code {
+                    diagnostic_replay(name, stream, &cal);
+                }
+                break;
+            }
+            (expected, captured) => {
+                errors.push(format!(
+                    "{name} cold={cold}: functional reference={} capture={}",
+                    summarize(expected),
+                    summarize(captured)
+                ));
+                break;
+            }
+        };
+        assert_eq!(
+            output_bytes(&expected),
+            output_bytes(&run),
+            "{name} cold={cold}"
+        );
+        assert_eq!(
+            expected.latency.instructions_retired,
+            run.latency.instructions_retired
+        );
+        completed += 1;
+        for step in trace.cores.iter().flat_map(|core| &core.steps) {
+            if matches!(step.op, Op::Sfu(0x08 | 0x48 | 0x68 | 0xe0 | 0xe8 | 0xf3)) {
+                assert!(
+                    step.spans
+                        .iter()
+                        .any(|span| span.access == Access::Read && span.space == Space::Lut),
+                    "{name}: missing SFU LUT read"
+                );
+                assert!(
+                    step.spans.iter().any(|span| span.access == Access::Write),
+                    "{name}: missing SFU output write"
+                );
+            }
+            if matches!(step.op, Op::Vec(0x30)) {
+                assert!(
+                    step.spans.iter().any(|span| span.access == Access::Write),
+                    "{name}: missing VEC output write"
+                );
+            }
+        }
+        let report = match replay(&trace, &cal) {
+            Ok(report) => report,
+            Err(e) => {
+                errors.push(format!("{name} cold={cold}: {e}"));
+                continue;
+            }
+        };
+        assert_eq!(report.cores.len(), trace.cores.len());
+        let mut affine = cal.clone();
+        affine.unit_cost = false;
+        if let Err(e) = replay(&trace, &affine) {
+            // W5 made these diagnostics functionally runnable, but their
+            // affine cycle costs have not been measured. Unit-cost replay
+            // above still checks trace capture and scoreboard behavior.
+            let uncalibrated = diagnostic
+                && match (&e, name) {
+                    (TimingError::Calibration(message), "p2_05b_mac_upsample_fl08") => {
+                        message == "missing active parameter out.II.post.08"
+                    }
+                    (TimingError::Unsupported(message), "p2_11_vec_elem_fl30") => {
+                        message.starts_with("Vec(48) on VEC")
+                    }
+                    (TimingError::Unsupported(message), "p2_14_sfu_lut_flf3") => {
+                        message.starts_with("Sfu(243) on SFU")
+                    }
+                    (TimingError::Unsupported(message), "p2_15_sfu_norm_fle0_vec30_fle8") => {
+                        message.starts_with("Sfu(224) on SFU")
+                    }
+                    (TimingError::Unsupported(message), "p2_16a_sfu_llm_fl08") => {
+                        message.starts_with("Sfu(8) on SFU")
+                    }
+                    (TimingError::Unsupported(message), "p2_16b_sfu_llm_fl48") => {
+                        message.starts_with("Sfu(72) on SFU")
+                    }
+                    (TimingError::Unsupported(message), "p2_16c_sfu_llm_fl68") => {
+                        message.starts_with("Sfu(104) on SFU")
+                    }
+                    _ => false,
+                };
+            if !uncalibrated {
+                errors.push(format!("{name} cold={cold}: affine device replay {e}"));
+            }
+        }
+        for core in &trace.cores {
+            let full_boot = cold && (core.id.controller() || trace.mode == LatencyExecMode::Single);
+            let prefix = if full_boot { 8 } else { 0 };
+            if full_boot {
+                assert_eq!(
+                    core.steps[..prefix]
+                        .iter()
+                        .map(|s| s.pc / 8)
+                        .collect::<Vec<_>>(),
+                    [0, 8, 1, 2, 3, 4, 5, 6],
+                    "{name}"
+                );
+                assert!(core.steps[prefix].imem_generation > core.steps[0].imem_generation);
+                assert!(boot.iter().any(|stream| {
+                    core.steps[..prefix]
+                        .iter()
+                        .all(|s| word(stream[(s.pc / 8) as usize]) == s.word)
+                }));
+            }
+            let stream = code.iter().find(|s| {
+                core.steps[prefix..].iter().all(|step| {
+                    s.get((step.pc / 8) as usize)
+                        .is_some_and(|i| word(*i) == step.word)
+                })
+            });
+            let Some(stream) = stream else {
+                errors.push(format!(
+                    "{name} {:?}: no matching resident instruction blob",
+                    core.id
+                ));
+                continue;
+            };
+            let mut pcs = Vec::new();
+            let state = inspect_probe_scoreboard(
+                stream,
+                core.steps[prefix].pc as usize / 8,
+                !full_boot,
+                core.id.controller(),
+                |pc, _| pcs.push(pc as u32 * 8),
+            )
+            .unwrap_or_else(|e| panic!("{name} cold={cold} {:?}: {e}", core.id));
+            assert_eq!(
+                pcs,
+                core.steps[prefix..]
+                    .iter()
+                    .map(|s| s.pc)
+                    .collect::<Vec<_>>(),
+                "{name}"
+            );
+            check_leftovers(
+                name,
+                &state,
+                report.cores.iter().find(|c| c.core == core.id).unwrap(),
+            );
+        }
+    }
+    completed == 2
+}
+
+fn summarize<T>(result: Result<T, SimError>) -> String {
+    result.err().map_or("OK".into(), |e| e.to_string())
+}
+
+fn word(i: Instruction) -> u64 {
+    u64::from(i.hi) << 32 | u64::from(i.lo)
+}
+
+#[test]
+fn p1_cold_warm_trace_and_replay() {
+    let mut errors = Vec::new();
+    let mut cases = generate_silicon_probe_suite();
+    cases.extend(emit_ax31_shape_probes());
+    assert_eq!(cases.len(), 17);
+    for p in cases {
+        assert!(probe(&p.name, &p.mxq, &p.input_i8, false, &mut errors));
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn p2_cold_warm_trace_and_replay() {
+    let mut errors = Vec::new();
+    let cases = generate_phase2_wave1_probes();
+    assert_eq!(cases.len(), 30);
+    let mut runnable = 0;
+    for p in cases {
+        runnable += usize::from(probe(
+            &p.probe.name,
+            &p.probe.mxq,
+            &p.probe.input_i8,
+            p.diagnostic,
+            &mut errors,
+        ));
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    assert!(
+        runnable >= 22,
+        "only {runnable} P2 probes completed both runs"
+    );
+    println!("P2 captured and matched untraced cold/warm bytes: {runnable}/30");
+}
+
+#[test]
+fn g2_cold_warm_trace_and_replay() {
+    let mut errors = Vec::new();
+    let cases = generate_g2_probe_suite();
+    assert_eq!(cases.len(), 34);
+    for p in cases {
+        let input: Vec<i8> = p.raw_input.iter().map(|&b| b as i8).collect();
+        assert!(probe(&p.id, &p.mxq, &input, false, &mut errors));
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+fn check_leftovers(name: &str, expected: &ProbeScoreboardState, actual: &CoreReport) {
+    let mut credits = [[0; 16]; 16];
+    for c in &actual.credit_leftovers {
+        credits[usize::from(c.destination)][usize::from(c.producer)] = c.count as i32;
+    }
+    assert_eq!(credits, expected.credits, "{name} {:?}", actual.core);
+    let mut pending: [Vec<_>; 16] = std::array::from_fn(|_| Vec::new());
+    for d in &actual.pending {
+        pending[usize::from(d.channel)].push((d.signal, d.wait));
+    }
+    assert_eq!(pending, expected.pending, "{name}");
+    let mut regions = std::collections::BTreeMap::new();
+    for r in &actual.regions {
+        if r.mask != 0 {
+            *regions.entry(r.mask).or_insert(0) += i32::from(r.consumed_by.is_none());
+        }
+    }
+    assert_eq!(regions, expected.regions, "{name}");
+}
+
+fn bare(id: CoreId, ops: impl IntoIterator<Item = Op>) -> NativeTrace {
+    let mut steps: Vec<_> = ops
+        .into_iter()
+        .enumerate()
+        .map(|(seq, op)| Step {
+            id: StepId { core: id, seq },
+            imem_generation: 0,
+            pc: seq as u32 * 8,
+            word: 0,
+            reads: vec![],
+            writes: vec![],
+            next_pc: Some(seq as u32 * 8 + 8),
+            op,
+            work: Work::None,
+            spans: vec![],
+            traffic: Default::default(),
+        })
+        .collect();
+    steps.last_mut().unwrap().next_pc = None;
+    trace(id, steps, false)
+}
+
+fn trace(id: CoreId, steps: Vec<Step>, precomputed_bootstrap: bool) -> NativeTrace {
+    NativeTrace {
+        dispatch: Dispatch::default(),
+        mode: if id.controller() {
+            LatencyExecMode::Global4
+        } else {
+            LatencyExecMode::Single
+        },
+        cold: precomputed_bootstrap,
+        variant: None,
+        ddr_banks: 4,
+        inputs: vec![],
+        outputs: vec![],
+        cores: vec![CoreTrace {
+            id,
+            steps,
+            precomputed_bootstrap,
+        }],
+    }
+}
+
+fn diagnostic_replay(name: &str, stream: &[Instruction], cal: &Calibration) {
+    let id = CoreId {
+        cluster: 0,
+        core: 0,
+    };
+    for cold in [true, false] {
+        // These probes intentionally hit unimplemented compute flags. Only their
+        // dependency stream is checked, using the old checker's independent scalar path.
+        let mut states = Vec::new();
+        let state = inspect_probe_scoreboard(
+            stream,
+            if cold { 8 } else { 0 },
+            !cold,
+            false,
+            |pc, regs| states.push((pc, *regs)),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let steps = states
+            .iter()
+            .enumerate()
+            .map(|(seq, &(pc, regs))| {
+                let inst = stream[pc];
+                let next = states.get(seq + 1);
+                let (op, reads, writes) = super::decode::decode(
+                    &id.label(),
+                    (pc * 8) as u32,
+                    inst.hi,
+                    inst.lo,
+                    &regs,
+                    false,
+                )
+                .unwrap();
+                let writes = writes
+                    .into_iter()
+                    .map(|index| Register {
+                        index: index as u8,
+                        value: next.map_or(regs[index], |(_, regs)| regs[index]),
+                    })
+                    .collect();
+                Step {
+                    id: StepId { core: id, seq },
+                    pc: (pc * 8) as u32,
+                    word: word(inst),
+                    imem_generation: 0,
+                    reads,
+                    writes,
+                    next_pc: next.map(|(pc, _)| (pc * 8) as u32),
+                    op,
+                    work: Work::None,
+                    spans: Vec::new(),
+                    traffic: Default::default(),
+                }
+            })
+            .collect();
+        let report = replay(&trace(id, steps, cold), cal)
+            .unwrap_or_else(|e| panic!("{name} cold={cold}: {e}"));
+        check_leftovers(name, &state, &report.cores[0]);
+    }
+}
+
+const LOCAL: CoreId = CoreId {
+    cluster: 0,
+    core: 0,
+};
+const GLOBAL: CoreId = CoreId {
+    cluster: 0,
+    core: 4,
+};
+
+fn dep(signal: u16, wait: u16) -> Op {
+    Op::Dependency(Dependency {
+        signal,
+        wait,
+        reset: true,
+        ..Default::default()
+    })
+}
+
+fn sync(unit: u8) -> Op {
+    Op::Dma(crate::dma::DmaDecoded::Sync { unit })
+}
+
+#[test]
+fn pending_reset_append_preserves_identity() {
+    use super::scoreboard::Pending;
+    let mut pending = Pending::default();
+    for (seq, reset) in [false, true, false, false].into_iter().enumerate() {
+        pending.record(
+            StepId { core: LOCAL, seq },
+            Dependency {
+                channel: 9,
+                reset,
+                signal: seq as u16,
+                flags: 0x413,
+                ..Default::default()
+            },
+        );
+    }
+    let lists = pending.drain_mac();
+    assert_eq!(
+        lists[0]
+            .iter()
+            .map(|d| d.origin.unwrap().seq)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert!(lists[1].iter().all(|d| d.origin.is_none()));
+    assert_eq!(lists[0][2].dep.flags, 0x413);
+    assert!(pending.leftovers().is_empty());
+}
+
+#[test]
+fn credit_fanout_exhaustion_and_atomic_exact_region_grant() {
+    use super::scoreboard::Board;
+    let mut board = Board::default();
+    let id = StepId {
+        core: LOCAL,
+        seq: 1,
+    };
+    let grant = Grant {
+        step: id,
+        tick: 7,
+        node: 0,
+    };
+    let region = |mask| Region {
+        channel: 8,
+        slot: 1,
+        zero: 0,
+        mask,
+        address: 64,
+        length: 3,
+        tail: 0x801,
+    };
+    board.publish(6, (1 << 5) | (1 << 8), grant);
+    board.declare(region(0), grant);
+    board.declare(region((1 << 5) | (1 << 8)), grant);
+    let u = Unit::Dma(0);
+    assert_eq!(
+        board.reserve(u, 5, 0xc040, id, 9).unwrap_err().region_mask,
+        Some(32)
+    );
+    assert_eq!(board.leftovers().len(), 2);
+    board.declare(region(32), grant);
+    assert_eq!(board.reserve(u, 5, 0xc040, id, 9).unwrap().len(), 2);
+    assert_eq!(
+        board.reserve(Unit::Dma(3), 8, 0x40, id, 9).unwrap(),
+        [grant]
+    );
+    assert_eq!(board.reserve(u, 5, 0x40, id, 9).unwrap_err().producers, [6]);
+    assert_eq!(board.declarations[0].consumed_at, None);
+    assert_eq!(board.declarations[2].consumed_at, Some(9));
+    assert!(board.reserve(Unit::MacOut, 2, 3, id, 9).is_ok());
+}
+
+#[test]
+fn captured_dynamic_operand_survives_later_scalar_write() {
+    let mov = Op::Scalar {
+        opcode: 0x20,
+        sub: 0,
+    };
+    let mut t = bare(
+        LOCAL,
+        [
+            mov,
+            mov,
+            dep(0, 0x40),
+            sync(0),
+            mov,
+            dep(1 << 5, 0),
+            sync(1),
+            Op::Halt,
+        ],
+    );
+    let steps = &mut t.cores[0].steps;
+    steps[0].writes.push(Register {
+        index: 46,
+        value: 0,
+    });
+    steps[1].writes.push(Register {
+        index: 47,
+        value: 0x40,
+    });
+    let ins = Instruction::dyn_dep(false, 0, 46, 47);
+    let mut regs = [0; 64];
+    regs[47] = 0x40;
+    let (op, reads, _) = super::decode::decode("local", 16, ins.hi, ins.lo, &regs, false).unwrap();
+    steps[2].op = op;
+    steps[2].reads = reads;
+    steps[4].writes.push(Register {
+        index: 47,
+        value: 1 << 3,
+    });
+    let report = replay(&t, &Calibration::unit()).unwrap();
+    let consumer = report
+        .events
+        .iter()
+        .find(|e| e.step.seq == 3 && e.unit == Unit::Dma(0))
+        .unwrap();
+    assert_eq!(consumer.credit_sources[0].step.seq, 6);
+    assert!(consumer.start > consumer.issue);
+    assert_eq!(consumer.descriptor.unwrap().seq, 2);
+}
+
+#[test]
+fn full_fence_cannot_fetch_future_credit_producer() {
+    let t = bare(
+        LOCAL,
+        [
+            dep(0, 0x40),
+            sync(0),
+            Op::Fence,
+            dep(0x20, 0),
+            sync(1),
+            Op::Halt,
+        ],
+    );
+    let TimingError::Deadlock(graph) = replay(&t, &Calibration::unit()).unwrap_err() else {
+        panic!()
+    };
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.pc == 8 && n.missing.producers == [6] && n.waiting == 1)
+    );
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.pc == 16 && n.reason == Stall::Fence)
+    );
+    assert!(graph.nodes.iter().all(|n| n.pc <= 16));
+}
+
+#[test]
+fn both_boot_seeds_are_opt_in() {
+    for (id, wait, unit) in [(LOCAL, 0x40, 1), (GLOBAL, 1, 0)] {
+        let mut t = bare(id, [dep(0, wait), sync(unit), Op::Halt]);
+        let cal = Calibration::unit();
+        assert!(matches!(replay(&t, &cal), Err(TimingError::Deadlock(_))));
+        t.cold = true;
+        t.cores[0].precomputed_bootstrap = true;
+        assert!(
+            replay(&t, &cal).unwrap().cores[0]
+                .credit_leftovers
+                .is_empty()
+        );
+        t.cold = false;
+        assert!(matches!(replay(&t, &cal), Err(TimingError::Trace(_))));
+    }
+}
+
+#[test]
+fn waiting_depth_is_independent_of_active_slots() {
+    let mut cal = Calibration::unit();
+    cal.unit_cost = false;
+    cal.estimate("prime_sfu", 9.0);
+    cal.test_limits(1, 1);
+    let t = bare(
+        LOCAL,
+        [Op::Sfu(0x10), Op::Sfu(0x10), Op::Sfu(0x10), Op::Halt],
+    );
+    let report = replay(&t, &cal).unwrap();
+    assert!(report.cores[0].stalls[&Stall::FifoFull] > 0);
+    assert_eq!(report.cores[0].unit_busy_cycles["SFU"], 27);
+    cal.test_limits(1, 3);
+    let pipelined = replay(&t, &cal).unwrap();
+    assert!(!pipelined.cores[0].stalls.contains_key(&Stall::FifoFull));
+    assert_eq!(pipelined.cores[0].unit_busy_cycles["SFU"], 11);
+}
+
+fn vec_step() -> Work {
+    Work::Vec {
+        pixels: 1,
+        taps: 1,
+        visits: 1,
+        scattered_rows: 0,
+        pwl: false,
+    }
+}
+
+#[test]
+fn initiation_interval_and_latency_are_independent() {
+    let mut cal = Calibration::unit();
+    cal.unit_cost = false;
+    for (x, overhead) in [("II", 2.0), ("L", 6.0)] {
+        for (term, v) in [("v0", overhead), ("pixel", 0.0), ("tap", 0.0)] {
+            cal.estimate(&format!("vec.{x}.{term}.00"), v);
+        }
+    }
+    for chained in [false, true] {
+        let mut program = Vec::new();
+        let m = 4;
+        for i in 0..m {
+            if chained {
+                program.push(dep(8, if i == 0 { 0 } else { 8 }));
+            }
+            program.push(Op::Vec(0));
+        }
+        program.push(Op::Halt);
+        let mut t = bare(LOCAL, program);
+        for s in &mut t.cores[0].steps {
+            if s.op == Op::Vec(0) {
+                s.work = vec_step();
+            }
+        }
+        let r = replay(&t, &cal).unwrap();
+        let starts = r
+            .events
+            .iter()
+            .filter(|s| s.unit == Unit::Vec)
+            .collect::<Vec<_>>();
+        let duration = starts.last().unwrap().completion - starts[0].start;
+        assert_eq!(duration, if chained { m * 6 } else { 6 + (m - 1) * 2 });
+    }
+}
+
+#[test]
+fn strict_war_requires_a_causal_edge_and_honors_stride_holes() {
+    let mut t = bare(LOCAL, [Op::Vec(0), Op::Sfu(0x10), Op::Halt]);
+    let span = |access, bytes| Span {
+        access,
+        space: Space::Act(0),
+        owner: Owner::Core(LOCAL),
+        bytes,
+        version: None,
+    };
+    t.cores[0].steps[0].work = vec_step();
+    t.cores[0].steps[0].spans = vec![span(Access::Read, 0..64), span(Access::Read, 128..192)];
+    t.cores[0].steps[1].spans = vec![span(Access::Write, 64..128)];
+    let mut cal = Calibration::unit();
+    cal.hazard = HazardMode::Strict;
+    assert!(replay(&t, &cal).is_ok());
+    t.cores[0].steps[1].spans[0].bytes = 32..96;
+    let TimingError::Unverified(c) = replay(&t, &cal).unwrap_err() else {
+        panic!()
+    };
+    assert_eq!(c.kind, HazardKind::War);
+    assert_eq!((c.earlier_pc, c.later_pc, c.bytes.clone()), (0, 8, 32..64));
+    cal.unit_cost = false;
+    cal.estimate("vec.L.v0.00", 10.0);
+    cal.hazard = HazardMode::Exploratory;
+    let r = replay(&t, &cal).unwrap();
+    assert!(r.added_cycles > 0);
+    assert_eq!(r.conflicts.len(), 1);
+}
+
+#[test]
+fn calibration_rejects_invalid_schema_parameters_and_identity() {
+    let json = include_bytes!("calibration/unit.json");
+    let platform = Platform::mla100_fw128();
+    let base: serde_json::Value = serde_json::from_slice(json).unwrap();
+    let reject = |edit: fn(&mut serde_json::Value)| {
+        let mut v = base.clone();
+        edit(&mut v);
+        assert!(
+            load(&serde_json::to_vec(&v).unwrap(), &platform).is_err(),
+            "{v}"
+        );
+    };
+    assert!(load(json, &platform).is_ok());
+    assert!(
+        load(
+            include_bytes!("calibration/mla100_fw128_seed.json"),
+            &platform
+        )
+        .is_ok()
+    );
+    reject(|v| {
+        v["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mac.L.rk.W8.A16.O16");
+    });
+    reject(|v| v["params"]["unknown"] = v["params"]["stall"].clone());
+    reject(|v| v["params"]["stall"]["range"] = serde_json::json!([2, 1]));
+    reject(|v| v["params"]["stall"]["estimate"] = serde_json::Value::Null);
+    reject(|v| v["params"]["stall"]["status"] = "fitted".into());
+    reject(|v| {
+        v["params"]["stall"]
+            .as_object_mut()
+            .unwrap()
+            .remove("estimate");
+    });
+    reject(|v| v["params"]["ddr.chip.read"]["range"] = serde_json::json!([0, 2]));
+    reject(|v| v["platform"]["firmware"] = "other".into());
+    reject(|v| v["policy"]["completion"] = "quantized_halt".into());
+    let nonfinite =
+        std::str::from_utf8(json)
+            .unwrap()
+            .replacen("\"estimate\": 1,", "\"estimate\": 1e999,", 1);
+    assert!(load(nonfinite.as_bytes(), &platform).is_err());
+    let mut finite: serde_json::Value =
+        serde_json::from_slice(include_bytes!("calibration/mla100_fw128_seed.json")).unwrap();
+    finite["params"]["Q.u0"]["range"] = serde_json::json!([1.2, 256]);
+    assert!(load(&serde_json::to_vec(&finite).unwrap(), &platform).is_err());
+}
+
+#[test]
+fn mac_tile_terms_and_final_output_are_independent_of_dep_flags() {
+    use super::cost::{Part, cost};
+    use crate::MacWeightFormat;
+    let mut cal = Calibration::unit();
+    cal.unit_cost = false;
+    let mut program = bare(LOCAL, [Op::Mac(0), Op::Halt]);
+    let step = &mut program.cores[0].steps[0];
+    let work = |tiles, final_pass| Work::Mac {
+        format: MacWeightFormat::W8,
+        a16: true,
+        o16: true,
+        first: true,
+        final_pass,
+        tiles,
+        rows: 4,
+        visits: 4 * tiles,
+    };
+    step.work = work(1, false);
+    let one = cost(step, Unit::Mac0, Part::Mac, &cal).unwrap();
+    let partial = cost(step, Unit::MacOut, Part::Out, &cal).unwrap();
+    step.work = work(4, true);
+    let four = cost(step, Unit::Mac0, Part::Mac, &cal).unwrap();
+    let final_cost = cost(step, Unit::MacOut, Part::Out, &cal).unwrap();
+    assert_eq!(four.latency - one.latency, 3 * (1 + 4));
+    assert!(final_cost.latency > partial.latency);
+}
+
+#[test]
+fn report_and_perfetto_order_are_repeatable() {
+    let mut cal = Calibration::unit();
+    cal.unit_cost = false;
+    cal.estimate("prime_sfu", 8.0);
+    cal.set_clock_mhz(1250.0).unwrap();
+    let t = bare(LOCAL, [Op::Sfu(0x10), Op::Sfu(0x10), Op::Fence, Op::Halt]);
+    let r = replay(&t, &cal).unwrap();
+    let again = replay(&t, &cal).unwrap();
+    assert_eq!(r.ns, Some(r.cycles as f64 * 0.8));
+    assert_eq!(
+        serde_json::to_vec(&r).unwrap(),
+        serde_json::to_vec(&again).unwrap()
+    );
+    cal.completion = Some(CompletionModel {
+        phase_ns: 11_000.0,
+        period_ns: 10_500.0,
+        threshold_ns: 4000.0,
+    });
+    let quantized = replay(&t, &cal).unwrap();
+    assert_eq!(quantized.cycles, r.cycles);
+    assert_eq!(quantized.ns, r.ns);
+    assert_eq!(quantized.driver_completion_ns, Some(11_000.0));
+    let mut out = Vec::new();
+    write_perfetto(&mut out, &[&r]).unwrap();
+    let mut test = Vec::new();
+    write_perfetto(&mut test, &[&again]).unwrap();
+    assert_eq!(out, test);
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let sfu: Vec<_> = json["traceEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["cat"] == "SFU")
+        .collect();
+    assert_eq!(sfu.len(), 2);
+    assert_ne!(sfu[0]["tid"], sfu[1]["tid"]);
+}
+
+#[test]
+fn token_only_mac_diagnostic_classifies_unsatisfied_join() {
+    let mac = |channel, signal, wait| {
+        Op::Dependency(Dependency {
+            channel,
+            signal,
+            wait,
+            reset: true,
+            ..Default::default()
+        })
+    };
+    let trace = bare(
+        LOCAL,
+        [
+            mac(9, 0x40, 0),
+            mac(5, 0, 0x40),
+            Op::Mac(0x20),
+            dep(2, 1),
+            sync(1),
+            Op::Halt,
+        ],
+    );
+    assert!(matches!(
+        replay(&trace, &Calibration::unit()),
+        Err(TimingError::MacMapping(_))
+    ));
+}

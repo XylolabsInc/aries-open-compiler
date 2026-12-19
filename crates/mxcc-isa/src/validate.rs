@@ -612,9 +612,7 @@ fn validate_isa_blob(
     //      r54 == 0x0060_0040 and u=4+u=1 barrier (0x0240) on body Param SRAM loads, rejects
     //      direct 0x0140 DEP on DMA_2D, and requires complete CTRL_70 weight fences.
     if !is_bootstrap {
-        let is_gctrl = insts
-            .iter()
-            .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801);
+        let is_gctrl = crate::silicon::is_controller(&insts);
         let is_glocal = !is_gctrl && insts.iter().any(|w| w.major_opcode() == 0x70);
 
         if !is_gctrl && !is_glocal {
@@ -1537,7 +1535,8 @@ fn output_shape_is_o16(b: &mxcc_container::Bundle) -> bool {
     })
 }
 
-/// Validate an entire parsed `.MXQ` container before runtime loading or silicon execution.
+/// Check container structure, relocations, ISA layout and the O16 parameter limits only.
+/// Use `mxcc_sim::validate_container` for runnable binaries to enforce MLA100 rules 1–5.
 pub fn validate_container(file: &MxqFile) -> ValidationReport {
     let mut report = ValidationReport::default();
     // `@MMA["mxcc_sim"].out_act_bits` marks a 16-bit-output (O16) subgraph; without it, a
@@ -1665,6 +1664,15 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                 }
             }
             TailSection::V8InbIvg { inb, ivg } => {
+                for &idx in &isa_blob_indices {
+                    validate_isa_blob(
+                        &b.blobs[idx],
+                        None,
+                        has_params_blob,
+                        &format!("{btag}.@BIN[{idx}]"),
+                        &mut report,
+                    );
+                }
                 for (ii, entry) in inb.iter().enumerate() {
                     check_locs(
                         &entry.blob.locs,
@@ -2130,5 +2138,107 @@ mod tests {
             "expected post-init 4096B param error, got {:?}",
             rep.findings
         );
+    }
+}
+
+pub use crate::silicon::{
+    SRAM_REGION_MIN_ALIGN, dma_sync_u0_in_counted_loop, fence_in_counted_loop,
+    find_sub_line_strided_dmas, find_unaligned_sram_regions, find_unprecedented_sram_regions,
+    is_dma_sync_u0, sram_region_precedented, sub_line_strided,
+};
+
+#[cfg(test)]
+mod fence_loop_tests {
+    use super::fence_in_counted_loop;
+    use crate::Instruction;
+
+    fn w(hi: u32, lo: u32) -> Instruction {
+        Instruction { lo, hi }
+    }
+
+    #[test]
+    fn flags_fence_inside_counted_loop_only() {
+        // MOVI r10,0; FENCE; ADDI r10,r10,1; BLT r10<r11 -> word 1 (byte 8)
+        let looped = [
+            w(0x2000_000a, 0),
+            w(0x6c00_0000, 0),
+            w(0x4800_028a, 1),
+            Instruction::branch_eq(10, 1, 8),
+            w(0x7c00_0000, 0),
+        ];
+        assert_eq!(fence_in_counted_loop(&looped), Some((1, 3, 1)));
+        // FF14-style trampoline: FENCE then an unconditional BRANCH back to byte 8.
+        let boot = [
+            w(0x6800_0000, 0x40),
+            w(0x2000_0008, 0),
+            w(0x6c00_0000, 0),
+            w(0x6800_0000, 8),
+        ];
+        assert_eq!(fence_in_counted_loop(&boot), None);
+        // FENCE after the loop: fine.
+        let after = [
+            w(0x2000_000a, 0),
+            w(0x4800_028a, 1),
+            Instruction::branch_eq(10, 1, 8),
+            w(0x6c00_0000, 0),
+        ];
+        assert_eq!(fence_in_counted_loop(&after), None);
+        // The same loop with a u0 DMA_SYNC in the body; a u1 sync is not flagged.
+        use super::dma_sync_u0_in_counted_loop;
+        let synced = [
+            w(0x2000_000a, 0),
+            w(0x0c00_0000, 0x0001_0000),
+            w(0x4800_028a, 1),
+            Instruction::branch_eq(10, 1, 8),
+            w(0x7c00_0000, 0),
+        ];
+        assert_eq!(dma_sync_u0_in_counted_loop(&synced), Some((1, 3, 1)));
+        let u1 = [
+            w(0x2000_000a, 0),
+            w(0x0c20_0000, 0x0001_0000),
+            w(0x4800_028a, 1),
+            Instruction::branch_eq(10, 1, 8),
+            w(0x7c00_0000, 0),
+        ];
+        assert_eq!(dma_sync_u0_in_counted_loop(&u1), None);
+    }
+
+    #[test]
+    fn flags_sub_line_strided_transfers_only() {
+        use super::{find_sub_line_strided_dmas, sub_line_strided};
+        assert!(sub_line_strided(32, 2, 32, 64));
+        assert!(sub_line_strided(32, 2, 64, 32));
+        assert!(!sub_line_strided(32, 2, 32, 32));
+        assert!(!sub_line_strided(32, 1, 32, 64));
+        assert!(!sub_line_strided(64, 4, 64, 128));
+        // MOVI r10=32 (len), r11=64 (dst stride), r12=2 (lines), r13=32 (src stride); then a u=5
+        // DMA_2D with src_stride r13, len r10, lines r12 (hi&7 = 1, lo>>29 = 4), dst_stride r11.
+        let dma_hi = 0x0c00_0000 | (5 << 21) | (13 << 9) | (10 << 3) | 1;
+        let dma_lo = (4 << 29) | (11 << 17);
+        let words = [
+            w(0x2000_000a, 32),
+            w(0x2000_000b, 64),
+            w(0x2000_000c, 2),
+            w(0x2000_000d, 32),
+            w(dma_hi, dma_lo),
+        ];
+        assert_eq!(find_sub_line_strided_dmas(&words), vec![4]);
+    }
+
+    #[test]
+    fn flags_sram_regions_below_4k_alignment() {
+        use super::find_unaligned_sram_regions;
+        use crate::Instruction;
+        // MOVI r28 = 0x0020_0040, then SRAM_08 ch=3 with the address in r28 and the length in r36.
+        let region = Instruction::sram_region(3, 0, 0, 0, 28, 36);
+        let moved = [w(0x2000_001c, 0x0020_0040), region];
+        assert_eq!(find_unaligned_sram_regions(&moved), vec![1]);
+        let slot = [w(0x2000_001c, 0x0020_1000), region];
+        assert!(find_unaligned_sram_regions(&slot).is_empty());
+        use super::{find_unprecedented_sram_regions, sram_region_precedented};
+        assert_eq!(find_unprecedented_sram_regions(&slot), vec![1]);
+        assert!(sram_region_precedented(3, 0x0010_1000));
+        assert!(!sram_region_precedented(5, 0x0010_1000));
+        assert!(sram_region_precedented(5, 0x0020_0000));
     }
 }

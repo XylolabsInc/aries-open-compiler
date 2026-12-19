@@ -108,7 +108,7 @@ fn global4_loc(npu_addr: u64) -> TargetLoc {
 
 /// Emit standard single-core prologue with optional `0xFF44` param load AND optional `0xFF48` LUT
 /// load into `SRAM_LUT_BASE` (`0x00a0_0000`), matching `YOLOv10s`/`Qwen2.5` cold-start order.
-fn emit_probe_prologue_with_lut(
+pub(crate) fn emit_probe_prologue_with_lut(
     insts: &mut Vec<Instruction>,
     patches: &mut PatchBuilder,
     params_ref: Option<(u64, usize)>,
@@ -3600,6 +3600,25 @@ pub fn verify_probe_scoreboard(
     is_reentry: bool,
     is_global: bool,
 ) -> std::result::Result<usize, String> {
+    inspect_probe_scoreboard(insts, start_wi, is_reentry, is_global, |_, _| {})
+        .map(|state| state.steps)
+}
+
+/// Terminal scoreboard state for differential tests and diagnostics.
+pub struct ProbeScoreboardState {
+    pub steps: usize,
+    pub credits: [[i32; 16]; 16],
+    pub regions: std::collections::BTreeMap<u32, i32>,
+    pub pending: [Vec<(u16, u16)>; 16],
+}
+
+pub fn inspect_probe_scoreboard(
+    insts: &[Instruction],
+    start_wi: usize,
+    is_reentry: bool,
+    is_global: bool,
+    mut observe: impl FnMut(usize, &[u32; 64]),
+) -> std::result::Result<ProbeScoreboardState, String> {
     use std::collections::{BTreeMap, VecDeque};
 
     let mut r = [0u32; 64];
@@ -3679,6 +3698,7 @@ pub fn verify_probe_scoreboard(
     let max_steps = 100_000usize;
     while pc < insts.len() && steps < max_steps {
         steps += 1;
+        observe(pc, &r);
         let ins = insts[pc];
         let hi = ins.hi;
         let lo = ins.lo;
@@ -3704,7 +3724,12 @@ pub fn verify_probe_scoreboard(
                         stuck.len()
                     ));
                 }
-                return Ok(steps);
+                return Ok(ProbeScoreboardState {
+                    steps,
+                    credits: tokens,
+                    regions: sram08,
+                    pending,
+                });
             }
             0x6c => {
                 drain_ready(&mut fifos, &mut tokens, &mut sram08);
@@ -4305,7 +4330,8 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mxcc_isa::{decode_stream, validate_container};
+    use mxcc_isa::decode_stream;
+    use mxcc_sim::validate_container;
 
     #[test]
     fn phase2_wave1_probes_fit_under_32kib_roundtrip_and_pass_scoreboard() {

@@ -22,6 +22,7 @@ pub mod latency;
 pub mod numerics;
 pub mod plan;
 pub mod sram;
+pub mod timing;
 pub mod vm;
 
 use thiserror::Error;
@@ -45,6 +46,26 @@ pub use plan::{
 pub use vm::{
     AriesVm, LoadedProgram, VmConfig, VmMode, VmOutputTensor, VmRunResult, checked_tensor_len,
 };
+
+/// Validate a container structurally and apply MLA100 rules 1–5 to runnable ISA streams.
+/// Host-reference containers retain structural validation because the VM cannot dispatch them.
+pub fn validate_container(mxq: &mxcc_container::MxqFile) -> mxcc_isa::ValidationReport {
+    use mxcc_isa::{Finding, Severity};
+
+    let mut report = mxcc_isa::validate_container(mxq);
+    if !AriesVm::is_host_reference_only(mxq) {
+        for (bi, bundle) in mxq.bundles.iter().enumerate() {
+            vm::rule5::inspect_bundle(bundle, None, |location, message| {
+                report.findings.push(Finding {
+                    severity: Severity::Error,
+                    location: format!("bundle[{bi}].{location}"),
+                    message,
+                });
+            });
+        }
+    }
+    report
+}
 
 /// Structured errors returned by `mxcc-sim` (unknown opcodes and malformed descriptors fail loudly).
 #[derive(Debug, Error)]
@@ -82,6 +103,8 @@ pub enum SimError {
     DdrOutOfBounds { addr: u64, len: usize, banks: usize },
     #[error("invalid SRAM access on {core} at 0x{addr:08x} (len={len})")]
     InvalidSramAddress { core: String, addr: u32, len: usize },
+    #[error("read of unresolved VEC 0x30 result on {core} at 0x{addr:08x}")]
+    UnresolvedVecResult { core: String, addr: u32 },
     #[error("unaligned or out-of-range PC 0x{pc:08x} on {core}")]
     InvalidPc { core: String, pc: u32 },
     #[error("executed zero-padding word (0x00000000_00000000) on {core} at pc=0x{pc:08x}")]

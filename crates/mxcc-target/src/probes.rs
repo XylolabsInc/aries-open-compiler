@@ -2014,7 +2014,7 @@ pub fn emit_ax31_shape_probes() -> Vec<GeneratedProbe> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mxcc_isa::validate_container;
+    use mxcc_sim::validate_container;
 
     #[test]
     fn silicon_probe_suite_passes_single_mxqv7_compliance_validation() {

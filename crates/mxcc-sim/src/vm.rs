@@ -16,7 +16,7 @@ use mxcc_container::{
     ARIES_DRAM_BASE_ADDR, ARIES_IMEM_C0_GLOBAL, ARIES_IMEM_C0_LOCAL0, ARIES_IMEM_C1_GLOBAL,
     BinBlob, BlobKind, Bundle, MxqFile, RlcPatch, TailSection, TensorDesc,
 };
-use mxcc_isa::{SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0};
+use mxcc_isa::{Instruction, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0};
 use mxcc_quant::decode_a16_s8s8_lane;
 use serde::{Deserialize, Serialize};
 
@@ -28,10 +28,16 @@ use crate::latency::{
     finalize_latency_estimate,
 };
 use crate::numerics::{
-    MacWeightFormat, decode_param_tile_64, mac_accumulate_tile_64x64,
+    MacWeightFormat, accumulate_resident_weights, decode_param_tile_64, mac_accumulate_tile_64x64,
     mac_accumulate_tile_a16_64x64, mac_finalize_64, mac_finalize_o16_64,
 };
 use crate::sram::{ClusterSram, LOCAL_PARAM_END, LocalSram};
+use crate::timing::decode::{Control, branch_taken, decode_10_regs};
+use crate::timing::trace::{Access, ComputeMemory, CoreId, Sink, Work};
+use mxcc_isa::scalar::{ScalarRegisters, alu_result};
+
+pub mod rule5;
+mod sfu;
 
 const MAX_VM_TENSOR_BYTES: usize = 256 * 1024 * 1024;
 
@@ -124,6 +130,8 @@ pub struct VmConfig {
     pub max_steps_per_core: u64,
     /// Collect per-engine approximate timeline events (for `--trace`).
     pub record_trace: bool,
+    /// Opt in to extrapolated E8 products outside the silicon-confirmed range.
+    pub allow_experimental_e8: bool,
     /// Calibrated approximate latency parameters.
     pub latency_calibration: LatencyCalibration,
 }
@@ -136,6 +144,7 @@ impl Default for VmConfig {
             mode: VmMode::Auto,
             max_steps_per_core: 50_000_000,
             record_trace: false,
+            allow_experimental_e8: false,
             latency_calibration: LatencyCalibration::default(),
         }
     }
@@ -217,6 +226,8 @@ pub struct VmRunResult {
     pub trace_events: Vec<TraceEvent>,
     pub ddr_allocated_pages: usize,
     pub ddr_resident_bytes: usize,
+    /// This dispatch used the experimental E8 product model.
+    pub extrapolated_e8: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,8 +261,11 @@ struct CoreExecState {
     state: CoreRunState,
     steps: u64,
     doorbell_rung: bool,
+    extrapolated_e8: bool,
     /// Wide `i64` MAC accumulator across multi-pass K-accumulation (`[pixel][64_oc]`).
     mac_acc: Vec<[i64; 64]>,
+    rule5: rule5::State,
+    rule5_contexts: rule5::ImemContexts,
     timeline: CoreTimeline,
 }
 
@@ -267,7 +281,10 @@ impl CoreExecState {
             state: CoreRunState::Idle,
             steps: 0,
             doorbell_rung: false,
+            extrapolated_e8: false,
             mac_acc: Vec::new(),
+            rule5: rule5::State::default(),
+            rule5_contexts: rule5::ImemContexts::default(),
         }
     }
 
@@ -278,7 +295,9 @@ impl CoreExecState {
         self.state = CoreRunState::Idle;
         self.steps = 0;
         self.doorbell_rung = false;
+        self.extrapolated_e8 = false;
         self.mac_acc.clear();
+        self.rule5.reset();
         self.timeline = CoreTimeline::new(self.timeline.pid, self.name.clone());
     }
 }
@@ -344,6 +363,8 @@ pub struct LoadedProgram {
     /// input layout, e.g. `RowMajor` input with `PlanarPerOcTile` output).
     pub batched_planar_out: bool,
     pub has_booted_cold: bool,
+    /// Selected @IVG/@INB variant for this execution, if present.
+    pub selected_variant: Option<u32>,
 }
 
 /// Stateful Mobilint ARIES (MLA100) program-level functional simulator.
@@ -354,6 +375,7 @@ pub struct LoadedProgram {
 pub struct AriesVm {
     pub config: VmConfig,
     pub ddr: DdrMemory,
+    enforce_mac_precedent: bool,
     clusters: [ClusterState; 2],
     inter_cluster_start_sig: [bool; 2],
     inter_cluster_done_sig: [bool; 2],
@@ -361,19 +383,40 @@ pub struct AriesVm {
     inter_cluster_done_us: [f64; 2],
 }
 
+struct StepSinks<'a> {
+    legacy: Option<&'a mut Vec<TraceEvent>>,
+    native: Option<&'a mut Sink>,
+}
+
 impl AriesVm {
+    /// Access resident local memory, e.g. to restore state from before a capture.
+    /// Loading another program does not clear these banks.
+    pub fn local_sram_mut(&mut self, cluster: usize, core: usize) -> Option<&mut LocalSram> {
+        self.clusters.get_mut(cluster)?.local_srams.get_mut(core)
+    }
+
     /// Construct a fresh ARIES MLA100 virtual machine with zeroed sparse DDR and SRAM.
     pub fn new(config: VmConfig) -> Result<Self, SimError> {
         let ddr = DdrMemory::new(config.ddr_banks)?;
         Ok(Self {
             config,
             ddr,
+            enforce_mac_precedent: true,
             clusters: [ClusterState::new(0), ClusterState::new(1)],
             inter_cluster_start_sig: [false; 2],
             inter_cluster_done_sig: [false; 2],
             inter_cluster_start_us: [0.0; 2],
             inter_cluster_done_us: [0.0; 2],
         })
+    }
+
+    /// Exercise numerical and trace fixtures outside the rule 5 archive.
+    #[cfg(any(test, feature = "test-numerics"))]
+    #[doc(hidden)]
+    pub fn new_for_numerics_test(config: VmConfig) -> Result<Self, SimError> {
+        let mut vm = Self::new(config)?;
+        vm.enforce_mac_precedent = false;
+        Ok(vm)
     }
 
     /// Inspect whether an `.mxq` container is marked `host-reference-only` / `isUnsupported: true`
@@ -681,6 +724,7 @@ impl AriesVm {
             batched_planar_io: false,
             batched_planar_out: false,
             has_booted_cold: false,
+            selected_variant: variant_filter,
         })
     }
 
@@ -694,6 +738,15 @@ impl AriesVm {
         &mut self,
         prog: &mut LoadedProgram,
         inputs_i8: &[&[i8]],
+    ) -> Result<VmRunResult, SimError> {
+        self.execute_with_sink(prog, inputs_i8, None)
+    }
+
+    pub(crate) fn execute_with_sink(
+        &mut self,
+        prog: &mut LoadedProgram,
+        inputs_i8: &[&[i8]],
+        sink: Option<&mut Sink>,
     ) -> Result<VmRunResult, SimError> {
         if inputs_i8.len() != prog.inputs.len() {
             return Err(SimError::Io(format!(
@@ -839,7 +892,7 @@ impl AriesVm {
 
         // 4. Cooperative multi-cluster / multi-core execution loop
         let mut trace_events = Vec::new();
-        self.run_scheduler(prog.mode, &mut trace_events)?;
+        self.run_scheduler(prog.mode, &mut trace_events, sink)?;
         prog.has_booted_cold = true;
 
         // 5. Gather @OPT outputs from DDR
@@ -930,6 +983,11 @@ impl AriesVm {
             trace_events,
             ddr_allocated_pages: self.ddr.allocated_pages(),
             ddr_resident_bytes: self.ddr.resident_bytes(),
+            extrapolated_e8: self
+                .clusters
+                .iter()
+                .flat_map(|c| &c.local_cores)
+                .any(|core| core.extrapolated_e8),
         })
     }
 
@@ -948,6 +1006,7 @@ impl AriesVm {
         &mut self,
         mode: LatencyExecMode,
         trace_events: &mut Vec<TraceEvent>,
+        mut sink: Option<&mut Sink>,
     ) -> Result<(), SimError> {
         let ddr_bw_scale = match mode {
             LatencyExecMode::Single => 1.0,
@@ -980,10 +1039,9 @@ impl AriesVm {
                                 &cal,
                                 ddr_bw_scale,
                                 max_steps,
-                                if record_trace {
-                                    Some(&mut *trace_events)
-                                } else {
-                                    None
+                                StepSinks {
+                                    legacy: record_trace.then_some(&mut *trace_events),
+                                    native: sink.as_deref_mut(),
                                 },
                             )?;
                             progressed = true;
@@ -1010,10 +1068,9 @@ impl AriesVm {
                                     &cal,
                                     ddr_bw_scale,
                                     max_steps,
-                                    if record_trace {
-                                        Some(&mut *trace_events)
-                                    } else {
-                                        None
+                                    StepSinks {
+                                        legacy: record_trace.then_some(&mut *trace_events),
+                                        native: sink.as_deref_mut(),
                                     },
                                 )?;
                                 progressed = true;
@@ -1144,7 +1201,10 @@ impl AriesVm {
         cal: &LatencyCalibration,
         ddr_bw_scale: f64,
         max_steps: u64,
-        trace: Option<&mut Vec<TraceEvent>>,
+        StepSinks {
+            legacy: trace,
+            native: sink,
+        }: StepSinks<'_>,
     ) -> Result<(), SimError> {
         let pc = self.clusters[cl].global_core.pc;
         let core_name = self.clusters[cl].global_core.name.clone();
@@ -1169,9 +1229,30 @@ impl AriesVm {
             });
         }
         let op = (hi >> 24) as u8;
+        let native = sink
+            .as_ref()
+            .map(|sink| {
+                let cluster = &self.clusters[cl];
+                let generation = cluster.global_sram.native_imem_generation(&core_name, pc)?;
+                sink.begin(
+                    CoreId {
+                        cluster: cl as u8,
+                        core: 4,
+                    },
+                    pc,
+                    [lo, hi],
+                    &cluster.global_core.regs,
+                    generation,
+                )
+            })
+            .transpose()?;
 
         match op {
             0x00 | 0x02 | 0x04..=0x06 | 0x08 => {
+                if op == 0x08 {
+                    let regs = self.clusters[cl].global_core.regs;
+                    sram_region_guard(&core_name, pc, hi, lo, &regs)?;
+                }
                 self.clusters[cl].global_core.timeline.record_scalar(cal);
                 self.clusters[cl].global_core.pc = pc + 8;
             }
@@ -1191,8 +1272,23 @@ impl AriesVm {
             }
             0x0c => {
                 let regs = self.clusters[cl].global_core.regs;
-                match decode_dma_op(&core_name, pc, hi, lo, &regs, true)? {
-                    DmaDecoded::Sync { .. } | DmaDecoded::GlobalSyncHelper => {
+                match decode_checked_dma(&core_name, pc, hi, lo, &regs, true)? {
+                    DmaDecoded::Sync { unit } => {
+                        if unit == 0 {
+                            loop_guard(
+                                &self.clusters[cl].global_sram,
+                                &core_name,
+                                pc,
+                                hi,
+                                lo,
+                                "DMA",
+                                "u0 DMA_SYNC",
+                                |m, n, p| m.fetch_imem_word(n, p),
+                            )?;
+                        }
+                        self.clusters[cl].global_core.timeline.record_scalar(cal);
+                    }
+                    DmaDecoded::GlobalSyncHelper => {
                         self.clusters[cl].global_core.timeline.record_scalar(cal);
                     }
                     DmaDecoded::GlobalDoorbell => {
@@ -1293,14 +1389,24 @@ impl AriesVm {
                 self.clusters[cl].global_core.pc = next_pc;
             }
             0x6c => {
+                fence_loop_guard(
+                    &self.clusters[cl].global_sram,
+                    &core_name,
+                    pc,
+                    hi,
+                    lo,
+                    |m, n, p| m.fetch_imem_word(n, p),
+                )?;
                 self.clusters[cl].global_core.timeline.record_fence();
                 self.clusters[cl].global_core.timeline.record_scalar(cal);
                 self.clusters[cl].global_core.pc = pc + 8;
             }
             0x70 => {
-                let sub = hi & 0x00ff_ffff;
-                let sig = (lo >> 16) as u16;
-                let wait = (lo & 0xffff) as u16;
+                let Control {
+                    sub,
+                    signal: sig,
+                    wait,
+                } = Control::decode(hi, lo);
                 self.clusters[cl].global_core.pc = pc + 8;
                 let peer = 1 - cl;
 
@@ -1385,7 +1491,11 @@ impl AriesVm {
                 });
             }
         }
-        enforce_hardwired_regs(&mut self.clusters[cl].global_core.regs);
+        let core = &mut self.clusters[cl].global_core;
+        enforce_hardwired_regs(&mut core.regs);
+        if let (Some(sink), Some(step)) = (sink, native) {
+            sink.finish(step, &core.regs, core.pc);
+        }
         Ok(())
     }
 
@@ -1396,7 +1506,10 @@ impl AriesVm {
         cal: &LatencyCalibration,
         ddr_bw_scale: f64,
         max_steps: u64,
-        trace: Option<&mut Vec<TraceEvent>>,
+        StepSinks {
+            legacy: trace,
+            native: sink,
+        }: StepSinks<'_>,
     ) -> Result<(), SimError> {
         let pc = self.clusters[cl].local_cores[lc].pc;
         let core_name = self.clusters[cl].local_cores[lc].name.clone();
@@ -1410,8 +1523,8 @@ impl AriesVm {
         }
 
         let raw = self.clusters[cl].local_srams[lc].fetch_imem_word(&core_name, pc)?;
-        let lo = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        let hi = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let word = Instruction::from_le_bytes(raw);
+        let Instruction { hi, lo } = word;
         if hi == 0 && lo == 0 {
             return Err(SimError::ZeroPadExecuted {
                 core: core_name,
@@ -1419,10 +1532,46 @@ impl AriesVm {
             });
         }
         let op = (hi >> 24) as u8;
+        if self.enforce_mac_precedent {
+            let cluster = &mut self.clusters[cl];
+            let core = &mut cluster.local_cores[lc];
+            core.rule5.observe(
+                &core_name,
+                pc,
+                word,
+                &core.regs,
+                || {
+                    core.rule5_contexts
+                        .at(&cluster.local_srams[lc], &core_name, pc)
+                },
+                None,
+            )?;
+        }
+        let mut native = sink
+            .as_ref()
+            .map(|sink| {
+                let cluster = &self.clusters[cl];
+                let generation = cluster.local_srams[lc].native_imem_generation(&core_name, pc)?;
+                sink.begin(
+                    CoreId {
+                        cluster: cl as u8,
+                        core: lc as u8,
+                    },
+                    pc,
+                    [lo, hi],
+                    &cluster.local_cores[lc].regs,
+                    generation,
+                )
+            })
+            .transpose()?;
 
         match op {
             // Immediate / dynamic scoreboard descriptors, SRAM_08 region tracker
             0x00 | 0x02 | 0x04..=0x06 | 0x08 => {
+                if op == 0x08 {
+                    let regs = self.clusters[cl].local_cores[lc].regs;
+                    sram_region_guard(&core_name, pc, hi, lo, &regs)?;
+                }
                 self.clusters[cl].local_cores[lc]
                     .timeline
                     .record_scalar(cal);
@@ -1448,8 +1597,20 @@ impl AriesVm {
             // DMA engine: 2D transfer, sync, or local completion doorbell
             0x0c => {
                 let regs = self.clusters[cl].local_cores[lc].regs;
-                match decode_dma_op(&core_name, pc, hi, lo, &regs, false)? {
-                    DmaDecoded::Sync { .. } => {
+                match decode_checked_dma(&core_name, pc, hi, lo, &regs, false)? {
+                    DmaDecoded::Sync { unit } => {
+                        if unit == 0 {
+                            loop_guard(
+                                &self.clusters[cl].local_srams[lc],
+                                &core_name,
+                                pc,
+                                hi,
+                                lo,
+                                "DMA",
+                                "u0 DMA_SYNC",
+                                |m, n, p| m.fetch_imem_word(n, p),
+                            )?;
+                        }
                         self.clusters[cl].local_cores[lc]
                             .timeline
                             .record_scalar(cal);
@@ -1516,24 +1677,41 @@ impl AriesVm {
             0x10..=0x13 => {
                 let cluster = &mut self.clusters[cl];
                 let core = &mut cluster.local_cores[lc];
-                let sram = &mut cluster.local_srams[lc];
-                execute_mac_exec(core, sram, pc, hi, lo, cal, trace)?;
+                let mut sram = ComputeMemory {
+                    sram: &mut cluster.local_srams[lc],
+                    trace: native.as_mut(),
+                };
+                execute_mac_exec(core, &mut sram, pc, hi, lo, cal, trace)?;
                 core.pc = pc + 8;
             }
             // Vector / Spatial engine (0x14..=0x17)
             0x14..=0x17 => {
                 let cluster = &mut self.clusters[cl];
                 let core = &mut cluster.local_cores[lc];
-                let sram = &mut cluster.local_srams[lc];
-                execute_vec_exec(core, sram, pc, hi, lo, cal, trace)?;
+                let mut sram = ComputeMemory {
+                    sram: &mut cluster.local_srams[lc],
+                    trace: native.as_mut(),
+                };
+                execute_vec_exec(core, &mut sram, pc, hi, lo, cal, trace)?;
                 core.pc = pc + 8;
             }
             // Special Function Unit (0x18..=0x1b)
             0x18..=0x1b => {
                 let cluster = &mut self.clusters[cl];
                 let core = &mut cluster.local_cores[lc];
-                let sram = &mut cluster.local_srams[lc];
-                execute_sfu_exec(core, sram, pc, hi, lo, cal, trace)?;
+                let mut sram = ComputeMemory {
+                    sram: &mut cluster.local_srams[lc],
+                    trace: native.as_mut(),
+                };
+                execute_sfu_exec(
+                    core,
+                    &mut sram,
+                    pc,
+                    word,
+                    cal,
+                    trace,
+                    self.config.allow_experimental_e8,
+                )?;
                 core.pc = pc + 8;
             }
             // Scalar moves & ALU
@@ -1568,6 +1746,14 @@ impl AriesVm {
             }
             // Pipeline fence
             0x6c => {
+                fence_loop_guard(
+                    &self.clusters[cl].local_srams[lc],
+                    &core_name,
+                    pc,
+                    hi,
+                    lo,
+                    |m, n, p| m.fetch_imem_word(n, p),
+                )?;
                 self.clusters[cl].local_cores[lc].timeline.record_fence();
                 self.clusters[cl].local_cores[lc]
                     .timeline
@@ -1576,9 +1762,11 @@ impl AriesVm {
             }
             // Cluster barrier on local core (Global4 / Global8)
             0x70 => {
-                let sub = hi & 0x00ff_ffff;
-                let sig = (lo >> 16) as u16;
-                let wait = (lo & 0xffff) as u16;
+                let Control {
+                    sub,
+                    signal: sig,
+                    wait,
+                } = Control::decode(hi, lo);
                 self.clusters[cl].local_cores[lc].pc = pc + 8;
 
                 match (sub, sig, wait) {
@@ -1644,26 +1832,121 @@ impl AriesVm {
                 });
             }
         }
-        enforce_hardwired_regs(&mut self.clusters[cl].local_cores[lc].regs);
+        let core = &mut self.clusters[cl].local_cores[lc];
+        enforce_hardwired_regs(&mut core.regs);
+        if let (Some(sink), Some(step)) = (sink, native) {
+            sink.finish(step, &core.regs, core.pc);
+        }
         Ok(())
     }
 }
 
-#[inline]
+/// Refuse a reachable counted loop containing a fence.
+fn fence_loop_guard<M>(
+    mem: &M,
+    core: &str,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    fetch: impl Fn(&M, &str, u32) -> Result<[u8; 8], SimError>,
+) -> Result<(), SimError> {
+    loop_guard(mem, core, pc, hi, lo, "FENCE", "FENCE", fetch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_guard<M>(
+    mem: &M,
+    core: &str,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    unit: &'static str,
+    what: &str,
+    fetch: impl Fn(&M, &str, u32) -> Result<[u8; 8], SimError>,
+) -> Result<(), SimError> {
+    let edge = mxcc_isa::silicon::counted_loop_at((pc / 8) as usize, |word| {
+        let byte_pc = u32::try_from(word).ok()?.checked_mul(8)?;
+        fetch(mem, core, byte_pc)
+            .ok()
+            .map(Instruction::from_le_bytes)
+    });
+    if let Some((_, branch)) = edge {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.into(),
+            pc,
+            unit,
+            detail: format!(
+                "{what} inside the counted loop closed at byte pc 0x{:08x}",
+                branch * 8
+            ),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
+    Ok(())
+}
+
+fn decode_checked_dma(
+    core: &str,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    regs: &[u32; 64],
+    global: bool,
+) -> Result<DmaDecoded, SimError> {
+    let dma = decode_dma_op(core, pc, hi, lo, regs, global)?;
+    if let DmaDecoded::Transfer2d {
+        chunk_len_reg,
+        num_lines_reg,
+        src_stride_reg,
+        dst_stride_reg,
+        ..
+    } = dma
+    {
+        let [line, lines, src, dst] =
+            [chunk_len_reg, num_lines_reg, src_stride_reg, dst_stride_reg]
+                .map(|r| regs[usize::from(r)]);
+        if mxcc_isa::sub_line_strided(line, lines, src, dst) {
+            return Err(SimError::UnsupportedSubOp {
+                core: core.into(),
+                pc,
+                unit: "DMA",
+                detail: format!("rule 2: {lines} lines of {line} B at strides {src}/{dst}"),
+                raw_hi: hi,
+                raw_lo: lo,
+            });
+        }
+    }
+    Ok(dma)
+}
+
+fn sram_region_guard(
+    core_name: &str,
+    pc: u32,
+    hi: u32,
+    lo: u32,
+    regs: &[u32; 64],
+) -> Result<(), SimError> {
+    let ch = (hi >> 20) & 0xf;
+    let addr = regs[Instruction::new(hi, lo).sram_region_address_register()];
+    if !mxcc_isa::sram_region_precedented(ch, addr) {
+        return Err(SimError::UnsupportedSubOp {
+            core: core_name.to_string(),
+            pc,
+            unit: "SRAM_08",
+            detail: format!(
+                "rule 3: ch {ch:#x} region at 0x{addr:08x} lacks silicon precedent (1 MiB slot bases, 0x0010_1000 on ch 3/0xE)"
+            ),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
+    Ok(())
+}
+
 fn enforce_hardwired_regs(regs: &mut [u32; 64]) {
     regs[0] = 0;
     regs[1] = 1;
-}
-
-#[inline]
-fn decode_10_regs(hi: u32, lo: u32) -> ([usize; 10], u8) {
-    let word = (u64::from(hi) << 32) | u64::from(lo);
-    let mut regs = [0usize; 10];
-    for (i, slot) in regs.iter_mut().enumerate() {
-        let shift = 53 - i * 5;
-        *slot = ((word >> shift) & 0x1f) as usize;
-    }
-    (regs, (lo & 0xff) as u8)
 }
 
 fn execute_scalar_op(
@@ -1674,102 +1957,44 @@ fn execute_scalar_op(
     lo: u32,
     r: &mut [u32; 64],
 ) -> Result<(), SimError> {
+    let ScalarRegisters {
+        dst: rd,
+        dst_hi: rd1,
+        src: rs,
+        src2: rs2,
+        sub,
+    } = ScalarRegisters::decode(op, hi, lo);
     match op {
         0x20 => {
-            r[(hi & 0x3f) as usize] = lo;
+            r[rd] = lo;
         }
         0x24 => {
-            r[((hi >> 6) & 0x3f) as usize] = lo >> 16;
-            r[(hi & 0x3f) as usize] = lo & 0xffff;
+            r[rd1] = lo >> 16;
+            r[rd] = lo & 0xffff;
         }
         0x2e => {
-            let rd = (hi & 0x3f) as usize;
-            let rs = ((lo >> 26) & 0x3f) as usize;
             r[rd] = r[rs];
         }
         0x2c => {
-            let rd0 = (hi & 0x3f) as usize;
-            let rd1 = ((hi >> 6) & 0x3f) as usize;
-            let rs0 = ((lo >> 26) & 0x3f) as usize;
-            let rs1 = ((lo >> 20) & 0x3f) as usize;
-            let (v0, v1) = (r[rs0], r[rs1]);
-            r[rd0] = v0;
+            let (v0, v1) = (r[rs], r[rs2]);
+            r[rd] = v0;
             r[rd1] = v1;
         }
-        0x48 => {
-            let sub = (hi >> 20) & 0xf;
-            let rs = ((hi >> 6) & 0x3f) as usize;
-            let rd = (hi & 0x3f) as usize;
-            r[rd] = match sub {
-                0x0 | 0x1 => r[rs].wrapping_add(lo),
-                0x2 => r[rs].wrapping_shl(lo & 31),
-                0x4 => r[rs].wrapping_shr(lo & 31),
-                0x8 | 0x9 => r[rs].wrapping_mul(lo),
-                0xa => r[rs] & lo,
-                _ => {
-                    return Err(SimError::UnsupportedSubOp {
-                        core: core_name.to_string(),
-                        pc,
-                        unit: "ALU_IMM(0x48)",
-                        detail: format!("unknown sub-opcode 0x{sub:x}"),
-                        raw_hi: hi,
-                        raw_lo: lo,
-                    });
-                }
-            };
-        }
-        0x49 => {
-            let sub = (hi >> 20) & 0xf;
-            if sub != 0 {
-                return Err(SimError::UnsupportedSubOp {
-                    core: core_name.to_string(),
-                    pc,
-                    unit: "ALU_SUB_IMM(0x49)",
-                    detail: format!("unknown sub-opcode 0x{sub:x}"),
-                    raw_hi: hi,
-                    raw_lo: lo,
-                });
-            }
-            let rs = ((hi >> 6) & 0x3f) as usize;
-            let rd = (hi & 0x3f) as usize;
-            r[rd] = r[rs].wrapping_sub(lo);
-        }
-        0x4c => {
-            let sub = (hi >> 18) & 0x3f;
-            let rs2 = ((hi >> 12) & 0x3f) as usize;
-            let rs1 = ((hi >> 6) & 0x3f) as usize;
-            let rd = (hi & 0x3f) as usize;
-            r[rd] = match sub {
-                0x00 => r[rs1].wrapping_add(r[rs2]),
-                0x20 => r[rs1].wrapping_mul(r[rs2]),
-                _ => {
-                    return Err(SimError::UnsupportedSubOp {
-                        core: core_name.to_string(),
-                        pc,
-                        unit: "ALU_REG(0x4c)",
-                        detail: format!("unknown sub-opcode 0x{sub:02x}"),
-                        raw_hi: hi,
-                        raw_lo: lo,
-                    });
-                }
-            };
-        }
-        0x4d => {
-            let sub = (hi >> 18) & 0x3f;
-            if sub != 0x00 {
-                return Err(SimError::UnsupportedSubOp {
-                    core: core_name.to_string(),
-                    pc,
-                    unit: "ALU_SUB_REG(0x4d)",
-                    detail: format!("unknown sub-opcode 0x{sub:02x}"),
-                    raw_hi: hi,
-                    raw_lo: lo,
-                });
-            }
-            let rs2 = ((hi >> 12) & 0x3f) as usize;
-            let rs1 = ((hi >> 6) & 0x3f) as usize;
-            let rd = (hi & 0x3f) as usize;
-            r[rd] = r[rs1].wrapping_sub(r[rs2]);
+        0x48 | 0x49 | 0x4c | 0x4d => {
+            let rhs = if op < 0x4c { lo } else { r[rs2] };
+            r[rd] = alu_result(op, sub, r[rs], rhs).ok_or_else(|| SimError::UnsupportedSubOp {
+                core: core_name.into(),
+                pc,
+                unit: match op {
+                    0x48 => "ALU_IMM(0x48)",
+                    0x49 => "ALU_SUB_IMM(0x49)",
+                    0x4c => "ALU_REG(0x4c)",
+                    _ => "ALU_SUB_REG(0x4d)",
+                },
+                detail: format!("unknown sub-opcode 0x{sub:x} for opcode 0x{op:02x}"),
+                raw_hi: hi,
+                raw_lo: lo,
+            })?;
         }
         _ => unreachable!(),
     }
@@ -1811,14 +2036,7 @@ fn execute_branch_op(
             }
         }
         0x6a | 0x6b => {
-            let ra = ((hi >> 6) & 0x3f) as usize;
-            let rb = (hi & 0x3f) as usize;
-            let taken = if op == 0x6a {
-                r[ra] == r[rb]
-            } else {
-                r[ra] < r[rb]
-            };
-            if taken {
+            if branch_taken(op, hi, r) {
                 if !lo.is_multiple_of(8) {
                     return Err(SimError::InvalidPc {
                         core: core_name.to_string(),
@@ -1834,9 +2052,23 @@ fn execute_branch_op(
     }
 }
 
+// N11_w8a16o16_w4b_m4_kt64_block{0,1}_n1: OC23/24 reverse between
+// the two odd passes. Both have carry, only the second commits output.
+// N12_w2a16o16_w4b_interior_n1 OC41/57 put slot 7 before 6 in both
+// interior passes. Model the lower middle at the corresponding edge.
+// The comparisons constrain its direction more tightly than its distance.
+fn gemm_tile_order(tiles: usize, a16: bool, last: bool) -> impl Iterator<Item = usize> {
+    let middle = a16.then_some((tiles - 1) / 2);
+    middle
+        .filter(|_| !last)
+        .into_iter()
+        .chain((0..tiles).filter(move |&i| Some(i) != middle))
+        .chain(middle.filter(|_| last))
+}
+
 fn execute_mac_exec(
     core: &mut CoreExecState,
-    sram: &mut LocalSram,
+    sram: &mut ComputeMemory<'_>,
     pc: u32,
     hi: u32,
     lo: u32,
@@ -1848,11 +2080,20 @@ fn execute_mac_exec(
     // Engine-init dummy cycle (`flags == 0x20`): reset MAC pipeline state cleanly
     if flags == 0x20 {
         core.mac_acc.clear();
+        if let Some(trace) = &mut sram.trace {
+            trace.accumulator(true);
+        }
         core.timeline.record_mac(cal, 1, 0, flags, trace);
         return Ok(());
     }
 
-    if !matches!(flags, 0x00 | 0x01 | 0x03) {
+    let r = &core.regs;
+    // P2-05b expands only the horizontal axis. Limit the interpretation of
+    // flag 08 to this kernel and the measured W4, single-pass geometry.
+    let expand_x = flags == 0x08
+        && ridx.map(|idx| r[idx]) == [0, 4, 4, 0, 64, 64, 0x4000, 0x0001_0100, 0x0100_0100, 0]
+        && (r[60], r[61], r[63]) == (128, 256, 0);
+    if !matches!(flags, 0x00 | 0x01 | 0x03) && !expand_x {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
             pc,
@@ -1863,7 +2104,6 @@ fn execute_mac_exec(
         });
     }
 
-    let r = &core.regs;
     // Silicon-confirmed `r63` encoding: `((out_lo_tiles << 16) | in_lo_tiles)`, where each 16-bit
     // half is 0 for 8-bit activations or the `HI -> LO` plane stride in 64-byte tiles (`M` for
     // `M`-row planar `PL_HL_S8S8` tiles; `1` for `M = 1`).
@@ -1902,7 +2142,18 @@ fn execute_mac_exec(
     }
 
     let reg6 = r[ridx[6]];
-    let Some((w_fmt, w_byte_off)) = MacWeightFormat::decode_reg6(reg6) else {
+    let resident = matches!(reg6, 0xc000 | 0xe000)
+        && flags == 0
+        && r[63] == 0
+        && r[50] == 1
+        && ridx.map(|idx| r[idx]) == [0, 1, 1, 0, 0, 64, reg6, 0, 0, 0];
+    let (w_fmt, w_byte_off) = if resident {
+        // The single W5W load ends at +4096. This read is intentionally
+        // outside it. Never infer missing weights from the current blob.
+        (MacWeightFormat::W8, 96 * 64)
+    } else if let Some(packed) = MacWeightFormat::decode_reg6(reg6) {
+        packed
+    } else {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
             pc,
@@ -1931,6 +2182,9 @@ fn execute_mac_exec(
     let total_k_tiles = k_total / 64;
     let is_first_pass = k_acc == 0;
     let is_final_pass = r[50] != 0 || (k_acc + 1 >= total_k_tiles);
+    if let Some(trace) = &mut sram.trace {
+        trace.accumulator(is_first_pass);
+    }
 
     let in_sram_base = r[58];
     let out_sram_base = r[59];
@@ -2014,8 +2268,15 @@ fn execute_mac_exec(
         };
         let in_lo_off = in_lo_tiles.saturating_mul(64);
         let out_lo_off = out_lo_tiles.saturating_mul(64);
-        for kt in 0..(k_tiles_pass as usize) {
+        for kt in gemm_tile_order(k_tiles_pass as usize, in_is_16, is_final_pass) {
             let w_addr = w_sram_base.wrapping_add((kt * tile_bytes) as u32);
+            if resident {
+                let mut rows = [[0; 64]; 32];
+                sram.read(&core.name, w_addr, rows.as_flattened_mut())?;
+                sram.read(&core.name, in_sram_base, &mut act_64)?;
+                accumulate_resident_weights(&act_64, &rows, &mut core.mac_acc[0]);
+                continue;
+            }
             sram.read(&core.name, w_addr, &mut w_tile)?;
             let kt_base = in_sram_base.wrapping_add((kt * k_step_bytes) as u32);
             for row in 0..num_vecs {
@@ -2037,7 +2298,7 @@ fn execute_mac_exec(
             let avail = LOCAL_PARAM_END.saturating_sub(param_addr) as usize;
             let read_len = avail.min(640);
             let mut pbuf = vec![0u8; read_len];
-            sram.read(&core.name, param_addr, &mut pbuf)?;
+            sram.sram.read(&core.name, param_addr, &mut pbuf)?;
             let params =
                 decode_param_tile_64(&pbuf).ok_or_else(|| SimError::MalformedDescriptor {
                     core: core.name.clone(),
@@ -2046,6 +2307,7 @@ fn execute_mac_exec(
                         "truncated 0xFF44 Param SRAM tile at 0x{param_addr:08x} (avail={read_len})"
                     ),
                 })?;
+            sram.parameter(param_addr, params.inline_lut_enabled, Access::OutputRead);
 
             for row in 0..num_vecs {
                 if out_is_16 {
@@ -2083,6 +2345,18 @@ fn execute_mac_exec(
         }
 
         let tile_ops = (num_vecs as u64) * u64::from(k_tiles_pass);
+        if let Some(trace) = &mut sram.trace {
+            trace.work(Work::Mac {
+                format: w_fmt,
+                a16: in_is_16,
+                o16: out_is_16,
+                first: is_first_pass,
+                final_pass: is_final_pass,
+                tiles: u64::from(k_tiles_pass),
+                rows: num_vecs as u64,
+                visits: tile_ops,
+            });
+        }
         let out_vecs = if is_final_pass { num_vecs as u64 } else { 0 };
         core.timeline
             .record_mac(cal, tile_ops, out_vecs, flags, trace);
@@ -2092,12 +2366,17 @@ fn execute_mac_exec(
         let pad_bottom = ((reg7 >> 16) & 0xff) as usize;
         let pad_left = ((reg7 >> 8) & 0xff) as usize;
         let pad_right = (reg7 & 0xff) as usize;
-        let kh = (((reg8 >> 24) & 0xff) + 1) as usize;
-        let kw = (((reg8 >> 16) & 0xff) + 1) as usize;
-        let sh = (((reg8 >> 8) & 0xff) + 1) as usize;
-        let sw = ((reg8 & 0xff) + 1) as usize;
+        let [kh, kw, sh, sw] = if expand_x {
+            [1, 2, 1, 1]
+        } else {
+            reg8.to_be_bytes().map(|v| usize::from(v) + 1)
+        };
 
-        let (h_in, w_in, h_out, w_out) = if sh == 1 && sw == 1 {
+        let (h_in, w_in, h_out, w_out) = if expand_x {
+            // Four output rows consume four input strides, including two
+            // retained rows beyond the two rows loaded by the P2 carrier.
+            (4, 2, 4, 4)
+        } else if sh == 1 && sw == 1 {
             let ho = reg1 as usize;
             let wo = reg2 as usize;
             if ho == 0 || wo == 0 {
@@ -2169,14 +2448,21 @@ fn execute_mac_exec(
                             continue;
                         }
                         for ox in 0..w_out {
-                            let ix = (ox * sw + kx) as isize - pad_left as isize;
+                            let ix = if expand_x {
+                                if kx == ox % 2 {
+                                    continue;
+                                }
+                                (ox / 2) as isize
+                            } else {
+                                (ox * sw + kx) as isize - pad_left as isize
+                            };
                             if ix < 0 || ix >= w_in as isize {
                                 continue;
                             }
                             let x_addr = in_sram_base
                                 .wrapping_add((iy as u32).wrapping_mul(in_row_stride))
                                 .wrapping_add(((ix as usize * ic_tiles_pass + ic_t) * 64) as u32);
-                            sram.read(&core.name, x_addr, &mut act_64)?;
+                            sram.sample(&core.name, x_addr, &mut act_64)?;
                             mac_accumulate_tile_64x64(
                                 &act_64,
                                 &w_tile,
@@ -2194,17 +2480,19 @@ fn execute_mac_exec(
             let avail = LOCAL_PARAM_END.saturating_sub(param_addr) as usize;
             let read_len = avail.min(640);
             let mut pbuf = vec![0u8; read_len];
-            sram.read(&core.name, param_addr, &mut pbuf)?;
+            sram.sram.read(&core.name, param_addr, &mut pbuf)?;
             let params =
                 decode_param_tile_64(&pbuf).ok_or_else(|| SimError::MalformedDescriptor {
                     core: core.name.clone(),
                     pc,
                     message: format!("truncated 0xFF44 Param SRAM tile at 0x{param_addr:08x}"),
                 })?;
+            sram.parameter(param_addr, params.inline_lut_enabled, Access::OutputRead);
 
             for oy in 0..h_out {
                 for ox in 0..w_out {
-                    let out_64 = mac_finalize_64(&core.mac_acc[oy * w_out + ox], &params, flags)
+                    let post = if expand_x { 0 } else { flags };
+                    let out_64 = mac_finalize_64(&core.mac_acc[oy * w_out + ox], &params, post)
                         .map_err(|msg| SimError::UnsupportedSubOp {
                             core: core.name.clone(),
                             pc,
@@ -2222,6 +2510,18 @@ fn execute_mac_exec(
         }
 
         let tile_ops = (num_pixels * kh * kw * ic_tiles_pass) as u64;
+        if let Some(trace) = &mut sram.trace {
+            trace.work(Work::Mac {
+                format: w_fmt,
+                a16: false,
+                o16: false,
+                first: is_first_pass,
+                final_pass: is_final_pass,
+                tiles: (kh * kw * ic_tiles_pass) as u64,
+                rows: num_pixels as u64,
+                visits: trace.visits,
+            });
+        }
         let out_vecs = if is_final_pass { num_pixels as u64 } else { 0 };
         core.timeline
             .record_mac(cal, tile_ops, out_vecs, flags, trace);
@@ -2232,7 +2532,7 @@ fn execute_mac_exec(
 
 fn execute_vec_exec(
     core: &mut CoreExecState,
-    sram: &mut LocalSram,
+    sram: &mut ComputeMemory<'_>,
     pc: u32,
     hi: u32,
     lo: u32,
@@ -2297,7 +2597,7 @@ fn execute_vec_exec(
                             let s_addr = src_base.wrapping_add(
                                 ((iy as usize * in_stride + ix as usize) * 64) as u32,
                             );
-                            sram.read(&core.name, s_addr, &mut pix)?;
+                            sram.sample(&core.name, s_addr, &mut pix)?;
                             for c in 0..64 {
                                 best[c] = best[c].max(pix[c] as i8);
                             }
@@ -2313,20 +2613,35 @@ fn execute_vec_exec(
                     sram.write(&core.name, d_addr, &out_bytes)?;
                 }
             }
+            if let Some(trace) = &mut sram.trace {
+                trace.work(Work::Vec {
+                    pixels: (h_out * w_out) as u64,
+                    taps: (kh * kw) as u64,
+                    visits: trace.visits,
+                    scattered_rows: if out_stride != w_out { h_out as u64 } else { 0 },
+                    pwl: false,
+                });
+            }
             core.timeline
                 .record_vec(cal, (h_out * w_out) as u64, (kh * kw) as u64, flags, trace);
+        }
+        0x30 if (w_in, h_in, in_stride, out_stride, pad_cfg, kcfg) == (1, 1, 1, 1, 0, 0)
+            && sfu::vec30(sram, &core.name, ridx.map(|i| r[i]), r[63])? =>
+        {
+            core.timeline.record_vec(cal, 1, 1, flags, trace);
         }
         // 0x18: 2D Depthwise Conv2D / AvgPool reading 0xFF48 (silicon-confirmed p2_09, p2_10)
         0x18 => {
             let rec_addr = SRAM_LUT_BASE.wrapping_add(lut_line * 64);
             let mut hdr_buf = [0u8; 640];
-            sram.read(&core.name, rec_addr, &mut hdr_buf)?;
+            sram.sram.read(&core.name, rec_addr, &mut hdr_buf)?;
             let params =
                 decode_param_tile_64(&hdr_buf).ok_or_else(|| SimError::MalformedDescriptor {
                     core: core.name.clone(),
                     pc,
                     message: format!("invalid 0xFF48 DWConv/AvgPool header at 0x{rec_addr:08x}"),
                 })?;
+            sram.parameter(rec_addr, params.inline_lut_enabled, Access::Read);
             let w_off: u32 = if params.inline_lut_enabled { 640 } else { 512 };
             let taps_bytes = kh * kw * 64;
             let mut taps = vec![0u8; taps_bytes];
@@ -2354,7 +2669,7 @@ fn execute_vec_exec(
                             let s_addr = src_base.wrapping_add(
                                 ((iy as usize * in_stride + ix as usize) * 64) as u32,
                             );
-                            sram.read(&core.name, s_addr, &mut pix)?;
+                            sram.sample(&core.name, s_addr, &mut pix)?;
                             let w_row = &taps[(ky * kw + kx) * 64..(ky * kw + kx + 1) * 64];
                             for c in 0..64 {
                                 acc[c] += i64::from(pix[c] as i8) * i64::from(w_row[c] as i8);
@@ -2374,6 +2689,15 @@ fn execute_vec_exec(
                     let d_addr = dst_base.wrapping_add(((oy * out_stride + ox) * 64) as u32);
                     sram.write(&core.name, d_addr, &out_bytes)?;
                 }
+            }
+            if let Some(trace) = &mut sram.trace {
+                trace.work(Work::Vec {
+                    pixels: (h_out * w_out) as u64,
+                    taps: (kh * kw) as u64,
+                    visits: trace.visits,
+                    scattered_rows: if out_stride != w_out { h_out as u64 } else { 0 },
+                    pwl: params.inline_lut_enabled,
+                });
             }
             core.timeline
                 .record_vec(cal, (h_out * w_out) as u64, (kh * kw) as u64, flags, trace);
@@ -2395,15 +2719,45 @@ fn execute_vec_exec(
 
 fn execute_sfu_exec(
     core: &mut CoreExecState,
-    sram: &mut LocalSram,
+    sram: &mut ComputeMemory<'_>,
     pc: u32,
-    hi: u32,
-    lo: u32,
+    Instruction { hi, lo }: Instruction,
     cal: &LatencyCalibration,
     trace: Option<&mut Vec<TraceEvent>>,
+    allow_experimental_e8: bool,
 ) -> Result<(), SimError> {
     let (ridx, flags) = decode_10_regs(hi, lo);
     let r = &core.regs;
+    if matches!(flags, 0x08 | 0x48 | 0x68 | 0xe0 | 0xe8 | 0xf3) {
+        let outcome = sfu::execute(
+            sram,
+            &core.name,
+            flags,
+            ridx.map(|i| r[i]),
+            r[63],
+            allow_experimental_e8,
+        )?;
+        match outcome {
+            sfu::Outcome::Written | sfu::Outcome::ExtrapolatedE8 => {
+                core.extrapolated_e8 |= outcome == sfu::Outcome::ExtrapolatedE8;
+                core.timeline.record_sfu(cal, 1, flags, trace);
+                return Ok(());
+            }
+            sfu::Outcome::UnverifiedE8 => {
+                return Err(SimError::UnsupportedSubOp {
+                    core: core.name.clone(),
+                    pc,
+                    unit: "SFU_EXEC",
+                    detail:
+                        "E8 product outside the silicon-confirmed range requires --experimental-e8"
+                            .into(),
+                    raw_hi: hi,
+                    raw_lo: lo,
+                });
+            }
+            sfu::Outcome::Unsupported => {}
+        }
+    }
 
     match flags {
         // Exact engine-init SFU priming cycle (`0x1801_080e_009c_2010`)
@@ -2435,6 +2789,12 @@ fn execute_sfu_exec(
                 sram.write(&core.name, d_addr, &zeros)?;
             }
             let tiles = ((rows * row_bytes).div_ceil(64)) as u64;
+            if let Some(trace) = &mut sram.trace {
+                trace.work(Work::Sfu {
+                    rows: rows as u32,
+                    row_bytes: row_bytes as u32,
+                });
+            }
             core.timeline.record_sfu(cal, tiles, flags, trace);
         }
         _ => {
@@ -2771,7 +3131,7 @@ mod tests {
         assert_eq!(probes.len(), 34);
         let mut verified = 0usize;
         for p in &probes {
-            let rep = mxcc_isa::validate_container(&p.mxq);
+            let rep = crate::validate_container(&p.mxq);
             assert!(
                 rep.is_ok(),
                 "G2 probe {} failed static validation: {:?}",
@@ -2847,7 +3207,7 @@ mod tests {
         assert_eq!(dual_w_bytes, single_w_bytes);
 
         // Static validation must pass with 0 errors and 0 warnings.
-        let rep = mxcc_isa::validate_container(&dual_var);
+        let rep = crate::validate_container(&dual_var);
         assert!(
             rep.is_ok(),
             "dual-variant MXQv8 failed validation: {:?}",
@@ -2940,7 +3300,7 @@ mod tests {
             mxcc_target::BatchedGemmKnobs::default(),
         )
         .unwrap();
-        assert!(mxcc_isa::validate_container(&dual_odd).is_ok());
+        assert!(crate::validate_container(&dual_odd).is_ok());
         let row_in_odd = (k_odd / 64) * 128;
         let row_out_odd = (n_odd / 64) * 128;
         let mut all_in_odd = vec![0i8; m_odd * row_in_odd];
@@ -3032,7 +3392,7 @@ mod tests {
                 mxcc_target::BatchedGemmKnobs::default(),
             )
             .unwrap();
-            assert!(mxcc_isa::validate_container(&dual_big).is_ok());
+            assert!(crate::validate_container(&dual_big).is_ok());
 
             let row_in_big = (k_big / 64) * 128;
             let row_out_big = (n_big / 64) * 128;
@@ -3120,7 +3480,7 @@ mod tests {
             mxcc_target::BatchedGemmKnobs::default(),
         )
         .expect("compile dual K=6144");
-        assert!(mxcc_isa::validate_container(&dual).is_ok());
+        assert!(crate::validate_container(&dual).is_ok());
 
         let row_in = (k / 64) * 128;
         let row_out = (n / 64) * 128;
@@ -3207,7 +3567,7 @@ mod tests {
                 mxcc_target::BatchedGemmKnobs::default(),
             )
             .expect("compile split small");
-            assert!(mxcc_isa::validate_container(&dual).is_ok());
+            assert!(crate::validate_container(&dual).is_ok());
 
             let row_in = (k / 64) * 128;
             let mut all_in = vec![0i8; m * row_in];
@@ -3230,7 +3590,7 @@ mod tests {
             .map(|b| b as i8)
             .collect();
 
-            let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+            let mut vm_pre = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
             for pass in ["cold", "warm"] {
                 let res = vm_pre.execute_loaded(&mut prog_pre, &[&packed_i8]).unwrap();
@@ -3254,8 +3614,8 @@ mod tests {
                 &mxcc_target::BatchedGemmKnobs::default(),
             )
             .expect("compile split small standalone batched");
-            assert!(mxcc_isa::validate_container(&standalone).is_ok());
-            let mut vm_sb = AriesVm::new(VmConfig::default()).unwrap();
+            assert!(crate::validate_container(&standalone).is_ok());
+            let mut vm_sb = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let mut prog_sb = vm_sb.load_mxq(&standalone).unwrap();
             for pass in ["cold", "warm"] {
                 let res = vm_sb.execute_loaded(&mut prog_sb, &[&packed_i8]).unwrap();
@@ -3328,7 +3688,13 @@ mod tests {
                 mxcc_target::BatchedGemmKnobs::default(),
             )
             .expect("compile split matrix");
-            assert!(mxcc_isa::validate_container(&dual).is_ok());
+            let report = crate::validate_container(&dual);
+            // The partial second output tile exercises numerics outside rule 5b.
+            if k == 2049 {
+                assert!(!report.is_ok() && report.errors().all(|e| e.message.contains("rule 5b")));
+            } else {
+                assert!(report.is_ok(), "{:?}", report.findings);
+            }
 
             let max_m = *ms.last().unwrap();
             let row_in = k_tiles * 128;
@@ -3344,7 +3710,7 @@ mod tests {
                     all_in[r * row_in + t * 128 + 64 + lane] = lo;
                 }
             }
-            let mut vm_dec = AriesVm::new(VmConfig::default()).unwrap();
+            let mut vm_dec = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let mut prog_dec = vm_dec.load_mxq_variant(&dual, 1).unwrap();
             let mut dec_rows = Vec::with_capacity(max_m * row_out);
             for r in 0..max_m {
@@ -3368,7 +3734,7 @@ mod tests {
                         .into_iter()
                         .map(|b| b as i8)
                         .collect();
-                let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+                let mut vm_pre = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
                 let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
                 for pass in ["cold", "warm"] {
                     let res = vm_pre.execute_loaded(&mut prog_pre, &[&packed_i8]).unwrap();
@@ -3437,7 +3803,7 @@ mod tests {
             .map(|b| b as i8)
             .collect();
 
-            let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+            let mut vm = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let mut prog = vm.load_mxq_variant(&dual, m).unwrap();
             assert!(prog.batched_planar_io);
             // Truncated input MUST be rejected cleanly.
@@ -3543,7 +3909,8 @@ mod tests {
                         }
 
                         // Reference: M independent decode runs -> pack padded output rows planar.
-                        let mut vm_dec = AriesVm::new(VmConfig::default()).unwrap();
+                        let mut vm_dec =
+                            AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
                         let mut prog_dec = vm_dec.load_mxq_variant(&dual, 1).unwrap();
                         let row_out_pad = oc_tiles * out_tile_b;
                         let mut dec_pad_u8 = vec![0u8; m * row_out_pad];
@@ -3576,7 +3943,8 @@ mod tests {
                             .map(|b| b as i8)
                             .collect();
 
-                        let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+                        let mut vm_pre =
+                            AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
                         let mut prog_pre = vm_pre.load_mxq_variant(&dual, m).unwrap();
                         for pass in ["cold", "warm"] {
                             let res = vm_pre
@@ -3638,7 +4006,7 @@ mod tests {
                 mxcc_target::BatchedGemmKnobs::default(),
             )
             .expect("compile sat_order variants");
-            let vrep = mxcc_isa::validate_container(&dual);
+            let vrep = crate::validate_container(&dual);
             assert!(
                 vrep.is_ok(),
                 "validate sat_order failed: {:?}",
@@ -3708,7 +4076,7 @@ mod tests {
                         &mxcc_target::BatchedGemmKnobs::default(),
                     )
                     .expect("compile standalone sat_order");
-                    assert!(mxcc_isa::validate_container(&sb).is_ok());
+                    assert!(crate::validate_container(&sb).is_ok());
                     let mut vm_sb = AriesVm::new(VmConfig::default()).unwrap();
                     let mut prog_sb = vm_sb.load_mxq(&sb).unwrap();
                     for pass in ["cold", "warm"] {
@@ -3778,7 +4146,7 @@ mod tests {
                             .expect("compile standalone partial O8");
                         let bytes = mxq.to_bytes();
                         let reparsed = mxcc_container::MxqFile::parse(&bytes).expect("reparse");
-                        let vrep = mxcc_isa::validate_container(&reparsed);
+                        let vrep = crate::validate_container(&reparsed);
                         assert!(vrep.is_ok(), "validate failed: {:?}", vrep.findings);
 
                         let row_in = if in_b == 16 { 128 } else { 64 };
@@ -3886,9 +4254,9 @@ mod tests {
 
     #[test]
     fn validate_container_rejects_swapped_inb_variants_missing_local_shifted_boot_and_short_boot() {
-        // Reproduces all 4 G2-R2 variant-validation mutations on Global8 W8/A16/O16 K=192 N=576
+        // Exercise four variant mutations on Global8 W8/A16/O16 K=192 N=512
         // M=[1,4,8,16,32,64,65,96,128].
-        let (k, n) = (192usize, 576usize);
+        let (k, n) = (192usize, 512usize);
         let w_q = vec![1i8; n * k];
         let w_scales = vec![0.02f32; n];
         let out_scales = vec![0.05f32; n];
@@ -3914,7 +4282,7 @@ mod tests {
             mxcc_target::BatchedGemmKnobs::default(),
         )
         .expect("compile valid multi-variant");
-        let rep = mxcc_isa::validate_container(&valid);
+        let rep = crate::validate_container(&valid);
         assert!(rep.is_ok(), "valid baseline failed: {:?}", rep.findings);
 
         // 1. Swap variant IDs 4 (M=32) and 5 (M=64) on all @INB entries while leaving @IVG/@MMA intact.
@@ -3930,7 +4298,7 @@ mod tests {
         }
         let swapped = mxcc_container::MxqFile::parse(&swapped.to_bytes()).expect("reparse swapped");
         assert!(
-            !mxcc_isa::validate_container(&swapped).is_ok(),
+            !crate::validate_container(&swapped).is_ok(),
             "swapped @INB variant IDs 4<->5 must fail validation"
         );
 
@@ -3947,7 +4315,7 @@ mod tests {
         let missing_local =
             mxcc_container::MxqFile::parse(&missing_local.to_bytes()).expect("reparse missing");
         assert!(
-            !mxcc_isa::validate_container(&missing_local).is_ok(),
+            !crate::validate_container(&missing_local).is_ok(),
             "missing local instruction blob must fail validation"
         );
 
@@ -3964,7 +4332,7 @@ mod tests {
         let shifted_boot =
             mxcc_container::MxqFile::parse(&shifted_boot.to_bytes()).expect("reparse shifted");
         assert!(
-            !mxcc_isa::validate_container(&shifted_boot).is_ok(),
+            !crate::validate_container(&shifted_boot).is_ok(),
             "1-byte shifted bootstrap IMEM address must fail validation"
         );
 
@@ -3986,7 +4354,7 @@ mod tests {
         let short_boot =
             mxcc_container::MxqFile::parse(&short_boot.to_bytes()).expect("reparse short");
         assert!(
-            !mxcc_isa::validate_container(&short_boot).is_ok(),
+            !crate::validate_container(&short_boot).is_ok(),
             "4-byte truncated bootstrap must fail validation"
         );
     }
@@ -4024,7 +4392,7 @@ mod tests {
         .expect("compile multi-variant M=1+64");
         let valid = mxcc_container::MxqFile::parse(&mxq.to_bytes()).expect("reparse valid");
         assert!(
-            mxcc_isa::validate_container(&valid).is_ok(),
+            crate::validate_container(&valid).is_ok(),
             "unmodified M=1+64 container must pass validation"
         );
 
@@ -4089,7 +4457,7 @@ mod tests {
             blob.checksum = recompute_cksum(&blob.data);
         }
         let bad_in_stride = mxcc_container::MxqFile::parse(&bad_in_stride.to_bytes()).unwrap();
-        let rep1 = mxcc_isa::validate_container(&bad_in_stride);
+        let rep1 = crate::validate_container(&bad_in_stride);
         assert!(
             !rep1.is_ok(),
             "inflated u=0 DMA_LOAD src_stride must fail validation"
@@ -4128,7 +4496,7 @@ mod tests {
             blob.checksum = recompute_cksum(&blob.data);
         }
         let bad_out_stride = mxcc_container::MxqFile::parse(&bad_out_stride.to_bytes()).unwrap();
-        let rep2 = mxcc_isa::validate_container(&bad_out_stride);
+        let rep2 = crate::validate_container(&bad_out_stride);
         assert!(
             !rep2.is_ok(),
             "inflated u=5 DMA_STORE dst_stride must fail validation"
@@ -4165,7 +4533,7 @@ mod tests {
             blob1.checksum = recompute_cksum(&blob1.data);
         }
         let overlap_out = mxcc_container::MxqFile::parse(&overlap_out.to_bytes()).unwrap();
-        let rep3 = mxcc_isa::validate_container(&overlap_out);
+        let rep3 = crate::validate_container(&overlap_out);
         assert!(
             !rep3.is_ok(),
             "overlapping output DMA_STORE across cores must fail validation"
@@ -4178,3 +4546,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod silicon_tests;

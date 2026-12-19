@@ -602,9 +602,51 @@ fn cpu_ref_gemm(
     out
 }
 
+// Exercise the same golden byte assertions with the native sink installed.
+trait CapturedVm {
+    fn execute_captured(
+        &mut self,
+        prog: &mut mxcc_sim::LoadedProgram,
+        inputs: &[&[i8]],
+    ) -> Result<mxcc_sim::VmRunResult, SimError>;
+
+    fn run_captured(
+        &mut self,
+        mxq: &MxqFile,
+        inputs: &[&[i8]],
+    ) -> Result<mxcc_sim::VmRunResult, SimError>;
+}
+
+impl CapturedVm for AriesVm {
+    fn execute_captured(
+        &mut self,
+        prog: &mut mxcc_sim::LoadedProgram,
+        inputs: &[&[i8]],
+    ) -> Result<mxcc_sim::VmRunResult, SimError> {
+        mxcc_sim::timing::capture(self, prog, inputs, &Default::default()).map(|(r, _)| r)
+    }
+
+    fn run_captured(
+        &mut self,
+        mxq: &MxqFile,
+        inputs: &[&[i8]],
+    ) -> Result<mxcc_sim::VmRunResult, SimError> {
+        let mut prog = self.load_mxq(mxq)?;
+        self.execute_captured(&mut prog, inputs)
+    }
+}
+
 fn run_single_i8(mxq: &MxqFile, input: &[i8]) -> Vec<i8> {
     let mut vm = AriesVm::new(VmConfig::default()).expect("new vm");
-    let res = vm.run_mxq_i8(mxq, &[input]).expect("vm run");
+    vm.run_captured(mxq, &[input]).expect("vm run").outputs[0]
+        .data_i8
+        .clone()
+}
+
+// These hand-built carriers change the archived MAC instruction streams.
+fn run_single_numerics_i8(mxq: &MxqFile, input: &[i8]) -> Vec<i8> {
+    let mut vm = AriesVm::new_for_numerics_test(VmConfig::default()).expect("new vm");
+    let res = vm.run_captured(mxq, &[input]).expect("vm run");
     res.outputs[0].data_i8.clone()
 }
 
@@ -622,7 +664,7 @@ fn phase1_all_17_silicon_probes_bit_exact_and_warm_reentry() {
         let mut vm = AriesVm::new(VmConfig::default()).expect("new vm");
         let mut prog = vm.load_mxq(&p.mxq).expect("load probe");
         let cold = vm
-            .execute_loaded(&mut prog, &[&p.input_i8])
+            .execute_captured(&mut prog, &[&p.input_i8])
             .unwrap_or_else(|e| panic!("probe {} cold failed: {e}", p.name));
         assert!(cold.latency.approximate);
         assert!(cold.latency.cold_start);
@@ -645,7 +687,7 @@ fn phase1_all_17_silicon_probes_bit_exact_and_warm_reentry() {
                 | "07_gemm_256x256_loop_w4"
         ) {
             let warm = vm
-                .execute_loaded(&mut prog, &[&p.input_i8])
+                .execute_captured(&mut prog, &[&p.input_i8])
                 .unwrap_or_else(|e| panic!("probe {} warm failed: {e}", p.name));
             assert!(!warm.latency.cold_start);
             assert!(
@@ -706,7 +748,7 @@ fn phase2_mac_relu_and_inline_640b_pwl_lut_bit_exact_against_silicon() {
         0x01,
         None,
     );
-    let got_relu = run_single_i8(&mxq_relu, &signed_ramp);
+    let got_relu = run_single_numerics_i8(&mxq_relu, &signed_ramp);
     let exp_relu: Vec<i8> = signed_ramp.iter().map(|&v| v.max(0)).collect();
     assert_eq!(got_relu, exp_relu);
     assert_eq!(&got_relu[..16], &[0i8; 16]);
@@ -750,7 +792,7 @@ fn phase2_mac_relu_and_inline_640b_pwl_lut_bit_exact_against_silicon() {
         0x03,
         None,
     );
-    let got_lut = run_single_i8(&mxq_lut, &signed_ramp);
+    let got_lut = run_single_numerics_i8(&mxq_lut, &signed_ramp);
     // Verbatim MLA100 silicon capture for first 16 lanes of p2_02_mac_lut_fl03
     assert_eq!(
         &got_lut[..16],
@@ -803,7 +845,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         None,
     );
     assert_eq!(
-        &run_single_i8(&mxq_03a, &one_hot_x)[..16],
+        &run_single_numerics_i8(&mxq_03a, &one_hot_x)[..16],
         &[
             17, 34, 51, 68, 85, 22, 39, 49, 66, 83, 20, 37, 54, 71, 81, 18
         ]
@@ -828,7 +870,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         None,
     );
     assert_eq!(
-        &run_single_i8(&mxq_03b, &one_hot_x)[..16],
+        &run_single_numerics_i8(&mxq_03b, &one_hot_x)[..16],
         &[1, 0, 1, 0, -2, 0, -2, 0, -1, 0, -1, 0, 0, 1, 0, 1]
     );
 
@@ -853,7 +895,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         None,
     );
     assert_eq!(
-        &run_single_i8(&mxq_03c, &one_hot_x)[..16],
+        &run_single_numerics_i8(&mxq_03c, &one_hot_x)[..16],
         &[1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 1, 7, 2, 1, 3]
     );
 
@@ -879,7 +921,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         0x00,
         None,
     );
-    assert_eq!(run_single_i8(&mxq_03d, &x_a16), x_a16);
+    assert_eq!(run_single_numerics_i8(&mxq_03d, &x_a16), x_a16);
 
     // p2_03f: full 64x64 W2xA8 GEMM (verbatim MLA100 silicon output!)
     let codes = [-2i8, -1, 0, 1];
@@ -931,7 +973,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         0x00,
         None,
     );
-    let got_03f = run_single_i8(&mxq_03f, &x_w2);
+    let got_03f = run_single_numerics_i8(&mxq_03f, &x_w2);
     assert_eq!(got_03f, exp_03f);
     assert_eq!(
         &got_03f[..16],
@@ -1086,7 +1128,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         blobs,
         &insts,
     );
-    let got_03g = run_single_i8(&mxq_03g, &x256);
+    let got_03g = run_single_numerics_i8(&mxq_03g, &x256);
     assert_eq!(got_03g, exp_03g);
     assert_eq!(
         &got_03g[..16],
@@ -1150,7 +1192,7 @@ fn phase2_conv2d_3x3_bit_exact_against_silicon() {
         0x00,
         None,
     );
-    let got_s1 = run_single_i8(&mxq_s1, &x);
+    let got_s1 = run_single_numerics_i8(&mxq_s1, &x);
     assert_eq!(got_s1, exp_s1);
     assert_eq!(&got_s1[..16], &[-8i8; 16]);
 
@@ -1208,7 +1250,7 @@ fn phase2_conv2d_3x3_bit_exact_against_silicon() {
         0x00,
         Some((4, 4)),
     );
-    assert_eq!(run_single_i8(&mxq_s2, &x_s2), exp_s2);
+    assert_eq!(run_single_numerics_i8(&mxq_s2, &x_s2), exp_s2);
 }
 
 // =============================================================================
@@ -2187,7 +2229,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
         mxq.recompute_checksums();
         let input_i8: Vec<i8> = (0i32..256).map(|i| (i - 128) as i8).collect();
         let mut vm = AriesVm::new(VmConfig::default()).unwrap();
-        let res = vm.run_mxq_i8(&mxq, &[&input_i8]).unwrap();
+        let res = vm.run_captured(&mxq, &[&input_i8]).unwrap();
         assert_eq!(res.mode, LatencyExecMode::Global4);
         assert_eq!(res.outputs[0].data_i8, input_i8);
     }
@@ -2242,9 +2284,9 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
             w_packed,
             p_bytes,
         );
-        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut vm = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
         let mut prog = vm.load_mxq(&mxq).unwrap();
-        let cold = vm.execute_loaded(&mut prog, &[&x_i8]).unwrap();
+        let cold = vm.execute_captured(&mut prog, &[&x_i8]).unwrap();
         assert_eq!(cold.mode, LatencyExecMode::Global4);
         assert_eq!(cold.timelines.len(), 5); // 1 global + 4 local cores
         assert_eq!(cold.outputs[0].data_i8, expected);
@@ -2255,7 +2297,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
         );
 
         // Warm re-entry on Global4 skips cold IMEM loads and matches bit-exact
-        let warm = vm.execute_loaded(&mut prog, &[&x_i8]).unwrap();
+        let warm = vm.execute_captured(&mut prog, &[&x_i8]).unwrap();
         assert_eq!(warm.outputs[0].data_i8, expected);
         assert!(warm.latency.total_us < cold.latency.total_us);
     }
@@ -2317,9 +2359,9 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
             w_packed,
             p_bytes,
         );
-        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut vm = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
         let mut prog = vm.load_mxq(&mxq).unwrap();
-        let cold = vm.execute_loaded(&mut prog, &[&x_i8]).unwrap();
+        let cold = vm.execute_captured(&mut prog, &[&x_i8]).unwrap();
         assert_eq!(cold.mode, LatencyExecMode::Global8);
         assert_eq!(cold.timelines.len(), 10); // 2 global + 8 local cores
         assert_eq!(cold.outputs[0].data_i8, expected);
@@ -2341,7 +2383,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
             cold.latency.total_us
         );
 
-        let warm = vm.execute_loaded(&mut prog, &[&x_i8]).unwrap();
+        let warm = vm.execute_captured(&mut prog, &[&x_i8]).unwrap();
         assert_eq!(warm.outputs[0].data_i8, expected);
         assert!(
             (67.0..=78.0).contains(&warm.latency.total_us),
@@ -2359,7 +2401,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
 fn multibank_ddr_relocation_mxqv8_and_multi_subgraph_chain() {
     // Compile 4 distinct projections and place them across all 4 DDR banks (0..3 = 16 GiB span)
     // inside ONE shared AriesVm instance, proving sparse host RAM + @RLC/@INB relocation parity!
-    let mut vm = AriesVm::new(VmConfig {
+    let mut vm = AriesVm::new_for_numerics_test(VmConfig {
         ddr_banks: 4,
         ..VmConfig::default()
     })
@@ -2398,7 +2440,7 @@ fn multibank_ddr_relocation_mxqv8_and_multi_subgraph_chain() {
 
         let reloc_addr = ARIES_DRAM_BASE_ADDR + (bank as u64) * DDR_BANK_BYTES + 0x0010_0000;
         let mut prog = vm.load_bundle(&mxq.bundles[0], Some(reloc_addr)).unwrap();
-        let res = vm.execute_loaded(&mut prog, &[&cur_vec]).unwrap();
+        let res = vm.execute_captured(&mut prog, &[&cur_vec]).unwrap();
 
         // Cross-check bit-exact against graph-level SimPlan on every subgraph!
         let f_in = TensorF32 {
@@ -2440,6 +2482,12 @@ fn multibank_ddr_relocation_mxqv8_and_multi_subgraph_chain() {
 // =============================================================================
 
 fn run_raw_local_stream(insts: &[Instruction]) -> Result<mxcc_sim::VmRunResult, SimError> {
+    trace_raw_local_stream(insts).map(|(result, _)| result)
+}
+
+fn trace_raw_local_stream(
+    insts: &[Instruction],
+) -> Result<(mxcc_sim::VmRunResult, mxcc_sim::timing::NativeTrace), SimError> {
     let mut arena = TestArena::new();
     let in_addr = arena.alloc(64, 64, 1);
     let out_addr = arena.alloc(64, 64, 2);
@@ -2453,12 +2501,80 @@ fn run_raw_local_stream(insts: &[Instruction]) -> Result<mxcc_sim::VmRunResult, 
         vec![],
         insts,
     );
-    let mut vm = AriesVm::new(VmConfig::default())?;
-    vm.run_mxq_i8(&mxq, &[&[0i8; 64]])
+    let mut vm = AriesVm::new_for_numerics_test(VmConfig::default())?;
+    let mut prog = vm.load_mxq(&mxq)?;
+    mxcc_sim::timing::capture(&mut vm, &mut prog, &[&[0i8; 64]], &Default::default())
+}
+
+#[test]
+fn captured_spatial_work_counts_valid_padded_taps() {
+    use mxcc_sim::timing::{Access, Op, Space, Work};
+    let mut insts = Vec::new();
+    emit_prologue(&mut insts, None, None, false);
+    insts.extend([
+        Instruction::movi(26, SRAM_ACT_1A),
+        Instruction::movi(27, 0x0100_0100), // Top and left padding.
+        Instruction::movi(28, 0x0101_0000), // 2x2 VEC on a 1x1 input.
+        vec_exec_10([0, 1, 1, 0, 26, 1, 1, 27, 28, 0], 0),
+        Instruction::movi(24, 64),
+        Instruction::movi(28, 0x0102_0000), // 2x3 MAC on a 1x2 input.
+        Instruction::movi(58, 0),
+        Instruction::movi(59, SRAM_ACT_1A),
+        Instruction::movi(60, 128),
+        Instruction::movi(61, 64),
+        Instruction::mac_exec_10([0, 1, 1, 0, 0, 24, 0, 27, 28, 0], 0),
+    ]);
+    emit_epilogue(&mut insts);
+    let (_, trace) = trace_raw_local_stream(&insts).unwrap();
+    let vec = trace.cores[0]
+        .steps
+        .iter()
+        .find(|s| s.op == Op::Vec(0))
+        .unwrap();
+    assert!(matches!(
+        vec.work,
+        Work::Vec {
+            pixels: 1,
+            taps: 4,
+            visits: 1,
+            ..
+        }
+    ));
+    let mac = trace.cores[0]
+        .steps
+        .iter()
+        .find(|s| s.op == Op::Mac(0))
+        .unwrap();
+    assert!(matches!(
+        mac.work,
+        Work::Mac {
+            tiles: 6,
+            rows: 1,
+            visits: 2,
+            final_pass: true,
+            ..
+        }
+    ));
+    assert!(
+        mac.spans
+            .iter()
+            .any(|s| s.access == Access::Read && s.space == Space::Act(0) && s.bytes == (0..128))
+    );
 }
 
 #[test]
 fn strict_loud_failures_never_guess_or_noop() {
+    {
+        let mut insts = Vec::new();
+        emit_prologue(&mut insts, None, None, false);
+        let expected_pc = (insts.len() * 8) as u32;
+        insts.push(Instruction::zero_pad());
+        emit_epilogue(&mut insts);
+        assert!(
+            matches!(run_raw_local_stream(&insts), Err(SimError::ZeroPadExecuted { pc, .. }) if pc == expected_pc)
+        );
+    }
+
     // 1. Unknown major opcode 0xfe -> SimError::UnknownOpcode with exact pc, opcode, raw_words
     {
         let mut insts = Vec::new();
@@ -2690,13 +2806,13 @@ fn strict_loud_failures_never_guess_or_noop() {
                 tail: TailSection::V7Rlc(vec![]),
             }],
         };
-        let mut vm = AriesVm::new(VmConfig {
+        let mut vm = AriesVm::new_for_numerics_test(VmConfig {
             mode: VmMode::Global4,
             ..VmConfig::default()
         })
         .unwrap();
         assert!(matches!(
-            vm.run_mxq_i8(&mxq, &[&[0i8; 64]]),
+            vm.run_captured(&mxq, &[&[0i8; 64]]),
             Err(SimError::Deadlock { .. })
         ));
     }
@@ -2719,7 +2835,7 @@ fn approximate_latency_and_chrome_trace_export_valid_json() {
         ..VmConfig::default()
     })
     .unwrap();
-    let res = vm.run_mxq_i8(&p.mxq, &[&p.input_i8]).unwrap();
+    let res = vm.run_captured(&p.mxq, &[&p.input_i8]).unwrap();
     assert_eq!(res.outputs[0].data_i8, p.expected_i8);
     assert!(res.latency.approximate);
     assert!(
@@ -2818,7 +2934,7 @@ fn layer0_ax31_all_14_projections_bit_exact() {
             };
             let mxq = compile_aries_gemm(&spec).unwrap();
             let mut vm = AriesVm::new(VmConfig::default()).unwrap();
-            let res = vm.run_mxq_i8(&mxq, &[x_i8]).unwrap();
+            let res = vm.run_captured(&mxq, &[x_i8]).unwrap();
 
             // Cross-check against packed SimPlan reference (`max_err == 0`)
             let x_f32: Vec<f32> = x_i8.iter().map(|&v| f32::from(v) * 0.05).collect();
@@ -2860,7 +2976,8 @@ fn layer0_ax31_all_14_projections_bit_exact() {
 
 #[test]
 fn single_mxqv7_compliance_6061089_all_17_probes_and_gemm_relocated() {
-    use mxcc_isa::{decode_stream, validate_container};
+    use mxcc_isa::decode_stream;
+    use mxcc_sim::validate_container;
 
     // 1. All 17 silicon probes pass validate_container (0 errors, 0 warnings) and execute
     //    bit-exact on AriesVm both at default DDR base and @RLC-relocated across banks 1..3.
@@ -2932,8 +3049,8 @@ fn single_mxqv7_compliance_6061089_all_17_probes_and_gemm_relocated() {
         })
         .unwrap();
         let mut prog = vm.load_mxq(&p.mxq).unwrap();
-        let cold = vm.execute_loaded(&mut prog, &[&p.input_i8]).unwrap();
-        let warm = vm.execute_loaded(&mut prog, &[&p.input_i8]).unwrap();
+        let cold = vm.execute_captured(&mut prog, &[&p.input_i8]).unwrap();
+        let warm = vm.execute_captured(&mut prog, &[&p.input_i8]).unwrap();
         if p.check_output {
             assert_eq!(
                 cold.outputs[0].data_i8, p.expected_i8,
@@ -2993,8 +3110,8 @@ fn single_mxqv7_compliance_6061089_all_17_probes_and_gemm_relocated() {
 
         let mut vm = AriesVm::new(VmConfig::default()).unwrap();
         let mut prog = vm.load_mxq(&mxq).unwrap();
-        let cold = vm.execute_loaded(&mut prog, &[&x_i8]).unwrap();
-        let warm = vm.execute_loaded(&mut prog, &[&x_i8]).unwrap();
+        let cold = vm.execute_captured(&mut prog, &[&x_i8]).unwrap();
+        let warm = vm.execute_captured(&mut prog, &[&x_i8]).unwrap();
 
         let sim_in = TensorF32 {
             shape: vec![1, k],
@@ -3042,10 +3159,10 @@ fn phase2_emitted_probes_including_global4_and_global8_match_vm_bit_exact() {
         let mut vm = AriesVm::new(VmConfig::default()).unwrap();
         let mut prog = vm.load_mxq(&p2.probe.mxq).unwrap();
         let cold = vm
-            .execute_loaded(&mut prog, &[&p2.probe.input_i8])
+            .execute_captured(&mut prog, &[&p2.probe.input_i8])
             .unwrap_or_else(|e| panic!("{} cold VM failed: {e}", p2.probe.name));
         let warm = vm
-            .execute_loaded(&mut prog, &[&p2.probe.input_i8])
+            .execute_captured(&mut prog, &[&p2.probe.input_i8])
             .unwrap_or_else(|e| panic!("{} warm VM failed: {e}", p2.probe.name));
         if p2.probe.check_output {
             assert_eq!(
@@ -3081,12 +3198,12 @@ fn phase2_emitted_probes_including_global4_and_global8_match_vm_bit_exact() {
 
 #[test]
 fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
-    use mxcc_isa::validate_container;
     use mxcc_quant::{
         ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_SHIFT_DELTA,
         ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET, decode_a16_s8s8_vec,
         decode_post_mac_params, encode_a16_s8s8_vec,
     };
+    use mxcc_sim::validate_container;
     use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
 
     // 1. Verbatim MLA100 silicon capture for a16_02b_o16_edges (64-channel boundary & clamp sweep)
@@ -3109,7 +3226,7 @@ fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
         .collect();
     let mut vm = AriesVm::new(VmConfig::default()).unwrap();
     let edges_res = vm
-        .run_mxq_i8(&edges_carrier.mxq, &[&edges_in_i8])
+        .run_captured(&edges_carrier.mxq, &[&edges_in_i8])
         .expect("a16_02b_o16_edges VM run");
     let silicon_edges_hi: [i8; 64] = [
         0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, 2, 2, -1, -1, -2, 2,
@@ -3145,9 +3262,9 @@ fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
         .into_iter()
         .map(|b| b as i8)
         .collect();
-    let mut vm_rng = AriesVm::new(VmConfig::default()).unwrap();
+    let mut vm_rng = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
     let range_res = vm_rng
-        .run_mxq_i8(&range_carrier.mxq, &[&range_in_i8])
+        .run_captured(&range_carrier.mxq, &[&range_in_i8])
         .expect("a16_20_range1024 VM run");
     assert_eq!(range_res.outputs[0].data_i8.len(), 1024);
     assert_eq!(
@@ -3229,9 +3346,23 @@ fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
             let mxq = compile_aries_gemm(&spec)
                 .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} compile failed: {e}"));
             let rep = validate_container(&mxq);
+            // Some arithmetic fixtures exercise replay shapes without a clean capture.
+            // Enforce the same rejection in the production VM, then retain the numeric oracle.
+            let qualified = !matches!(
+                (k, n, in_b, out_b),
+                (128, 128, _, _) | (256 | 4096, 128, 16, 8) | (4096, 128, 8, 16)
+            );
+            assert_eq!(
+                rep.is_ok(),
+                qualified,
+                "{label} A{in_b}O{out_b}: {:?}",
+                rep.findings
+            );
             assert!(
-                rep.is_ok() && rep.warnings().next().is_none(),
-                "{label} A{in_b}O{out_b} failed validate_container: {:?}",
+                rep.findings
+                    .iter()
+                    .all(|f| f.message.contains("rule 5b replay geometry")),
+                "{:?}",
                 rep.findings
             );
 
@@ -3307,14 +3438,19 @@ fn phase2a_a16_o16_silicon_goldens_and_gemm_emitter_all_modes() {
             };
 
             let mut vm_case = AriesVm::new(VmConfig::default()).unwrap();
+            if !qualified {
+                let err = vm_case.run_captured(&mxq, &[&in_raw_i8]).unwrap_err();
+                assert!(err.to_string().contains("rule 5b replay geometry"), "{err}");
+                vm_case = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
+            }
             let mut prog = vm_case
                 .load_mxq(&mxq)
                 .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} load failed: {e}"));
             let cold = vm_case
-                .execute_loaded(&mut prog, &[&in_raw_i8])
+                .execute_captured(&mut prog, &[&in_raw_i8])
                 .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} cold failed: {e}"));
             let warm = vm_case
-                .execute_loaded(&mut prog, &[&in_raw_i8])
+                .execute_captured(&mut prog, &[&in_raw_i8])
                 .unwrap_or_else(|e| panic!("{label} A{in_b}O{out_b} warm failed: {e}"));
             assert_eq!(
                 cold.outputs[0].data_i8, exp_bytes_i8,
@@ -3388,8 +3524,8 @@ fn global8_and_global4_four_bank_striped_gemm_reads_all_four_banks_and_matches_s
             knobs,
         })
         .expect("compile single");
-        let mut vm_single = AriesVm::new(VmConfig::default()).unwrap();
-        let single_out = vm_single.run_mxq_i8(&single_mxq, &[&in_raw_i8]).unwrap();
+        let mut vm_single = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
+        let single_out = vm_single.run_captured(&single_mxq, &[&in_raw_i8]).unwrap();
 
         for mode in [CoreMode::Global4, CoreMode::Global8] {
             let g_mxq = compile_aries_gemm(&AriesGemmSpec {
@@ -3412,13 +3548,13 @@ fn global8_and_global4_four_bank_striped_gemm_reads_all_four_banks_and_matches_s
 
             // Execute both at default compiled addresses and intra-bank relocated (+1 MiB).
             for reloc in [None, Some(ARIES_DRAM_BASE_ADDR + 0x0010_0000)] {
-                let mut vm = AriesVm::new(VmConfig {
+                let mut vm = AriesVm::new_for_numerics_test(VmConfig {
                     relocate_ddr_base: reloc,
                     ..VmConfig::default()
                 })
                 .unwrap();
                 let mut prog = vm.load_mxq(&g_mxq).unwrap();
-                let cold = vm.execute_loaded(&mut prog, &[&in_raw_i8]).unwrap();
+                let cold = vm.execute_captured(&mut prog, &[&in_raw_i8]).unwrap();
                 assert_eq!(
                     cold.outputs[0].data_i8, single_out.outputs[0].data_i8,
                     "W{bits}A{in_b}O{out_b} {mode:?} reloc={reloc:?} cold mismatch vs Single"
@@ -3430,7 +3566,7 @@ fn global8_and_global4_four_bank_striped_gemm_reads_all_four_banks_and_matches_s
                     );
                 }
                 vm.ddr.reset_stats();
-                let warm = vm.execute_loaded(&mut prog, &[&in_raw_i8]).unwrap();
+                let warm = vm.execute_captured(&mut prog, &[&in_raw_i8]).unwrap();
                 assert_eq!(
                     warm.outputs[0].data_i8, single_out.outputs[0].data_i8,
                     "W{bits}A{in_b}O{out_b} {mode:?} reloc={reloc:?} warm mismatch vs Single"

@@ -162,6 +162,17 @@ mod tests {
     }
 
     #[test]
+    fn flagged_empty_copy_map_roundtrips() {
+        let mut file = sample_v7();
+        let output = &mut file.bundles[0].outputs[0];
+        output.tensor_flags = 0x000a;
+        output.copy_map = None;
+        output.zero_points.clear();
+        file.recompute_checksums();
+        assert_eq!(MxqFile::parse(&file.to_bytes()).unwrap(), file);
+    }
+
+    #[test]
     fn corrupted_checksum_is_rejected() {
         let mut bytes = sample_v7().to_bytes();
         let last = bytes.len() - 1;

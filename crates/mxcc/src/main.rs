@@ -4,6 +4,9 @@
 //! `mxcc`: Mobilint ARIES MLA100 (`aries-rb`) open compiler CLI.
 
 mod coco;
+mod probe_suite_char;
+mod probe_suite_w5;
+mod probe_suite_w5b;
 
 use std::path::{Path, PathBuf};
 
@@ -34,9 +37,11 @@ use mxcc_ext::{
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
     extract_xylo_ext_from_mxq, pack_hf_bundle_dir,
 };
-use mxcc_isa::{Severity, decode_stream, diff_containers, validate_container};
+use mxcc_isa::{Severity, decode_stream, diff_containers};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod, decode_a16_s8s8_vec};
+use mxcc_sim::timing;
+use mxcc_sim::validate_container;
 use mxcc_sim::{
     APPROXIMATE_LATENCY_NOTICE, AriesVm, LoadedTensor, VmConfig, VmMode, checked_tensor_len,
     load_input_for_desc, write_chrome_trace, write_npy_i8, write_npy_i16,
@@ -164,9 +169,24 @@ enum Command {
         /// Simulation engine: auto (ISA VM for runnable streams, SimPlan for host-reference-only), vm, or plan.
         #[arg(long, default_value = "auto")]
         engine: String,
-        /// Print calibrated approximate latency breakdown (not cycle-accurate).
+        /// Allow extrapolated, unverified E8 products in the ISA VM.
+        #[arg(long)]
+        experimental_e8: bool,
+        /// Print the legacy approximate latency estimate.
         #[arg(long)]
         latency: bool,
+        /// Replay device execution using this cycle calibration JSON.
+        #[arg(long, value_name = "CAL.json")]
+        cycle: Option<PathBuf>,
+        /// Write the cycle execution timeline as Perfetto-compatible JSON.
+        #[arg(long, requires = "cycle", value_name = "OUT.json")]
+        cycle_trace: Option<PathBuf>,
+        /// Set the constant clock for cycle-to-ns conversion. Defaults to clock.mhz in CAL.json.
+        #[arg(long, requires = "cycle")]
+        cycle_clock_mhz: Option<f64>,
+        /// Expected platform identity JSON. Defaults to the MLA100 firmware 1.2.8 device-only identity.
+        #[arg(long, requires = "cycle")]
+        cycle_platform: Option<PathBuf>,
         /// Emit structured JSON summary on stdout.
         #[arg(long)]
         json: bool,
@@ -176,6 +196,26 @@ enum Command {
         /// Also execute a second warm re-entry pass after cold boot (VM mode only).
         #[arg(long)]
         warm: bool,
+    },
+    /// Freeze a workload split or fit the archived MLA100 timing corpus offline.
+    SimFit {
+        #[arg(long, value_name = "DIR")]
+        corpus: PathBuf,
+        #[arg(long, value_name = "SPLIT.json")]
+        split: PathBuf,
+        /// Write the split before any fitting. The split must not already exist.
+        #[arg(long, conflicts_with_all = ["out", "report"])]
+        freeze_only: bool,
+        #[arg(long, required_unless_present = "freeze_only", value_name = "CAL.json")]
+        out: Option<PathBuf>,
+        #[arg(
+            long,
+            required_unless_present = "freeze_only",
+            value_name = "REPORT.md"
+        )]
+        report: Option<PathBuf>,
+        #[arg(long, default_value_t = timing::fit::DEFAULT_SEED)]
+        seed: u64,
     },
 
     /// Compare FP32 ONNX output against mxcc INT8/INT4 simulation on the compiled .mxq file.
@@ -305,6 +345,59 @@ enum Command {
     /// Generate the Phase G2.0 batched prefill (`M > 1`) ARIES micro-probe suite.
     ProbeSuiteG2 {
         /// Output directory for generated G2.0 .mxq probes, raw vectors, and g2_manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
+    /// Generate ordered W1-only canaries and measurements for unresolved W5 fields.
+    #[command(name = "probe-suite-w5b")]
+    ProbeSuiteW5b {
+        /// Empty directory for manifest_c.json, manifest_a.json and their files.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
+    /// Generate W1-only VEC 30 and SFU diagnostics with ordered LUT preloads.
+    #[command(name = "probe-suite-w5c")]
+    ProbeSuiteW5c {
+        /// Empty directory for manifest_c.json, manifest_a.json and their files.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
+    /// Generate data-only E8 and VEC 30 diagnostics on the W5b2 streams.
+    #[command(name = "probe-suite-w5d")]
+    ProbeSuiteW5d {
+        /// Empty directory for manifest_c.json, manifest_a.json and their files.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
+    /// Generate VM-qualified MLA100 timing and numerics characterization probes.
+    ProbeSuiteChar {
+        /// Directory for .mxq carriers, raw vectors, and char_manifest.json.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Comma-separated family selection (C1–C8, N1–N12). Defaults to all families.
+        #[arg(long, alias = "families", value_delimiter = ',')]
+        family: Vec<mxcc_target::CharFamily>,
+        /// Generate the W4b rounding and accumulation order follow-up only.
+        #[arg(long, conflicts_with = "family")]
+        w4b: bool,
+        /// Generate only W4c probes distinguishing A16 tile positions.
+        #[arg(long, conflicts_with_all = ["family", "w4b"])]
+        w4c: bool,
+        /// Stop after at most this many qualified programs.
+        #[arg(long)]
+        max_programs: Option<usize>,
+    },
+
+    /// Generate MLA100 silicon diagnostics for VEC/SFU tables and MAC weight modes.
+    ProbeSuiteW5 {
+        /// Directory containing the three supported public MXQ files.
+        #[arg(long)]
+        vendor: PathBuf,
+        /// Directory outside the source checkout for carriers, inputs, and char_manifest.json.
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -875,6 +968,23 @@ fn main() -> Result<()> {
             }
         }
 
+        Command::SimFit {
+            corpus,
+            split,
+            freeze_only,
+            out,
+            report,
+            seed,
+        } => {
+            if freeze_only {
+                println!(
+                    "Frozen split {}",
+                    timing::fit::freeze(&corpus, &split, seed)?
+                );
+            } else if let (Some(out), Some(report)) = (out, report) {
+                timing::fit::run(&corpus, &split, &out, &report, seed)?;
+            }
+        }
         Command::Sim {
             file,
             inputs,
@@ -886,7 +996,12 @@ fn main() -> Result<()> {
             raw_i8,
             mode,
             engine,
+            experimental_e8,
             latency,
+            cycle,
+            cycle_trace,
+            cycle_clock_mhz,
+            cycle_platform,
             json,
             trace,
             warm,
@@ -897,6 +1012,9 @@ fn main() -> Result<()> {
                 "single" => VmMode::Single,
                 "global4" => VmMode::Global4,
                 "global8" => VmMode::Global8,
+                "multi" if cycle.is_some() => {
+                    return Err(timing::TimingError::UnsupportedMode("Multi").into());
+                }
                 other => {
                     bail!("unknown --mode {other:?} (expected: auto, single, global4, global8)")
                 }
@@ -906,6 +1024,32 @@ fn main() -> Result<()> {
                 "plan" => false,
                 "auto" => !AriesVm::is_host_reference_only(&mxq),
                 other => bail!("unknown --engine {other:?} (expected: auto, vm, plan)"),
+            };
+
+            if experimental_e8 && !use_vm {
+                bail!("--experimental-e8 requires the VM engine");
+            }
+
+            let calibration = if let Some(path) = &cycle {
+                if !use_vm {
+                    bail!("--cycle requires a runnable ISA stream and the VM engine");
+                }
+                timing::check_container_mode(&mxq)?;
+                let platform = match cycle_platform {
+                    Some(ref p) => serde_json::from_slice(&std::fs::read(p)?)?,
+                    None => timing::Platform::mla100_fw128(),
+                };
+                let mut cal = timing::load(&std::fs::read(path)?, &platform)
+                    .with_context(|| format!("loading cycle calibration {}", path.display()))?;
+                if let Some(mhz) = cycle_clock_mhz {
+                    cal.set_clock_mhz(mhz)?;
+                }
+                if cal.clock_mhz.is_none() {
+                    bail!("cycle timing requires clock.mhz in CAL.json or --cycle-clock-mhz");
+                }
+                Some(cal)
+            } else {
+                None
             };
 
             let mut input_specs = inputs;
@@ -919,6 +1063,7 @@ fn main() -> Result<()> {
                 let cfg = VmConfig {
                     mode: vm_mode,
                     record_trace: trace.is_some(),
+                    allow_experimental_e8: experimental_e8,
                     ..VmConfig::default()
                 };
                 let mut vm = AriesVm::new(cfg)?;
@@ -981,13 +1126,37 @@ fn main() -> Result<()> {
                 }
 
                 let in_refs: Vec<&[i8]> = owned_i8.iter().map(Vec::as_slice).collect();
-                let cold_res = vm.execute_loaded(&mut prog, &in_refs)?;
-                let warm_res = if warm {
-                    Some(vm.execute_loaded(&mut prog, &in_refs)?)
-                } else {
-                    None
+                let mut cycle_reports = Vec::new();
+                let mut execute = |dispatch| -> Result<_> {
+                    if let Some(cal) = &calibration {
+                        let (result, trace) = timing::capture(
+                            &mut vm,
+                            &mut prog,
+                            &in_refs,
+                            &timing::Dispatch { id: dispatch },
+                        )?;
+                        cycle_reports.push(timing::replay(&trace, cal)?);
+                        Ok(result)
+                    } else {
+                        Ok(vm.execute_loaded(&mut prog, &in_refs)?)
+                    }
                 };
+                let cold_res = execute(0)?;
+                let warm_res = if warm { Some(execute(1)?) } else { None };
+                if let Some(path) = &cycle_trace {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+                    timing::write_perfetto(file, &cycle_reports.iter().collect::<Vec<_>>())?;
+                }
                 let active_res = warm_res.as_ref().unwrap_or(&cold_res);
+                let extrapolated_e8 = cold_res.extrapolated_e8 || active_res.extrapolated_e8;
+                if extrapolated_e8 {
+                    eprintln!(
+                        "Output includes extrapolated E8 products outside the silicon-confirmed range."
+                    );
+                }
 
                 if let Some(tpath) = &trace {
                     if let Some(parent) = tpath.parent()
@@ -1079,12 +1248,17 @@ fn main() -> Result<()> {
                         "ddr_allocated_pages": active_res.ddr_allocated_pages,
                         "ddr_resident_bytes": active_res.ddr_resident_bytes,
                         "outputs": outs_json,
+                        "extrapolated_e8": extrapolated_e8,
                     });
                     if latency || warm {
+                        obj["latency_estimator"] = "legacy".into();
                         obj["approximate_latency"] = serde_json::to_value(&cold_res.latency)?;
                         if let Some(wr) = &warm_res {
                             obj["approximate_latency_warm"] = serde_json::to_value(&wr.latency)?;
                         }
+                    }
+                    if !cycle_reports.is_empty() {
+                        obj["cycle"] = serde_json::to_value(&cycle_reports)?;
                     }
                     println!("{}", serde_json::to_string_pretty(&obj)?);
                 } else {
@@ -1115,9 +1289,15 @@ fn main() -> Result<()> {
                             tpath.display()
                         );
                     }
+                    for report in &cycle_reports {
+                        print!("\n{report}");
+                    }
+                    if let Some(path) = &cycle_trace {
+                        println!("Wrote cycle trace to {}", path.display());
+                    }
                     if latency {
                         let est = &cold_res.latency;
-                        println!("\nApproximate latency estimate (not cycle-accurate):");
+                        println!("\nLegacy approximate latency estimate:");
                         println!("  Notice:           {APPROXIMATE_LATENCY_NOTICE}");
                         println!("  Mode:             {:?}", est.mode);
                         println!(
@@ -1735,9 +1915,31 @@ fn main() -> Result<()> {
         }
 
         Command::ProbeSuiteA16 { out } => {
+            let mut families = generate_a16_probe_suite();
+            // Check every carrier before writing anything. Withhold the historical
+            // carriers that fail only rule 5b. Any other fault refuses the export.
+            let mut refused = Vec::new();
+            for family in &mut families {
+                let mut kept = Vec::with_capacity(family.carriers.len());
+                for carrier in std::mem::take(&mut family.carriers) {
+                    match mxcc_target::a16_probe_export_check(
+                        &carrier.mxq,
+                        family.mode,
+                        family.weight_bits,
+                        family.k_dim,
+                        family.n_dim,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", carrier.file_name))?
+                    {
+                        None => kept.push(carrier),
+                        Some(reason) => refused.push((carrier.file_name, reason)),
+                    }
+                }
+                family.carriers = kept;
+            }
+            families.retain(|family| !family.carriers.is_empty());
             std::fs::create_dir_all(&out)
                 .with_context(|| format!("creating A16 probe dir {}", out.display()))?;
-            let families = generate_a16_probe_suite();
             let mut total_carriers = 0usize;
             let mut total_mxq_bytes = 0usize;
             let mut fam_manifests = Vec::with_capacity(families.len());
@@ -1834,6 +2036,15 @@ fn main() -> Result<()> {
                 out.display(),
                 manifest_path.display()
             );
+            if !refused.is_empty() {
+                println!(
+                    "Refused {} carriers without a clean rule 5b precedent:",
+                    refused.len()
+                );
+                for (file_name, reason) in &refused {
+                    println!("  {file_name}: {reason}");
+                }
+            }
         }
 
         Command::ProbeSuiteG2 { out } => {
@@ -1926,6 +2137,22 @@ fn main() -> Result<()> {
                 manifest_path.display()
             );
         }
+
+        Command::ProbeSuiteW5b { out } => probe_suite_w5b::run(&out)?,
+        Command::ProbeSuiteW5c { out } => probe_suite_w5b::run_w5c(&out)?,
+        Command::ProbeSuiteW5d { out } => probe_suite_w5b::run_w5d(&out)?,
+
+        Command::ProbeSuiteChar {
+            out,
+            family,
+            w4b,
+            w4c,
+            max_programs,
+        } => {
+            probe_suite_char::run(&out, &family, w4b, w4c, max_programs)?;
+        }
+
+        Command::ProbeSuiteW5 { vendor, out } => probe_suite_w5::run(&vendor, &out)?,
 
         Command::CompileLlm {
             model_dir,

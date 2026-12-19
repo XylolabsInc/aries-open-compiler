@@ -16,8 +16,8 @@ use mxcc_quant::{
     ARIES_POST_MAC_SHIFT_OFFSET, decode_post_mac_params, unpack_weights_aries_int4,
     unpack_weights_aries_int4_with_interleave, unpack_weights_aries_int8,
 };
-use mxcc_target::{SimOpKind, SimPlan};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::numerics::{
     requant_post_mac_with_legacy, rounded_div_i8, unpack_weights_aries_int2_with_interleave,
@@ -1013,4 +1013,155 @@ pub fn simulate_outputs(mxq: &MxqFile, input: &TensorF32) -> Result<Vec<SimOutpu
             })
         })
         .collect()
+}
+
+fn default_act_bits_8() -> u8 {
+    8
+}
+
+fn is_act_bits_8(v: &u8) -> bool {
+    *v == 8
+}
+
+/// Simulation descriptor embedded in `@MMA["mxcc_sim"]` pointing directly into the `.mxq`
+/// container's actual `0xFF4C` packed weights, `0xFF44` post-MAC parameters, and `0xFF48` LUTs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimPlan {
+    /// Earlier mxcc files encoded two sign-specific shifts per channel.
+    #[serde(default)]
+    pub paired_shifts: bool,
+    /// Input activation bitwidth (`8` or `16`; omitted from JSON when `8` for byte parity).
+    #[serde(default = "default_act_bits_8", skip_serializing_if = "is_act_bits_8")]
+    pub in_act_bits: u8,
+    /// Output activation bitwidth (`8` or `16`; omitted from JSON when `8` for byte parity).
+    #[serde(default = "default_act_bits_8", skip_serializing_if = "is_act_bits_8")]
+    pub out_act_bits: u8,
+    pub input_vid: usize,
+    pub output_vid: usize,
+    #[serde(default)]
+    pub output_vids: Vec<usize>,
+    /// DDR slots indexed by SSA value. Zero denotes a dead value.
+    #[serde(default)]
+    pub addresses: Vec<u64>,
+    pub input_shape: Vec<usize>,
+    pub output_shape: Vec<usize>,
+    pub input_scale: f32,
+    pub output_scale: f32,
+    pub params_blob_idx: Option<usize>,
+    pub lut_blob_idx: Option<usize>,
+    pub ops: Vec<SimOp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimOp {
+    pub name: String,
+    pub inputs: Vec<usize>,
+    pub output: usize,
+    pub out_shape: Vec<usize>,
+    pub in_scale: f32,
+    pub out_scale: f32,
+    pub kind: SimOpKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SimOpKind {
+    Conv2d {
+        /// None for a compact depthwise record at param_byte_offset in 0xFF48.
+        weight_blob_idx: Option<usize>,
+        param_byte_offset: usize,
+        base_shift: i32,
+        lut_byte_offset: Option<usize>,
+        oc: usize,
+        ic: usize,
+        kh: usize,
+        kw: usize,
+        strides: [usize; 2],
+        pads: [usize; 4],
+        dilations: [usize; 2],
+        groups: usize,
+        bits: u8,
+        act: FusedAct,
+        w_scales: Vec<f32>,
+    },
+    Linear {
+        weight_blob_idx: usize,
+        param_byte_offset: usize,
+        base_shift: i32,
+        lut_byte_offset: Option<usize>,
+        oc: usize,
+        ic: usize,
+        bits: u8,
+        bank_interleaved: bool,
+        act: FusedAct,
+        w_scales: Vec<f32>,
+        smooth_scales: Option<Vec<f32>>,
+    },
+    SwiGlu {
+        gate_blob_idx: usize,
+        up_blob_idx: usize,
+        down_blob_idx: usize,
+        gate_scales: Vec<f32>,
+        up_scales: Vec<f32>,
+        down_scales: Vec<f32>,
+        d: usize,
+        ff: usize,
+        bits: u8,
+    },
+    RmsNorm {
+        gamma: Vec<f32>,
+        eps: f32,
+    },
+    LayerNorm {
+        gamma: Vec<f32>,
+        beta: Option<Vec<f32>>,
+        eps: f32,
+    },
+    RoPE {
+        head_dim: usize,
+        theta: f32,
+    },
+    GqaAttention {
+        scale: f32,
+    },
+    MaxPool2d {
+        kernel: [usize; 2],
+        strides: [usize; 2],
+        pads: [usize; 4],
+    },
+    AvgPool2d {
+        kernel: [usize; 2],
+        strides: [usize; 2],
+        pads: [usize; 4],
+    },
+    Spatial(mxcc_ir::Spatial),
+    GlobalAvgPool,
+    Relu,
+    Clip {
+        min: f32,
+        max: f32,
+    },
+    Gelu,
+    Silu,
+    Sigmoid,
+    Lut {
+        byte_offset: usize,
+    },
+    Softmax,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    MatMul,
+    Flatten {
+        axis: usize,
+    },
+    Reshape,
+    Transpose {
+        perm: Vec<usize>,
+    },
+    Constant {
+        shape: Vec<usize>,
+        data: Vec<f32>,
+    },
+    Identity,
 }

@@ -3,7 +3,7 @@
 
 //! Per-core local SRAM and per-cluster shared SRAM address-space models.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::SimError;
 
@@ -115,13 +115,67 @@ const CLUSTER_WINDOWS: [(u32, u32); 4] = [
     (BCAST_SCRATCH_START, BCAST_SCRATCH_END),
 ];
 
+#[derive(Debug, Clone, Default)]
+struct Imem {
+    generation: u64,
+    written: Vec<std::ops::Range<u32>>,
+}
+
+impl Imem {
+    fn wrote(&mut self, addr: u32, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.generation += 1;
+        let mut range = addr..addr + len as u32;
+        let first = self.written.partition_point(|r| r.end < range.start);
+        let end = self.written.partition_point(|r| r.start <= range.end);
+        if let Some(low) = self.written.get(first).filter(|_| first < end) {
+            range.start = range.start.min(low.start);
+            range.end = range.end.max(self.written[end - 1].end);
+        }
+        self.written.splice(first..end, [range]);
+    }
+
+    fn generation(&self, name: &str, base: u32, pc: u32) -> Result<u64, SimError> {
+        if let Some(addr) = base.checked_add(pc)
+            && self
+                .written
+                .iter()
+                .any(|r| r.start <= addr && u64::from(addr) + 8 <= u64::from(r.end))
+        {
+            return Ok(self.generation);
+        }
+        Err(SimError::InvalidPc {
+            core: name.into(),
+            pc,
+        })
+    }
+}
+
 /// Modeled local SRAM banks of one ARIES local compute core (Act, Dummy, IMEM, Param, LUT, Weight).
 #[derive(Debug, Clone, Default)]
 pub struct LocalSram {
     store: PagedSram,
+    // A masked intermediate is safe only until a real consumer reads it.
+    // Track bytes so even a partial overlapping DMA resolves exactly its range.
+    unresolved: BTreeSet<u32>,
+    imem: Imem,
 }
 
 impl LocalSram {
+    pub(crate) fn mark_vec_result(&mut self, core: &str, addr: u32) -> Result<(), SimError> {
+        if !in_any_window(addr, 64, &LOCAL_WINDOWS) {
+            return Err(SimError::InvalidSramAddress {
+                core: core.into(),
+                addr,
+                len: 64,
+            });
+        }
+        self.unresolved.extend(addr..addr + 64);
+        Ok(())
+    }
+
     pub fn write(&mut self, core_name: &str, addr: u32, src: &[u8]) -> Result<(), SimError> {
         if !in_any_window(addr, src.len(), &LOCAL_WINDOWS) {
             return Err(SimError::InvalidSramAddress {
@@ -129,6 +183,13 @@ impl LocalSram {
                 addr,
                 len: src.len(),
             });
+        }
+        if !self.unresolved.is_empty() {
+            let range = addr..addr + src.len() as u32;
+            self.unresolved.retain(|a| !range.contains(a));
+        }
+        if (LOCAL_IMEM_START..LOCAL_IMEM_END).contains(&addr) {
+            self.imem.wrote(addr, src.len());
         }
         self.store.write(addr, src);
         Ok(())
@@ -142,32 +203,39 @@ impl LocalSram {
                 len: dst.len(),
             });
         }
+        if !self.unresolved.is_empty()
+            && let Some(&addr) = self.unresolved.range(addr..addr + dst.len() as u32).next()
+        {
+            return Err(SimError::UnresolvedVecResult {
+                core: core_name.into(),
+                addr,
+            });
+        }
         self.store.read(addr, dst);
         Ok(())
     }
 
+    pub(crate) fn native_imem_generation(&self, name: &str, pc: u32) -> Result<u64, SimError> {
+        self.imem.generation(name, LOCAL_IMEM_START, pc)
+    }
+
+    pub(crate) fn imem_end_pc(&self) -> u32 {
+        self.imem
+            .written
+            .last()
+            .map_or(0, |range| range.end - LOCAL_IMEM_START)
+    }
+
     /// Fetch one 64-bit little-endian instruction from local IMEM (`0x0080_0000 + pc`).
     pub fn fetch_imem_word(&self, core_name: &str, byte_pc: u32) -> Result<[u8; 8], SimError> {
-        if !byte_pc.is_multiple_of(8) {
-            return Err(SimError::InvalidPc {
-                core: core_name.to_string(),
-                pc: byte_pc,
-            });
-        }
-        let addr = LOCAL_IMEM_START
-            .checked_add(byte_pc)
-            .ok_or_else(|| SimError::InvalidPc {
-                core: core_name.to_string(),
-                pc: byte_pc,
-            })?;
-        if addr + 8 > LOCAL_IMEM_END {
+        if !byte_pc.is_multiple_of(8) || byte_pc > LOCAL_IMEM_END - LOCAL_IMEM_START - 8 {
             return Err(SimError::InvalidPc {
                 core: core_name.to_string(),
                 pc: byte_pc,
             });
         }
         let mut buf = [0u8; 8];
-        self.store.read(addr, &mut buf);
+        self.store.read(LOCAL_IMEM_START + byte_pc, &mut buf);
         Ok(buf)
     }
 
@@ -181,6 +249,7 @@ impl LocalSram {
 #[derive(Debug, Clone, Default)]
 pub struct ClusterSram {
     store: PagedSram,
+    imem: Imem,
 }
 
 impl ClusterSram {
@@ -191,6 +260,9 @@ impl ClusterSram {
                 addr,
                 len: src.len(),
             });
+        }
+        if (GLOBAL_IMEM_START..GLOBAL_IMEM_END).contains(&addr) {
+            self.imem.wrote(addr, src.len());
         }
         self.store.write(addr, src);
         Ok(())
@@ -208,28 +280,20 @@ impl ClusterSram {
         Ok(())
     }
 
+    pub(crate) fn native_imem_generation(&self, name: &str, pc: u32) -> Result<u64, SimError> {
+        self.imem.generation(name, GLOBAL_IMEM_START, pc)
+    }
+
     /// Fetch one 64-bit little-endian instruction from Global IMEM (`0x0880_0000 + pc`).
     pub fn fetch_imem_word(&self, core_name: &str, byte_pc: u32) -> Result<[u8; 8], SimError> {
-        if !byte_pc.is_multiple_of(8) {
-            return Err(SimError::InvalidPc {
-                core: core_name.to_string(),
-                pc: byte_pc,
-            });
-        }
-        let addr = GLOBAL_IMEM_START
-            .checked_add(byte_pc)
-            .ok_or_else(|| SimError::InvalidPc {
-                core: core_name.to_string(),
-                pc: byte_pc,
-            })?;
-        if addr + 8 > GLOBAL_IMEM_END {
+        if !byte_pc.is_multiple_of(8) || byte_pc > GLOBAL_IMEM_END - GLOBAL_IMEM_START - 8 {
             return Err(SimError::InvalidPc {
                 core: core_name.to_string(),
                 pc: byte_pc,
             });
         }
         let mut buf = [0u8; 8];
-        self.store.read(addr, &mut buf);
+        self.store.read(GLOBAL_IMEM_START + byte_pc, &mut buf);
         Ok(buf)
     }
 
@@ -266,5 +330,46 @@ impl ClusterSram {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_pcs_return_errors_at_both_imem_fetchers() {
+        let local = LocalSram::default();
+        let global = ClusterSram::default();
+        for pc in [
+            1,
+            LOCAL_IMEM_END - LOCAL_IMEM_START,
+            u32::MAX - 7 - LOCAL_IMEM_START,
+        ] {
+            assert!(
+                matches!(local.fetch_imem_word("local", pc), Err(SimError::InvalidPc { pc: bad, .. }) if bad == pc)
+            );
+        }
+        for pc in [
+            1,
+            GLOBAL_IMEM_END - GLOBAL_IMEM_START,
+            u32::MAX - 7 - GLOBAL_IMEM_START,
+        ] {
+            assert!(
+                matches!(global.fetch_imem_word("global", pc), Err(SimError::InvalidPc { pc: bad, .. }) if bad == pc)
+            );
+        }
+        assert_eq!(
+            local
+                .fetch_imem_word("local", LOCAL_IMEM_END - LOCAL_IMEM_START - 8)
+                .unwrap(),
+            [0; 8]
+        );
+        assert_eq!(
+            global
+                .fetch_imem_word("global", GLOBAL_IMEM_END - GLOBAL_IMEM_START - 8)
+                .unwrap(),
+            [0; 8]
+        );
     }
 }

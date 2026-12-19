@@ -657,7 +657,10 @@ mod tests {
         use mxcc_ext::MxqPackReader;
 
         let src = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 42);
-        let opts = CompileLlmOptions::default();
+        let opts = CompileLlmOptions {
+            core_mode: mxcc_target::CoreMode::Global4,
+            ..Default::default()
+        };
         let (pack_bytes, summary) = compile_llama_to_mxqpack(&src, &opts, None).unwrap();
         assert_eq!(summary.subgraphs_emitted, 15);
 

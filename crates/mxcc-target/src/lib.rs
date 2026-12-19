@@ -7,6 +7,7 @@ pub mod gemm;
 mod layout;
 pub mod probes;
 pub mod probes_a16;
+pub mod probes_char;
 pub mod probes_g2;
 pub mod probes_p2;
 mod program;
@@ -19,13 +20,20 @@ pub use gemm::{
     packed_resident_bank_budget, packed_weight_bank_budget, reset_o16_tile_stats,
     unpack_batched_output_planar_per_oc_tile,
 };
+pub use mxcc_sim::plan::{SimOp, SimOpKind, SimPlan};
 pub use probes::{
     GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
     generate_silicon_probe_suite,
 };
 pub use probes_a16::{
     A16CarrierArtifact, A16CarrierManifest, A16FamilyManifest, A16ProbeFamily, A16SuiteManifest,
-    ActWidthMode, generate_a16_probe_suite, validate_a16_probe_mxq,
+    ActWidthMode, a16_probe_export_check, generate_a16_probe_suite, validate_a16_probe_mxq,
+};
+pub use probes_char::{
+    CHAR_LOOPS, CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase,
+    CharFamily, CharManifestEntry, CharMode, CharProbe, CharSuiteManifest,
+    generate_char_probe_suite, generate_w4b_probe_suite, generate_w4c_probe_suite,
+    validate_char_probe,
 };
 pub use probes_g2::{G2ManifestEntry, G2Probe, G2SuiteManifest, generate_g2_probe_suite};
 pub use probes_p2::{
@@ -124,157 +132,6 @@ pub trait Target {
 /// Mobilint ARIES MLA100 (`aries-rb`) NPU target: 2 clusters x 5 cores (4 local + 1 global).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AriesMla100;
-
-fn default_act_bits_8() -> u8 {
-    8
-}
-
-fn is_act_bits_8(v: &u8) -> bool {
-    *v == 8
-}
-
-/// Simulation descriptor embedded in `@MMA["mxcc_sim"]` pointing directly into the `.mxq`
-/// container's actual `0xFF4C` packed weights, `0xFF44` post-MAC parameters, and `0xFF48` LUTs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimPlan {
-    /// Earlier mxcc files encoded two sign-specific shifts per channel.
-    #[serde(default)]
-    pub paired_shifts: bool,
-    /// Input activation bitwidth (`8` or `16`; omitted from JSON when `8` for byte parity).
-    #[serde(default = "default_act_bits_8", skip_serializing_if = "is_act_bits_8")]
-    pub in_act_bits: u8,
-    /// Output activation bitwidth (`8` or `16`; omitted from JSON when `8` for byte parity).
-    #[serde(default = "default_act_bits_8", skip_serializing_if = "is_act_bits_8")]
-    pub out_act_bits: u8,
-    pub input_vid: usize,
-    pub output_vid: usize,
-    #[serde(default)]
-    pub output_vids: Vec<usize>,
-    /// DDR slots indexed by SSA value. Zero denotes a dead value.
-    #[serde(default)]
-    pub addresses: Vec<u64>,
-    pub input_shape: Vec<usize>,
-    pub output_shape: Vec<usize>,
-    pub input_scale: f32,
-    pub output_scale: f32,
-    pub params_blob_idx: Option<usize>,
-    pub lut_blob_idx: Option<usize>,
-    pub ops: Vec<SimOp>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimOp {
-    pub name: String,
-    pub inputs: Vec<usize>,
-    pub output: usize,
-    pub out_shape: Vec<usize>,
-    pub in_scale: f32,
-    pub out_scale: f32,
-    pub kind: SimOpKind,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SimOpKind {
-    Conv2d {
-        /// None for a compact depthwise record at param_byte_offset in 0xFF48.
-        weight_blob_idx: Option<usize>,
-        param_byte_offset: usize,
-        base_shift: i32,
-        lut_byte_offset: Option<usize>,
-        oc: usize,
-        ic: usize,
-        kh: usize,
-        kw: usize,
-        strides: [usize; 2],
-        pads: [usize; 4],
-        dilations: [usize; 2],
-        groups: usize,
-        bits: u8,
-        act: FusedAct,
-        w_scales: Vec<f32>,
-    },
-    Linear {
-        weight_blob_idx: usize,
-        param_byte_offset: usize,
-        base_shift: i32,
-        lut_byte_offset: Option<usize>,
-        oc: usize,
-        ic: usize,
-        bits: u8,
-        bank_interleaved: bool,
-        act: FusedAct,
-        w_scales: Vec<f32>,
-        smooth_scales: Option<Vec<f32>>,
-    },
-    SwiGlu {
-        gate_blob_idx: usize,
-        up_blob_idx: usize,
-        down_blob_idx: usize,
-        gate_scales: Vec<f32>,
-        up_scales: Vec<f32>,
-        down_scales: Vec<f32>,
-        d: usize,
-        ff: usize,
-        bits: u8,
-    },
-    RmsNorm {
-        gamma: Vec<f32>,
-        eps: f32,
-    },
-    LayerNorm {
-        gamma: Vec<f32>,
-        beta: Option<Vec<f32>>,
-        eps: f32,
-    },
-    RoPE {
-        head_dim: usize,
-        theta: f32,
-    },
-    GqaAttention {
-        scale: f32,
-    },
-    MaxPool2d {
-        kernel: [usize; 2],
-        strides: [usize; 2],
-        pads: [usize; 4],
-    },
-    AvgPool2d {
-        kernel: [usize; 2],
-        strides: [usize; 2],
-        pads: [usize; 4],
-    },
-    Spatial(mxcc_ir::Spatial),
-    GlobalAvgPool,
-    Relu,
-    Clip {
-        min: f32,
-        max: f32,
-    },
-    Gelu,
-    Silu,
-    Sigmoid,
-    Lut {
-        byte_offset: usize,
-    },
-    Softmax,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    MatMul,
-    Flatten {
-        axis: usize,
-    },
-    Reshape,
-    Transpose {
-        perm: Vec<usize>,
-    },
-    Constant {
-        shape: Vec<usize>,
-        data: Vec<f32>,
-    },
-    Identity,
-}
 
 struct DdrArena {
     base: u64,

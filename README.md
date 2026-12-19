@@ -72,7 +72,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 
 | Area | Current state |
 | --- | --- |
-| `.MXQ` v7/v8 codec & validator | Byte-identical round-trip and zero validator errors across 6 public `mobilint/*` HF `.mxq` files (525.9 MB, 10.3M 64-bit instructions, 387K relocs) |
+| `.MXQ` v7/v8 codec & validator | Byte-identical round-trip and zero structural errors (`mxcc_isa::validate_container`) across 6 public `mobilint/*` HF `.mxq` files (525.9 MB, 10.3M instructions, 387K relocs). `mxcc validate` also enforces [MLA100 rules 1–5](docs/simulator.md#silicon-rules-and-archived-replay) on runnable code. |
 | Weight & bootstrap formats | Silicon-confirmed `0xFF4C` INT8/W4 packing, `0xFF44` planar `i24`/Q0.16 post-MAC stripes, and bit-exact 128-byte `0xFF14` single/global IMEM bootstrap |
 | ONNX compile & vision | Cosine >= 0.999 vs FP32 on synthetic blocks and AlexNet; ResNet-50, MobileNetV2, EfficientNet-B0 (`0xFF48` depthwise, skip adds, SE) and YOLOv8n (`--yolo-heads`, DFL, COCO AP) compile and host-simulate |
 | LLM native GEMM bundles | `compile-llm` compiles streaming HF `LlamaForCausalLM` and Gemma 4 checkpoints ([docs/gemma4.md](docs/gemma4.md)) into SmoothQuant W8A8/W4A8 `.mxqpack` bundles with QKV/MLP fusion and 8-core `--oc-shards` |

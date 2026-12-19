@@ -26,11 +26,11 @@ use mxcc_ext::{
     MxqPackValidator, QuantMethodTag, QuantScheme, TensorLayout, XyloArch, XyloDynParams, XyloExt,
     XyloHybridGraph, XyloIoHints, XyloQuant,
 };
-use mxcc_isa::validate_container;
 use mxcc_quant::{
     WeightQuantMethod, quantize_gptq_from_activations, quantize_per_channel_minmax,
     quantize_per_channel_mse,
 };
+use mxcc_sim::validate_container;
 use mxcc_target::{
     AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, ProbeManifestEntry, compile_aries_gemm,
 };
@@ -5928,8 +5928,9 @@ mod tests {
     }
 
     /// The O16 packs whose bytes the default headroom must keep: calibrated and uncalibrated
-    /// A16/O16 Qwen3 (Single), calibrated Qwen3 Global8 with an M32 prefill variant, and an
-    /// uncalibrated Gemma 4 E2B Global8 M32 pack.
+    /// A16/O16 Qwen3 (Single, 4 OC shards), calibrated Qwen3 Global8 with an M32 prefill
+    /// variant, and an uncalibrated Gemma 4 E2B Global8 M32 pack. Every subgraph passes rule 5b;
+    /// a single Single-mode shard does not.
     fn o16_reference_packs() -> Vec<(&'static str, Vec<u8>)> {
         let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
         let tokens = [2usize, 7, 13, 29];
@@ -5948,7 +5949,7 @@ mod tests {
             lm_head_bits: 8,
             max_layers: Some(1),
             core_mode: CoreMode::Single,
-            oc_shards: 1,
+            oc_shards: 4,
             weight_method: WeightQuantMethod::MseClip,
             knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
             ..CompileLlmOptions::default()
@@ -5963,6 +5964,7 @@ mod tests {
             .expect("uncalibrated A16/O16");
         let g8_opts = CompileLlmOptions {
             core_mode: CoreMode::Global8,
+            oc_shards: 1,
             fuse_qkv_mlp: true,
             mxq_version: 8,
             prefill_batch: 32,
@@ -6004,13 +6006,13 @@ mod tests {
         let golden = [
             (
                 "qwen3_a16o16_calibrated",
-                1_479_360,
-                "604a3b0e1937afdee5c665f53e4820d89f76297a2456b66240fa47c3147925ff",
+                1_680_064,
+                "75ca1b06c6c7c73b34208c3a595020e0e2843d4701f24eaaafd946cf81604bd4",
             ),
             (
                 "qwen3_a16o16_uncalibrated",
-                1_462_976,
-                "4a4ed712a45f6bf10ba6d7fa19e3095fe8f62e7430ee83fbb58877cc05f526bf",
+                1_680_064,
+                "df93cfef318838cd13deb2088d8493928c391cccddd4485a60e818103bed660f",
             ),
             (
                 "qwen3_a16o16_calibrated_g8_m32",
@@ -6201,10 +6203,15 @@ mod tests {
             knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
             ..CompileLlmOptions::default()
         };
-        // Fully A16/O16, and A16 everywhere with O16 only on down_proj and lm_head.
+        // Fully A16/O16, and A16/O16 only on down_proj and lm_head with A8/O8 elsewhere. A16
+        // in with O8 out at K = 256 and the A8 M32 variants have no rule 5b precedent, so the
+        // mixed pack uses A8/O8 and leaves out the prefill variant.
+        let o16_roles = BTreeSet::from(["down_proj".to_string(), "lm_head".to_string()]);
         let mixed = CompileLlmOptions {
-            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 8),
-            o16_projs: BTreeSet::from(["down_proj".to_string(), "lm_head".to_string()]),
+            knobs: AriesGemmIsaKnobs::default(),
+            a16_projs: o16_roles.clone(),
+            o16_projs: o16_roles,
+            prefill_batch: 0,
             ..base.clone()
         };
         for opts in [base, mixed] {
@@ -6393,7 +6400,7 @@ mod tests {
             .read_entry("layer_00_gate_up_proj.mxq")
             .expect("read gate_up");
         let gu_file = mxcc_container::MxqFile::parse(&gu_bytes).expect("parse gate_up");
-        assert!(mxcc_isa::validate_container(&gu_file).is_ok());
+        assert!(mxcc_sim::validate_container(&gu_file).is_ok());
         assert_eq!(gu_file.header.format_version, 8);
         let gu_mma = gu_file.mma[0].decode_json().expect("decode gate_up @MMA");
         let vars = gu_mma["mxcc_sim"]["gemm_variants_v1"]["variants"]
@@ -6417,14 +6424,24 @@ mod tests {
 
     #[test]
     fn a16_o16_llama_refuses_uncalibrated_and_partial_calib_unless_allowed() {
-        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
+        // Keep each projection shard at one output tile for every activation mode.
+        let model = SyntheticLlamaModel::generate(
+            LlamaConfig {
+                num_attention_heads: 4,
+                num_key_value_heads: 4,
+                intermediate_size: 256,
+                vocab_size: 256,
+                ..LlamaConfig::synthetic_qwen3_tiny()
+            },
+            42,
+        );
         let tokens = [2usize, 7, 13, 29];
         let base = CompileLlmOptions {
             bits: 8,
             lm_head_bits: 8,
             max_layers: Some(1),
             core_mode: CoreMode::Single,
-            oc_shards: 1,
+            oc_shards: 4,
             weight_method: WeightQuantMethod::MseClip,
             ..CompileLlmOptions::default()
         };

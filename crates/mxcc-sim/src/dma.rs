@@ -3,15 +3,13 @@
 
 //! ARIES 6-register 2D strided DMA engine (`opcode 0x0c`), sync ops, doorbells, and MMIO kickoffs.
 
-use mxcc_isa::SRAM_DONE_DOORBELL;
+pub use mxcc_isa::silicon::LOCAL_CORE_KICK_MMIO_BASE;
+use mxcc_isa::silicon::local_core_kick;
+use mxcc_isa::{Instruction, SRAM_DONE_DOORBELL};
 
 use crate::SimError;
 use crate::ddr::DdrMemory;
 use crate::sram::{ClusterSram, LocalSram};
-
-/// Base cluster MMIO address written by a Global Core (`u=3`) to kick local cores `0..4`.
-/// Constructed via shifts so no raw address literals appear outside the register formula.
-pub const LOCAL_CORE_KICK_MMIO_BASE: u32 = (0x10u32 << 24) | (0x30u32 << 16) | 0x08;
 
 /// Decoded form of an ARIES `0x0c` DMA/control instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +47,89 @@ pub struct DmaTransferMetrics {
     pub num_lines: u32,
     pub bank_src: u8,
     pub bank_dst: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DmaRegisters {
+    pub src: u8,
+    pub src_stride: u8,
+    pub len: u8,
+    pub lines: u8,
+    pub dst: u8,
+    pub dst_stride: u8,
+}
+
+impl DmaRegisters {
+    pub fn decode(hi: u32, lo: u32) -> Self {
+        Self {
+            src: ((hi >> 15) & 63) as u8,
+            src_stride: ((hi >> 9) & 63) as u8,
+            len: ((hi >> 3) & 63) as u8,
+            lines: (((hi & 7) << 3) | (lo >> 29)) as u8,
+            dst: ((lo >> 23) & 63) as u8,
+            dst_stride: ((lo >> 17) & 63) as u8,
+        }
+    }
+
+    pub fn indices(self) -> [usize; 6] {
+        [
+            self.src,
+            self.src_stride,
+            self.len,
+            self.lines,
+            self.dst,
+            self.dst_stride,
+        ]
+        .map(usize::from)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaGeometry {
+    pub src: u32,
+    pub src_stride: u32,
+    pub len: u32,
+    pub lines: u32,
+    pub dst: u32,
+    pub dst_stride: u32,
+}
+
+impl DmaGeometry {
+    pub(crate) fn resolve(r: DmaRegisters, regs: &[u32; 64]) -> Self {
+        let [src, src_stride, len, lines, dst, dst_stride] = r.indices().map(|i| regs[i]);
+        Self {
+            src,
+            src_stride,
+            len,
+            lines,
+            dst,
+            dst_stride,
+        }
+    }
+
+    pub(crate) fn addresses(self, line: u32) -> (u32, u32) {
+        (
+            self.src.wrapping_add(line.wrapping_mul(self.src_stride)),
+            self.dst.wrapping_add(line.wrapping_mul(self.dst_stride)),
+        )
+    }
+}
+
+/// The controller's on-chip address decoder is shared with native trace capture.
+pub(crate) enum GlobalEndpoint {
+    WorkerImem(usize, u32),
+    BroadcastParam(u32),
+    Cluster(u32),
+}
+
+pub(crate) fn global_endpoint(addr: u32, len: usize, write: bool) -> GlobalEndpoint {
+    if let Some((worker, local_addr)) = ClusterSram::decode_local_imem_aperture(addr, len) {
+        GlobalEndpoint::WorkerImem(worker, local_addr)
+    } else if write && let Some(local_addr) = ClusterSram::decode_bcast_param_aperture(addr, len) {
+        GlobalEndpoint::BroadcastParam(local_addr)
+    } else {
+        GlobalEndpoint::Cluster(addr)
+    }
 }
 
 /// Strictly decode an `opcode 0x0c` instruction word using the core's register file.
@@ -108,27 +189,25 @@ pub fn decode_dma_op(
         });
     }
 
-    let src_reg = ((hi >> 15) & 0x3f) as u8;
-    let src_stride_reg = ((hi >> 9) & 0x3f) as u8;
-    let chunk_len_reg = ((hi >> 3) & 0x3f) as u8;
-    let num_lines_reg = ((((hi & 0x7) << 3) | ((lo >> 29) & 0x7)) & 0x3f) as u8;
-    let dst_reg = ((lo >> 23) & 0x3f) as u8;
-    let dst_stride_reg = ((lo >> 17) & 0x3f) as u8;
+    let DmaRegisters {
+        src: src_reg,
+        src_stride: src_stride_reg,
+        len: chunk_len_reg,
+        lines: num_lines_reg,
+        dst: dst_reg,
+        dst_stride: dst_stride_reg,
+    } = DmaRegisters::decode(hi, lo);
     let bank_src = ((lo >> 8) & 0xf) as u8;
     let bank_dst = (lo & 0xf) as u8;
 
-    // 5. Global Core local-core kick MMIO write on unit 3 (bank_src=0, bank_dst=0)
-    if is_global_core && unit == 3 && bank_src == 0 && bank_dst == 0 {
-        let dst_addr = regs[usize::from(dst_reg)];
-        if dst_addr >= LOCAL_CORE_KICK_MMIO_BASE {
-            let diff = dst_addr - LOCAL_CORE_KICK_MMIO_BASE;
-            if diff.is_multiple_of(0x100) && (diff / 0x100) < 4 {
-                return Ok(DmaDecoded::LocalCoreKickMmio {
-                    core_idx: (diff / 0x100) as usize,
-                    pulse_value: regs[usize::from(chunk_len_reg)],
-                });
-            }
-        }
+    if is_global_core
+        && let Some(core_idx) =
+            local_core_kick(Instruction::new(hi, lo), regs[usize::from(dst_reg)])
+    {
+        return Ok(DmaDecoded::LocalCoreKickMmio {
+            core_idx,
+            pulse_value: regs[usize::from(chunk_len_reg)],
+        });
     }
 
     let valid_bank = |b: u8| b == 0 || (is_global_core && b == 1) || b >= 8;
@@ -173,17 +252,22 @@ pub fn execute_local_dma_2d(
     ddr: &mut DdrMemory,
     local_sram: &mut LocalSram,
 ) -> Result<DmaTransferMetrics, SimError> {
-    let src_base = regs[usize::from(src_reg)];
-    let src_stride = regs[usize::from(src_stride_reg)];
-    let chunk_len = regs[usize::from(chunk_len_reg)] as usize;
-    let num_lines = regs[usize::from(num_lines_reg)];
-    let dst_base = regs[usize::from(dst_reg)];
-    let dst_stride = regs[usize::from(dst_stride_reg)];
-
+    let geometry = DmaGeometry::resolve(
+        DmaRegisters {
+            src: src_reg,
+            src_stride: src_stride_reg,
+            len: chunk_len_reg,
+            lines: num_lines_reg,
+            dst: dst_reg,
+            dst_stride: dst_stride_reg,
+        },
+        regs,
+    );
+    let chunk_len = geometry.len as usize;
+    let num_lines = geometry.lines;
     let mut line_buf = vec![0u8; chunk_len];
     for line in 0..num_lines {
-        let s_off = src_base.wrapping_add(line.wrapping_mul(src_stride));
-        let d_off = dst_base.wrapping_add(line.wrapping_mul(dst_stride));
+        let (s_off, d_off) = geometry.addresses(line);
 
         if bank_src >= 8 {
             let phys = (u64::from(bank_src) << 32) | u64::from(s_off);
@@ -229,44 +313,53 @@ pub fn execute_global_dma_2d(
     local_srams: &mut [LocalSram; 4],
     local_core_names: &[String; 4],
 ) -> Result<DmaTransferMetrics, SimError> {
-    let src_base = regs[usize::from(src_reg)];
-    let src_stride = regs[usize::from(src_stride_reg)];
-    let chunk_len = regs[usize::from(chunk_len_reg)] as usize;
-    let num_lines = regs[usize::from(num_lines_reg)];
-    let dst_base = regs[usize::from(dst_reg)];
-    let dst_stride = regs[usize::from(dst_stride_reg)];
-
+    let geometry = DmaGeometry::resolve(
+        DmaRegisters {
+            src: src_reg,
+            src_stride: src_stride_reg,
+            len: chunk_len_reg,
+            lines: num_lines_reg,
+            dst: dst_reg,
+            dst_stride: dst_stride_reg,
+        },
+        regs,
+    );
+    let chunk_len = geometry.len as usize;
+    let num_lines = geometry.lines;
     let mut line_buf = vec![0u8; chunk_len];
     for line in 0..num_lines {
-        let s_off = src_base.wrapping_add(line.wrapping_mul(src_stride));
-        let d_off = dst_base.wrapping_add(line.wrapping_mul(dst_stride));
+        let (s_off, d_off) = geometry.addresses(line);
 
         if bank_src >= 8 {
             let phys = (u64::from(bank_src) << 32) | u64::from(s_off);
             ddr.dma_read(phys, &mut line_buf)?;
-        } else if let Some((c, local_addr)) =
-            ClusterSram::decode_local_imem_aperture(s_off, chunk_len)
-        {
-            local_srams[c].read(&local_core_names[c], local_addr, &mut line_buf)?;
         } else {
-            cluster_sram.read(core_name, s_off, &mut line_buf)?;
+            match global_endpoint(s_off, chunk_len, false) {
+                GlobalEndpoint::WorkerImem(c, addr) => {
+                    local_srams[c].read(&local_core_names[c], addr, &mut line_buf)?
+                }
+                GlobalEndpoint::Cluster(addr) => {
+                    cluster_sram.read(core_name, addr, &mut line_buf)?
+                }
+                GlobalEndpoint::BroadcastParam(_) => unreachable!("broadcast is write only"),
+            }
         }
 
         if bank_dst >= 8 {
             let phys = (u64::from(bank_dst) << 32) | u64::from(d_off);
             ddr.dma_write(phys, &line_buf)?;
-        } else if let Some((c, local_addr)) =
-            ClusterSram::decode_local_imem_aperture(d_off, chunk_len)
-        {
-            local_srams[c].write(&local_core_names[c], local_addr, &line_buf)?;
-        } else if let Some(local_param_addr) =
-            ClusterSram::decode_bcast_param_aperture(d_off, chunk_len)
-        {
-            for c in 0..4 {
-                local_srams[c].write(&local_core_names[c], local_param_addr, &line_buf)?;
-            }
         } else {
-            cluster_sram.write(core_name, d_off, &line_buf)?;
+            match global_endpoint(d_off, chunk_len, true) {
+                GlobalEndpoint::WorkerImem(c, addr) => {
+                    local_srams[c].write(&local_core_names[c], addr, &line_buf)?
+                }
+                GlobalEndpoint::BroadcastParam(addr) => {
+                    for c in 0..4 {
+                        local_srams[c].write(&local_core_names[c], addr, &line_buf)?;
+                    }
+                }
+                GlobalEndpoint::Cluster(addr) => cluster_sram.write(core_name, addr, &line_buf)?,
+            }
         }
     }
 

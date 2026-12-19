@@ -6163,7 +6163,7 @@ mod tests {
 
     #[test]
     fn compile_aries_gemm_single_tile_and_multitile_pass_mxqv7_validation() {
-        use mxcc_isa::validate_container;
+        use mxcc_sim::validate_container;
         for &(name, k, n, bits) in &[
             ("single_tile_64x64_i8", 64usize, 64usize, 8u8),
             ("single_tile_64x64_w4", 64usize, 64usize, 4u8),
@@ -6240,7 +6240,8 @@ mod tests {
     #[test]
     fn global4_and_global8_gemm_pass_validation_and_scoreboard_cold_and_warm() {
         use crate::probes_p2::{verify_global_cluster_contract, verify_probe_scoreboard};
-        use mxcc_isa::{decode_stream, validate_container};
+        use mxcc_isa::decode_stream;
+        use mxcc_sim::validate_container;
 
         let cases: &[(&str, usize, usize, u8, CoreMode, usize, usize)] = &[
             ("g4_128x256_w4", 128, 256, 4, CoreMode::Global4, 5, 5),
@@ -6308,7 +6309,8 @@ mod tests {
 
     #[test]
     fn global4_and_global8_stripe_weights_across_four_banks_preserving_packed_order() {
-        use mxcc_isa::{decode_stream, validate_container};
+        use mxcc_isa::decode_stream;
+        use mxcc_sim::validate_container;
 
         for (label, k, n, bits, mode, in_b, out_b) in [
             (
@@ -6950,7 +6952,8 @@ mod tests {
     #[test]
     fn a16_split_weight_dma_streams_pass_fifo_scoreboard_cold_and_warm() {
         use crate::probes_p2::verify_probe_scoreboard;
-        use mxcc_isa::{decode_stream, validate_container};
+        use mxcc_isa::decode_stream;
+        use mxcc_sim::validate_container;
 
         for &(mode, k, n, m) in &[
             (CoreMode::Single, 1088usize, 64usize, 128usize),

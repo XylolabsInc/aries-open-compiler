@@ -4,8 +4,12 @@
 //! Unified `.mxqpack` (`MXQP` v1) single-file bundle builder, reader, streaming chunker,
 //! MoE expert offload table builder, and deep integrity validator.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -420,6 +424,10 @@ pub fn compress_bytes(raw: &[u8], kind: CompressionKind) -> Result<Vec<u8>> {
 
 /// Decompress a stored payload buffer to its exact uncompressed length.
 pub fn decompress_bytes(stored: &[u8], raw_len: usize, kind: CompressionKind) -> Result<Vec<u8>> {
+    decode_payload(Cow::Borrowed(stored), raw_len, kind)
+}
+
+fn decode_payload(stored: Cow<'_, [u8]>, raw_len: usize, kind: CompressionKind) -> Result<Vec<u8>> {
     match kind {
         CompressionKind::None => {
             if stored.len() != raw_len {
@@ -428,19 +436,19 @@ pub fn decompress_bytes(stored: &[u8], raw_len: usize, kind: CompressionKind) ->
                     stored.len()
                 )));
             }
-            Ok(stored.to_vec())
+            Ok(stored.into_owned())
         }
         CompressionKind::Lz4 => {
             if raw_len == 0 && stored.is_empty() {
                 return Ok(Vec::new());
             }
-            lz4_flex::block::decompress(stored, raw_len).map_err(|e| ExtError::Compression {
+            lz4_flex::block::decompress(&stored, raw_len).map_err(|e| ExtError::Compression {
                 codec: "lz4",
                 message: e.to_string(),
             })
         }
         CompressionKind::Zstd => {
-            let out = zstd::bulk::decompress(stored, raw_len.max(1)).map_err(|e| {
+            let out = zstd::bulk::decompress(&stored, raw_len.max(1)).map_err(|e| {
                 ExtError::Compression {
                     codec: "zstd",
                     message: e.to_string(),
@@ -1072,32 +1080,86 @@ impl MxqPackBuilder {
     }
 }
 
-/// Zero-copy slice reader for `.mxqpack` (`MXQP` v1) bundles.
+enum PackSource<'a> {
+    Slice(&'a [u8]),
+    File { file: Mutex<File>, len: u64 },
+}
+
+impl<'a> PackSource<'a> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Slice(raw) => raw.len() as u64,
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    fn read(&self, offset: u64, len: u64) -> Result<Cow<'a, [u8]>> {
+        let total = self.len();
+        if offset > total || len > total - offset {
+            return Err(ExtError::Truncated {
+                offset,
+                needed: len,
+                total,
+            });
+        }
+        match self {
+            Self::Slice(raw) => Ok(Cow::Borrowed(
+                &raw[offset as usize..(offset + len) as usize],
+            )),
+            Self::File { file, .. } => {
+                let len = usize::try_from(len)
+                    .map_err(|_| ExtError::Validation("MXQP span exceeds address space".into()))?;
+                let mut file = file
+                    .lock()
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+                file.seek(SeekFrom::Start(offset))?;
+                let mut bytes = vec![0; len];
+                file.read_exact(&mut bytes)?;
+                Ok(Cow::Owned(bytes))
+            }
+        }
+    }
+}
+
+/// Reader for `.mxqpack` bundles backed by a zero-copy slice or an on-demand file.
 pub struct MxqPackReader<'a> {
-    raw: &'a [u8],
+    source: PackSource<'a>,
     pub header: MxqPackHeader,
     pub toc: Vec<TocEntry>,
     pub manifest: MxqPackManifest,
 }
 
+impl MxqPackReader<'static> {
+    /// Read a file's metadata now and fetch payload spans on demand.
+    pub fn from_file(file: File) -> Result<Self> {
+        let len = file.metadata()?.len();
+        let source = PackSource::File {
+            file: Mutex::new(file),
+            len,
+        };
+        let header = MxqPackHeader::parse(&source.read(0, MXQP_HEADER_SIZE as u64)?)?;
+        Self::parse_with_header(source, header)
+    }
+}
+
 impl<'a> MxqPackReader<'a> {
     pub fn parse(raw: &'a [u8]) -> Result<Self> {
         let header = MxqPackHeader::parse(raw)?;
-        Self::parse_with_header(raw, header)
+        Self::parse_with_header(PackSource::Slice(raw), header)
     }
 
     /// Parse only MXQP v1 bundles (mirrors MXQP v1-only runtimes that reject extended v2 features
     /// such as `hadamard_block_v1` with `ExtError::UnsupportedVersion(2)`).
     pub fn parse_v1_only(raw: &'a [u8]) -> Result<Self> {
         let header = MxqPackHeader::parse_v1_strict(raw)?;
-        Self::parse_with_header(raw, header)
+        Self::parse_with_header(PackSource::Slice(raw), header)
     }
 
-    fn parse_with_header(raw: &'a [u8], header: MxqPackHeader) -> Result<Self> {
-        if header.total_size != raw.len() as u64 {
+    fn parse_with_header(source: PackSource<'a>, header: MxqPackHeader) -> Result<Self> {
+        if header.total_size != source.len() {
             return Err(ExtError::TotalSizeMismatch {
                 header: header.total_size,
-                actual: raw.len() as u64,
+                actual: source.len(),
             });
         }
         if !header.payload_offset.is_multiple_of(PAYLOAD_ALIGN) {
@@ -1107,24 +1169,8 @@ impl<'a> MxqPackReader<'a> {
             });
         }
 
-        let m_start = header.manifest_offset as usize;
-        let m_end = header
-            .manifest_offset
-            .checked_add(header.manifest_size)
-            .ok_or(ExtError::Truncated {
-                offset: header.manifest_offset,
-                needed: header.manifest_size,
-                total: raw.len() as u64,
-            })? as usize;
-        if m_end > raw.len() {
-            return Err(ExtError::Truncated {
-                offset: header.manifest_offset,
-                needed: header.manifest_size,
-                total: raw.len() as u64,
-            });
-        }
-        let manifest_slice = &raw[m_start..m_end];
-        let m_crc = crc32fast::hash(manifest_slice);
+        let manifest_bytes = source.read(header.manifest_offset, header.manifest_size)?;
+        let m_crc = crc32fast::hash(&manifest_bytes);
         if m_crc != header.manifest_crc32 {
             return Err(ExtError::Crc32Mismatch {
                 context: "MXQP manifest".into(),
@@ -1132,7 +1178,7 @@ impl<'a> MxqPackReader<'a> {
                 computed: m_crc,
             });
         }
-        let manifest: MxqPackManifest = serde_json::from_slice(manifest_slice)?;
+        let manifest: MxqPackManifest = serde_json::from_slice(&manifest_bytes)?;
         if manifest.format_version != header.version {
             return Err(ExtError::Validation(format!(
                 "MXQP manifest format_version {} does not match header version {}",
@@ -1204,60 +1250,38 @@ impl<'a> MxqPackReader<'a> {
         }
 
         let toc_total = (header.toc_count as u64) * (TOC_ENTRY_SIZE as u64);
-        let t_start = header.toc_offset as usize;
-        let t_end = header
-            .toc_offset
-            .checked_add(toc_total)
-            .ok_or(ExtError::Truncated {
-                offset: header.toc_offset,
-                needed: toc_total,
-                total: raw.len() as u64,
-            })? as usize;
-        if t_end > raw.len() {
-            return Err(ExtError::Truncated {
-                offset: header.toc_offset,
-                needed: toc_total,
-                total: raw.len() as u64,
-            });
-        }
-
-        let mut toc = Vec::with_capacity(header.toc_count as usize);
-        for i in 0..(header.toc_count as usize) {
-            let off = t_start + i * TOC_ENTRY_SIZE;
-            toc.push(TocEntry::parse(&raw[off..off + TOC_ENTRY_SIZE])?);
-        }
+        let toc_bytes = source.read(header.toc_offset, toc_total)?;
+        let toc = toc_bytes
+            .as_chunks::<TOC_ENTRY_SIZE>()
+            .0
+            .iter()
+            .map(|bytes| TocEntry::parse(bytes))
+            .collect::<Result<_>>()?;
 
         Ok(Self {
-            raw,
+            source,
             header,
             toc,
             manifest,
         })
     }
 
-    /// Borrow the raw on-disk slice for a TOC entry without copying.
-    pub fn toc_stored_slice(&self, toc_index: usize) -> Result<&'a [u8]> {
+    fn toc_stored(&self, toc_index: usize) -> Result<Cow<'a, [u8]>> {
         let entry = self
             .toc
             .get(toc_index)
             .ok_or_else(|| ExtError::Validation(format!("TOC index {toc_index} out of bounds")))?;
-        let start = entry.file_offset as usize;
-        let end = entry
-            .file_offset
-            .checked_add(entry.stored_len)
-            .ok_or(ExtError::Truncated {
-                offset: entry.file_offset,
-                needed: entry.stored_len,
-                total: self.raw.len() as u64,
-            })? as usize;
-        if end > self.raw.len() {
-            return Err(ExtError::Truncated {
-                offset: entry.file_offset,
-                needed: entry.stored_len,
-                total: self.raw.len() as u64,
-            });
+        self.source.read(entry.file_offset, entry.stored_len)
+    }
+
+    /// Borrow the raw on-disk slice for a TOC entry from a slice-backed reader.
+    pub fn toc_stored_slice(&self, toc_index: usize) -> Result<&'a [u8]> {
+        if let PackSource::Slice(_) = self.source
+            && let Cow::Borrowed(bytes) = self.toc_stored(toc_index)?
+        {
+            return Ok(bytes);
         }
-        Ok(&self.raw[start..end])
+        Err(ExtError::Validation("MXQP reader is file-backed".into()))
     }
 
     /// Borrow a zero-copy slice for an entry if it is stored as a single uncompressed span.
@@ -1270,7 +1294,10 @@ impl<'a> MxqPackReader<'a> {
             .chunk_range
             .map(|[_, count]| count == 1)
             .unwrap_or(true);
-        if single_span && meta.compression == CompressionKind::None {
+        if matches!(self.source, PackSource::Slice(_))
+            && single_span
+            && meta.compression == CompressionKind::None
+        {
             Ok(Some(self.toc_stored_slice(meta.toc_index as usize)?))
         } else {
             Ok(None)
@@ -1279,8 +1306,8 @@ impl<'a> MxqPackReader<'a> {
 
     /// Read and decompress one streaming chunk by index, verifying CRC-32.
     pub fn read_chunk(&self, chunk: &StreamChunkDesc) -> Result<Vec<u8>> {
-        let stored = self.toc_stored_slice(chunk.toc_index as usize)?;
-        let decoded = decompress_bytes(stored, chunk.raw_len as usize, chunk.compression)?;
+        let stored = self.toc_stored(chunk.toc_index as usize)?;
+        let decoded = decode_payload(stored, chunk.raw_len as usize, chunk.compression)?;
         let crc = crc32fast::hash(&decoded);
         if crc != chunk.crc32 {
             return Err(ExtError::Crc32Mismatch {
@@ -1304,13 +1331,18 @@ impl<'a> MxqPackReader<'a> {
                 .toc
                 .get(meta.toc_index as usize)
                 .ok_or_else(|| ExtError::Validation("invalid entry toc_index".into()))?;
-            let stored = self.toc_stored_slice(meta.toc_index as usize)?;
-            return decompress_bytes(stored, toc_entry.raw_len as usize, toc_entry.compression);
+            let stored = self.toc_stored(meta.toc_index as usize)?;
+            return decode_payload(stored, toc_entry.raw_len as usize, toc_entry.compression);
         }
-        let mut out = Vec::with_capacity(meta.raw_len as usize);
-        for ch in chunks {
-            out.extend_from_slice(&self.read_chunk(ch)?);
-        }
+        let out = if let [ch] = chunks.as_slice() {
+            self.read_chunk(ch)?
+        } else {
+            let mut out = Vec::with_capacity(meta.raw_len as usize);
+            for ch in chunks {
+                out.extend_from_slice(&self.read_chunk(ch)?);
+            }
+            out
+        };
         let crc = crc32fast::hash(&out);
         if crc != meta.crc32 {
             return Err(ExtError::Crc32Mismatch {
@@ -1334,8 +1366,8 @@ impl<'a> MxqPackReader<'a> {
             .iter()
             .find(|e| e.layer_idx == layer_idx && e.expert_idx == expert_idx)
             .ok_or_else(|| ExtError::EntryNotFound(format!("expert L{layer_idx}_E{expert_idx}")))?;
-        let stored = self.toc_stored_slice(ex.toc_index as usize)?;
-        let raw = decompress_bytes(stored, ex.raw_len as usize, ex.compression)?;
+        let stored = self.toc_stored(ex.toc_index as usize)?;
+        let raw = decode_payload(stored, ex.raw_len as usize, ex.compression)?;
         let crc = crc32fast::hash(&raw);
         if crc != ex.crc32 {
             return Err(ExtError::Crc32Mismatch {
@@ -1390,8 +1422,8 @@ impl MxqPackValidator {
                     toc.file_offset, reader.header.payload_offset
                 )));
             }
-            let stored = reader.toc_stored_slice(idx)?;
-            let stored_crc = crc32fast::hash(stored);
+            let stored = reader.toc_stored(idx)?;
+            let stored_crc = crc32fast::hash(&stored);
             if stored_crc != toc.stored_crc32 {
                 return Err(ExtError::Crc32Mismatch {
                     context: format!("TOC[{idx}] stored payload"),
@@ -1399,7 +1431,7 @@ impl MxqPackValidator {
                     computed: stored_crc,
                 });
             }
-            let decoded = decompress_bytes(stored, toc.raw_len as usize, toc.compression)?;
+            let decoded = decode_payload(stored, toc.raw_len as usize, toc.compression)?;
             let raw_crc = crc32fast::hash(&decoded);
             if raw_crc != toc.raw_crc32 {
                 return Err(ExtError::Crc32Mismatch {

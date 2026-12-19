@@ -20,8 +20,8 @@ use mxcc_ext::{
     QuantScheme, TensorLayout, XyloArch, XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints,
     XyloQuant,
 };
-use mxcc_isa::validate_container;
 use mxcc_quant::quantize_per_channel_mse;
+use mxcc_sim::validate_container;
 use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
 use serde::{Deserialize, Serialize};
 
@@ -3696,7 +3696,7 @@ mod tests {
             tensors: vt,
         };
         let opts = CompileGemma4MmOptions {
-            oc_shards: 2,
+            oc_shards: 16,
             hadamard_max_block: 0,
             core_mode: CoreMode::Single,
         };
@@ -3713,7 +3713,7 @@ mod tests {
                 if ent.name.ends_with(".mxq") {
                     let raw = vrdr.read_entry(&ent.name).unwrap();
                     let mxq = mxcc_container::MxqFile::parse(&raw).unwrap();
-                    let rep = mxcc_isa::validate_container(&mxq);
+                    let rep = mxcc_sim::validate_container(&mxq);
                     assert!(
                         rep.is_ok() && rep.warnings().next().is_none(),
                         "vision/{} failed validate_container: {:?}",
@@ -3807,7 +3807,7 @@ mod tests {
                 if ent.name.ends_with(".mxq") {
                     let raw = urdr.read_entry(&ent.name).unwrap();
                     let mxq = mxcc_container::MxqFile::parse(&raw).unwrap();
-                    let rep = mxcc_isa::validate_container(&mxq);
+                    let rep = mxcc_sim::validate_container(&mxq);
                     assert!(
                         rep.is_ok() && rep.warnings().next().is_none(),
                         "unified/{} failed validate_container: {:?}",
@@ -3918,7 +3918,7 @@ mod tests {
             ExtError, FEATURE_HADAMARD_BLOCK_V1, FLAG_HAS_HADAMARD_ROTATION, MXQP_VERSION_EXTENDED,
             MxqPackReader,
         };
-        use mxcc_isa::validate_container;
+        use mxcc_sim::validate_container;
 
         // 1. Calib generators produce finite tensors with expected shapes.
         let (patches, pos) = synthetic_vision_calib_patches(6, 6, 8);
@@ -4042,7 +4042,7 @@ mod tests {
 
         // Compile non-Hadamard (MXQP v1) and verify EVERY emitted .mxq passes validate_container (0 errors, 0 warnings).
         let opts_v1 = CompileGemma4MmOptions {
-            oc_shards: 2,
+            oc_shards: 16,
             hadamard_max_block: 0,
             core_mode: CoreMode::Single,
         };
@@ -4068,7 +4068,7 @@ mod tests {
 
         // Compile with --hadamard -> MXQP v2 rejected by v1-only parser!
         let opts_v2 = CompileGemma4MmOptions {
-            oc_shards: 2,
+            oc_shards: 16,
             hadamard_max_block: 128,
             core_mode: CoreMode::Single,
         };

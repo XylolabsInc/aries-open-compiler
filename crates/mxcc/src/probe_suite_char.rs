@@ -1,0 +1,553 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use mxcc_container::ARIES_DRAM_BASE_ADDR;
+use mxcc_sim::{AriesVm, VmConfig, VmMode};
+use mxcc_target::{
+    CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase, CharFamily,
+    CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, generate_char_probe_suite,
+    generate_w4b_probe_suite, generate_w4c_probe_suite, validate_char_probe,
+};
+
+struct Artifact {
+    entry: CharManifestEntry,
+    mxq: Vec<u8>,
+    input: Vec<u8>,
+    expected: Option<Vec<u8>>,
+    alternatives: Vec<Vec<u8>>,
+}
+
+const SKIPPED: &str = include_str!("../../../docs/char-suite/SKIPPED.md");
+
+struct LatencyCap {
+    first_id: String,
+    first_estimate_us: f64,
+    omitted_counts: &'static [usize],
+}
+
+fn simulate(probe: &CharProbe, mode: CharMode) -> Result<(Vec<u8>, f64, f64)> {
+    let mut vm = AriesVm::new(VmConfig {
+        relocate_ddr_base: Some(ARIES_DRAM_BASE_ADDR + 0x20_0000),
+        mode: match mode {
+            CharMode::Single => VmMode::Single,
+            CharMode::Global4 => VmMode::Global4,
+            CharMode::Global8 => VmMode::Global8,
+        },
+        ..VmConfig::default()
+    })?;
+    let mut loaded = vm.load_mxq(&probe.mxq)?;
+    let input: Vec<i8> = probe.raw_input.iter().map(|&byte| byte as i8).collect();
+    let cold = vm
+        .execute_loaded(&mut loaded, &[&input])
+        .context("cold VM run")?;
+    let warm = vm
+        .execute_loaded(&mut loaded, &[&input])
+        .context("warm VM re-entry")?;
+    let [cold_output] = cold.outputs.as_slice() else {
+        bail!("expected one cold output tensor");
+    };
+    let [warm_output] = warm.outputs.as_slice() else {
+        bail!("expected one warm output tensor");
+    };
+    if probe.check_output {
+        ensure!(
+            cold_output.data_i8 == warm_output.data_i8,
+            "cold/warm output mismatch"
+        );
+    }
+    let total_us = cold.latency.total_us.max(warm.latency.total_us);
+    ensure!(total_us.is_finite(), "non-finite VM latency estimate");
+    Ok((
+        cold_output.data_i8.iter().map(|&byte| byte as u8).collect(),
+        warm.latency.device_active_us,
+        total_us,
+    ))
+}
+
+fn qualify(cases: Vec<CharCase>, max_programs: usize) -> Result<(Vec<Artifact>, Vec<LatencyCap>)> {
+    let mut artifacts = Vec::new();
+    let mut bytes = 0;
+    let mut capped = Vec::new();
+    for case in cases {
+        let mut reference = None;
+        for (index, &count) in case.loop_counts.iter().enumerate() {
+            if artifacts.len() == max_programs {
+                return Ok((artifacts, capped));
+            }
+            let probe = case.build(count).map_err(|e| anyhow!("{e}"))?;
+            // Check the same decoded artifact as the validate command and the card runner.
+            let mxq = probe.mxq.to_bytes();
+            let mut probe = probe;
+            probe.mxq = mxcc_container::MxqFile::parse(&mxq)
+                .with_context(|| format!("decoding {}", probe.id))?;
+            validate_char_probe(&probe.mxq).map_err(|e| anyhow!("{}: {e}", probe.id))?;
+            let (output, est_device_us, total_us) = simulate(&probe, case.mode)
+                .with_context(|| format!("{}: VM qualification", probe.id))?;
+            if total_us > CHAR_MAX_DEVICE_US {
+                ensure!(
+                    index > 0,
+                    "{}: minimum loop count exceeds {CHAR_MAX_DEVICE_US} us",
+                    probe.id
+                );
+                capped.push(LatencyCap {
+                    first_id: probe.id,
+                    first_estimate_us: total_us,
+                    omitted_counts: &case.loop_counts[index..],
+                });
+                break;
+            }
+
+            if case.family == CharFamily::C8 {
+                ensure!(
+                    output == probe.raw_input,
+                    "{}: SRAM marker readback mismatch",
+                    probe.id
+                );
+            }
+            if probe.check_output {
+                if let Some(first) = &reference {
+                    ensure!(
+                        *first == output,
+                        "{}: output varies with loop count",
+                        probe.id
+                    );
+                } else {
+                    reference = Some(output.clone());
+                }
+            }
+            if !matches!(
+                case.family,
+                CharFamily::C4 | CharFamily::C7 | CharFamily::C8
+            ) && case.loop_counts.len() > 1
+            {
+                ensure!(
+                    probe.raw_input.len() <= 4096 && output.len() <= 4096,
+                    "{}: timing probe exceeds 4 KiB host I/O",
+                    probe.id
+                );
+            }
+            let mut predictions = probe.predictions.into_iter();
+            if let Some(model) = predictions.next() {
+                ensure!(
+                    model == output,
+                    "{}: scalar prediction disagrees with VM",
+                    probe.id
+                );
+                ensure!(
+                    predictions
+                        .as_slice()
+                        .iter()
+                        .all(|p| p.len() == output.len()),
+                    "{}: alternative output length mismatch",
+                    probe.id
+                );
+            }
+            let alternatives: Vec<_> = predictions.collect();
+            bytes += alternatives.iter().map(Vec::len).sum::<usize>();
+            let expected = probe.check_output.then_some(output);
+            let id = probe.id;
+            let entry = CharManifestEntry {
+                mxq: format!("{id}.mxq"),
+                input: format!("{id}.in.bin"),
+                expected: expected.as_ref().map(|_| format!("{id}.exp.bin")),
+                id,
+                suite: case.family,
+                mode: case.mode,
+                diagnostic: probe.params.get("unproven_rule").is_some(),
+                warm_iters: 30,
+                timeout_ms: 500,
+                stream_bytes: probe.stream_bytes,
+                family: case.family,
+                params: probe.params,
+                est_device_us,
+            };
+            bytes += mxq.len() + probe.raw_input.len() + expected.as_ref().map_or(0, Vec::len);
+            ensure!(
+                bytes <= CHAR_MAX_BYTES,
+                "characterization artifacts exceed the byte budget"
+            );
+            artifacts.push(Artifact {
+                entry,
+                mxq,
+                input: probe.raw_input,
+                expected,
+                alternatives,
+            });
+        }
+    }
+    Ok((artifacts, capped))
+}
+
+fn write_suite(
+    out: &Path,
+    artifacts: Vec<Artifact>,
+    caps: &[LatencyCap],
+) -> Result<BTreeMap<CharFamily, (usize, usize)>> {
+    let mut manifest = CharSuiteManifest {
+        suite: CHAR_SUITE.into(),
+        compiler_rev: env!("MXCC_COMPILER_REV").into(),
+        entries: Vec::with_capacity(artifacts.len()),
+    };
+    let mut counts = BTreeMap::<_, (usize, usize)>::new();
+    std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    for Artifact {
+        entry,
+        mxq,
+        input,
+        expected,
+        alternatives,
+    } in artifacts
+    {
+        let (count, bytes) = counts.entry(entry.family).or_default();
+        *count += 1;
+        *bytes += mxq.len() + input.len() + expected.as_ref().map_or(0, Vec::len);
+        std::fs::write(out.join(&entry.mxq), mxq)?;
+        std::fs::write(out.join(&entry.input), input)?;
+        if let (Some(name), Some(data)) = (&entry.expected, expected) {
+            std::fs::write(out.join(name), data)?;
+        }
+        for (index, data) in alternatives.into_iter().enumerate() {
+            *bytes += data.len();
+            std::fs::write(out.join(format!("{}.alt{}.bin", entry.id, index + 1)), data)?;
+        }
+        manifest.entries.push(entry);
+    }
+    let mut skipped = SKIPPED.to_owned();
+    if !caps.is_empty() {
+        skipped.push_str("\n## Loop counts capped by the VM latency estimate\n\n");
+        skipped.push_str("| First omitted program | Larger of cold and warm estimates (µs) | Omitted loop counts |\n");
+        skipped.push_str("| --- | ---: | --- |\n");
+        for cap in caps {
+            writeln!(
+                skipped,
+                "| `{}` | {:.2} | {:?} |",
+                cap.first_id, cap.first_estimate_us, cap.omitted_counts
+            )?;
+        }
+    }
+    std::fs::write(out.join("SKIPPED.md"), skipped)?;
+    std::fs::write(
+        out.join("char_manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(counts)
+}
+
+pub(crate) fn run(
+    out: &Path,
+    families: &[CharFamily],
+    w4b: bool,
+    w4c: bool,
+    max_programs: Option<usize>,
+) -> Result<()> {
+    let max = max_programs.unwrap_or(CHAR_MAX_PROGRAMS);
+    ensure!(
+        max <= CHAR_MAX_PROGRAMS,
+        "--max-programs must be at most {CHAR_MAX_PROGRAMS}"
+    );
+    let cases = if w4b {
+        generate_w4b_probe_suite()
+    } else if w4c {
+        generate_w4c_probe_suite()
+    } else {
+        generate_char_probe_suite(families)
+    };
+    let (artifacts, caps) = qualify(cases, max)?;
+    let total = artifacts.len();
+    let capped: usize = caps.iter().map(|cap| cap.omitted_counts.len()).sum();
+    let count = write_suite(out, artifacts, &caps)?;
+    for family in CharFamily::ALL {
+        if count.contains_key(&family)
+            || (!w4b && !w4c && (families.is_empty() || families.contains(&family)))
+        {
+            let (programs, bytes) = count.get(&family).copied().unwrap_or_default();
+            println!("{family} {programs:>4} programs {bytes:>12} bytes");
+        }
+    }
+    println!(
+        "{total} programs in {} ({capped} loop points capped by the latency estimate)",
+        out.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::OnceLock;
+
+    fn full_suite() -> &'static (Vec<Artifact>, Vec<LatencyCap>) {
+        static QUALIFIED: OnceLock<(Vec<Artifact>, Vec<LatencyCap>)> = OnceLock::new();
+        QUALIFIED
+            .get_or_init(|| qualify(generate_char_probe_suite(&[]), CHAR_MAX_PROGRAMS + 1).unwrap())
+    }
+
+    #[test]
+    fn every_artifact_passes_static_scoreboard_and_cold_warm_vm() {
+        // Qualification takes place on the serialized and reparsed MXQ at a relocated DDR base.
+        let (artifacts, caps) = full_suite();
+        assert!(
+            artifacts.len() < CHAR_MAX_PROGRAMS,
+            "full suite has {} entries",
+            artifacts.len()
+        );
+        let families: BTreeSet<_> = artifacts
+            .iter()
+            .map(|artifact| artifact.entry.family)
+            .collect();
+        assert_eq!(families, CharFamily::ALL.into_iter().collect());
+        let ids: BTreeSet<_> = artifacts
+            .iter()
+            .map(|artifact| &artifact.entry.id)
+            .collect();
+        assert_eq!(ids.len(), artifacts.len());
+        assert!(!caps.is_empty());
+        for artifact in artifacts {
+            assert!(artifact.entry.est_device_us <= CHAR_MAX_DEVICE_US);
+            if artifact.entry.family == CharFamily::C8 {
+                assert_eq!(
+                    artifact.expected.as_deref(),
+                    Some(artifact.input.as_slice())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w4_predictions_distinguish_every_candidate_in_each_family() {
+        let (artifacts, _) = full_suite();
+        let mut total = 0;
+        for family in [
+            CharFamily::N8,
+            CharFamily::N9,
+            CharFamily::N10,
+            CharFamily::N11,
+            CharFamily::N12,
+        ] {
+            let cases: Vec<_> = artifacts
+                .iter()
+                .filter(|a| a.entry.family == family)
+                .collect();
+            total += cases.len();
+            let names = cases[0].entry.params["candidates"].as_array().unwrap();
+            assert_eq!(names[0], "model");
+            let mut predictions = vec![Vec::new(); names.len()];
+            for case in cases {
+                let expected = case.expected.as_deref().unwrap();
+                assert!(case.entry.diagnostic && case.entry.est_device_us < 2000.0);
+                assert_eq!(case.entry.params["candidates"].as_array().unwrap(), names);
+                assert_eq!(1 + case.alternatives.len(), names.len());
+                assert!(
+                    case.alternatives.iter().any(|v| v != expected),
+                    "{}",
+                    case.entry.id
+                );
+                predictions[0].push(expected);
+                for (i, bytes) in case.alternatives.iter().enumerate() {
+                    predictions[i + 1].push(bytes.as_slice());
+                }
+            }
+            assert_eq!(
+                predictions.into_iter().collect::<BTreeSet<_>>().len(),
+                names.len(),
+                "{family}"
+            );
+        }
+        assert!(total <= 200);
+    }
+
+    #[test]
+    fn w4b_qualifies_and_distinguishes_each_alternative() {
+        check_alternatives(generate_w4b_probe_suite(), 60);
+    }
+
+    #[test]
+    fn w4c_qualifies_and_distinguishes_each_alternative() {
+        check_alternatives(generate_w4c_probe_suite(), 40);
+    }
+
+    fn check_alternatives(probes: Vec<CharCase>, limit: usize) {
+        let (cases, caps) = qualify(probes, CHAR_MAX_PROGRAMS).unwrap();
+        assert!(caps.is_empty());
+        assert!((1..=limit).contains(&cases.len()));
+        let mut ids = BTreeSet::new();
+        for case in cases {
+            assert!(ids.insert(case.entry.id.clone()));
+            let names = case.entry.params["candidates"].as_array().unwrap();
+            assert_eq!(names[0], "model");
+            assert!(!case.alternatives.is_empty());
+            assert_eq!(names.len(), 1 + case.alternatives.len());
+            let outputs: BTreeSet<_> = case.expected.iter().chain(&case.alternatives).collect();
+            assert_eq!(outputs.len(), names.len(), "{}", case.entry.id);
+        }
+    }
+
+    #[test]
+    fn w4_alternative_files_follow_manifest_order() {
+        let (cases, caps) = qualify(generate_char_probe_suite(&[CharFamily::N8]), 1).unwrap();
+        let out = std::env::temp_dir().join(format!("mxcc-char-w4-{}", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        let id = cases[0].entry.id.clone();
+        write_suite(&out, cases, &caps).unwrap();
+        let manifest: CharSuiteManifest =
+            serde_json::from_slice(&std::fs::read(out.join("char_manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest.entries[0].params["candidates"],
+            serde_json::json!(["model", "clamp_after_bias", "bias_before_saturation"])
+        );
+        // Same-sign bias on a nearly saturated dot, then opposite bias after overshoot.
+        let lanes = ["exp", "alt1", "alt2"].map(|suffix| {
+            let data = std::fs::read(out.join(format!("{id}.{suffix}.bin"))).unwrap();
+            [data[0] as i8, data[31] as i8]
+        });
+        assert_eq!(lanes, [[-65, -63], [-64, -63], [-64, -64]]);
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn timing_sweeps_keep_input_and_expected_bytes_across_loop_counts() {
+        let (artifacts, _) = full_suite();
+        let mut first = HashMap::new();
+        let mut points = HashMap::<_, BTreeSet<u64>>::new();
+        for artifact in artifacts.iter().filter(|a| {
+            matches!(
+                a.entry.family,
+                CharFamily::C2
+                    | CharFamily::C3
+                    | CharFamily::C4
+                    | CharFamily::C5
+                    | CharFamily::C6
+                    | CharFamily::C7
+            )
+        }) {
+            let (sweep, _) = artifact.entry.id.rsplit_once("_n").unwrap();
+            let (raw, expected) = first
+                .entry(sweep)
+                .or_insert((&artifact.input, &artifact.expected));
+            assert_eq!(*raw, &artifact.input, "{sweep}");
+            assert_eq!(*expected, &artifact.expected, "{sweep}");
+            points
+                .entry(sweep)
+                .or_default()
+                .insert(artifact.entry.params["n"].as_u64().unwrap());
+        }
+        for (sweep, counts) in points {
+            if sweep.ends_with("barrier_round") {
+                assert_eq!(counts, BTreeSet::from([1]));
+            } else {
+                assert!(
+                    counts.contains(&0) && counts.contains(&1),
+                    "{sweep}: {counts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_keys_and_file_names_match_runner_schema() {
+        let (artifacts, caps) = qualify(
+            generate_char_probe_suite(&[CharFamily::C1, CharFamily::N7]),
+            8,
+        )
+        .unwrap();
+        let out = std::env::temp_dir().join(format!("mxcc-char-schema-{}", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        let counts = write_suite(&out, artifacts, &caps).unwrap();
+        assert_eq!(counts[&CharFamily::C1].0, 6);
+        assert_eq!(counts[&CharFamily::N7].0, 2);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("char_manifest.json")).unwrap())
+                .unwrap();
+        let keys = |value: &serde_json::Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let key_set = |names: &[&str]| {
+            names
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            keys(&manifest),
+            key_set(&["suite", "compiler_rev", "entries"])
+        );
+        assert_eq!(manifest["suite"], CHAR_SUITE);
+        for entry in manifest["entries"].as_array().unwrap() {
+            assert_eq!(
+                keys(entry),
+                key_set(&[
+                    "id",
+                    "suite",
+                    "mxq",
+                    "input",
+                    "expected",
+                    "mode",
+                    "diagnostic",
+                    "warm_iters",
+                    "timeout_ms",
+                    "stream_bytes",
+                    "family",
+                    "params",
+                    "est_device_us",
+                ])
+            );
+            assert_eq!(entry["suite"], entry["family"]);
+            assert_eq!(entry["warm_iters"], 30);
+            assert_eq!(entry["timeout_ms"], 500);
+            assert!(entry["params"].is_object());
+            assert_eq!(
+                entry["diagnostic"],
+                entry["params"].get("unproven_rule").is_some()
+            );
+            let id = entry["id"].as_str().unwrap();
+            assert_eq!(entry["mxq"], format!("{id}.mxq"));
+            assert_eq!(entry["input"], format!("{id}.in.bin"));
+            assert!(out.join(entry["mxq"].as_str().unwrap()).is_file());
+            assert!(out.join(entry["input"].as_str().unwrap()).is_file());
+            if let Some(expected) = entry["expected"].as_str() {
+                assert_eq!(expected, format!("{id}.exp.bin"));
+                assert!(out.join(expected).is_file());
+            } else {
+                assert_eq!(entry["family"], "C1");
+            }
+        }
+        assert!(out.join("SKIPPED.md").is_file());
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn whole_suite_regenerates_identical_bytes() {
+        let (first, caps) = full_suite();
+        let (second, caps_again) =
+            qualify(generate_char_probe_suite(&[]), CHAR_MAX_PROGRAMS + 1).unwrap();
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second) {
+            assert_eq!(
+                serde_json::to_vec(&a.entry).unwrap(),
+                serde_json::to_vec(&b.entry).unwrap()
+            );
+            assert_eq!(a.mxq, b.mxq, "{}", a.entry.id);
+            assert_eq!(a.input, b.input, "{}", a.entry.id);
+            assert_eq!(a.expected, b.expected, "{}", a.entry.id);
+            assert_eq!(a.alternatives, b.alternatives, "{}", a.entry.id);
+        }
+        assert_eq!(caps.len(), caps_again.len());
+        for (a, b) in caps.iter().zip(caps_again) {
+            assert_eq!(a.first_id, b.first_id);
+            assert_eq!(a.first_estimate_us, b.first_estimate_us);
+            assert_eq!(a.omitted_counts, b.omitted_counts);
+        }
+    }
+}

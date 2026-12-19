@@ -392,7 +392,12 @@ fn build_batched_gemm_probe(
 ///
 /// Writes all distinct 64 B markers into each bank first, then reads them all back after the last
 /// write to that bank so any address wrap/aliasing overwrites offset `0` and surfaces immediately.
-fn build_sram_capacity_probe(id: &str, group: u8, tier_bytes: u32, diagnostic: bool) -> G2Probe {
+pub(crate) fn build_sram_capacity_probe(
+    id: &str,
+    group: u8,
+    tier_bytes: u32,
+    diagnostic: bool,
+) -> G2Probe {
     const SLOTS: [(u32, &str); 6] = [
         (SRAM_ACT_0A, "0A"),
         (SRAM_ACT_0B, "0B"),

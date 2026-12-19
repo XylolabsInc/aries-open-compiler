@@ -11,8 +11,7 @@
 use mxcc_quant::{
     ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_SHIFT_DELTA,
     ARIES_POST_MAC_BASE_MAX, ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET,
-    PostMacChannelParam, decode_a16_s8s8_lane, encode_a16_s8s8_lane, pack_weights_aries_int8,
-    unpack_weights_aries_int8,
+    PostMacChannelParam, encode_a16_s8s8_lane, pack_weights_aries_int8, unpack_weights_aries_int8,
 };
 
 /// Weight precision mode decoded from `MAC_EXEC regs[6] bits[15:14]`.
@@ -49,8 +48,8 @@ impl MacWeightFormat {
 
     /// Decode `MAC_EXEC regs[6]` into `(format, weight_sram_byte_offset)`.
     ///
-    /// Returns `None` for `bits[15:14] == 0b11` (`0xC000`), whose hardware unpacking
-    /// contract is not yet finalized, so callers fail loudly rather than guessing.
+    /// Returns `None` for `11`. This is not a packed tile format. The VM handles
+    /// the measured resident SRAM case separately, with its descriptor checks.
     #[inline]
     pub const fn decode_reg6(reg6: u32) -> Option<(Self, u32)> {
         let mode = (reg6 >> 14) & 0x3;
@@ -62,9 +61,37 @@ impl MacWeightFormat {
         };
         // Weight tile offsets are multiples of 1024/2048/4096 B, so shifting left by 12/11/10
         // always places offset bits at bit 22 and above; bits [15:0] carry mode/control flags
-        // (bit 13 = 0x2000 is a silicon-confirmed no-op on W8/W4).
+        // (W5W pairs show bit 13 is ignored on W8/W4/W2).
         let byte_off = (reg6 & 0xffff_0000) >> fmt.reg6_offset_shift();
         Some((fmt, byte_off))
+    }
+}
+
+/// W5b2 C000/E000. Input lanes 32..63 read signed bytes on B0 lines
+/// 96..127 in order. The lower lanes alias signed two-bit fields on
+/// lines 127, 125, 126, 127, repeating every four lanes.
+pub(crate) fn accumulate_resident_weights(
+    act: &[u8; 64],
+    rows: &[[u8; 64]; 32],
+    acc: &mut [i64; 64],
+) {
+    for (ic, &x) in act.iter().enumerate() {
+        if x == 0 {
+            continue;
+        }
+        let row = if ic < 32 {
+            [31, 29, 30, 31][ic % 4]
+        } else {
+            ic - 32
+        };
+        for (sum, &byte) in acc.iter_mut().zip(&rows[row]) {
+            let w = if ic < 32 {
+                ((byte << 6) as i8) >> 6
+            } else {
+                byte as i8
+            };
+            *sum += i64::from(x as i8) * i64::from(w);
+        }
     }
 }
 
@@ -212,24 +239,35 @@ pub fn rounded_div_o16(n: i128, d: i128) -> i32 {
     q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
 
-/// Exact ARIES post-MAC fixed-point requantization for O16 (`d_out = +8`, `PL_HL_S8S8`):
-/// `clamp(round_half_up(acc * mult * 2^-(base_shift_hw + shift_nib - 15)), -32_768, 32_639)`.
+// The sign includes the i24 bias. W3a2 N1/N2 establish the right-only floor.
+// W4 N9: bases d-1 and d+63 agree even at nibble zero, but 126/127
+// wrap only after subtracting d. Mask the base and the final count separately.
+#[inline]
+fn post_mac_scaled(acc: i64, p: PostMacChannelParam, offset: i32) -> i128 {
+    let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
+    let product = i128::from(acc) * i128::from(mult);
+    let shift =
+        i32::from(p.base_shift_hw & ARIES_POST_MAC_BASE_MAX) + i32::from(p.shift_lo) - offset;
+    let exp = shift.max(0) & 63;
+    if exp == 0 {
+        return product;
+    }
+    if exp > 48 {
+        // N9_w8a8o16_w4b_round_n1 tile 2 lane 18 (shift 49) gives
+        // -1 at -2^37 but 0 at -2^37 - 32768. The guard in the last
+        // 16-bit group clears negative sign fill whenever it is set.
+        // Positive products stay zero even with the guard set (tile 6).
+        let guard = 1i128 << (exp - 17);
+        return -i128::from(product < 0 && product & guard == 0);
+    }
+    (product + (1i128 << (exp - 1))) >> exp
+}
+
+/// O16 uses a shift offset of 15 and the signed high/low byte output range.
 #[inline]
 pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
-    let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
-    let exp = i32::from(p.base_shift_hw & ARIES_POST_MAC_BASE_MAX) + i32::from(p.shift_lo)
-        - ARIES_POST_MAC_HW_Q7_OFFSET
-        - ARIES_O16_SHIFT_DELTA;
-    let n = i128::from(acc) * i128::from(mult);
-    if exp > 0 {
-        if exp >= 126 {
-            return 0;
-        }
-        rounded_div_o16(n, 1i128 << exp)
-    } else {
-        // The hardware shifts right only: a lane exponent below 0 applies no scale.
-        n.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
-    }
+    post_mac_scaled(acc, p, ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA)
+        .clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
 
 /// Round `n / d` for positive `d`, with ties toward positive infinity and saturation to signed
@@ -241,27 +279,11 @@ pub fn rounded_div_i8_half_up(n: i128, d: i128) -> i8 {
     q.clamp(-128, 127) as i8
 }
 
-/// Exact ARIES post-MAC fixed-point requantization:
-/// `clamp(round_half_up(acc * mult * 2^-(base_shift_hw + shift_nib - 7)), -128, 127)`.
-///
-/// Uses `mult_pos` for `acc >= 0` and `mult_neg` for `acc < 0`, with ties rounded toward
-/// `+infinity`, matching the MLA100 post-MAC hardware pipeline bit-for-bit across all Phase-1,
-/// Phase-2, Layer-0, and batched `M=4..64` O8 silicon probes.
+/// O8 uses a shift offset of 7. Shifts 1..=48 round half up, including negative
+/// products (MLA100 g2_01..04, g2_13 and W3a2 N1 *_ties).
 #[inline]
 pub fn requant_post_mac(acc: i64, p: PostMacChannelParam) -> i8 {
-    let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
-    let exp = i32::from(p.base_shift_hw & ARIES_POST_MAC_BASE_MAX) + i32::from(p.shift_lo)
-        - ARIES_POST_MAC_HW_Q7_OFFSET;
-    let n = i128::from(acc) * i128::from(mult);
-    if exp > 0 {
-        if exp >= 126 {
-            return 0;
-        }
-        rounded_div_i8_half_up(n, 1i128 << exp)
-    } else {
-        // The hardware shifts right only: a lane exponent below 0 applies no scale.
-        n.clamp(-128, 127) as i8
-    }
+    post_mac_scaled(acc, p, ARIES_POST_MAC_HW_Q7_OFFSET).clamp(-128, 127) as i8
 }
 
 /// Compatibility helper matching legacy `SimPlan` requantization when `paired_shifts` may be false.
@@ -376,78 +398,23 @@ pub fn mac_accumulate_tile_64x64(
     }
 }
 
-/// Accumulate one 64x64 `A16` (`128 B` planar high-first `PL_HL_S8S8`) tile into `acc[0..64]`,
-/// applying ARIES's silicon-verified signed 30-bit saturating accumulator clamp (`[-2^29, 2^29 - 1]`).
+/// Reduce a whole A16 tile before saturating the running sum. W3a2 N3 k384
+/// row 0 OC3 cancels to zero even though product 130 crosses the positive rail.
+/// Both planes use signed bytes, including the low plane (N6 a16_pairs).
 pub fn mac_accumulate_tile_a16_64x64(
     act_128: &[u8; 128],
     tile_bytes: &[u8],
     w_fmt: MacWeightFormat,
     acc: &mut [i64; 64],
 ) {
-    match w_fmt {
-        MacWeightFormat::W8 => {
-            for ic in 0..64 {
-                let x = i64::from(decode_a16_s8s8_lane(
-                    act_128[ic] as i8,
-                    act_128[64 + ic] as i8,
-                ));
-                if x == 0 {
-                    continue;
-                }
-                let row = &tile_bytes[ic * 64..(ic + 1) * 64];
-                for (oc, &w_u8) in row.iter().enumerate() {
-                    acc[oc] = (acc[oc] + x * i64::from(w_u8 as i8))
-                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                }
-            }
-        }
-        MacWeightFormat::W4 => {
-            for ic in 0..64 {
-                let x = i64::from(decode_a16_s8s8_lane(
-                    act_128[ic] as i8,
-                    act_128[64 + ic] as i8,
-                ));
-                if x == 0 {
-                    continue;
-                }
-                let row = &tile_bytes[ic * 32..(ic + 1) * 32];
-                for (pair, &b) in row.iter().enumerate() {
-                    let w_lo = (((b & 0x0f) << 4) as i8) >> 4;
-                    let w_hi = ((b & 0xf0) as i8) >> 4;
-                    acc[pair * 2] = (acc[pair * 2] + x * i64::from(w_lo))
-                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                    acc[pair * 2 + 1] = (acc[pair * 2 + 1] + x * i64::from(w_hi))
-                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                }
-            }
-        }
-        MacWeightFormat::W2 => {
-            for ic in 0..64 {
-                let x = i64::from(decode_a16_s8s8_lane(
-                    act_128[ic] as i8,
-                    act_128[64 + ic] as i8,
-                ));
-                if x == 0 {
-                    continue;
-                }
-                let row = &tile_bytes[ic * 16..(ic + 1) * 16];
-                for (quad, &b) in row.iter().enumerate() {
-                    let w0 = (((b & 0x03) << 6) as i8) >> 6;
-                    let w1 = ((((b >> 2) & 0x03) << 6) as i8) >> 6;
-                    let w2 = ((((b >> 4) & 0x03) << 6) as i8) >> 6;
-                    let w3 = ((((b >> 6) & 0x03) << 6) as i8) >> 6;
-                    let base = quad * 4;
-                    acc[base] =
-                        (acc[base] + x * i64::from(w0)).clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                    acc[base + 1] = (acc[base + 1] + x * i64::from(w1))
-                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                    acc[base + 2] = (acc[base + 2] + x * i64::from(w2))
-                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                    acc[base + 3] = (acc[base + 3] + x * i64::from(w3))
-                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
-                }
-            }
-        }
+    let mut hi = [0; 64];
+    let mut lo = [0; 64];
+    let planes = act_128.as_chunks::<64>().0;
+    mac_accumulate_tile_64x64(&planes[0], tile_bytes, w_fmt, &mut hi);
+    mac_accumulate_tile_64x64(&planes[1], tile_bytes, w_fmt, &mut lo);
+    for lane in 0..64 {
+        let dot = 256 * hi[lane] + lo[lane];
+        acc[lane] = (acc[lane] + dot).clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
     }
 }
 
@@ -571,6 +538,111 @@ pub fn unpack_weights_aries_int2_with_interleave(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w3a2_ff44_negative_exponents_leave_the_product_unshifted() {
+        // N1_w4a8o8_corners row 0 OC21 and OC50, then O16 OC0.
+        let mut p = PostMacChannelParam {
+            bias_i24: 0,
+            mult_pos: 0,
+            mult_neg: 2,
+            shift_lo: 5,
+            shift_hi: 5,
+            base_shift_hw: 0,
+        };
+        assert_eq!(requant_post_mac(-9, p), -18);
+        p.mult_neg = 1;
+        p.shift_lo = 2;
+        assert_eq!(requant_post_mac(-65 + 1, p), -64);
+        p.base_shift_hw = 7;
+        p.shift_lo = 0;
+        assert_eq!(requant_post_mac_o16(-128, p), -128);
+
+        // N2_w4a8o16_seed00 row 20 OC325 crosses zero on bias addition.
+        p.bias_i24 = -1754;
+        p.mult_neg = 1126;
+        p.base_shift_hw = 1;
+        p.shift_lo = 1;
+        let mut params = decode_param_tile_64(&[0; 512]).unwrap();
+        params.channels[5] = p;
+        let mut acc = [0; 64];
+        acc[5] = 1751;
+        let out = mac_finalize_o16_64(&acc, &params, 0).unwrap();
+        assert_eq!((out[5] as i8, out[69] as i8), (-13, -50)); // -3378
+
+        // N2_w8a8o16_seed07 row 45 OC357 stays below the O16 rails in both models.
+        p.mult_pos = 14;
+        p.base_shift_hw = 6;
+        p.shift_lo = 5;
+        assert_eq!(requant_post_mac_o16(28631 - 28620, p), 154);
+    }
+
+    #[test]
+    fn w4_n9_shift_wrap_and_rounding() {
+        let mut p = PostMacChannelParam {
+            bias_i24: 0,
+            mult_pos: 1,
+            mult_neg: 1,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: 70,
+        };
+        // N9_w8a8o8_shifts tile 5, input rows 0 and 10.
+        for (x, expected) in [
+            (-128, [-128, -128, -64, -32, -16, -8]),
+            (5, [5, 5, 3, 1, 1, 0]),
+        ] {
+            for (n, y) in expected.into_iter().enumerate() {
+                p.shift_lo = n as u8;
+                assert_eq!(requant_post_mac(x, p), y);
+            }
+        }
+        p.base_shift_hw = 126;
+        for (n, y) in [(8, 0), (9, -128), (10, -64)] {
+            p.shift_lo = n;
+            assert_eq!(requant_post_mac(-128, p), y);
+        }
+        // N9_w8a16o16_shifts tile 6, lanes 48..63 and 0..15.
+        for (n, y) in [0, 0, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0]
+            .into_iter()
+            .enumerate()
+        {
+            p.shift_lo = n as u8;
+            p.mult_neg = 65535;
+            assert_eq!(requant_post_mac_o16(-8388608 - 128, p), y);
+            p.mult_neg = 1;
+            assert_eq!(requant_post_mac_o16(-128, p), 0);
+        }
+    }
+
+    #[test]
+    fn w4b_n9_overshift_reads_the_signed_product_guard() {
+        // N9_w8a8o16_w4b_round_n1 tile 2, group 1, rows 5..7.
+        let mut p = PostMacChannelParam {
+            bias_i24: -4194304,
+            mult_pos: 1,
+            mult_neg: 32768,
+            shift_lo: 2,
+            shift_hi: 2,
+            base_shift_hw: 126,
+        };
+        for (x, expected) in [(-1, 0), (0, -1), (1, -1)] {
+            assert_eq!(requant_post_mac_o16(i64::from(p.bias_i24) + x, p), expected);
+        }
+        // Tile 6 lane 18, row 6 has bit 32 set on a positive product.
+        p.mult_pos = 65535;
+        assert_eq!(requant_post_mac_o16(8388607, p), 0);
+
+        // N9_w4a16o8_w4b_round_n1 tile 2, lanes 48..50. Doubling
+        // the first two inputs takes the product just below -2^39.
+        p.mult_neg = 65535;
+        for (x, expected) in [(-128, [0, -1, 0]), (-65, [0, -1, 0]), (-5, [-1, 0, 0])] {
+            for (n, y) in expected.into_iter().enumerate() {
+                p.shift_lo = n as u8;
+                assert_eq!(requant_post_mac(-8388608 + 2 * x, p), y);
+            }
+        }
+    }
 
     #[test]
     fn o16_division_rounds_ties_up_and_clamps() {
@@ -740,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn reg6_decode_rejects_0xc000_and_masks_bit13() {
+    fn packed_formats_mask_bit13_and_exclude_resident_mode() {
         assert_eq!(
             MacWeightFormat::decode_reg6(0x2000),
             Some((MacWeightFormat::W8, 0))
@@ -754,6 +826,57 @@ mod tests {
             Some((MacWeightFormat::W2, 0x0002_0000))
         );
         assert_eq!(MacWeightFormat::decode_reg6(0xC000), None);
+        assert_eq!(MacWeightFormat::decode_reg6(0xe000), None);
+        assert_eq!(
+            MacWeightFormat::decode_reg6(0xa000),
+            Some((MacWeightFormat::W2, 0))
+        );
+    }
+
+    #[test]
+    fn resident_weight_tags_reach_only_the_selected_lanes() {
+        for line in 96..128 {
+            let mut rows = [[0; 64]; 32];
+            rows[line - 96][5] = 0x82;
+            for ic in 0..64 {
+                let mut x = [0; 64];
+                x[ic] = 4;
+                let mut acc = [0; 64];
+                accumulate_resident_weights(&x, &rows, &mut acc);
+                let weight = match (line, ic) {
+                    (l, i) if l == i + 64 => -126,
+                    (125, 0..32) if ic % 4 == 1 => -2,
+                    (126, 0..32) if ic % 4 == 2 => -2,
+                    (127, 0..32) if matches!(ic % 4, 0 | 3) => -2,
+                    _ => 0,
+                };
+                assert_eq!(acc[5], 4 * weight, "line {line}, IC {ic}");
+            }
+        }
+    }
+
+    #[test]
+    fn resident_mode_aliases_signed_low_fields() {
+        let mut rows = [[0; 64]; 32];
+        rows[29][0] = 0x83;
+        rows[30][0] = 0x12;
+        rows[31][0] = 0x45;
+        for (ic, weight) in [
+            (0, 1),
+            (1, -1),
+            (2, -2),
+            (31, 1),
+            (61, -125),
+            (62, 18),
+            (63, 69),
+        ] {
+            let mut act = [0; 64];
+            act[ic] = (-3i8) as u8;
+            let mut acc = [0; 64];
+            accumulate_resident_weights(&act, &rows, &mut acc);
+            assert_eq!(acc[0], -3 * weight);
+            assert_eq!(acc[1..], [0; 63]);
+        }
     }
 
     #[test]
