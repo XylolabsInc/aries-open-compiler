@@ -23,11 +23,10 @@ use mxcc_isa::{
     encode_stream,
 };
 use mxcc_quant::{
-    ARIES_O16_EXP_MAX, ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_BASE_MAX, ARIES_POST_MAC_SHIFT_OFFSET,
-    align_up, check_o16_param_tile, encode_post_mac_params, encode_post_mac_params_per_channel,
-    fold_o16_tile_shift_into_multipliers, o16_tile_max_exp,
+    ARIES_O16_HEADROOM_LOG2_MAX, ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_SHIFT_OFFSET, align_up,
+    check_o16_param_tile, encode_post_mac_params, encode_post_mac_params_per_channel,
     pack_weights_aries_int2_with_interleave, pack_weights_aries_int4_with_interleave,
-    pack_weights_aries_int8,
+    pack_weights_aries_int8, widen_o16_param_tile,
 };
 
 use crate::{CoreMode, SimOp, SimOpKind, SimPlan, TargetError};
@@ -58,9 +57,10 @@ pub struct AriesGemmIsaKnobs {
     pub in_act_bits: u8,
     /// Output activation bitwidth (`8` for default INT8, `16` for silicon-verified `PL_HL_S8S8` O16).
     pub out_act_bits: u8,
-    /// `log2` of the O16 output headroom the output scales were widened by (`0` = none). A tile
-    /// whose widened base or lane shift exceeds the hardware limits moves those bits back into its
-    /// multipliers (see [`fit_o16_param_tiles`]). O8 outputs ignore it.
+    /// `log2` of the O16 output headroom (`0..=2`; `0` = none). The spec's output scales are the
+    /// widened ones; the parameters are encoded at the calibrated scales and each tile then takes
+    /// the headroom in its base, or in its multipliers when the base has no room (see
+    /// [`fit_o16_param_tiles`]). O8 outputs ignore it.
     pub o16_headroom_log2: u8,
 }
 
@@ -208,11 +208,62 @@ pub fn reset_o16_tile_stats() {
     O16_FOLDED_TILES.store(0, Relaxed);
 }
 
-/// Bring every O16 post-MAC tile of `p_bytes` (already carrying the `+8` O16 delta) inside the
-/// hardware limits: base at most 63 and every lane shift at most 48. Output scales widened by
-/// `2^h` (`knobs.o16_headroom_log2`) raise a tile's base by `h`; a tile that then exceeds a limit
-/// moves those `h` bits into its multipliers instead (base `- h`, multipliers `/ 2^h`), which
-/// keeps every lane's scale. A tile still outside the limits, at any headroom, is an error.
+/// Output scales the post-MAC parameters are encoded at: for an O16 output with headroom `2^h`
+/// (`knobs.o16_headroom_log2`) the spec carries the widened scales (for `@OPT` and the host), and
+/// the parameters are encoded at the calibrated ones, `scale / 2^h` (exact for powers of two).
+/// The headroom is applied per tile afterwards by [`fit_o16_param_tiles`].
+fn calibrated_param_scales<'a>(
+    spec: &AriesGemmSpec<'a>,
+) -> crate::Result<(f32, Option<std::borrow::Cow<'a, [f32]>>)> {
+    let h = if spec.knobs.out_is_16() {
+        spec.knobs.o16_headroom_log2
+    } else {
+        0
+    };
+    if h > ARIES_O16_HEADROOM_LOG2_MAX {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!("O16 headroom 2^{h} is unsupported (1, 2 or 4 only)"),
+        });
+    }
+    if h == 0 {
+        return Ok((
+            spec.out_scale,
+            spec.out_scales.map(std::borrow::Cow::Borrowed),
+        ));
+    }
+    let f = f32::from(1u8 << h);
+    Ok((
+        spec.out_scale / f,
+        spec.out_scales
+            .map(|os| std::borrow::Cow::Owned(os.iter().map(|&s| s / f).collect())),
+    ))
+}
+
+/// Encode the `0xFF44` post-MAC parameters of `spec` at the calibrated scales
+/// ([`calibrated_param_scales`]). The returned nominal minimum shift (the `SimPlan`
+/// `base_shift`, which O16 requantization does not read) stays the one of the widened scales,
+/// so it describes the same scales as `@OPT`.
+fn encode_spec_params(spec: &AriesGemmSpec<'_>, bias: &[f32]) -> crate::Result<(Vec<u8>, i32)> {
+    let encode = |out_scale: f32, out_scales: Option<&[f32]>| match out_scales {
+        Some(os) => encode_post_mac_params_per_channel(bias, spec.in_scale, spec.w_scales, os, 1.0),
+        None => encode_post_mac_params(bias, spec.in_scale, spec.w_scales, out_scale, 1.0),
+    };
+    let (cal_scale, cal_scales) = calibrated_param_scales(spec)?;
+    let (p_bytes, cal_shift) = encode(cal_scale, cal_scales.as_deref());
+    let nominal_shift = if cal_scale == spec.out_scale && cal_scales.as_deref() == spec.out_scales {
+        cal_shift
+    } else {
+        encode(spec.out_scale, spec.out_scales).1
+    };
+    Ok((p_bytes, nominal_shift))
+}
+
+/// Check every O16 post-MAC tile of `p_bytes` (encoded at the calibrated scales, `+8` O16 delta
+/// included) against the hardware limits, then apply the headroom `2^h`
+/// (`knobs.o16_headroom_log2`) per tile: the base rises by `h` where the base and every lane shift
+/// still fit, and otherwise the base stays and the multipliers are divided by `2^h`
+/// ([`widen_o16_param_tile`]). A calibrated tile already outside the limits is an error.
 fn fit_o16_param_tiles(
     p_bytes: &mut [u8],
     oc_tiles: usize,
@@ -236,11 +287,8 @@ fn fit_o16_param_tiles(
         .enumerate()
     {
         O16_TILES.fetch_add(1, Relaxed);
-        let over =
-            tile[496] > ARIES_POST_MAC_BASE_MAX || o16_tile_max_exp(tile) > ARIES_O16_EXP_MAX;
-        if over && h > 0 {
-            fold_o16_tile_shift_into_multipliers(tile, h)
-                .map_err(|m| err(format!("O16 tile {t}: {m}")))?;
+        check_o16_param_tile(tile).map_err(|m| err(format!("O16 tile {t}: {m}")))?;
+        if widen_o16_param_tile(tile, h).map_err(|m| err(format!("O16 tile {t}: {m}")))? {
             O16_FOLDED_TILES.fetch_add(1, Relaxed);
         }
         check_o16_param_tile(tile).map_err(|m| err(format!("O16 tile {t}: {m}")))?;
@@ -1882,17 +1930,15 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         Some(b) => b.to_vec(),
         None => vec![0.0f32; spec.n],
     };
-    let (mut p_bytes, base_shift) = if let Some(os) = spec.out_scales {
-        if os.len() != spec.n {
-            return Err(TargetError::Lowering {
-                node: spec.name.to_string(),
-                message: format!("out_scales length {} != N {}", os.len(), spec.n),
-            });
-        }
-        encode_post_mac_params_per_channel(&bias_vec, spec.in_scale, spec.w_scales, os, 1.0)
-    } else {
-        encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
-    };
+    if let Some(os) = spec.out_scales
+        && os.len() != spec.n
+    {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!("out_scales length {} != N {}", os.len(), spec.n),
+        });
+    }
+    let (mut p_bytes, base_shift) = encode_spec_params(spec, &bias_vec)?;
     // Allow knobs.param_shift_offset and silicon-verified O16 d_out=+8 to adjust every tile's byte[496]
     let o16_shift_delta = if spec.knobs.out_is_16() {
         ARIES_O16_SHIFT_DELTA
@@ -4287,17 +4333,20 @@ pub fn compile_aries_gemm_batched(
                 ),
             });
         }
+        if spec.knobs.out_is_16() && spec.knobs.o16_headroom_log2 != 0 {
+            return Err(TargetError::Lowering {
+                node: spec.name.to_string(),
+                message: "raw_params_override takes final parameters; O16 headroom must be 1"
+                    .to_string(),
+            });
+        }
         (raw_p.clone(), i32::from(raw_p[496]))
     } else {
         let bias_vec: Vec<f32> = match spec.bias {
             Some(b) => b.to_vec(),
             None => vec![0.0f32; spec.n],
         };
-        let (mut pb, bs) = if let Some(os) = spec.out_scales {
-            encode_post_mac_params_per_channel(&bias_vec, spec.in_scale, spec.w_scales, os, 1.0)
-        } else {
-            encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
-        };
+        let (mut pb, bs) = encode_spec_params(spec, &bias_vec)?;
         let o16_shift_delta = if spec.knobs.out_is_16() {
             ARIES_O16_SHIFT_DELTA
         } else {
@@ -5004,11 +5053,7 @@ pub fn compile_aries_gemm_variants(
 
     // 2. Encode 0xFF44 post-MAC parameters ONCE (shared across all variants).
     let bias_vec = vec![0.0f32; spec.n];
-    let (mut p_bytes, base_shift) = if let Some(os) = spec.out_scales {
-        encode_post_mac_params_per_channel(&bias_vec, spec.in_scale, spec.w_scales, os, 1.0)
-    } else {
-        encode_post_mac_params(&bias_vec, spec.in_scale, spec.w_scales, spec.out_scale, 1.0)
-    };
+    let (mut p_bytes, base_shift) = encode_spec_params(spec, &bias_vec)?;
     let o16_shift_delta = if spec.knobs.out_is_16() {
         ARIES_O16_SHIFT_DELTA
     } else {
@@ -6430,6 +6475,86 @@ mod tests {
         u32::from(tile[lo + lane]) | (u32::from(tile[hi + lane]) << 8)
     }
 
+    /// Review regression: the parameters are encoded at the calibrated scales before the
+    /// headroom, so a lane whose multiplier the nibble clamp already shrank keeps it. Weight
+    /// scales `[2^24, 3/512, ...]` put lane 1 at base 8, nibble 15, multiplier 2; at H=4 the base
+    /// becomes 10 (shift 10 fits) and an accumulator of 512 still gives 1, not 0.
+    #[test]
+    fn o16_headroom_keeps_clamped_multipliers() {
+        let (k, n) = (64usize, 64usize);
+        let w_q = vec![1i8; n * k];
+        let mut w_scales = vec![3.0f32 / 512.0; n];
+        w_scales[0] = 16_777_216.0;
+        let widened = vec![4.0f32; n];
+        let spec = AriesGemmSpec {
+            name: "o16_clamped_lane",
+            m: 1,
+            k,
+            n,
+            bits: 8,
+            w_q: &w_q,
+            w_scales: &w_scales,
+            bias: None,
+            in_scale: 1.0,
+            out_scale: 4.0,
+            out_scales: Some(&widened),
+            mxq_version: 8,
+            core_mode: CoreMode::Single,
+            knobs: AriesGemmIsaKnobs::default()
+                .with_act_bits(16, 16)
+                .with_o16_headroom_log2(2),
+        };
+        let decode = |s: &AriesGemmSpec<'_>| compile_aries_gemm(s);
+        let variants = |s: &AriesGemmSpec<'_>| {
+            compile_aries_gemm_variants(s, &[32], BatchedGemmKnobs::default())
+        };
+        let batched = |s: &AriesGemmSpec<'_>| {
+            let spec = AriesGemmSpec { m: 32, ..*s };
+            compile_aries_gemm_batched(&spec, &BatchedGemmKnobs::default())
+        };
+        for (label, f) in [
+            (
+                "decode",
+                &decode as &dyn Fn(&AriesGemmSpec<'_>) -> crate::Result<MxqFile>,
+            ),
+            ("variants", &variants),
+            ("batched", &batched),
+        ] {
+            let mxq = f(&spec).expect("compile");
+            let tile = &mxq.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Params)
+                .expect("params")
+                .data[..512];
+            assert_eq!(tile[496], 10, "{label}: base 8 + 2");
+            assert_eq!(tile[448] >> 4, 15, "{label}: lane 1 nibble");
+            assert_eq!(mult(tile, 1, 192, 256), 2, "{label}: lane 1 multiplier");
+            let shift = i32::from(tile[496]) + 15 - 15;
+            assert_eq!((512 * 2 + (1 << (shift - 1))) >> shift, 1, "{label}");
+            // The output metadata keeps the widened scale.
+            assert_eq!(mxq.bundles[0].outputs[0].scales[1], 4.0, "{label}");
+        }
+        let raw = BatchedGemmKnobs {
+            raw_params_override: Some(vec![0u8; 512]),
+            ..BatchedGemmKnobs::default()
+        };
+        let e = compile_aries_gemm_batched(&AriesGemmSpec { m: 32, ..spec }, &raw)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("headroom must be 1"), "{e}");
+        let bad = AriesGemmSpec {
+            knobs: spec.knobs.with_o16_headroom_log2(3),
+            ..spec
+        };
+        assert!(
+            compile_aries_gemm(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported")
+        );
+    }
+
     #[test]
     fn o16_headroom_raises_the_base_or_folds_into_multipliers() {
         let decode = |s: &AriesGemmSpec<'_>| compile_aries_gemm(s);
@@ -6475,6 +6600,27 @@ mod tests {
             let t4 = o16_tile_with(47, 15, 2, f).expect("H=4 folds the nibble-15 tile");
             assert_eq!(t4[496], 47, "{label}");
             assert_eq!(mult(&t4, 0, 192, 256), 49152 >> 2, "{label}");
+
+            // Accepted maxima: base 61 + 2 = 63 with lane shift 48.
+            let t4 = o16_tile_with(61, 0, 2, f).expect("H=4 at the base maximum");
+            assert_eq!(t4[496], 63, "{label}");
+            assert_eq!(mult(&t4, 0, 192, 256), 49152, "{label}");
+
+            // H=2: base + 1 where it fits; at base 63 the multipliers halve instead.
+            assert_eq!(o16_tile_with(40, 3, 1, f).expect("H=2")[496], 41, "{label}");
+            let t1 = o16_tile_with(63, 0, 0, f).expect("H=1 at 63");
+            let t2 = o16_tile_with(63, 0, 1, f).expect("H=2 folds");
+            assert_eq!(t2[496], 63, "{label}");
+            assert_eq!(
+                mult(&t2, 0, 192, 256),
+                (mult(&t1, 0, 192, 256) + 1) >> 1,
+                "{label}"
+            );
+
+            // A multiplier that would round to zero refuses the tile: lane 1 sits 31 shifts
+            // below lane 0, so its multiplier is 1 after the nibble clamp, and 47 + 2 > 48.
+            let e = o16_tile_with(47, 31, 2, f).unwrap_err().to_string();
+            assert!(e.contains("rounds to zero"), "{label}: {e}");
 
             // (d) Already outside the limits at H=1: an error, not a silent wrap.
             let e = o16_tile_with(50, 15, 0, f).unwrap_err().to_string();

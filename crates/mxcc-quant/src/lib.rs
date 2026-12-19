@@ -14,6 +14,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn o16_tile_widening_rounds_half_up_and_refuses_unsupported_factors() {
+        let tile_with = |base: u8, m0: u16, m1: u16| {
+            let mut t = vec![0u8; 512];
+            for (lane, m) in [(0usize, m0), (1, m1)] {
+                for (lo, hi) in [(192, 256), (320, 384)] {
+                    t[lo + lane] = (m & 0xff) as u8;
+                    t[hi + lane] = (m >> 8) as u8;
+                }
+            }
+            t[496] = base;
+            t
+        };
+        let m = |t: &[u8], lane: usize| u16::from(t[192 + lane]) | (u16::from(t[256 + lane]) << 8);
+        // Room: base + log2.
+        let mut t = tile_with(40, 49153, 3);
+        assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(false));
+        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (42, 49153, 3));
+        // No room: halve with odd multipliers rounding half up (49153 / 2 = 24576.5 -> 24577).
+        let mut t = tile_with(63, 49153, 3);
+        assert_eq!(widen_o16_param_tile(&mut t, 1), Ok(true));
+        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (63, 24577, 2));
+        let mut t = tile_with(62, 49154, 6);
+        assert_eq!(widen_o16_param_tile(&mut t, 2), Ok(true));
+        assert_eq!((t[496], m(&t, 0), m(&t, 1)), (62, 12289, 2));
+        // A nonzero multiplier that would round to zero.
+        let mut t = tile_with(62, 49152, 1);
+        assert!(
+            widen_o16_param_tile(&mut t, 2)
+                .unwrap_err()
+                .contains("rounds to zero")
+        );
+        // Unsupported factors are errors, never a shift overflow.
+        for bad in [3u8, 33, 255] {
+            let mut t = tile_with(80, 49152, 49152);
+            assert!(widen_o16_param_tile(&mut t, bad).is_err(), "{bad}");
+        }
+        // The limit check.
+        assert!(check_o16_param_tile(&tile_with(63, 1, 1)).is_ok());
+        assert!(check_o16_param_tile(&tile_with(64, 1, 1)).is_err());
+        let mut t = tile_with(49, 1, 1);
+        t[448] = 0xf0;
+        assert!(check_o16_param_tile(&t).unwrap_err().contains("exceeds 48"));
+    }
+
+    #[test]
     fn pack_unpack_int8_conv_and_interleaved_fc() {
         let oc = 128;
         let ic = 128;

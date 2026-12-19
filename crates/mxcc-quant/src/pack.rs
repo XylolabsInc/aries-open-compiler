@@ -720,13 +720,20 @@ pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Move `log2` bits of right shift from the base of one 512-byte O16 tile into its multipliers:
-/// the base drops by `log2` and every multiplier is divided by `2^log2`, rounding half up, so
-/// each lane keeps its scale with `log2` fewer multiplier bits. Fails if a nonzero multiplier
-/// would round to zero or the base is smaller than `log2`.
-pub fn fold_o16_tile_shift_into_multipliers(tile: &mut [u8], log2: u8) -> Result<(), String> {
-    if log2 == 0 {
-        return Ok(());
+/// Largest supported `log2` of the O16 output headroom (a factor of 4).
+pub const ARIES_O16_HEADROOM_LOG2_MAX: u8 = 2;
+
+/// Widen one calibrated (headroom 1) 512-byte O16 tile by `2^log2`: raise its base by `log2`
+/// when the base and every lane shift still fit ([`ARIES_POST_MAC_BASE_MAX`],
+/// [`ARIES_O16_EXP_MAX`]); otherwise keep the base and divide both multiplier planes by
+/// `2^log2`, rounding half up, so each lane keeps its scale with `log2` fewer multiplier bits.
+/// Returns `true` when the multipliers took the factor. Fails for `log2` above
+/// [`ARIES_O16_HEADROOM_LOG2_MAX`] or when a nonzero multiplier would round to zero.
+pub fn widen_o16_param_tile(tile: &mut [u8], log2: u8) -> Result<bool, String> {
+    if log2 > ARIES_O16_HEADROOM_LOG2_MAX {
+        return Err(format!(
+            "O16 headroom 2^{log2} is unsupported (1, 2 or 4 only)"
+        ));
     }
     if tile.len() < 512 {
         return Err(format!(
@@ -734,8 +741,16 @@ pub fn fold_o16_tile_shift_into_multipliers(tile: &mut [u8], log2: u8) -> Result
             tile.len()
         ));
     }
-    if tile[496] < log2 {
-        return Err(format!("O16 post-MAC base {} is below {log2}", tile[496]));
+    if log2 == 0 {
+        return Ok(false);
+    }
+    let base = i32::from(tile[496]);
+    let h = i32::from(log2);
+    if base + h <= i32::from(ARIES_POST_MAC_BASE_MAX)
+        && o16_tile_max_exp(tile) + h <= ARIES_O16_EXP_MAX
+    {
+        tile[496] += log2;
+        return Ok(false);
     }
     let round = 1u32 << (log2 - 1);
     for lane in 0..ARIES_TILE_OC {
@@ -755,8 +770,7 @@ pub fn fold_o16_tile_shift_into_multipliers(tile: &mut [u8], log2: u8) -> Result
             tile[hi + lane] = (q >> 8) as u8;
         }
     }
-    tile[496] -= log2;
-    Ok(())
+    Ok(true)
 }
 
 /// Split a signed integer into ARIES balanced signed-signed radix-256 `(hi_s8, lo_s8)` bytes
