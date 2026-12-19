@@ -23,6 +23,9 @@ const BASE_WINDOWS: &[(&str, &[&str])] = &[
 const REFIT_WINDOWS: &[(&str, &[&str])] = &[
     ("w3c", &["run_c"]),
     ("w3c3", &["run_c"]),
+    // Loop-count ladders of W3c3 programs. Every shape is already frozen, so
+    // these records join their shapes' folds and only the manifest list grows.
+    ("w3c4", &["run_c", "run_a"]),
     ("w4", &["run_c", "run_a"]),
     ("w4b", &["run_c", "run_a"]),
     ("w4c", &["run_c", "run_a"]),

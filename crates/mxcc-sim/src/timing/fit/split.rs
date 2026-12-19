@@ -154,4 +154,68 @@ mod tests {
             .insert(b.group(false).unwrap(), Fold::Validation);
         assert!(split.verify(&canonical).is_err());
     }
+
+    #[test]
+    fn w3c4_split_adds_manifests_and_keeps_every_frozen_fold() {
+        let parse = |text: &str| -> Split { serde_json::from_str(text).unwrap() };
+        let base = include_str!("../calibration/mla100_fw128_split.json");
+        let w3c4 = include_str!("../calibration/mla100_fw128_split_w3c4.json");
+        for text in [base, w3c4] {
+            let unsigned = Split {
+                digest: String::new(),
+                ..parse(text)
+            };
+            assert_eq!(
+                digest(&serde_json::to_vec(&unsigned).unwrap()),
+                parse(text).digest
+            );
+        }
+        let (base, w3c4) = (parse(base), parse(w3c4));
+        assert_eq!(base.shapes, w3c4.shapes);
+        let mut added = w3c4.manifests.clone();
+        added.retain(|run, hash| base.manifests.get(run) != Some(hash));
+        assert_eq!(
+            added.keys().collect::<Vec<_>>(),
+            ["w3c4/run_a", "w3c4/run_c"]
+        );
+        assert_eq!(base.manifests.len() + 2, w3c4.manifests.len());
+        // The base split cannot be read against an archive that includes W3c4.
+        assert!(base.verify(&w3c4).is_err());
+
+        // W3c4 entries map onto shapes that both files already freeze.
+        for (family, params) in [
+            (
+                "C2",
+                serde_json::json!({"operation": "alu_add", "body_adds": 16, "n": 4}),
+            ),
+            (
+                "C4",
+                serde_json::json!({"operation": "dma", "unit": 0, "line_bytes": 256, "lines": 16, "n": 4}),
+            ),
+            (
+                "C4",
+                serde_json::json!({"operation": "dma", "unit": 5, "line_bytes": 4096, "lines": 1, "n": 4}),
+            ),
+            (
+                "C5",
+                serde_json::json!({"operation": "copy", "width": 8, "height": 8, "n": 256}),
+            ),
+            (
+                "C5",
+                serde_json::json!({"operation": "maxpool", "width": 4, "height": 9, "n": 4}),
+            ),
+        ] {
+            let entry: Entry = serde_json::from_value(serde_json::json!({
+                "id": "w3c4", "suite": family, "family": family, "mode": "single",
+                "mxq": "a.mxq", "input": "a.bin", "warm_iters": 30, "stream_bytes": 0,
+                "params": params
+            }))
+            .unwrap();
+            assert!(
+                base.shapes.contains_key(&entry.shape()),
+                "{}",
+                entry.shape()
+            );
+        }
+    }
 }
