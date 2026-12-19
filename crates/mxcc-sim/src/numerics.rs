@@ -9,10 +9,10 @@
 //! (round-half-up), and `VEC_EXEC` spatial MaxPool / Depthwise Conv2D / AvgPool arithmetic.
 
 use mxcc_quant::{
-    ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_EXP_MAX,
-    ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_BASE_MAX, ARIES_POST_MAC_HW_Q7_OFFSET,
-    ARIES_POST_MAC_SHIFT_OFFSET, PostMacChannelParam, decode_a16_s8s8_lane, encode_a16_s8s8_lane,
-    pack_weights_aries_int8, unpack_weights_aries_int8,
+    ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_SHIFT_DELTA,
+    ARIES_POST_MAC_BASE_MAX, ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET,
+    PostMacChannelParam, decode_a16_s8s8_lane, encode_a16_s8s8_lane, pack_weights_aries_int8,
+    unpack_weights_aries_int8,
 };
 
 /// Weight precision mode decoded from `MAC_EXEC regs[6] bits[15:14]`.
@@ -457,7 +457,9 @@ pub fn mac_accumulate_tile_a16_64x64(
 }
 
 /// Apply bias addition and O16 post-MAC requantization (`d_out = +8`, `PL_HL_S8S8`), returning
-/// `128 B` planar high-first `[hi_s8[0..64], lo_s8[0..64]]`.
+/// `128 B` planar high-first `[hi_s8[0..64], lo_s8[0..64]]`. The VM evaluates every parameter tile
+/// the way the silicon does (6-bit base, any lane shift); the O16 limits (base <= 63, shift <= 48)
+/// are enforced where tiles are made and cached, not here.
 pub fn mac_finalize_o16_64(
     acc: &[i64; 64],
     params: &DecodedParamTile64,
@@ -465,22 +467,6 @@ pub fn mac_finalize_o16_64(
 ) -> Result<[u8; 128], String> {
     if !matches!(mac_flags, 0x00 | 0x01) {
         return Err(format!("unsupported O16 MAC_EXEC flags 0x{mac_flags:02x}"));
-    }
-    if params.raw_b496 > ARIES_POST_MAC_BASE_MAX {
-        return Err(format!(
-            "O16 post-MAC base byte 0x{:02x} sets bit 6 or 7",
-            params.raw_b496
-        ));
-    }
-    for (lane, p) in params.channels.iter().enumerate() {
-        let exp = i32::from(p.base_shift_hw & 0x3f) + i32::from(p.shift_lo)
-            - ARIES_POST_MAC_HW_Q7_OFFSET
-            - ARIES_O16_SHIFT_DELTA;
-        if exp > ARIES_O16_EXP_MAX {
-            return Err(format!(
-                "O16 lane {lane}: post-MAC shift {exp} exceeds {ARIES_O16_EXP_MAX}"
-            ));
-        }
     }
     let mut out = [0u8; 128];
     for lane in 0..64 {
@@ -621,9 +607,11 @@ mod tests {
         let vm_q = requant_post_mac(1, vm.channels[0]);
         let cache_q = requant_post_mac_with_legacy(1, cache, 0, true);
         assert_eq!((vm_q, cache_q), (127, 127));
-        // An O16 tile with bit 6 set is refused before any lane is evaluated.
+        // The VM evaluates an O16 tile with bit 6 set as the silicon does, on the 6-bit base;
+        // only the compiler and the cached evaluator refuse it.
         let acc = [0i64; 64];
-        assert!(mac_finalize_o16_64(&acc, &vm, 0).is_err());
+        assert!(mac_finalize_o16_64(&acc, &vm, 0).is_ok());
+        assert!(mxcc_quant::check_o16_param_tile(&tile).is_err());
     }
 
     #[test]
