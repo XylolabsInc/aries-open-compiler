@@ -683,16 +683,23 @@ pub const ARIES_POST_MAC_BASE_MAX: u8 = 63;
 /// Largest O16 lane right shift `base + nibble - 15` the compiler emits.
 pub const ARIES_O16_EXP_MAX: i32 = 48;
 
-/// Largest O16 lane right shift of one 512-byte `0xFF44` tile: `byte[496] + max_nibble - 15`.
-pub fn o16_tile_max_exp(tile: &[u8]) -> i32 {
+/// Largest O8 lane right shift `base + nibble - 7` the compiler emits. Above 48 the hardware
+/// keeps only a guard bit and wraps the count at 64, which the cached evaluator does not model.
+pub const ARIES_O8_EXP_MAX: i32 = 48;
+
+/// `(byte[496] & 63)` plus the largest lane nibble of one 512-byte `0xFF44` tile.
+fn tile_max_base_plus_nibble(tile: &[u8]) -> i32 {
     let max_nib = tile[448..480]
         .iter()
         .flat_map(|&b| [b & 0x0f, b >> 4])
         .max()
         .unwrap_or(0);
     i32::from(tile[496] & ARIES_POST_MAC_BASE_MAX) + i32::from(max_nib)
-        - ARIES_POST_MAC_HW_Q7_OFFSET
-        - ARIES_O16_SHIFT_DELTA
+}
+
+/// Largest O16 lane right shift of one 512-byte `0xFF44` tile: `byte[496] + max_nibble - 15`.
+pub fn o16_tile_max_exp(tile: &[u8]) -> i32 {
+    tile_max_base_plus_nibble(tile) - ARIES_POST_MAC_HW_Q7_OFFSET - ARIES_O16_SHIFT_DELTA
 }
 
 /// Smallest lane exponent `base + nibble - 15` among the lanes of one 512-byte O16 tile that have
@@ -737,7 +744,8 @@ pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
 
 /// Check one 512-byte O8 `0xFF44` tile. The hardware reads a 6-bit base from `byte[496]`, and
 /// bit 7 enables the inline PWL LUT, so bit 6 must stay clear either way: without the LUT
-/// `byte[496]` is at most [`ARIES_POST_MAC_BASE_MAX`], with it at most `0x80 | 63`.
+/// `byte[496]` is at most [`ARIES_POST_MAC_BASE_MAX`], with it at most `0x80 | 63`. Every lane
+/// shift `base + nibble - 7` must be at most [`ARIES_O8_EXP_MAX`], as for O16.
 pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
     if tile.len() < 512 {
         return Err(format!(
@@ -749,6 +757,13 @@ pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
     if b & 0x7f > ARIES_POST_MAC_BASE_MAX {
         return Err(format!(
             "O8 post-MAC base byte 0x{b:02x} sets bit 6 (6-bit base; bit 7 is the PWL LUT enable)"
+        ));
+    }
+    let exp = tile_max_base_plus_nibble(tile) - ARIES_POST_MAC_HW_Q7_OFFSET;
+    if exp > ARIES_O8_EXP_MAX {
+        return Err(format!(
+            "O8 post-MAC lane shift {exp} (base {}) exceeds {ARIES_O8_EXP_MAX}",
+            b & ARIES_POST_MAC_BASE_MAX
         ));
     }
     Ok(())

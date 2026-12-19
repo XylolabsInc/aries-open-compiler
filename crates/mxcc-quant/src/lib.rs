@@ -104,20 +104,38 @@ mod tests {
     }
 
     #[test]
-    fn o8_tiles_need_a_six_bit_base_without_the_lut() {
+    fn o8_tiles_need_a_six_bit_base_and_lane_shifts_up_to_48() {
         let mut t = vec![0u8; 512];
-        t[496] = 63;
+        t[496] = 55;
         assert!(check_o8_param_tile(&t).is_ok());
         t[496] = 64;
         assert!(check_o8_param_tile(&t).unwrap_err().contains("6-bit base"));
         t[496] = 127;
         assert!(check_o8_param_tile(&t).is_err());
         // Bit 7 enables the PWL LUT; bit 6 must stay clear with it too.
-        t[496] = 0x80 | 63;
+        t[496] = 0x80 | 55;
         assert!(check_o8_param_tile(&t).is_ok());
         t[496] = 0xC0 | 40;
         assert!(check_o8_param_tile(&t).is_err());
         assert!(check_o8_param_tile(&t[..511]).is_err());
+        // Lane shift base + nibble - 7: 41 + 14 - 7 = 48 passes, 49 and above do not.
+        t[496] = 41;
+        t[448 + 5] = 14 << 4;
+        assert!(check_o8_param_tile(&t).is_ok());
+        t[448 + 5] = 15 << 4;
+        assert!(
+            check_o8_param_tile(&t)
+                .unwrap_err()
+                .contains("lane shift 49")
+        );
+        t[448 + 5] = 0;
+        for base in [56, 63, 0x80 | 56] {
+            t[496] = base;
+            assert!(
+                check_o8_param_tile(&t).unwrap_err().contains("exceeds 48"),
+                "{base}"
+            );
+        }
     }
 
     #[test]

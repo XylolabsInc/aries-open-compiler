@@ -286,7 +286,7 @@ impl Suite {
     ) -> Result<()> {
         let bytes = mxq.to_bytes();
         let checked = MxqFile::parse(&bytes).with_context(|| format!("reading back {name}"))?;
-        validate_char_probe(&checked).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        validate_char_probe(&checked, None).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         let bundle = &checked.bundles[0];
         let input_bytes = bundle.inputs[0].orig_shape.iter().product::<u32>() as usize;
         let output_bytes = bundle.outputs[0].orig_shape.iter().product::<u32>() as usize;

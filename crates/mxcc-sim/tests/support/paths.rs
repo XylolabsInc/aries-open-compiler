@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub fn canonical(path: &Path) -> io::Result<PathBuf> {
     let check = |p: &Path| {
-        if p.as_os_str().is_empty() || p.iter().any(|c| c == "nda") {
+        if p.as_os_str().is_empty() || mxcc_sim::io::is_excluded_path(p) {
             return Err(io::Error::other(format!(
                 "invalid corpus path {}",
                 p.display()

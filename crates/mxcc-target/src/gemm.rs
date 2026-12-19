@@ -260,11 +260,12 @@ fn encode_spec_params(spec: &AriesGemmSpec<'_>, bias: &[f32]) -> crate::Result<(
 }
 
 /// Check the first `oc_tiles` post-MAC tiles of `p_bytes` against the hardware limits and, for
-/// O16, apply the headroom. An O8 tile without the PWL LUT needs a base of at most 63
-/// ([`check_o8_param_tile`]). An O16 tile (encoded at the calibrated scales, `+8` O16 delta
-/// included) must be inside the O16 limits; it then takes the headroom `2^h`
-/// (`knobs.o16_headroom_log2`) in its base as far as the limits allow and in its multipliers for
-/// the rest ([`widen_o16_param_tile`]). A tile already outside the limits is an error.
+/// O16, apply the headroom. An O8 tile without the PWL LUT needs a base of at most 63 and every
+/// lane shift at most 48 ([`check_o8_param_tile`]). An O16 tile (encoded at the calibrated
+/// scales, `+8` O16 delta included) must be inside the O16 limits; it then takes the headroom
+/// `2^h` (`knobs.o16_headroom_log2`) in its base as far as the limits allow and in its
+/// multipliers for the rest ([`widen_o16_param_tile`]). A tile already outside the limits is an
+/// error.
 fn fit_post_mac_param_tiles(
     p_bytes: &mut [u8],
     oc_tiles: usize,
@@ -6667,8 +6668,9 @@ mod tests {
         }
     }
 
-    /// O8 tiles without the PWL LUT need a 6-bit base in every lowerer, and final parameters
-    /// given through `raw_params_override` are checked like encoded ones, O16 at H=1 included.
+    /// O8 tiles without the PWL LUT need a 6-bit base and lane shifts of at most 48 in every
+    /// lowerer, and final parameters given through `raw_params_override` are checked like encoded
+    /// ones, O16 at H=1 included.
     #[test]
     fn post_mac_limits_hold_for_o8_bases_and_raw_overrides() {
         let (k, n) = (64usize, 64usize);
@@ -6708,14 +6710,20 @@ mod tests {
             ("variants", &variants),
             ("batched", &batched),
         ] {
-            let ok = f(&o8_spec(at(40))).expect("base 63");
+            // Base 55 with nibble 0 is lane shift 48; base 56 is 49.
+            let ok = f(&o8_spec(at(32))).expect("base 55");
             let tile = &ok.bundles[0]
                 .blobs
                 .iter()
                 .find(|b| b.kind == BlobKind::Params)
                 .expect("params")
                 .data[..512];
-            assert_eq!(tile[496], 63, "{label}");
+            assert_eq!(tile[496], 55, "{label}");
+            let e = f(&o8_spec(at(33))).unwrap_err().to_string();
+            assert!(
+                e.contains("O8 tile 0") && e.contains("exceeds 48"),
+                "{label}: {e}"
+            );
             let e = f(&o8_spec(at(41))).unwrap_err().to_string();
             assert!(
                 e.contains("O8 tile 0") && e.contains("6-bit base"),

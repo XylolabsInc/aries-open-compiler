@@ -45,7 +45,7 @@ The historical A16 numerical fixtures include 28 carriers without a clean rule 5
 
 #### Archived replay gate
 
-Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus.
+Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus. To keep the corpus and pack readers out of some directories, set `MLA100_EXCLUDED_DIRS` to a comma-separated list of directory names; paths through them are refused or skipped. It is empty by default.
 
 ```sh
 (
@@ -84,7 +84,7 @@ For A16 GEMM, add each 64-input dot to the running sum and clamp to signed i30. 
 
 For FF44, select the gain by the sign after adding the i24 bias. Let `P` be the signed product and `d` be 7 for O8 or 15 for O16. The shift count is `e = max(0, (byte[496] & 63) + nibble - d) & 63`. Keep `P` at zero shift and round half up through shift 48. For shifts 49–63 the result is −1 when `P` is negative and bit `e-17` of `P` is clear, otherwise zero. The W4b N9 programs test products on both sides of −2³⁷, −2³⁸ and −2³⁹.
 
-The VM evaluates every FF44 tile this way. The compiler, `mxcc validate` and the cached evaluator keep the hardware limits (base at most 63, O16 lane shift at most 48). The W4 and W4b N9 probes exceed them on purpose: `probe-suite-char` compiles those tiles with a zero base, writes the recorded base bytes back, and accepts only the O16 limit findings during validation.
+The VM evaluates every FF44 tile this way. The compiler keeps the hardware limits (base at most 63, lane shift at most 48) for O8 and O16 tiles; `mxcc validate` and the cached evaluator refuse O16 tiles outside them. The W4 and W4b N9 probes exceed them on purpose: `probe-suite-char` compiles those tiles with a zero base, writes the recorded base bytes back, and accepts the O16 limit findings during validation for N9 probes only.
 
 `mxcc probe-suite-char --w4c --out <directory>` generates nine probes that distinguish the remaining distance models. The manifest lists the model first (`.exp.bin`), then alternatives in `.alt1.bin`, `.alt2.bin` order. The 64-tile N11 case distinguishes all candidates. `limit2` through `limit7` cap the move at that many slots. `reset_after_two` leaves the first two reset slots in place. `interior_exchange` moves the middle slot just one place earlier on passes with both incoming and outgoing carry.
 

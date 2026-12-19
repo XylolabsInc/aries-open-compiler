@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{Result, invalid};
+use crate::io::is_excluded_path;
 
 const BASE_WINDOWS: &[(&str, &[&str])] = &[
     ("w1", &["run"]),
@@ -64,7 +65,8 @@ pub(super) fn digest(bytes: &[u8]) -> String {
 pub(super) fn data_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     if relative
         .components()
-        .any(|c| !matches!(c, Component::Normal(name) if name != "nda"))
+        .any(|c| !matches!(c, Component::Normal(_)))
+        || is_excluded_path(relative)
     {
         return Err(invalid(format!(
             "invalid archive path {}",
@@ -72,7 +74,7 @@ pub(super) fn data_path(root: &Path, relative: &Path) -> Result<PathBuf> {
         )));
     }
     let path = root.join(relative).canonicalize()?;
-    if !path.starts_with(root) || path.components().any(|c| c.as_os_str() == "nda") {
+    if !path.starts_with(root) || is_excluded_path(&path) {
         return Err(invalid(format!("archive path escaped {}", root.display())));
     }
     if !path.is_file() {
@@ -491,7 +493,7 @@ impl Corpus {
             {
                 if let Some((hash, name)) = line.split_once("  ") {
                     let name = name.strip_prefix("./").unwrap_or(name);
-                    if !name.starts_with("bin/") && !name.split('/').any(|c| c == "nda") {
+                    if !name.starts_with("bin/") && !is_excluded_path(Path::new(name)) {
                         sums.insert(PathBuf::from(name), hash.to_owned());
                     }
                 }

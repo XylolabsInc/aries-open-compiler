@@ -221,8 +221,9 @@ fn replay_independent(
 }
 
 /// Raw FF44 base bytes above 63 and post-MAC lane shifts above 48 in a
-/// record's parameter tiles. The compiler and the cached evaluator refuse
-/// both. The VM must still evaluate them as the silicon did.
+/// record's parameter tiles. The compiler refuses both in O8 and O16 tiles,
+/// and the cached evaluator refuses O16 tiles outside them. The VM must
+/// still evaluate them as the silicon did.
 fn beyond_post_mac_limits(job: &Replay) -> Result<(BTreeSet<u8>, BTreeSet<i32>)> {
     // O16 shifts subtract 15 and O8 shifts subtract 7.
     let offset = if job.entry.id.contains("o16") { 15 } else { 7 };

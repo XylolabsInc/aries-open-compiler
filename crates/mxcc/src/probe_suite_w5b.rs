@@ -142,7 +142,7 @@ impl Suite {
         bytes: Vec<u8>,
     ) -> Result<Program> {
         let parsed = MxqFile::parse(&bytes)?;
-        validate_char_probe(&parsed).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+        validate_char_probe(&parsed, None).map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         let b = &parsed.bundles[0];
         ensure!(b.inputs.len() == 1 && b.outputs.len() == 1);
         let input: Vec<_> = base.probe.input_i8.iter().map(|&v| v as u8).collect();

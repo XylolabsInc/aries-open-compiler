@@ -283,14 +283,17 @@ pub fn generate_char_probe_suite(families: &[CharFamily]) -> Vec<CharCase> {
     cases
 }
 
-/// The static checks used by `mxcc validate` and the existing P2 probe generator.
-/// W4 and W4b measure O16 post-MAC tiles outside the compiler's limits on
-/// purpose, so only those findings are accepted here. Rules 1-5 still apply.
-pub fn validate_char_probe(mxq: &MxqFile) -> Result<(), String> {
+/// Static checks for generated probes: the `mxcc validate` errors, the Global
+/// cluster contract, DDR relocation taint and the rule 5 scoreboards. The W4
+/// and W4b N9 probes measure O16 post-MAC tiles outside the compiler's limits
+/// on purpose, so `Some(CharFamily::N9)` accepts the O16 limit errors and
+/// nothing else. Every other probe must pass all checks.
+pub fn validate_char_probe(mxq: &MxqFile, family: Option<CharFamily>) -> Result<(), String> {
+    let beyond_limits = family == Some(CharFamily::N9);
     let report = validate_container(mxq);
     let errors: Vec<_> = report
         .errors()
-        .filter(|f| !f.message.contains("exceeds the O16 limits"))
+        .filter(|f| !(beyond_limits && f.message.contains("exceeds the O16 limits")))
         .collect();
     if !errors.is_empty() {
         return Err(format!("static validation: {errors:?}"));
@@ -445,7 +448,7 @@ mod rule5_tests {
 
     fn assert_rule5_rejected(program: SingleProgram, rule: &str, warm: bool) {
         let (mxq, input) = program.finish("synthetic_rule5");
-        let diagnostic = validate_char_probe(&mxq).unwrap_err();
+        let diagnostic = validate_char_probe(&mxq, None).unwrap_err();
         let entry = if warm { "warm entry" } else { "cold entry" };
         assert!(
             diagnostic.contains(rule) && diagnostic.contains(entry),
@@ -501,6 +504,24 @@ mod rule5_tests {
         ]);
         program.insts[warm_word - 1] = Instruction::branch(0, (program.insts.len() * 8) as u32);
         assert_rule5_rejected(program, "rule 5b", true);
+    }
+
+    /// The W4b N9 rounding probe carries O16 tiles outside the compiler's limits on purpose.
+    /// Validation accepts those findings for N9 only.
+    #[test]
+    fn o16_limit_findings_pass_for_n9_only() {
+        use super::CharFamily;
+        let case = crate::generate_w4b_probe_suite()
+            .into_iter()
+            .find(|case| case.family == CharFamily::N9 && case.id.contains("o16"))
+            .expect("W4b N9 O16 case");
+        let probe = case.build(1).unwrap();
+        let mxq = mxcc_container::MxqFile::parse(&probe.mxq.to_bytes()).unwrap();
+        validate_char_probe(&mxq, Some(CharFamily::N9)).unwrap();
+        for family in [None, Some(CharFamily::N12)] {
+            let e = validate_char_probe(&mxq, family).unwrap_err();
+            assert!(e.contains("exceeds the O16 limits"), "{e}");
+        }
     }
 }
 

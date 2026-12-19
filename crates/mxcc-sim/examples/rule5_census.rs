@@ -67,7 +67,7 @@ fn program_files(dir: &Path, files: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     for item in fs::read_dir(dir)? {
         let item = item?;
         let kind = item.file_type()?;
-        if kind.is_dir() && item.file_name() != "nda" {
+        if kind.is_dir() && !mxcc_sim::io::is_excluded_path(Path::new(&item.file_name())) {
             program_files(&item.path(), files)?;
         } else if kind.is_file() && item.path().extension().is_some_and(|ext| ext == "mxq") {
             files.insert(item.path());

@@ -365,9 +365,8 @@ fn manifest_entries(
                 .chain(prediction)
             {
                 if path.as_os_str().is_empty()
-                    || !path
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(p) if p != "nda"))
+                    || !path.components().all(|c| matches!(c, Component::Normal(_)))
+                    || mxcc_sim::io::is_excluded_path(path)
                 {
                     return Err(format!(
                         "{} has invalid relative path {}",

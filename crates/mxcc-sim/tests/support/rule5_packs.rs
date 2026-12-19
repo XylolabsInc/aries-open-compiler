@@ -153,7 +153,7 @@ mod tests {
         fs::write(&list[1], "changed")?;
         assert!(configured().is_err());
         assert!(
-            paths::canonical(Path::new("nda/pack"))
+            paths::canonical(Path::new(""))
                 .unwrap_err()
                 .to_string()
                 .contains("invalid corpus path")

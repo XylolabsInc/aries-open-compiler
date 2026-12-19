@@ -377,9 +377,40 @@ fn parse_npy_shape(header: &str) -> Result<Vec<usize>, SimError> {
     Ok(dims)
 }
 
+/// Environment variable holding a comma-separated list of path component names that the
+/// corpus and pack readers refuse or skip. Unset or empty excludes nothing.
+pub const EXCLUDED_DIRS_ENV: &str = "MLA100_EXCLUDED_DIRS";
+
+/// Whether any component of `path` is one of the comma-separated names in `list`.
+pub fn path_has_listed_component(path: &Path, list: &str) -> bool {
+    let names: Vec<_> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    path.components()
+        .any(|c| names.iter().any(|&name| c.as_os_str() == name))
+}
+
+/// Whether any component of `path` is named in [`EXCLUDED_DIRS_ENV`].
+pub fn is_excluded_path(path: &Path) -> bool {
+    std::env::var(EXCLUDED_DIRS_ENV).is_ok_and(|list| path_has_listed_component(path, &list))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_paths_match_whole_components() {
+        let path = Path::new("corpus/private/run0/a.mxq");
+        assert!(path_has_listed_component(path, "private"));
+        assert!(path_has_listed_component(path, " other , private "));
+        assert!(path_has_listed_component(path, "a.mxq"));
+        for list in ["", " , ", "priv", "corpus/private", "run"] {
+            assert!(!path_has_listed_component(path, list), "{list:?}");
+        }
+    }
 
     #[test]
     fn a16_inputs_pack_signed_lanes_and_pad_the_last_tile() {

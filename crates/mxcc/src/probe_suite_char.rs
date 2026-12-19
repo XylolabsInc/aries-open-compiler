@@ -85,7 +85,8 @@ fn qualify(cases: Vec<CharCase>, max_programs: usize) -> Result<(Vec<Artifact>, 
             let mut probe = probe;
             probe.mxq = mxcc_container::MxqFile::parse(&mxq)
                 .with_context(|| format!("decoding {}", probe.id))?;
-            validate_char_probe(&probe.mxq).map_err(|e| anyhow!("{}: {e}", probe.id))?;
+            validate_char_probe(&probe.mxq, Some(case.family))
+                .map_err(|e| anyhow!("{}: {e}", probe.id))?;
             let (output, est_device_us, total_us) = simulate(&probe, case.mode)
                 .with_context(|| format!("{}: VM qualification", probe.id))?;
             if total_us > CHAR_MAX_DEVICE_US {

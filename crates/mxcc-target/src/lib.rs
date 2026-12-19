@@ -69,8 +69,8 @@ pub enum TargetError {
 
 pub type Result<T> = std::result::Result<T, TargetError>;
 
-/// Check every 512-byte O8 post-MAC tile a graph node emits against the hardware base limit
-/// ([`mxcc_quant::check_o8_param_tile`]).
+/// Check every 512-byte O8 post-MAC tile a graph node emits against the hardware base and lane
+/// shift limits ([`mxcc_quant::check_o8_param_tile`]).
 fn check_o8_param_tiles(node: &str, params: &[u8]) -> Result<()> {
     for (t, tile) in params.chunks(512).enumerate() {
         mxcc_quant::check_o8_param_tile(tile).map_err(|m| TargetError::Lowering {
