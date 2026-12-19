@@ -9,9 +9,10 @@
 //! (round-half-up), and `VEC_EXEC` spatial MaxPool / Depthwise Conv2D / AvgPool arithmetic.
 
 use mxcc_quant::{
-    ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_SHIFT_DELTA,
-    ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET, PostMacChannelParam,
-    decode_a16_s8s8_lane, encode_a16_s8s8_lane, pack_weights_aries_int8, unpack_weights_aries_int8,
+    ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN, ARIES_O16_EXP_MAX,
+    ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET,
+    PostMacChannelParam, decode_a16_s8s8_lane, encode_a16_s8s8_lane, pack_weights_aries_int8,
+    unpack_weights_aries_int8,
 };
 
 /// Weight precision mode decoded from `MAC_EXEC regs[6] bits[15:14]`.
@@ -86,7 +87,8 @@ pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
     }
     let raw_b496 = bytes[496];
     let inline_lut_enabled = (raw_b496 & 0x80) != 0;
-    let base_shift_hw = raw_b496 & 0x7f;
+    // The hardware reads a 6-bit base; bit 7 is the PWL enable.
+    let base_shift_hw = raw_b496 & 0x3f;
 
     let mut channels = [PostMacChannelParam {
         bias_i24: 0,
@@ -213,7 +215,7 @@ pub fn rounded_div_o16(n: i128, d: i128) -> i32 {
 #[inline]
 pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
     let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
-    let exp = i32::from(p.base_shift_hw & 0x7f) + i32::from(p.shift_lo)
+    let exp = i32::from(p.base_shift_hw & 0x3f) + i32::from(p.shift_lo)
         - ARIES_POST_MAC_HW_Q7_OFFSET
         - ARIES_O16_SHIFT_DELTA;
     let n = i128::from(acc) * i128::from(mult);
@@ -456,6 +458,16 @@ pub fn mac_finalize_o16_64(
 ) -> Result<[u8; 128], String> {
     if !matches!(mac_flags, 0x00 | 0x01) {
         return Err(format!("unsupported O16 MAC_EXEC flags 0x{mac_flags:02x}"));
+    }
+    for (lane, p) in params.channels.iter().enumerate() {
+        let exp = i32::from(p.base_shift_hw & 0x3f) + i32::from(p.shift_lo)
+            - ARIES_POST_MAC_HW_Q7_OFFSET
+            - ARIES_O16_SHIFT_DELTA;
+        if exp > ARIES_O16_EXP_MAX {
+            return Err(format!(
+                "O16 lane {lane}: post-MAC shift {exp} exceeds {ARIES_O16_EXP_MAX}"
+            ));
+        }
     }
     let mut out = [0u8; 128];
     for lane in 0..64 {

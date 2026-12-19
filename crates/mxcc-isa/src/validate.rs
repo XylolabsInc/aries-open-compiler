@@ -1474,8 +1474,48 @@ fn validate_v8_gemm_variants_geometry(
 }
 
 /// Validate an entire parsed `.MXQ` container before runtime loading or silicon execution.
+/// Largest post-MAC `byte[496]` base: the hardware reads 6 bits, bit 7 enables the PWL LUT and
+/// bit 6 must stay clear.
+const O16_PARAM_BASE_MAX: u8 = 63;
+/// Largest O16 lane right shift `base + nibble - 15`.
+const O16_PARAM_EXP_MAX: i32 = 48;
+
+/// Check every 512-byte post-MAC tile of an O16 bundle's parameter blobs against the hardware
+/// limits (zero padding tiles pass).
+fn check_o16_params(b: &mxcc_container::Bundle, btag: &str, report: &mut ValidationReport) {
+    for (bi, blob) in b.blobs.iter().enumerate() {
+        if blob.kind != BlobKind::Params {
+            continue;
+        }
+        for (t, tile) in blob.data.as_chunks::<512>().0.iter().enumerate() {
+            let base = tile[496];
+            let max_nib = tile[448..480]
+                .iter()
+                .flat_map(|&x| [x & 0x0f, x >> 4])
+                .max()
+                .unwrap_or(0);
+            let exp = i32::from(base & O16_PARAM_BASE_MAX) + i32::from(max_nib) - 15;
+            if base > O16_PARAM_BASE_MAX || exp > O16_PARAM_EXP_MAX {
+                report.err(
+                    format!("{btag}.@BIN[{bi}] O16 tile {t}"),
+                    format!(
+                        "post-MAC base byte 0x{base:02x} / lane shift {exp} exceeds the O16 limits (base <= {O16_PARAM_BASE_MAX}, shift <= {O16_PARAM_EXP_MAX})"
+                    ),
+                );
+            }
+        }
+    }
+}
+
 pub fn validate_container(file: &MxqFile) -> ValidationReport {
     let mut report = ValidationReport::default();
+    // `@MMA["mxcc_sim"].out_act_bits` marks a 16-bit-output (O16) subgraph.
+    let out_is_16 = file
+        .mma
+        .first()
+        .and_then(|m| m.decode_json().ok())
+        .and_then(|j| j.get("mxcc_sim")?.get("out_act_bits")?.as_u64())
+        == Some(16);
 
     if file.header.flags != 0 {
         report.warn(
@@ -1513,6 +1553,10 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                     "output tensor contains non-finite or non-positive scale",
                 );
             }
+        }
+
+        if out_is_16 {
+            check_o16_params(b, &btag, &mut report);
         }
 
         // Collect ISA/bootstrap blobs in order (MXQv7 @RLC groups correspond 1:1 to them even when

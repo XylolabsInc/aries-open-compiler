@@ -140,6 +140,12 @@ impl CachedAriesLinear {
             .get(*param_byte_offset..)
             .and_then(|s| s.get(..oc.div_ceil(64) * 512))
             .ok_or("truncated post-MAC stripes")?;
+        let o16_plan = plan.out_act_bits == 16;
+        if o16_plan {
+            for (t, tile) in p_slice.as_chunks::<512>().0.iter().enumerate() {
+                mxcc_quant::check_o16_param_tile(tile).map_err(|m| format!("O16 tile {t}: {m}"))?;
+            }
+        }
         let mut ch_params = decode_post_mac_params(p_slice, *oc);
         if !plan.paired_shifts {
             for (i, p) in ch_params.iter_mut().enumerate() {
