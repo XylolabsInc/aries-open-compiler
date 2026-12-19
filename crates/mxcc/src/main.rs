@@ -2046,12 +2046,6 @@ fn main() -> Result<()> {
                 None if hadamard => 2048,
                 None => 0,
             };
-            if o16_out_headroom != O16Headroom::X1 && out_bits != 16 && parsed_o16_projs.is_empty()
-            {
-                eprintln!(
-                    "warning: --o16-out-headroom {o16_out_headroom} has no effect: no projection has 16-bit outputs (--out-bits 16 or --o16-projs)"
-                );
-            }
             let mut opts = CompileLlmOptions {
                 bits,
                 lm_head_bits,
@@ -2265,9 +2259,15 @@ fn main() -> Result<()> {
             );
             if o16_out_headroom != O16Headroom::X1 {
                 let (tiles, folded) = mxcc_target::o16_tile_stats();
-                println!(
-                    "  O16 headroom {o16_out_headroom}: {folded} of {tiles} O16 post-MAC tiles kept the shift in their multipliers"
-                );
+                if tiles == 0 {
+                    eprintln!(
+                        "warning: --o16-out-headroom {o16_out_headroom} had no effect: the pack has no 16-bit-output projection"
+                    );
+                } else {
+                    println!(
+                        "  O16 headroom {o16_out_headroom}: {folded} of {tiles} O16 post-MAC tiles took it in their multipliers"
+                    );
+                }
             }
             if let Some(cos_list) = layer0_cos {
                 println!("  Exported Layer-0 silicon probes:");
@@ -2642,7 +2642,11 @@ mod tests {
                 h,
             ])
         };
-        assert!(parse("4").is_ok(), "clap must accept 4");
-        assert!(parse("3").is_err(), "clap must refuse 3");
+        for ok in ["1", "2", "4"] {
+            assert!(parse(ok).is_ok(), "clap must accept {ok}");
+        }
+        for bad in ["0", "-1", "nan", "inf", "0.5", "3", "8", "4.0"] {
+            assert!(parse(bad).is_err(), "clap must refuse {bad}");
+        }
     }
 }

@@ -6075,6 +6075,7 @@ mod tests {
                 assert_eq!(b1.blobs.len(), bh.blobs.len());
                 for (x, y) in b1.blobs.iter().zip(&bh.blobs) {
                     assert_eq!(x.kind, y.kind);
+                    assert_eq!(x.data.len(), y.data.len(), "{}: blob length", e.name);
                     if x.kind != mxcc_container::BlobKind::Params {
                         assert_eq!(x.data, y.data, "{}: {:?} blob", e.name, x.kind);
                         continue;
