@@ -1473,7 +1473,6 @@ fn validate_v8_gemm_variants_geometry(
     }
 }
 
-/// Validate an entire parsed `.MXQ` container before runtime loading or silicon execution.
 /// Largest post-MAC `byte[496]` base: the hardware reads 6 bits, bit 7 enables the PWL LUT and
 /// bit 6 must stay clear.
 const O16_PARAM_BASE_MAX: u8 = 63;
@@ -1509,7 +1508,10 @@ fn check_o16_params(b: &mxcc_container::Bundle, btag: &str, report: &mut Validat
 
 /// Whether a bundle's first output is laid out as O16: two bytes per channel, padded to 64
 /// channels (`padded_shape[2] == 2 * align64(logical_shape[2])`), the rule the cached simulator
-/// uses when no plan says so.
+/// uses when no plan says so. An O8 output padded to exactly that width would also match; no
+/// in-tree emitter writes one. O8 parameter tiles are not checked here: O8 blobs can hold inline
+/// LUT records, so 512-byte tile boundaries are not known without the plan; the lowerers check
+/// every O8 tile they emit.
 fn output_shape_is_o16(b: &mxcc_container::Bundle) -> bool {
     b.outputs.first().is_some_and(|t| {
         let c = t.logical_shape[2] as usize;
@@ -1517,6 +1519,7 @@ fn output_shape_is_o16(b: &mxcc_container::Bundle) -> bool {
     })
 }
 
+/// Validate an entire parsed `.MXQ` container before runtime loading or silicon execution.
 pub fn validate_container(file: &MxqFile) -> ValidationReport {
     let mut report = ValidationReport::default();
     // `@MMA["mxcc_sim"].out_act_bits` marks a 16-bit-output (O16) subgraph; without it, a

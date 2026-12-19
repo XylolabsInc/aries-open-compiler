@@ -61,6 +61,18 @@ pub enum TargetError {
 
 pub type Result<T> = std::result::Result<T, TargetError>;
 
+/// Check every 512-byte O8 post-MAC tile a graph node emits against the hardware base limit
+/// ([`mxcc_quant::check_o8_param_tile`]).
+fn check_o8_param_tiles(node: &str, params: &[u8]) -> Result<()> {
+    for (t, tile) in params.chunks(512).enumerate() {
+        mxcc_quant::check_o8_param_tile(tile).map_err(|m| TargetError::Lowering {
+            node: node.to_string(),
+            message: format!("O8 tile {t}: {m}"),
+        })?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoreMode {
     Single,
@@ -658,6 +670,7 @@ impl Target for AriesMla100 {
                     } else {
                         encode_post_mac_params(&b_vec, in_scale, &qw.scales, out_scale, 1.0)
                     };
+                    check_o8_param_tiles(&node.name, &p_bytes)?;
                     let (w_blob_idx, param_off) = if qcfg.bits == 8
                         && ic_g == 1
                         && *groups == oc
@@ -758,6 +771,7 @@ impl Target for AriesMla100 {
                     let param_off = params_buf.len();
                     let (p_bytes, base_shift) =
                         encode_post_mac_params(&b_vec, in_scale, &qw.scales, out_scale, 1.0);
+                    check_o8_param_tiles(&node.name, &p_bytes)?;
                     params_buf.extend_from_slice(&p_bytes);
 
                     let lut_off =

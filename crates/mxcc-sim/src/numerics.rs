@@ -74,7 +74,7 @@ pub struct DecodedParamTile64 {
     pub channels: [PostMacChannelParam; 64],
     /// True when bit 7 (`0x80`) of `byte[496]` enables the 128 B inline 4x16 PWL activation LUT.
     pub inline_lut_enabled: bool,
-    /// `byte[496]` as stored, before the 6-bit base is taken from it.
+    /// `byte[496]` as stored, before the 6-bit base is taken from it (kept for diagnostics).
     pub raw_b496: u8,
     /// Per-channel 2-bit LUT table selector (`0..=3`) decoded from `bytes[480..496]`.
     pub lut_sel: [u8; 64],
@@ -90,7 +90,7 @@ pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
     let raw_b496 = bytes[496];
     let inline_lut_enabled = (raw_b496 & 0x80) != 0;
     // The hardware reads a 6-bit base; bit 7 is the PWL enable.
-    let base_shift_hw = raw_b496 & 0x3f;
+    let base_shift_hw = raw_b496 & ARIES_POST_MAC_BASE_MAX;
 
     let mut channels = [PostMacChannelParam {
         bias_i24: 0,
@@ -132,10 +132,9 @@ pub fn decode_param_tile_64(bytes: &[u8]) -> Option<DecodedParamTile64> {
         lut_sel[byte_idx * 4 + 3] = (b >> 6) & 0x03;
     }
 
-    let lut_tables = if inline_lut_enabled {
-        if bytes.len() < 640 {
-            return None;
-        }
+    // Only an O8 `fl=0x03` finalize reads the LUT; it reports a missing one there, so a tile near
+    // the end of Param SRAM still decodes for O16 and the other O8 activations.
+    let lut_tables = if inline_lut_enabled && bytes.len() >= 640 {
         let mut tables = [[(0i16, 0i8); 16]; 4];
         for (ti, tbl) in tables.iter_mut().enumerate() {
             for (ei, slot) in tbl.iter_mut().enumerate() {
@@ -218,7 +217,7 @@ pub fn rounded_div_o16(n: i128, d: i128) -> i32 {
 #[inline]
 pub fn requant_post_mac_o16(acc: i64, p: PostMacChannelParam) -> i32 {
     let mult = if acc < 0 { p.mult_neg } else { p.mult_pos };
-    let exp = i32::from(p.base_shift_hw & 0x3f) + i32::from(p.shift_lo)
+    let exp = i32::from(p.base_shift_hw & ARIES_POST_MAC_BASE_MAX) + i32::from(p.shift_lo)
         - ARIES_POST_MAC_HW_Q7_OFFSET
         - ARIES_O16_SHIFT_DELTA;
     let n = i128::from(acc) * i128::from(mult);
@@ -612,6 +611,31 @@ mod tests {
         let acc = [0i64; 64];
         assert!(mac_finalize_o16_64(&acc, &vm, 0).is_ok());
         assert!(mxcc_quant::check_o16_param_tile(&tile).is_err());
+    }
+
+    /// A tile with the LUT bit set but only 512 bytes available (the end of Param SRAM) still
+    /// decodes: O16 and the O8 activations that do not read the LUT evaluate it, and only an O8
+    /// `fl=0x03` finalize reports the missing LUT.
+    #[test]
+    fn lut_bit_without_lut_bytes_fails_only_where_the_lut_is_read() {
+        let mut tile = vec![0u8; 512];
+        tile[192] = 1;
+        tile[320] = 1;
+        tile[496] = 0x80 | 20;
+        let p = decode_param_tile_64(&tile).expect("decode");
+        assert!(p.inline_lut_enabled && p.lut_tables.is_none());
+        assert_eq!(p.channels[0].base_shift_hw, 20);
+        let acc = [100i64; 64];
+        assert!(mac_finalize_o16_64(&acc, &p, 0).is_ok());
+        assert!(mac_finalize_64(&acc, &p, 0x00).is_ok());
+        assert!(mac_finalize_64(&acc, &p, 0x03).is_err());
+        tile.extend_from_slice(&[0u8; 128]);
+        assert!(
+            decode_param_tile_64(&tile)
+                .expect("decode")
+                .lut_tables
+                .is_some()
+        );
     }
 
     #[test]

@@ -720,9 +720,9 @@ pub fn check_o16_param_tile(tile: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Check one 512-byte O8 `0xFF44` tile: without the inline PWL LUT (bit 7 of `byte[496]`
-/// clear) the hardware reads a 6-bit base, so `byte[496]` must be at most
-/// [`ARIES_POST_MAC_BASE_MAX`]. Tiles that enable the LUT are not checked here.
+/// Check one 512-byte O8 `0xFF44` tile. The hardware reads a 6-bit base from `byte[496]`, and
+/// bit 7 enables the inline PWL LUT, so bit 6 must stay clear either way: without the LUT
+/// `byte[496]` is at most [`ARIES_POST_MAC_BASE_MAX`], with it at most `0x80 | 63`.
 pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
     if tile.len() < 512 {
         return Err(format!(
@@ -731,9 +731,9 @@ pub fn check_o8_param_tile(tile: &[u8]) -> Result<(), String> {
         ));
     }
     let b = tile[496];
-    if b & 0x80 == 0 && b > ARIES_POST_MAC_BASE_MAX {
+    if b & 0x7f > ARIES_POST_MAC_BASE_MAX {
         return Err(format!(
-            "O8 post-MAC base byte 0x{b:02x} exceeds {ARIES_POST_MAC_BASE_MAX} (6-bit base without the PWL LUT)"
+            "O8 post-MAC base byte 0x{b:02x} sets bit 6 (6-bit base; bit 7 is the PWL LUT enable)"
         ));
     }
     Ok(())

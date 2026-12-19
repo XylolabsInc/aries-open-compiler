@@ -98,9 +98,11 @@ mod tests {
         assert!(check_o8_param_tile(&t).unwrap_err().contains("6-bit base"));
         t[496] = 127;
         assert!(check_o8_param_tile(&t).is_err());
-        // Bit 7 enables the PWL LUT; those tiles are not checked here.
-        t[496] = 0x80 | 40;
+        // Bit 7 enables the PWL LUT; bit 6 must stay clear with it too.
+        t[496] = 0x80 | 63;
         assert!(check_o8_param_tile(&t).is_ok());
+        t[496] = 0xC0 | 40;
+        assert!(check_o8_param_tile(&t).is_err());
         assert!(check_o8_param_tile(&t[..511]).is_err());
     }
 
