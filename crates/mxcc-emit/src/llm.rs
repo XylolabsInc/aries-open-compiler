@@ -56,6 +56,18 @@ fn default_conv_k() -> usize {
     4
 }
 
+fn default_num_loops() -> usize {
+    1
+}
+
+fn is_default_num_loops(n: &usize) -> bool {
+    *n == 1
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, tag = "rope_type", rename = "llama3")]
 pub struct Llama3RopeScaling {
@@ -132,6 +144,10 @@ pub struct LlamaConfig {
     pub linear_value_head_dim: usize,
     #[serde(default = "default_conv_k")]
     pub linear_conv_kernel_dim: usize,
+    #[serde(default = "default_num_loops", skip_serializing_if = "is_default_num_loops")]
+    pub num_loops: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_loop_final_norm: bool,
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
     pub tie_word_embeddings: bool,
@@ -141,7 +157,10 @@ impl LlamaConfig {
     /// Returns `true` for Qwen3-family models (per-head Q/K RMSNorm before RoPE, `ArchFamily::Qwen3`).
     pub fn is_qwen3(&self) -> bool {
         let low = self.model_type.to_ascii_lowercase();
-        matches!(low.as_str(), "qwen3" | "kanana2_tiny" | "kanana2_o")
+        matches!(
+            low.as_str(),
+            "qwen3" | "kanana2_tiny" | "kanana2_o" | "kanana2_o_text"
+        )
     }
 
     /// Returns `true` for Qwen3.5 hybrid Gated DeltaNet + gated full-attention models.
@@ -215,6 +234,8 @@ impl LlamaConfig {
             linear_key_head_dim: 0,
             linear_value_head_dim: 0,
             linear_conv_kernel_dim: 4,
+            num_loops: 1,
+            skip_loop_final_norm: false,
             bos_token_id: Some(0),
             eos_token_ids: vec![0],
             tie_word_embeddings: false,
@@ -247,6 +268,8 @@ impl LlamaConfig {
             linear_key_head_dim: 0,
             linear_value_head_dim: 0,
             linear_conv_kernel_dim: 4,
+            num_loops: 1,
+            skip_loop_final_norm: false,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: false,
@@ -280,6 +303,8 @@ impl LlamaConfig {
             linear_key_head_dim: 0,
             linear_value_head_dim: 0,
             linear_conv_kernel_dim: 4,
+            num_loops: 1,
+            skip_loop_final_norm: false,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
@@ -371,6 +396,8 @@ impl LlamaConfig {
             linear_key_head_dim: 64,
             linear_value_head_dim: 64,
             linear_conv_kernel_dim: 4,
+            num_loops: 1,
+            skip_loop_final_norm: false,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
@@ -510,7 +537,7 @@ impl LlamaConfig {
             });
         let tie_default = matches!(
             model_type.to_ascii_lowercase().as_str(),
-            "kanana2_tiny" | "kanana2_o"
+            "kanana2_tiny" | "kanana2_o" | "kanana2_o_text"
         );
         let tie_word_embeddings = v
             .get("tie_word_embeddings")
@@ -566,6 +593,25 @@ impl LlamaConfig {
             .and_then(serde_json::Value::as_u64)
             .map(|x| x as usize)
             .unwrap_or(4);
+        let loop_loss_weights_len = v
+            .get("loop_loss_weights")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        let num_loops = if loop_loss_weights_len > 0 {
+            loop_loss_weights_len + 1
+        } else {
+            v.get("num_loops")
+                .and_then(serde_json::Value::as_u64)
+                .map(|x| x as usize)
+                .unwrap_or(1)
+        };
+        if num_loops == 0 {
+            return Err(EmitError::Other("num_loops must be positive".into()));
+        }
+        let skip_loop_final_norm = v
+            .get("skip_loop_final_norm")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         let tensor_prefix = v
             .get("tensor_prefix")
             .and_then(serde_json::Value::as_str)
@@ -609,6 +655,8 @@ impl LlamaConfig {
             linear_key_head_dim,
             linear_value_head_dim,
             linear_conv_kernel_dim,
+            num_loops,
+            skip_loop_final_norm,
             bos_token_id,
             eos_token_ids,
             tie_word_embeddings,
@@ -2204,6 +2252,19 @@ pub(crate) fn compute_per_channel_out_scales(
     out_scales
 }
 
+fn merge_out_scales(map: &mut BTreeMap<String, Vec<f32>>, key: String, vals: Vec<f32>) {
+    match map.get_mut(&key) {
+        Some(prev) if prev.len() == vals.len() => {
+            for (a, b) in prev.iter_mut().zip(vals) {
+                *a = a.max(b);
+            }
+        }
+        _ => {
+            map.insert(key, vals);
+        }
+    }
+}
+
 /// Partition `oc` output channels into `shards` 64-aligned `(start, len)` ranges.
 pub(crate) fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
     let n_shards = shards.max(1);
@@ -2266,12 +2327,18 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
     let rdim = cfg.rotary_dim();
     let scaling = cfg.llama3_rope_scaling.as_ref();
     let verbose = cfg.hidden_size >= 1024;
+    let final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
+    let num_loops = cfg.num_loops.max(1);
 
-    for l in 0..n_layers {
+    for loop_idx in 0..num_loops {
+        for l in 0..n_layers {
         let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [calib-smooth] layer {l:02}/{n_layers:02} ({}, {total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
+                "  [calib-smooth] loop {loop_idx}/{num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
                 if is_gdn { "gdn" } else { "attn" },
                 chunks.len()
             );
@@ -2364,28 +2431,43 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             } else {
                 attns
             };
-            let s_qkv = compute_smooth_group(
-                &xns_cal,
-                &[
-                    (&qkv_w, conv_dim, cfg.hidden_size),
-                    (&z_w, val_dim, cfg.hidden_size),
-                ],
-                smooth_alpha,
-            );
-            let s_o = compute_smooth_group(
-                &attns_cal,
-                &[(&out_w, cfg.hidden_size, val_dim)],
-                smooth_alpha,
-            );
-            calib.out_scales.insert(
+            let s_qkv = calib
+                .smooth_scales
+                .get(&format!("layer_{l:02}_qkv"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    compute_smooth_group(
+                        &xns_cal,
+                        &[
+                            (&qkv_w, conv_dim, cfg.hidden_size),
+                            (&z_w, val_dim, cfg.hidden_size),
+                        ],
+                        smooth_alpha,
+                    )
+                });
+            let s_o = calib
+                .smooth_scales
+                .get(&format!("layer_{l:02}_o"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    compute_smooth_group(
+                        &attns_cal,
+                        &[(&out_w, cfg.hidden_size, val_dim)],
+                        smooth_alpha,
+                    )
+                });
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_gdn_qkv_proj"),
                 compute_per_channel_out_scales(&xns_cal, &qkv_raw, &s_qkv, conv_dim),
             );
-            calib.out_scales.insert(
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_gdn_z_proj"),
                 compute_per_channel_out_scales(&xns_cal, &zs, &s_qkv, val_dim),
             );
-            calib.out_scales.insert(
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_gdn_out_proj"),
                 compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
             );
@@ -2485,30 +2567,49 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             } else {
                 attns
             };
-            let s_qkv = compute_smooth_group(
-                &xns_cal,
-                &[
-                    (&qw, q_proj_dim, cfg.hidden_size),
-                    (&kw, kv_dim, cfg.hidden_size),
-                    (&vw, kv_dim, cfg.hidden_size),
-                ],
-                smooth_alpha,
-            );
-            let s_o =
-                compute_smooth_group(&attns_cal, &[(&ow, cfg.hidden_size, q_dim)], smooth_alpha);
-            calib.out_scales.insert(
+            let s_qkv = calib
+                .smooth_scales
+                .get(&format!("layer_{l:02}_qkv"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    compute_smooth_group(
+                        &xns_cal,
+                        &[
+                            (&qw, q_proj_dim, cfg.hidden_size),
+                            (&kw, kv_dim, cfg.hidden_size),
+                            (&vw, kv_dim, cfg.hidden_size),
+                        ],
+                        smooth_alpha,
+                    )
+                });
+            let s_o = calib
+                .smooth_scales
+                .get(&format!("layer_{l:02}_o"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    compute_smooth_group(
+                        &attns_cal,
+                        &[(&ow, cfg.hidden_size, q_dim)],
+                        smooth_alpha,
+                    )
+                });
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_q_proj"),
                 compute_per_channel_out_scales(&xns_cal, &qs, &s_qkv, q_proj_dim),
             );
-            calib.out_scales.insert(
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_k_proj"),
                 compute_per_channel_out_scales(&xns_cal, &ks, &s_qkv, kv_dim),
             );
-            calib.out_scales.insert(
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_v_proj"),
                 compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
             );
-            calib.out_scales.insert(
+            merge_out_scales(
+                &mut calib.out_scales,
                 format!("layer_{l:02}_o_proj"),
                 compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
             );
@@ -2544,61 +2645,94 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             sws
         };
 
-        let s_gu = compute_smooth_group(
-            &xn2s_cal,
-            &[
-                (&gw, cfg.intermediate_size, cfg.hidden_size),
-                (&uw, cfg.intermediate_size, cfg.hidden_size),
-            ],
-            smooth_alpha,
-        );
-        let s_d = compute_smooth_group(
-            &sws_cal,
-            &[(&dw, cfg.hidden_size, cfg.intermediate_size)],
-            smooth_alpha,
-        );
+        let s_gu = calib
+            .smooth_scales
+            .get(&format!("layer_{l:02}_gu"))
+            .cloned()
+            .unwrap_or_else(|| {
+                compute_smooth_group(
+                    &xn2s_cal,
+                    &[
+                        (&gw, cfg.intermediate_size, cfg.hidden_size),
+                        (&uw, cfg.intermediate_size, cfg.hidden_size),
+                    ],
+                    smooth_alpha,
+                )
+            });
+        let s_d = calib
+            .smooth_scales
+            .get(&format!("layer_{l:02}_down"))
+            .cloned()
+            .unwrap_or_else(|| {
+                compute_smooth_group(
+                    &sws_cal,
+                    &[(&dw, cfg.hidden_size, cfg.intermediate_size)],
+                    smooth_alpha,
+                )
+            });
 
-        calib.out_scales.insert(
+        merge_out_scales(
+            &mut calib.out_scales,
             format!("layer_{l:02}_gate_proj"),
             compute_per_channel_out_scales(&xn2s_cal, &gs, &s_gu, cfg.intermediate_size),
         );
-        calib.out_scales.insert(
+        merge_out_scales(
+            &mut calib.out_scales,
             format!("layer_{l:02}_up_proj"),
             compute_per_channel_out_scales(&xn2s_cal, &us, &s_gu, cfg.intermediate_size),
         );
-        calib.out_scales.insert(
+        merge_out_scales(
+            &mut calib.out_scales,
             format!("layer_{l:02}_down_proj"),
             compute_per_channel_out_scales(&sws_cal, &ds, &s_d, cfg.hidden_size),
         );
 
         calib
             .smooth_scales
-            .insert(format!("layer_{l:02}_qkv"), s_qkv);
-        calib.smooth_scales.insert(format!("layer_{l:02}_o"), s_o);
-        calib.smooth_scales.insert(format!("layer_{l:02}_gu"), s_gu);
+            .entry(format!("layer_{l:02}_qkv"))
+            .or_insert(s_qkv);
         calib
             .smooth_scales
-            .insert(format!("layer_{l:02}_down"), s_d);
+            .entry(format!("layer_{l:02}_o"))
+            .or_insert(s_o);
+        calib
+            .smooth_scales
+            .entry(format!("layer_{l:02}_gu"))
+            .or_insert(s_gu);
+        calib
+            .smooth_scales
+            .entry(format!("layer_{l:02}_down"))
+            .or_insert(s_d);
         if collect_inputs {
             calib
                 .calib_inputs
-                .insert(format!("layer_{l:02}_qkv"), xns_cal);
+                .entry(format!("layer_{l:02}_qkv"))
+                .or_default()
+                .extend(xns_cal);
             calib
                 .calib_inputs
-                .insert(format!("layer_{l:02}_o"), attns_cal);
+                .entry(format!("layer_{l:02}_o"))
+                .or_default()
+                .extend(attns_cal);
             calib
                 .calib_inputs
-                .insert(format!("layer_{l:02}_gu"), xn2s_cal);
+                .entry(format!("layer_{l:02}_gu"))
+                .or_default()
+                .extend(xn2s_cal);
             calib
                 .calib_inputs
-                .insert(format!("layer_{l:02}_down"), sws_cal);
+                .entry(format!("layer_{l:02}_down"))
+                .or_default()
+                .extend(sws_cal);
+        }
+        }
+        if loop_idx + 1 < num_loops && !cfg.skip_loop_final_norm {
+            for hv in &mut h_states {
+                *hv = rms_norm_f32(hv, &final_norm, cfg.rms_norm_eps);
+            }
         }
     }
 
-    let final_norm = adjust_zero_centered(
-        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
-        cfg.zero_centered_norm,
-    );
     let (_, lm_head_w) = if cfg.tie_word_embeddings {
         src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
     } else {
@@ -2763,11 +2897,17 @@ pub fn forward_llama_fp32_with_calib(
     let rdim = cfg.rotary_dim();
     let scaling = cfg.llama3_rope_scaling.as_ref();
     let verbose = cfg.hidden_size >= 1024;
-    for l in 0..n_layers {
+    let final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
+    let num_loops = cfg.num_loops.max(1);
+    for loop_idx in 0..num_loops {
+        for l in 0..n_layers {
         let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [calib] layer {l:02}/{n_layers:02} ({}, {} tokens)...",
+                "  [calib] loop {loop_idx}/{num_loops} layer {l:02}/{n_layers:02} ({}, {} tokens)...",
                 if is_gdn { "gdn" } else { "attn" },
                 token_ids.len()
             );
@@ -2941,12 +3081,14 @@ pub fn forward_llama_fp32_with_calib(
                 h_vec[i] += down[i];
             }
         }
+        }
+        if loop_idx + 1 < num_loops && !cfg.skip_loop_final_norm {
+            for h_vec in &mut h_states {
+                *h_vec = rms_norm_f32(h_vec, &final_norm, cfg.rms_norm_eps);
+            }
+        }
     }
 
-    let final_norm = adjust_zero_centered(
-        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
-        cfg.zero_centered_norm,
-    );
     let (_, lm_head_w) = if cfg.tie_word_embeddings {
         src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
     } else {
@@ -4004,10 +4146,22 @@ pub fn compile_llama_to_mxqpack_calibrated(
     let acts_lm = calib
         .and_then(|c| c.calib_inputs.get("lm_head"))
         .map(Vec::as_slice);
-    let mut final_norm = adjust_zero_centered(
+    let raw_final_norm = adjust_zero_centered(
         src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
         cfg.zero_centered_norm,
     );
+    if cfg.num_loops > 1 && !cfg.skip_loop_final_norm {
+        builder
+            .add_host_tensor(
+                "loop_final_norm",
+                HostTensorDtype::Fp32,
+                vec![cfg.hidden_size as u64],
+                &f32_slice_to_le_bytes(&raw_final_norm),
+            )
+            .map_err(|e| EmitError::Other(e.to_string()))?;
+        host_tensors_emitted += 1;
+    }
+    let mut final_norm = raw_final_norm;
     if let Some(sv) = s_lm {
         for (g, &s) in final_norm.iter_mut().zip(sv.iter()) {
             *g /= s;
@@ -4345,12 +4499,19 @@ pub fn eval_llm_mxqpack_chunks(
     let chunk_lens: Vec<usize> = chunks.iter().map(|c| c.len()).collect();
     let total_tok = h_sim.len();
 
+    let fp32_final_norm = adjust_zero_centered(
+        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
+        cfg.zero_centered_norm,
+    );
+    let fp32_num_loops = cfg.num_loops.max(1);
+
     // Pass 1: Exact FP32 reference hidden states (layer-by-layer streaming, batched matmuls)
-    for l in 0..n_layers {
+    for loop_idx in 0..fp32_num_loops {
+        for l in 0..n_layers {
         let is_gdn = cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [eval-fp32] layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
+                "  [eval-fp32] loop {loop_idx}/{fp32_num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
                 if is_gdn { "gdn" } else { "attn" }
             );
         }
@@ -4534,6 +4695,12 @@ pub fn eval_llm_mxqpack_chunks(
                 *a += b;
             }
         }
+        }
+        if loop_idx + 1 < fp32_num_loops && !cfg.skip_loop_final_norm {
+            for hv in &mut h_fp32 {
+                *hv = rms_norm_f32(hv, &fp32_final_norm, cfg.rms_norm_eps);
+            }
+        }
     }
 
     // Pass 2: Packed .mxqpack ARIES hardware-sim hidden states (bit-exact with simulate_mxq)
@@ -4567,11 +4734,16 @@ pub fn eval_llm_mxqpack_chunks(
         Ok(out)
     };
 
-    for l in 0..n_layers {
+    let sim_final_norm = load_host("final_norm")?;
+    let sim_loop_final_norm = load_host_opt("loop_final_norm")?;
+    let sim_num_loops = pack_cfg.num_loops.max(1);
+
+    for loop_idx in 0..sim_num_loops {
+        for l in 0..n_layers {
         let is_gdn = pack_cfg.is_linear_attn_layer(l);
         if verbose {
             eprintln!(
-                "  [eval-sim ] layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
+                "  [eval-sim ] loop {loop_idx}/{sim_num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
                 if is_gdn { "gdn" } else { "attn" }
             );
         }
@@ -4812,19 +4984,21 @@ pub fn eval_llm_mxqpack_chunks(
                 *a += b;
             }
         }
+        }
+        if loop_idx + 1 < sim_num_loops && !pack_cfg.skip_loop_final_norm {
+            let lnorm = sim_loop_final_norm.as_deref().unwrap_or(&sim_final_norm);
+            for hv in &mut h_sim {
+                *hv = rms_norm_f32(hv, lnorm, eps);
+            }
+        }
     }
 
     // Final norm + streamed <=64-token lm_head scoring (FP32 vs packed ARIES hardware-sim)
-    let fp32_final_norm = adjust_zero_centered(
-        src.read_tensor_f32(&cfg.tkey("norm.weight"))?.1,
-        cfg.zero_centered_norm,
-    );
     let (_, fp32_lm_w) = if cfg.tie_word_embeddings {
         src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
     } else {
         src.read_tensor_f32("lm_head.weight")?
     };
-    let sim_final_norm = load_host("final_norm")?;
     let sim_lm_s = load_proj_shards("lm_head")?;
 
     let mut kl_sum = 0.0f64;
@@ -5031,7 +5205,11 @@ pub fn verify_llama_mxqpack(
     let kv_dim = n_kv_heads * head_dim;
     let rdim = pack_cfg.rotary_dim();
     let scaling = pack_cfg.llama3_rope_scaling.as_ref();
-    for l in 0..n_layers {
+    let final_norm = load_host("final_norm")?;
+    let loop_final_norm = load_host_opt("loop_final_norm")?;
+    let num_loops = pack_cfg.num_loops.max(1);
+    for loop_idx in 0..num_loops {
+        for l in 0..n_layers {
         let is_gdn = pack_cfg.is_linear_attn_layer(l);
         let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
         let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
@@ -5229,9 +5407,15 @@ pub fn verify_llama_mxqpack(
                 h_vec[i] += down[i];
             }
         }
+        }
+        if loop_idx + 1 < num_loops && !pack_cfg.skip_loop_final_norm {
+            let lnorm = loop_final_norm.as_deref().unwrap_or(&final_norm);
+            for h_vec in &mut h_states {
+                *h_vec = rms_norm_f32(h_vec, lnorm, eps);
+            }
+        }
     }
 
-    let final_norm = load_host("final_norm")?;
     let lm_mxq = load_proj_shards("lm_head")?;
     let mut cosines = Vec::with_capacity(token_ids.len());
     let mut kls = Vec::with_capacity(token_ids.len());
@@ -6670,5 +6854,135 @@ mod tests {
         assert!(!model.config.emits_any_a16(&opts_zero_layers));
         compile_llama_to_mxqpack_calibrated(&model, &opts_zero_layers, None)
             .expect("unused layer selector with max_layers=0 must succeed");
+    }
+
+    #[test]
+    fn kanana2_o_text_nested_config_and_unaligned_vocab_compile() {
+        let cfg_json = r#"{
+            "architectures": ["Kanana2OForConditionalGeneration"],
+            "model_type": "kanana2_o",
+            "text_config": {
+                "model_type": "kanana2_o_text",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 6,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 519,
+                "max_position_embeddings": 32768,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000,
+                "bos_token_id": 128000,
+                "eos_token_id": 128010
+            }
+        }"#;
+        let cfg = LlamaConfig::from_hf_config_str(cfg_json, "kanana2-o-synth").unwrap();
+        assert!(cfg.is_qwen3());
+        assert!(cfg.tie_word_embeddings);
+        assert_eq!(cfg.tensor_prefix, "model.language_model");
+        assert_eq!(cfg.vocab_size, 519);
+        assert_eq!(cfg.num_loops, 1);
+
+        let model = SyntheticLlamaModel::generate(cfg, 0xCA02);
+        let tokens = [1usize, 5, 19, 123, 518];
+        let (_logits, calib) =
+            calibrate_llama_smooth_fp32(&model, &tokens, None, 0.0, 8).unwrap();
+        let opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            prefill_batch: 32,
+            ..Default::default()
+        };
+        let (pack, summary) =
+            compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib)).unwrap();
+        assert_eq!(summary.layers_compiled, 2);
+        let rep = verify_llama_mxqpack(&model, &pack, &tokens).unwrap();
+        assert!(
+            rep.mean_logit_cosine > 0.999,
+            "unaligned-vocab kanana2_o_text cosine too low: {:.6}",
+            rep.mean_logit_cosine
+        );
+    }
+
+    #[test]
+    fn nanbeige_looped_llama_calibrate_compile_and_verify() {
+        let cfg_json = r#"{
+            "architectures": ["NanbeigeForCausalLM"],
+            "model_type": "nanbeige",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 512,
+            "max_position_embeddings": 4096,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "num_loops": 2,
+            "skip_loop_final_norm": false,
+            "tie_word_embeddings": false
+        }"#;
+        let cfg = LlamaConfig::from_hf_config_str(cfg_json, "nanbeige-synth").unwrap();
+        assert_eq!(cfg.num_loops, 2);
+        assert!(!cfg.skip_loop_final_norm);
+        assert!(!cfg.is_qwen3());
+
+        let tokens = [1usize, 7, 23, 45, 99];
+        for (skip_norm, smooth_alpha) in [(false, 0.5f32), (true, 0.0f32)] {
+            let mut c = cfg.clone();
+            c.skip_loop_final_norm = skip_norm;
+            let model = SyntheticLlamaModel::generate(c.clone(), 0x4B02);
+            let (ref2, _) = forward_llama_fp32_with_calib(&model, &tokens, None).unwrap();
+
+            let mut c1 = c.clone();
+            c1.num_loops = 1;
+            let model1 = SyntheticLlamaModel::generate(c1, 0x4B02);
+            let (ref1, _) = forward_llama_fp32_with_calib(&model1, &tokens, None).unwrap();
+            let diff_1_vs_2 = cosine_f32(&ref1[4], &ref2[4]);
+            assert!(
+                diff_1_vs_2 < 0.99,
+                "2-loop reference must differ from 1-loop reference (cos={diff_1_vs_2:.6})"
+            );
+
+            let (_logits, calib) =
+                calibrate_llama_smooth_fp32(&model, &tokens, None, smooth_alpha, 8).unwrap();
+            let opts = CompileLlmOptions {
+                bits: 8,
+                lm_head_bits: 8,
+                core_mode: CoreMode::Global8,
+                oc_shards: 1,
+                fuse_qkv_mlp: true,
+                mxq_version: 8,
+                knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+                prefill_batch: 32,
+                ..Default::default()
+            };
+            let (pack, _) =
+                compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib)).unwrap();
+            let reader = MxqPackReader::parse(&pack).unwrap();
+            assert_eq!(
+                reader.manifest.entries.iter().any(|e| e.name == "loop_final_norm"),
+                !skip_norm
+            );
+            let rep = verify_llama_mxqpack(&model, &pack, &tokens).unwrap();
+            assert!(
+                rep.mean_logit_cosine > 0.999,
+                "looped verify cosine too low (skip_norm={skip_norm}): {:.6}",
+                rep.mean_logit_cosine
+            );
+            let eval = eval_llm_mxqpack_chunks(&model, &pack, &[&tokens]).unwrap();
+            assert!(
+                eval.mean_kl_div < 0.01,
+                "looped eval KL too high (skip_norm={skip_norm}): {:.6}",
+                eval.mean_kl_div
+            );
+        }
     }
 }
