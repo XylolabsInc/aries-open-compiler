@@ -126,7 +126,7 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 
 Two card probes (`fw 1.2.8`, 2026-12-21) measured what the width field does:
 
-- The width can change inside one K-accumulation chain. With each layer-0 projection of Qwen3-1.7B stored as a W4 plane followed by a W2 plane in a single chain, all four projections matched `CpuSim` exactly at 64 rows, cold and warm. The accumulator is not reset at the width switch, so a 6-bit weight can be built from a W4 and a W2 plane. `mxcc` and runtime support for that is in progress.
+- The width can change inside one K-accumulation chain. With each layer-0 projection of Qwen3-1.7B stored as a W4 plane followed by a W2 plane in a single chain, all four projections matched `CpuSim` exactly at 64 rows, cold and warm. The accumulator is not reset at the width switch, so a 6-bit weight can be built from a W4 and a W2 plane. A second probe ran the same projections at one row (every decode wave) and a W6 `lm_head` through the decode argmax path, again exact cold and warm. `mxcc compile-llm --bits-map` emits these W6 projections and `aries-open-runtime` stages their `[4q ; q]` inputs; see the W6 planes entry under the weight formats below.
 - Code `0b11` (`0xC000`, `0xE000`) is not a width. Copies of `p2_03a` and `p2_03e` that load 32 KiB (8 x 4,096 B) of known tag bytes (4 controls, 18 probes with code `0b11`) showed it reads fixed weight-SRAM lines by the W5b2 rule in [w5-format.md](char-suite/w5-format.md#mac-r26), with offset bit 16 or 19 set or clear, and none of the predicted 1-bit or 3-bit decodings matched. A 3-bit tile (1,536 B) is not `4,096 >> code` for any code either, so this field holds only W8, W4 and W2.
 
 ### `VEC_EXEC` (`0x14..0x17`)
@@ -156,7 +156,7 @@ Native weight tile size is `64` output channels x `64` input channels (`crates/m
   - High nibble `(byte >> 4) & 0x0F`: odd output channel `2 * c + 1`
 - INT2 (`W2xA8`, `regs[6] = (byte_off << 12) | 0x8000`): Silicon-confirmed bit-exact on single-tile `64 x 64` (`p2_03f` 64/64) and multi-tile `256 x 128` with Bank B0/B1 double-buffering and K-accumulation (`p2_03g` 128/128). Uses `16` bytes per input-channel lane (`1,024` bytes per `64 x 64` tile, 4x smaller than W8). Byte `ii * 16 + c` (`c in 0..16`) packs 4 consecutive output channels `4*c .. 4*c + 3` from LSB to MSB in 2-bit two's complement (`0b00 = 0`, `0b01 = +1`, `0b10 = -2`, `0b11 = -1`).
 
-- W6 planes (compiler construct, no separate width mode): a W4 plane and a W2 plane of one projection run as consecutive K-chunks of one GEMM, each `MAC_EXEC` with its own `regs[6]` width and `regs[3]` accumulation progress over `K' = 2K`, so the accumulator carries across passes of different widths and commits once ([FORMAT_EXT.md](../FORMAT_EXT.md#w6-planes-weight_bits--6)). `AriesVm` decodes each pass's width from its own `MAC_EXEC`; mixed-width programs have not run on silicon yet.
+- W6 planes (compiler construct, no separate width mode): a W4 plane and a W2 plane of one projection run as consecutive K-chunks of one GEMM, each `MAC_EXEC` with its own `regs[6]` width and `regs[3]` accumulation progress over `K' = 2K`, so the accumulator carries across passes of different widths and commits once ([FORMAT_EXT.md](../FORMAT_EXT.md#w6-planes-weight_bits--6)). `AriesVm` decodes each pass's width from its own `MAC_EXEC`. These programs match `CpuSim` exactly on the card at 64 rows and at one row, including a W6 `lm_head` (`fw 1.2.8`, 2026-12-21).
 
 ### `0xFF44` post-MAC parameters (512 B standard and 640 B inline PWL LUT)
 
