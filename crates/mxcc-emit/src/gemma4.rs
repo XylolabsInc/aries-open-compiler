@@ -2435,14 +2435,21 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 } else {
                     opts.mxq_version
                 },
-                core_mode: opts.core_mode,
+                core_mode: if !emit_batched && opts.decode_global4 && opts.core_mode == CoreMode::Global8 {
+                    CoreMode::Global4
+                } else {
+                    opts.core_mode
+                },
                 knobs: proj_knobs,
             };
             let mxq = if emit_batched {
                 mxcc_target::compile_aries_gemm_variants(
                     &spec,
                     &[opts.prefill_batch],
-                    mxcc_target::BatchedGemmKnobs::default(),
+                    mxcc_target::BatchedGemmKnobs {
+                        decode_global4: opts.decode_global4,
+                        ..Default::default()
+                    },
                 )?
             } else {
                 compile_aries_gemm(&spec)?

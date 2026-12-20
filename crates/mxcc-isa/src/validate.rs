@@ -1045,7 +1045,7 @@ fn validate_v8_gemm_variants_geometry(
     use std::collections::{BTreeMap, BTreeSet};
 
     // Optional @MMA gemm_variants_v1 metadata cross-check against @IVG.
-    let mma_variants: Option<BTreeMap<u32, u64>> = file
+    let (mma_variants, mma_variant_modes): (Option<BTreeMap<u32, u64>>, BTreeMap<u32, u32>) = file
         .mma
         .first()
         .and_then(|m| m.decode_json().ok())
@@ -1056,17 +1056,30 @@ fn validate_v8_gemm_variants_geometry(
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     let mut map = BTreeMap::new();
+                    let mut modes = BTreeMap::new();
                     for item in arr {
                         if let (Some(id), Some(rows)) = (
                             item.get("id").and_then(|x| x.as_u64()),
                             item.get("rows").and_then(|x| x.as_u64()),
                         ) {
                             map.insert(id as u32, rows);
+                            if let Some(cm) = item.get("core_mode").and_then(|x| x.as_str()) {
+                                let nib = match cm {
+                                    "single" => Some(0u32),
+                                    "global4" => Some(3u32),
+                                    "global8" => Some(4u32),
+                                    _ => None,
+                                };
+                                if let Some(n) = nib {
+                                    modes.insert(id as u32, n);
+                                }
+                            }
                         }
                     }
-                    map
+                    (Some(map), modes)
                 })
-        });
+        })
+        .unwrap_or((None, BTreeMap::new()));
 
     let Some(in_desc) = bundle.inputs.first() else {
         return;
@@ -1218,7 +1231,11 @@ fn validate_v8_gemm_variants_geometry(
                 }
             }
 
-            let (expected_inst_count, is_global) = match mode_nibble {
+            let eff_mode_nibble = mma_variant_modes
+                .get(&iv.variant_idx)
+                .copied()
+                .unwrap_or(mode_nibble);
+            let (expected_inst_count, is_global) = match eff_mode_nibble {
                 0 => {
                     if boot_seqs.len() != 1
                         || !matches!(boot_seqs.iter().next().copied(), Some(1..=4 | 6..=9))

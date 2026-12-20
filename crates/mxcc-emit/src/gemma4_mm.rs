@@ -51,6 +51,10 @@ pub struct CompileGemma4MmOptions {
     pub oc_shards: usize,
     pub hadamard_max_block: usize,
     pub core_mode: CoreMode,
+    /// When `> 1`, emit MXQv8 dual-variant (`decode_m1` + `prefill_m{M}`) subgraphs and mark the
+    /// bundle with `batched_gemm_v1` so multi-patch vision / multi-frame audio runs in batched
+    /// NPU dispatches instead of one dispatch per patch/frame.
+    pub prefill_batch: usize,
 }
 
 impl Default for CompileGemma4MmOptions {
@@ -59,6 +63,7 @@ impl Default for CompileGemma4MmOptions {
             oc_shards: 4,
             hadamard_max_block: 0,
             core_mode: CoreMode::Single,
+            prefill_batch: 0,
         }
     }
 }
@@ -526,6 +531,7 @@ fn compile_w8_sharded_proj(
         let sub_ws = &qw.scales[oc_start..oc_start + oc_len];
         let sub_os = &out_scales[oc_start..oc_start + oc_len];
 
+        let emit_batched = opts.prefill_batch > 1;
         let spec = AriesGemmSpec {
             name: &shard_name,
             m: 1,
@@ -538,11 +544,19 @@ fn compile_w8_sharded_proj(
             in_scale,
             out_scale: sub_os[0],
             out_scales: Some(sub_os),
-            mxq_version: 7,
+            mxq_version: if emit_batched { 8 } else { 7 },
             core_mode: opts.core_mode,
             knobs: AriesGemmIsaKnobs::default(),
         };
-        let mxq = compile_aries_gemm(&spec)?;
+        let mxq = if emit_batched {
+            mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &[opts.prefill_batch],
+                mxcc_target::BatchedGemmKnobs::default(),
+            )?
+        } else {
+            compile_aries_gemm(&spec)?
+        };
         let val = validate_container(&mxq);
         if !val.is_ok() {
             return Err(EmitError::Other(format!(
@@ -1504,6 +1518,7 @@ pub fn compile_gemma4_vision_to_mxqpack(
         quant_layers,
         "pixel_patches",
         "vision_soft_tokens",
+        opts.prefill_batch > 1,
     )?;
     Ok((
         pack_bytes,
@@ -2943,6 +2958,7 @@ pub fn compile_gemma4_audio_to_mxqpack(
         quant_layers,
         "mel_features",
         "audio_soft_tokens",
+        opts.prefill_batch > 1,
     )?;
     Ok((
         pack_bytes,
@@ -3255,6 +3271,7 @@ pub fn compile_gemma4_unified_mm_to_mxqpack(
         quant_layers,
         "merged_patches",
         "mm_soft_tokens",
+        opts.prefill_batch > 1,
     )?;
     Ok((
         pack_bytes,
@@ -3271,7 +3288,7 @@ pub fn compile_gemma4_unified_mm_to_mxqpack(
 
 #[allow(clippy::too_many_arguments)]
 fn finish_mm_bundle(
-    builder: MxqPackBuilder,
+    mut builder: MxqPackBuilder,
     model_name: &str,
     hidden_size: usize,
     num_layers: usize,
@@ -3279,7 +3296,11 @@ fn finish_mm_bundle(
     quant_layers: Vec<LayerQuantMeta>,
     input_name: &str,
     output_name: &str,
+    batched_prefill: bool,
 ) -> Result<Vec<u8>> {
+    if batched_prefill {
+        builder.require_batched_gemm();
+    }
     let mut arch = XyloArch::new(ArchFamily::Gemma4);
     arch.model_name = Some(model_name.to_string());
     arch.hidden_size = Some(hidden_size as u32);
@@ -3699,6 +3720,7 @@ mod tests {
             oc_shards: 16,
             hadamard_max_block: 0,
             core_mode: CoreMode::Single,
+            prefill_batch: 0,
         };
         let (vbytes, vsum) = compile_gemma4_vision_to_mxqpack(&vsrc, &vcfg, &opts).unwrap();
         assert!(!vbytes.is_empty());
@@ -4045,6 +4067,7 @@ mod tests {
             oc_shards: 16,
             hadamard_max_block: 0,
             core_mode: CoreMode::Single,
+            prefill_batch: 0,
         };
         let (abytes_v1, asum_v1) = compile_gemma4_audio_to_mxqpack(&asrc, &acfg, &opts_v1).unwrap();
         assert!(asum_v1.sim_vs_fp32_cosine > 0.99);
@@ -4071,6 +4094,7 @@ mod tests {
             oc_shards: 16,
             hadamard_max_block: 128,
             core_mode: CoreMode::Single,
+            prefill_batch: 0,
         };
         let (abytes_v2, _) = compile_gemma4_audio_to_mxqpack(&asrc, &acfg, &opts_v2).unwrap();
         assert!(matches!(
@@ -4082,6 +4106,75 @@ mod tests {
         assert_eq!(
             ardr_v2.manifest.required_features,
             vec![FEATURE_HADAMARD_BLOCK_V1.to_string()]
+        );
+
+        // Compile with --prefill-batch 32 on K=256 (clean silicon precedent in rule5_clean.txt)
+        // -> MXQP v2 with batched_gemm_v1 + validated MXQv8 dual-variant subgraphs!
+        let mut acfg_b = acfg.clone();
+        acfg_b.hidden_size = 256;
+        acfg_b.num_hidden_layers = 0;
+        acfg_b.num_attention_heads = 4;
+        acfg_b.output_proj_dims = 256;
+        acfg_b.subsampling_conv_channels = [4, 8]; // 8 * (128/4) = 256 -> sub_in = 256
+        acfg_b.text_hidden_size = 256;
+        let mut at_b = HashMap::new();
+        at_b.insert(
+            "model.audio_tower.subsample_conv_projection.layer0.conv.weight".into(),
+            make_mat(&mut st, 4, 9, 0.08),
+        );
+        at_b.insert(
+            "model.audio_tower.subsample_conv_projection.layer0.norm.weight".into(),
+            (vec![4], vec![1.0; 4]),
+        );
+        at_b.insert(
+            "model.audio_tower.subsample_conv_projection.layer1.conv.weight".into(),
+            make_mat(&mut st, 8, 4 * 9, 0.08),
+        );
+        at_b.insert(
+            "model.audio_tower.subsample_conv_projection.layer1.norm.weight".into(),
+            (vec![8], vec![1.0; 8]),
+        );
+        at_b.insert(
+            "model.audio_tower.subsample_conv_projection.input_proj_linear.weight".into(),
+            make_mat(&mut st, 256, 256, 0.08),
+        );
+        at_b.insert(
+            "model.audio_tower.output_proj.weight".into(),
+            make_mat(&mut st, 256, 256, 0.08),
+        );
+        at_b.insert(
+            "model.audio_tower.output_proj.bias".into(),
+            (vec![256], vec![0.0; 256]),
+        );
+        at_b.insert(
+            "model.embed_audio.embedding_projection.weight".into(),
+            make_mat(&mut st, 256, 256, 0.08),
+        );
+        let asrc_b = SyntheticMmSource {
+            text_cfg: dummy_text_cfg(256),
+            tensors: at_b,
+        };
+        let opts_batched = CompileGemma4MmOptions {
+            oc_shards: 1,
+            hadamard_max_block: 0,
+            core_mode: CoreMode::Global8,
+            prefill_batch: 32,
+        };
+        let (abytes_b, asum_b) =
+            compile_gemma4_audio_to_mxqpack(&asrc_b, &acfg_b, &opts_batched).unwrap();
+        assert!(
+            asum_b.sim_vs_fp32_cosine > 0.99,
+            "batched audio cos={}",
+            asum_b.sim_vs_fp32_cosine
+        );
+        let ardr_b = MxqPackReader::parse(&abytes_b).expect("audio batched");
+        assert_ne!(ardr_b.header.flags & mxcc_ext::FLAG_HAS_BATCHED_PREFILL, 0);
+        assert!(
+            ardr_b
+                .manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_BATCHED_GEMM_V1)
         );
 
         // 3. 12B unified mmcal calibration chunks cover both vision (bidirectional span) & audio,

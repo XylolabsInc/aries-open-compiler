@@ -349,6 +349,7 @@ fn build_batched_gemm_probe(
         r60_override,
         r61_override,
         raw_params_override: Some(raw_params),
+        decode_global4: false,
     };
     let mxq = compile_aries_gemm_batched(&spec, &batched_knobs)
         .unwrap_or_else(|e| panic!("failed to compile G2 probe {id}: {e}"));

@@ -2522,6 +2522,10 @@ pub struct BatchedGemmKnobs {
     /// Optional pre-encoded `0xFF44` parameter tiles (`oc_tiles * 512` bytes) for deterministic
     /// micro-probes.
     pub raw_params_override: Option<Vec<u8>>,
+    /// When `true` on a `Global8` multi-variant carrier, emit the `M = 1` (`decode_m1`) variant in
+    /// 1-doorbell 4-core `Global4` mode reading all 4 shared `@WEG` DDR banks, while keeping
+    /// batched `prefill_m{M}` variants in full 8-core `Global8` mode (`0 B` extra weights).
+    pub decode_global4: bool,
 }
 
 /// Compute the maximum K-tiles per super-chunk that respects both `max_k_tiles_per_super_chunk`
@@ -5267,9 +5271,11 @@ pub fn compile_aries_gemm_variants(
             }
             CoreMode::Global4 | CoreMode::Global8 => {
                 let is_global8 = effective_mode == CoreMode::Global8;
-                let n_clusters = if is_global8 { 2usize } else { 1usize };
+                let var_decode_g4 = is_global8 && m_rows == 1 && batched.decode_global4;
+                let var_is_global8 = is_global8 && !var_decode_g4;
+                let n_clusters = if var_is_global8 { 2usize } else { 1usize };
                 let mode_mask: u32 = if is_global8 { 0x04 } else { 0x03 };
-                let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
+                let slices = partition_oc_tiles(oc_tiles, if is_global8 { 8 } else { 4 });
                 let oc_tile_bytes = k_tiles * (tile_bytes as usize);
 
                 for cl in 0..n_clusters {
@@ -5282,12 +5288,18 @@ pub fn compile_aries_gemm_variants(
                         Vec::with_capacity(4);
                     for c in 0..4 {
                         let slice_idx = cl * 4 + c;
-                        let (tile_start, tile_count) = slices[slice_idx];
-                        let w_bank = if is_global8 { slice_idx / 2 } else { slice_idx };
-                        let bank_tile_lo = if is_global8 {
-                            slices[2 * w_bank].0
+                        let (tile_start, tile_count, w_bank, bank_tile_lo) = if var_decode_g4 {
+                            // Cluster-0 local core `c` owns the exact 2-core tile span in DDR bank `c`.
+                            let lo = slices[2 * c].0;
+                            let cnt = slices[2 * c].1 + slices[2 * c + 1].1;
+                            (lo, cnt, c, lo)
+                        } else if is_global8 {
+                            let (ts, tc) = slices[slice_idx];
+                            let wb = slice_idx / 2;
+                            (ts, tc, wb, slices[2 * wb].0)
                         } else {
-                            slices[w_bank].0
+                            let (ts, tc) = slices[slice_idx];
+                            (ts, tc, slice_idx, ts)
                         };
                         let core_w_addr = w_bank_addrs[w_bank];
                         let out_byte_off =
@@ -5367,7 +5379,7 @@ pub fn compile_aries_gemm_variants(
                         &local_addrs,
                         common_len,
                         Some((p_addr, p_bytes.len())),
-                        is_global8,
+                        var_is_global8,
                         cl,
                     );
                     let gbytes = encode_stream(&ginsts);
@@ -5452,13 +5464,17 @@ pub fn compile_aries_gemm_variants(
                 spec.knobs.max_k_tiles_per_super_chunk,
             )
         };
-        meta_variants.push(serde_json::json!({
+        let mut vm = serde_json::json!({
             "id": variant_id,
             "rows": m_rows,
             "input_layout": layout_tag,
             "output_layout": out_layout_tag,
             "k_super_lim": var_k_super_lim,
-        }));
+        });
+        if effective_mode == CoreMode::Global8 && m_rows == 1 && batched.decode_global4 {
+            vm["core_mode"] = serde_json::json!("global4");
+        }
+        meta_variants.push(vm);
     }
 
     let params_blob_idx = w_blobs_raw.len();

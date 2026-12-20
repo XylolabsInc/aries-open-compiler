@@ -502,6 +502,10 @@ enum Command {
         /// MXQv8 (`decode_m1` + `prefill_m{M}`) body carriers sharing resident weights (`batched_gemm_v1`).
         #[arg(long, default_value_t = 0)]
         prefill_batch: usize,
+        /// Hybrid mode: emit M=1 decode (and lm_head) in 1-doorbell 4-core Global4 reading all 4
+        /// DDR banks while keeping batched prefill in full 8-core Global8 (0 B extra weights).
+        #[arg(long)]
+        decode_global4: bool,
         /// Export all 7 real Layer-0 projections + calibrated inputs + expected.i8 probes into DIR.
         #[arg(long)]
         export_layer0_probes: Option<PathBuf>,
@@ -566,6 +570,10 @@ enum Command {
         /// Core dispatch mode: single, global4, or global8.
         #[arg(long, default_value = "single")]
         core_mode: String,
+        /// Optional batched GEMM row count (e.g. 64 or 128) to emit MXQv8 dual-variant subgraphs
+        /// for multi-patch vision / multi-frame audio acceleration (`0` = M=1 only).
+        #[arg(long, default_value_t = 0)]
+        prefill_batch: usize,
     },
 
     /// Compile any single- or multi-input ONNX model into a silicon-executable .mxqpack bundle.
@@ -2310,6 +2318,7 @@ fn main() -> Result<()> {
             oc_shards,
             fuse_qkv_mlp,
             prefill_batch,
+            decode_global4,
             export_layer0_probes,
             verify,
         } => {
@@ -2412,6 +2421,7 @@ fn main() -> Result<()> {
                 oc_shards: oc_shards.max(1),
                 fuse_qkv_mlp,
                 prefill_batch,
+                decode_global4,
                 allow_uncalibrated_a16,
                 o16_out_headroom,
                 mixed_w8_projs: parsed_w8_projs,
@@ -2820,11 +2830,13 @@ fn main() -> Result<()> {
             oc_shards,
             hadamard,
             core_mode,
+            prefill_batch,
         } => {
             let opts = CompileGemma4MmOptions {
                 oc_shards: oc_shards.max(1),
                 hadamard_max_block: if hadamard { 2048 } else { 0 },
                 core_mode: parse_core_mode(&core_mode)?,
+                prefill_batch,
             };
             let (bytes, summary) = compile_gemma4_mm_dir(&model_dir, &modality, &opts)?;
             if let Some(parent) = output.parent()

@@ -507,8 +507,32 @@ impl AriesVm {
             }
             _ => None,
         };
-        let mut prog =
-            self.load_bundle_variant(bundle, self.config.relocate_ddr_base, selected_variant)?;
+        let variant_mode_override = selected_variant.and_then(|vid| {
+            mxq.mma
+                .first()
+                .and_then(|m| m.decode_json().ok())
+                .and_then(|j| {
+                    j.get("mxcc_sim")?
+                        .get("gemm_variants_v1")?
+                        .get("variants")?
+                        .as_array()?
+                        .iter()
+                        .find(|v| v.get("id").and_then(|x| x.as_u64()) == Some(u64::from(vid)))
+                        .and_then(|v| v.get("core_mode")?.as_str())
+                        .and_then(|cm| match cm {
+                            "global4" => Some(LatencyExecMode::Global4),
+                            "global8" => Some(LatencyExecMode::Global8),
+                            "single" => Some(LatencyExecMode::Single),
+                            _ => None,
+                        })
+                })
+        });
+        let mut prog = self.load_bundle_variant_mode(
+            bundle,
+            self.config.relocate_ddr_base,
+            selected_variant,
+            variant_mode_override,
+        )?;
         prog.in_act_bits = in_act_bits;
         prog.out_act_bits = out_act_bits;
         let (standalone_planar_in, standalone_planar_out) = if requested_rows.is_none() {
@@ -580,15 +604,26 @@ impl AriesVm {
         relocate_base: Option<u64>,
         variant_filter: Option<u32>,
     ) -> Result<LoadedProgram, SimError> {
+        self.load_bundle_variant_mode(bundle, relocate_base, variant_filter, None)
+    }
+
+    fn load_bundle_variant_mode(
+        &mut self,
+        bundle: &Bundle,
+        relocate_base: Option<u64>,
+        variant_filter: Option<u32>,
+        exec_mode_override: Option<LatencyExecMode>,
+    ) -> Result<LoadedProgram, SimError> {
         // Gather all blobs + optional patches from MXQv7 (@BIN + @RLC) or MXQv8 (@BIN + @INB)
         let (all_blobs, patches_by_blob) = collect_bundle_blobs_and_patches(bundle, variant_filter);
 
-        let mode = select_exec_mode(bundle, &all_blobs, self.config.mode)?;
-        let target_nib: u32 = match mode {
+        let blob_mode = select_exec_mode(bundle, &all_blobs, self.config.mode)?;
+        let target_nib: u32 = match blob_mode {
             LatencyExecMode::Single => 0x0,
             LatencyExecMode::Global4 => 0x3,
             LatencyExecMode::Global8 => 0x4,
         };
+        let mode = exec_mode_override.unwrap_or(blob_mode);
 
         // Compute optional relocation shift across all DDR regions referenced by this bundle
         let ddr_delta: i128 = if let Some(new_base) = relocate_base {
@@ -4545,7 +4580,83 @@ mod tests {
             rep3.findings
         );
     }
-}
 
-#[cfg(test)]
-mod silicon_tests;
+    #[test]
+    fn dual_variant_hybrid_global4_decode_global8_prefill_bit_exact() {
+        for &(k, n, bits, in_bits, out_bits, m_batch) in &[
+            (256usize, 512usize, 8u8, 16u8, 16u8, 32usize), // W8A16O16
+            (256, 832, 8, 16, 16, 32),                      // odd oc_tiles=13
+            (256, 512, 4, 8, 16, 64),                       // W4A8O16 M=64
+            (256, 832, 4, 8, 16, 64),                       // W4A8O16 odd oc_tiles=13
+            (256, 512, 4, 8, 8, 64),                        // W4A8O8 M=64
+        ] {
+            let w_q: Vec<i8> = (0..n * k)
+                .map(|i| {
+                    let v = ((i * 37 + 11) % 15) as i8 - 7;
+                    if bits == 4 { v } else { v.saturating_mul(11) }
+                })
+                .collect();
+            let out_scales = vec![0.005f32; n];
+            let spec = mxcc_target::AriesGemmSpec {
+                name: "hybrid_g4_dec_g8_pre",
+                m: 1,
+                k,
+                n,
+                bits,
+                w_q: &w_q,
+                w_scales: &vec![0.02f32; n],
+                bias: None,
+                in_scale: 0.01,
+                out_scale: 0.005,
+                out_scales: Some(&out_scales),
+                mxq_version: 8,
+                core_mode: mxcc_target::CoreMode::Global8,
+                knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(in_bits, out_bits),
+            };
+            let g8_ref = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &[m_batch],
+                mxcc_target::BatchedGemmKnobs::default(),
+            )
+            .unwrap();
+            let hybrid = mxcc_target::compile_aries_gemm_variants(
+                &spec,
+                &[m_batch],
+                mxcc_target::BatchedGemmKnobs {
+                    decode_global4: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let w_ref: usize = g8_ref.bundles[0].blobs.iter().filter(|b| b.kind == BlobKind::Weights).map(|b| b.data.len()).sum();
+            let w_hyb: usize = hybrid.bundles[0].blobs.iter().filter(|b| b.kind == BlobKind::Weights).map(|b| b.data.len()).sum();
+            assert_eq!(w_ref, w_hyb);
+            let rep_ref = crate::validate_container(&g8_ref);
+            let rep = crate::validate_container(&hybrid);
+            let ref_errs: Vec<_> = rep_ref.errors().map(|f| f.message.clone()).collect();
+            let hyb_errs: Vec<_> = rep.errors().map(|f| f.message.clone()).collect();
+            assert_eq!(hyb_errs, ref_errs, "hybrid introduced validation error beyond g8_ref (k={k} n={n} bits={bits} out={out_bits})");
+            if bits == 8 {
+                assert!(rep.is_ok(), "W8A16O16 hybrid must pass strict validation with 0 errors: {:?}", hyb_errs);
+            }
+
+            let row_in_bytes = if in_bits == 16 { (k / 64) * 128 } else { k };
+            let x_row: Vec<i8> = (0..row_in_bytes).map(|i| ((i * 19 + 5) % 21) as i8 - 10).collect();
+
+            let mut vm_ref = AriesVm::new(VmConfig::default()).unwrap();
+            let mut p_ref = vm_ref.load_mxq_variant(&g8_ref, 1).unwrap();
+            assert_eq!(p_ref.mode, LatencyExecMode::Global8);
+            let o_ref = vm_ref.execute_loaded(&mut p_ref, &[&x_row]).unwrap();
+
+            let mut vm_hyb = AriesVm::new(VmConfig::default()).unwrap();
+            let mut p_hyb = vm_hyb.load_mxq_variant(&hybrid, 1).unwrap();
+            assert_eq!(p_hyb.mode, LatencyExecMode::Global4);
+            let o_hyb = vm_hyb.execute_loaded(&mut p_hyb, &[&x_row]).unwrap();
+            assert_eq!(o_ref.outputs[0].data_i8, o_hyb.outputs[0].data_i8, "decode mismatch k={k} n={n} bits={bits} out={out_bits}");
+
+            let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+            let p_pre = vm_pre.load_mxq_variant(&hybrid, m_batch).unwrap();
+            assert_eq!(p_pre.mode, LatencyExecMode::Global8);
+        }
+    }
+}

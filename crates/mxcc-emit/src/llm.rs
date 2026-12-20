@@ -138,9 +138,10 @@ pub struct LlamaConfig {
 }
 
 impl LlamaConfig {
-    /// Returns `true` for Qwen3 models (per-head Q/K RMSNorm before RoPE, `ArchFamily::Qwen3`).
+    /// Returns `true` for Qwen3-family models (per-head Q/K RMSNorm before RoPE, `ArchFamily::Qwen3`).
     pub fn is_qwen3(&self) -> bool {
-        self.model_type.eq_ignore_ascii_case("qwen3")
+        let low = self.model_type.to_ascii_lowercase();
+        matches!(low.as_str(), "qwen3" | "kanana2_tiny" | "kanana2_o")
     }
 
     /// Returns `true` for Qwen3.5 hybrid Gated DeltaNet + gated full-attention models.
@@ -481,14 +482,6 @@ impl LlamaConfig {
                 .collect(),
             _ => Vec::new(),
         };
-        let tie_word_embeddings = v
-            .get("tie_word_embeddings")
-            .and_then(serde_json::Value::as_bool)
-            .or_else(|| {
-                top.get("tie_word_embeddings")
-                    .and_then(serde_json::Value::as_bool)
-            })
-            .unwrap_or(false);
         let model_type = v
             .get("model_type")
             .or_else(|| top.get("model_type"))
@@ -515,6 +508,18 @@ impl LlamaConfig {
                     "llama".to_string()
                 }
             });
+        let tie_default = matches!(
+            model_type.to_ascii_lowercase().as_str(),
+            "kanana2_tiny" | "kanana2_o"
+        );
+        let tie_word_embeddings = v
+            .get("tie_word_embeddings")
+            .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                top.get("tie_word_embeddings")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(tie_default);
         let is_q35 = {
             let low = model_type.to_ascii_lowercase();
             low == "qwen3_5" || low == "qwen3_5_text"
@@ -791,6 +796,9 @@ pub struct CompileLlmOptions {
     /// carriers sharing one resident weight payload (`lm_head` stays decode-only) and upgrade
     /// `.mxqpack` to MXQP v2 `batched_gemm_v1`.
     pub prefill_batch: usize,
+    /// Emit `decode_m1` (and decode-only `lm_head`) in 1-doorbell 4-core `Global4` mode while
+    /// keeping batched prefill variants in full 8-core `Global8` mode (`0 B` extra weights).
+    pub decode_global4: bool,
     /// Output range of 16-bit-output (`O16`) projections relative to the calibrated range
     /// ([`O16Headroom::X1`] = the calibrated `O8` range: `1.85x` for body projections, less for
     /// `lm_head`). Each factor of 2 moves one of the 16 output bits from resolution to range, so
@@ -824,6 +832,7 @@ impl Default for CompileLlmOptions {
             o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
             prefill_batch: 0,
+            decode_global4: false,
             o16_out_headroom: O16Headroom::X1,
             allow_uncalibrated_a16: false,
             knobs: AriesGemmIsaKnobs::default(),
@@ -3268,14 +3277,21 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 } else {
                     opts.mxq_version
                 },
-                core_mode: opts.core_mode,
+                core_mode: if !emit_batched && opts.decode_global4 && opts.core_mode == CoreMode::Global8 {
+                    CoreMode::Global4
+                } else {
+                    opts.core_mode
+                },
                 knobs: proj_knobs,
             };
             let mxq = if emit_batched {
                 mxcc_target::compile_aries_gemm_variants(
                     &spec,
                     &[opts.prefill_batch],
-                    mxcc_target::BatchedGemmKnobs::default(),
+                    mxcc_target::BatchedGemmKnobs {
+                        decode_global4: opts.decode_global4,
+                        ..Default::default()
+                    },
                 )?
             } else {
                 compile_aries_gemm(&spec)?

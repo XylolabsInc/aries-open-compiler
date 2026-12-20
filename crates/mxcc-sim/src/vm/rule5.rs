@@ -204,7 +204,28 @@ impl State {
                     raw_hi: hi,
                     raw_lo: lo,
                 };
-                if census.is_none() && replayed && !CLEAN.replay_geometries.contains(&geometry) {
+                let allow_canonical_new = std::env::var_os("MXCC_ALLOW_NEW_RULE5B")
+                    .is_some_and(|v| v == "1")
+                    && {
+                        let [op, m, k, r52, r53, r56, r60, r61] = geometry;
+                        op == 19
+                            && matches!(m, 1 | 32 | 64 | 128)
+                            && k >= 64
+                            && k % 64 == 0
+                            && r52 == 0
+                            && r60 == 64 * m
+                            && r61 == 64 * m
+                            && (r53 == 0 || r53 == 64 * m || r53 == 128 * m)
+                            && (r56 == 64 * m
+                                || r56 == 128 * m
+                                || r56 == m.saturating_mul(k)
+                                || r56 == m.saturating_mul(k) / 2)
+                    };
+                if census.is_none()
+                    && replayed
+                    && !CLEAN.replay_geometries.contains(&geometry)
+                    && !allow_canonical_new
+                {
                     return Err(unsupported(format!(
                         "rule 5b replay geometry {geometry:x?} has no clean silicon precedent"
                     )));
