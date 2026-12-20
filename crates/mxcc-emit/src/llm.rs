@@ -68,6 +68,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn is_one_f32(v: &f32) -> bool {
+    *v == 1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, tag = "rope_type", rename = "llama3")]
 pub struct Llama3RopeScaling {
@@ -148,6 +156,14 @@ pub struct LlamaConfig {
     pub num_loops: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_loop_final_norm: bool,
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub embedding_multiplier: f32,
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub residual_multiplier: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_multiplier: Option<f32>,
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub logits_scaling: f32,
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
     pub tie_word_embeddings: bool,
@@ -180,6 +196,12 @@ impl LlamaConfig {
     pub fn rotary_dim(&self) -> usize {
         let r = ((self.head_dim as f64) * self.partial_rotary_factor).round() as usize;
         r.clamp(2, self.head_dim) & !1
+    }
+
+    /// Attention score scale (`attention_multiplier` for Granite muP, otherwise `1 / sqrt(head_dim)`).
+    pub fn attn_scale(&self) -> f64 {
+        self.attention_multiplier
+            .map_or_else(|| 1.0 / (self.head_dim as f64).sqrt(), f64::from)
     }
 
     /// Output dimension of `self_attn.q_proj` (`2 * num_heads * head_dim` when `attn_output_gate` is set).
@@ -236,6 +258,10 @@ impl LlamaConfig {
             linear_conv_kernel_dim: 4,
             num_loops: 1,
             skip_loop_final_norm: false,
+            embedding_multiplier: 1.0,
+            residual_multiplier: 1.0,
+            attention_multiplier: None,
+            logits_scaling: 1.0,
             bos_token_id: Some(0),
             eos_token_ids: vec![0],
             tie_word_embeddings: false,
@@ -270,6 +296,10 @@ impl LlamaConfig {
             linear_conv_kernel_dim: 4,
             num_loops: 1,
             skip_loop_final_norm: false,
+            embedding_multiplier: 1.0,
+            residual_multiplier: 1.0,
+            attention_multiplier: None,
+            logits_scaling: 1.0,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: false,
@@ -305,6 +335,10 @@ impl LlamaConfig {
             linear_conv_kernel_dim: 4,
             num_loops: 1,
             skip_loop_final_norm: false,
+            embedding_multiplier: 1.0,
+            residual_multiplier: 1.0,
+            attention_multiplier: None,
+            logits_scaling: 1.0,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
@@ -398,6 +432,10 @@ impl LlamaConfig {
             linear_conv_kernel_dim: 4,
             num_loops: 1,
             skip_loop_final_norm: false,
+            embedding_multiplier: 1.0,
+            residual_multiplier: 1.0,
+            attention_multiplier: None,
+            logits_scaling: 1.0,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
@@ -612,6 +650,29 @@ impl LlamaConfig {
             .get("skip_loop_final_norm")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let opt_pos_f32 = |key: &str, default: f32| -> Result<f32> {
+            match v.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(default),
+                Some(val) => {
+                    let s = val.as_f64().ok_or_else(|| {
+                        EmitError::Other(format!("config.json '{key}' must be a number"))
+                    })? as f32;
+                    if !(s > 0.0 && s.is_finite()) {
+                        return Err(EmitError::Other(format!(
+                            "config.json '{key}' must be finite and positive"
+                        )));
+                    }
+                    Ok(s)
+                }
+            }
+        };
+        let embedding_multiplier = opt_pos_f32("embedding_multiplier", 1.0)?;
+        let residual_multiplier = opt_pos_f32("residual_multiplier", 1.0)?;
+        let attention_multiplier = match v.get("attention_multiplier") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => Some(opt_pos_f32("attention_multiplier", 1.0)?),
+        };
+        let logits_scaling = opt_pos_f32("logits_scaling", 1.0)?;
         let tensor_prefix = v
             .get("tensor_prefix")
             .and_then(serde_json::Value::as_str)
@@ -657,6 +718,10 @@ impl LlamaConfig {
             linear_conv_kernel_dim,
             num_loops,
             skip_loop_final_norm,
+            embedding_multiplier,
+            residual_multiplier,
+            attention_multiplier,
+            logits_scaling,
             bos_token_id,
             eos_token_ids,
             tie_word_embeddings,
@@ -1944,9 +2009,28 @@ fn attention_step_f32(
     n_kv_heads: usize,
     head_dim: usize,
 ) -> Vec<f32> {
+    attention_step_f32_scaled(
+        q,
+        k_cache,
+        v_cache,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        1.0 / (head_dim as f64).sqrt(),
+    )
+}
+
+fn attention_step_f32_scaled(
+    q: &[f32],
+    k_cache: &[Vec<f32>],
+    v_cache: &[Vec<f32>],
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    scale: f64,
+) -> Vec<f32> {
     let seq_len = k_cache.len();
     let group = (n_heads / n_kv_heads.max(1)).max(1);
-    let scale = 1.0 / (head_dim as f64).sqrt();
     let mut out = vec![0.0f32; n_heads * head_dim];
 
     for h in 0..n_heads {
@@ -2265,6 +2349,30 @@ fn merge_out_scales(map: &mut BTreeMap<String, Vec<f32>>, key: String, vals: Vec
     }
 }
 
+fn scale_rows_inplace(rows: &mut [Vec<f32>], factor: f32) {
+    if factor != 1.0 {
+        for row in rows {
+            for x in row {
+                *x *= factor;
+            }
+        }
+    }
+}
+
+fn add_residual_rows(dst: &mut [Vec<f32>], src: &[Vec<f32>], mult: f32) {
+    for (hv, dv) in dst.iter_mut().zip(src.iter()) {
+        if mult == 1.0 {
+            for (a, &b) in hv.iter_mut().zip(dv.iter()) {
+                *a += b;
+            }
+        } else {
+            for (a, &b) in hv.iter_mut().zip(dv.iter()) {
+                *a += b * mult;
+            }
+        }
+    }
+}
+
 /// Partition `oc` output channels into `shards` 64-aligned `(start, len)` ranges.
 pub(crate) fn partition_oc_shards(oc: usize, shards: usize) -> Vec<(usize, usize)> {
     let n_shards = shards.max(1);
@@ -2317,6 +2425,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
         cfg.hidden_size,
         chunks.iter().flat_map(|ch| ch.iter().copied()),
     )?;
+    scale_rows_inplace(&mut h_states, cfg.embedding_multiplier);
     drop(embed);
     let total_tok = h_states.len();
 
@@ -2416,11 +2525,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                 cursor += clen;
             }
             let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
-            for (hv_state, ov) in h_states.iter_mut().zip(os.iter()) {
-                for (h_el, &o_el) in hv_state.iter_mut().zip(ov.iter()) {
-                    *h_el += o_el;
-                }
-            }
+            add_residual_rows(&mut h_states, &os, cfg.residual_multiplier);
             let xns_cal = if hadamard_max_block > 1 {
                 fwht_vecs(&xns, hadamard_max_block)
             } else {
@@ -2535,13 +2640,14 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                     rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
                     k_cache.push(k);
                     v_cache.push(v);
-                    let mut attn = attention_step_f32(
+                    let mut attn = attention_step_f32_scaled(
                         &q,
                         &k_cache,
                         &v_cache,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
+                        cfg.attn_scale(),
                     );
                     if let Some(ref gate) = gate_opt {
                         apply_sigmoid_gate_inplace(&mut attn, gate);
@@ -2552,11 +2658,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             }
 
             let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
-            for (hv_state, ov) in h_states.iter_mut().zip(os.iter()) {
-                for (h_el, &o_el) in hv_state.iter_mut().zip(ov.iter()) {
-                    *h_el += o_el;
-                }
-            }
+            add_residual_rows(&mut h_states, &os, cfg.residual_multiplier);
             let xns_cal = if hadamard_max_block > 1 {
                 fwht_vecs(&xns, hadamard_max_block)
             } else {
@@ -2628,11 +2730,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             .map(|(g, u)| swiglu_f32(g, u))
             .collect();
         let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
-        for (hv, dv) in h_states.iter_mut().zip(ds.iter()) {
-            for (h_el, &d_el) in hv.iter_mut().zip(dv.iter()) {
-                *h_el += d_el;
-            }
-        }
+        add_residual_rows(&mut h_states, &ds, cfg.residual_multiplier);
 
         let xn2s_cal = if hadamard_max_block > 1 {
             fwht_vecs(&xn2s, hadamard_max_block)
@@ -2779,7 +2877,14 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             let y_peak = y.iter().fold(0.0f32, |m, &yv| m.max(yv.abs()));
             lm_gmax = lm_gmax.max(y_peak / sm_peak);
             if retain_logits {
-                all_logits.push(y);
+                let mut y_out = y;
+                if cfg.logits_scaling != 1.0 {
+                    let inv = cfg.logits_scaling.recip();
+                    for v in &mut y_out {
+                        *v *= inv;
+                    }
+                }
+                all_logits.push(y_out);
             }
         }
     }
@@ -2877,6 +2982,7 @@ pub fn forward_llama_fp32_with_calib(
         cfg.hidden_size,
         token_ids.iter().copied(),
     )?;
+    scale_rows_inplace(&mut h_states, cfg.embedding_multiplier);
     drop(embed);
 
     // Track per-projection homogeneous peak gain: max_t(max(|y_t|) / max(|x_t|)).
@@ -2985,7 +3091,7 @@ pub fn forward_llama_fp32_with_calib(
             for t in 0..h_states.len() {
                 track(&format!("layer_{l:02}_gdn_out_proj"), &attns[t], &os[t]);
                 for i in 0..cfg.hidden_size {
-                    h_states[t][i] += os[t][i];
+                    h_states[t][i] += os[t][i] * cfg.residual_multiplier;
                 }
             }
         } else {
@@ -3048,13 +3154,14 @@ pub fn forward_llama_fp32_with_calib(
                 k_cache.push(k);
                 v_cache.push(v);
 
-                let mut attn = attention_step_f32(
+                let mut attn = attention_step_f32_scaled(
                     &q,
                     &k_cache,
                     &v_cache,
                     cfg.num_attention_heads,
                     cfg.num_key_value_heads,
                     cfg.head_dim,
+                    cfg.attn_scale(),
                 );
                 if let Some(ref gate) = gate_opt {
                     apply_sigmoid_gate_inplace(&mut attn, gate);
@@ -3062,7 +3169,7 @@ pub fn forward_llama_fp32_with_calib(
                 let o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
                 track(&format!("layer_{l:02}_o_proj"), &attn, &o_out);
                 for i in 0..cfg.hidden_size {
-                    h_vec[i] += o_out[i];
+                    h_vec[i] += o_out[i] * cfg.residual_multiplier;
                 }
             }
         }
@@ -3078,7 +3185,7 @@ pub fn forward_llama_fp32_with_calib(
             let down = matvec_f32(&sw, &dw, cfg.hidden_size, cfg.intermediate_size);
             track(&format!("layer_{l:02}_down_proj"), &sw, &down);
             for i in 0..cfg.hidden_size {
-                h_vec[i] += down[i];
+                h_vec[i] += down[i] * cfg.residual_multiplier;
             }
         }
         }
@@ -3098,8 +3205,14 @@ pub fn forward_llama_fp32_with_calib(
     let mut all_logits = Vec::with_capacity(h_states.len());
     for h_vec in &h_states {
         let xn = rms_norm_f32(h_vec, &final_norm, cfg.rms_norm_eps);
-        let logits = matvec_f32(&xn, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
+        let mut logits = matvec_f32(&xn, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
         track("lm_head", &xn, &logits);
+        if cfg.logits_scaling != 1.0 {
+            let inv = cfg.logits_scaling.recip();
+            for v in &mut logits {
+                *v *= inv;
+            }
+        }
         all_logits.push(logits);
     }
 
@@ -4488,6 +4601,8 @@ pub fn eval_llm_mxqpack_chunks(
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
         .and_then(|txt| LlamaConfig::from_hf_config_str(&txt, &cfg.model_name).ok())
         .unwrap_or_else(|| cfg.clone());
+    scale_rows_inplace(&mut h_fp32, cfg.embedding_multiplier);
+    scale_rows_inplace(&mut h_sim, pack_cfg.embedding_multiplier);
     let q_proj_dim = cfg.q_proj_out_dim();
     let rdim = cfg.rotary_dim();
     let scaling = cfg.llama3_rope_scaling.as_ref();
@@ -4588,11 +4703,7 @@ pub fn eval_llm_mxqpack_chunks(
                 cursor += clen;
             }
             let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
-            for (hv_state, ov) in h_fp32.iter_mut().zip(os.iter()) {
-                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
-                    *a += b;
-                }
-            }
+            add_residual_rows(&mut h_fp32, &os, cfg.residual_multiplier);
         } else {
             let (_, qw) =
                 src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
@@ -4656,13 +4767,14 @@ pub fn eval_llm_mxqpack_chunks(
                     rope_inplace_partial(&mut k, cfg.head_dim, rdim, pos, cfg.rope_theta, scaling);
                     k_cache.push(k);
                     v_cache.push(v);
-                    let mut attn = attention_step_f32(
+                    let mut attn = attention_step_f32_scaled(
                         &q,
                         &k_cache,
                         &v_cache,
                         cfg.num_attention_heads,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
+                        cfg.attn_scale(),
                     );
                     if let Some(ref gate) = gate_opt {
                         apply_sigmoid_gate_inplace(&mut attn, gate);
@@ -4672,11 +4784,7 @@ pub fn eval_llm_mxqpack_chunks(
                 cursor += clen;
             }
             let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
-            for (hv_state, ov) in h_fp32.iter_mut().zip(os.iter()) {
-                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
-                    *a += b;
-                }
-            }
+            add_residual_rows(&mut h_fp32, &os, cfg.residual_multiplier);
         }
         let xn2s: Vec<Vec<f32>> = h_fp32
             .iter()
@@ -4690,11 +4798,7 @@ pub fn eval_llm_mxqpack_chunks(
             .map(|(g, u)| swiglu_f32(g, u))
             .collect();
         let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
-        for (hv, dv) in h_fp32.iter_mut().zip(ds.iter()) {
-            for (a, &b) in hv.iter_mut().zip(dv.iter()) {
-                *a += b;
-            }
-        }
+        add_residual_rows(&mut h_fp32, &ds, cfg.residual_multiplier);
         }
         if loop_idx + 1 < fp32_num_loops && !cfg.skip_loop_final_norm {
             for hv in &mut h_fp32 {
@@ -4907,8 +5011,15 @@ pub fn eval_llm_mxqpack_chunks(
                     );
                     k_cache.push(k);
                     v_cache.push(v);
-                    let mut attn =
-                        attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+                    let mut attn = attention_step_f32_scaled(
+                        &q,
+                        &k_cache,
+                        &v_cache,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        pack_cfg.attn_scale(),
+                    );
                     if let Some(ref gate) = gate_opt {
                         apply_sigmoid_gate_inplace(&mut attn, gate);
                     }
@@ -4926,11 +5037,7 @@ pub fn eval_llm_mxqpack_chunks(
             }
             let o_s = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
             let os = run_shards_batch(&o_s, &attns)?;
-            for (hv_state, ov) in h_sim.iter_mut().zip(os.iter()) {
-                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
-                    *a += b;
-                }
-            }
+            add_residual_rows(&mut h_sim, &os, pack_cfg.residual_multiplier);
         }
 
         let mut xn2s: Vec<Vec<f32>> = h_sim
@@ -4979,11 +5086,7 @@ pub fn eval_llm_mxqpack_chunks(
         }
         let d_s = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
         let ds = run_shards_batch(&d_s, &sws)?;
-        for (hv, dv) in h_sim.iter_mut().zip(ds.iter()) {
-            for (a, &b) in hv.iter_mut().zip(dv.iter()) {
-                *a += b;
-            }
-        }
+        add_residual_rows(&mut h_sim, &ds, pack_cfg.residual_multiplier);
         }
         if loop_idx + 1 < sim_num_loops && !pack_cfg.skip_loop_final_norm {
             let lnorm = sim_loop_final_norm.as_deref().unwrap_or(&sim_final_norm);
@@ -5029,9 +5132,11 @@ pub fn eval_llm_mxqpack_chunks(
                     fwht_blocks_inplace(x, hadamard_blk);
                 }
             }
-            let fp32_logits =
+            let mut fp32_logits =
                 matmul_batch_f32(&fp32_xns, &fp32_lm_w, cfg.vocab_size, cfg.hidden_size);
-            let sim_logits = run_shards_batch(&sim_lm_s, &sim_xns)?;
+            scale_rows_inplace(&mut fp32_logits, cfg.logits_scaling.recip());
+            let mut sim_logits = run_shards_batch(&sim_lm_s, &sim_xns)?;
+            scale_rows_inplace(&mut sim_logits, pack_cfg.logits_scaling.recip());
             for (local_i, (ref_l, sim_l)) in fp32_logits.iter().zip(sim_logits.iter()).enumerate() {
                 let p_idx = pos + local_i;
                 let cos = cosine_f32(ref_l, sim_l);
@@ -5201,6 +5306,7 @@ pub fn verify_llama_mxqpack(
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
         .and_then(|txt| LlamaConfig::from_hf_config_str(&txt, &src.config().model_name).ok())
         .unwrap_or_else(|| src.config().clone());
+    scale_rows_inplace(&mut h_states, pack_cfg.embedding_multiplier);
     let q_proj_dim = pack_cfg.q_proj_out_dim();
     let kv_dim = n_kv_heads * head_dim;
     let rdim = pack_cfg.rotary_dim();
@@ -5348,8 +5454,15 @@ pub fn verify_llama_mxqpack(
                 k_cache.push(k);
                 v_cache.push(v);
 
-                let mut attn =
-                    attention_step_f32(&q, &k_cache, &v_cache, n_heads, n_kv_heads, head_dim);
+                let mut attn = attention_step_f32_scaled(
+                    &q,
+                    &k_cache,
+                    &v_cache,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    pack_cfg.attn_scale(),
+                );
                 if let Some(ref gate) = gate_opt {
                     apply_sigmoid_gate_inplace(&mut attn, gate);
                 }
@@ -5363,7 +5476,7 @@ pub fn verify_llama_mxqpack(
                 }
                 let o_out = run_proj_dynamic(&o_mxq, &attn)?;
                 for i in 0..h {
-                    h_vec[i] += o_out[i];
+                    h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
                 }
             }
         }
@@ -5404,7 +5517,7 @@ pub fn verify_llama_mxqpack(
             }
             let down = run_proj_dynamic(&d_mxq, &sw)?;
             for i in 0..h {
-                h_vec[i] += down[i];
+                h_vec[i] += down[i] * pack_cfg.residual_multiplier;
             }
         }
         }
@@ -5428,7 +5541,13 @@ pub fn verify_llama_mxqpack(
         if hadamard_blk > 1 {
             fwht_blocks_inplace(&mut xn, hadamard_blk);
         }
-        let sim_logits = run_proj_dynamic(&lm_mxq, &xn)?;
+        let mut sim_logits = run_proj_dynamic(&lm_mxq, &xn)?;
+        if pack_cfg.logits_scaling != 1.0 {
+            let inv = pack_cfg.logits_scaling.recip();
+            for v in &mut sim_logits {
+                *v *= inv;
+            }
+        }
         let ref_l = &ref_logits[tok_i];
         cosines.push(cosine_f32(ref_l, &sim_logits));
         kls.push(kl_divergence_logits(ref_l, &sim_logits));
@@ -5477,6 +5596,7 @@ pub fn export_layer0_silicon_probes(
         cfg.hidden_size,
         token_ids.iter().copied(),
     )?;
+    scale_rows_inplace(&mut h_states, cfg.embedding_multiplier);
     drop(embed);
 
     let in_ln = adjust_zero_centered(
@@ -6984,5 +7104,75 @@ mod tests {
                 eval.mean_kl_div
             );
         }
+    }
+
+    #[test]
+    fn granite_mup_multipliers_calibrate_compile_and_verify() {
+        let cfg_json = r#"{
+            "architectures": ["GraniteForCausalLM"],
+            "model_type": "granite",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 512,
+            "max_position_embeddings": 4096,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000000.0,
+            "embedding_multiplier": 2.0,
+            "residual_multiplier": 0.5,
+            "attention_multiplier": 0.015625,
+            "logits_scaling": 4.0,
+            "tie_word_embeddings": false
+        }"#;
+        let cfg = LlamaConfig::from_hf_config_str(cfg_json, "granite-synth").unwrap();
+        assert_eq!(cfg.embedding_multiplier, 2.0);
+        assert_eq!(cfg.residual_multiplier, 0.5);
+        assert_eq!(cfg.attention_multiplier, Some(0.015625));
+        assert_eq!(cfg.logits_scaling, 4.0);
+
+        let tokens = [1usize, 7, 23, 45, 99];
+        let model = SyntheticLlamaModel::generate(cfg.clone(), 0x6A02);
+        let (ref_mup, _) = forward_llama_fp32_with_calib(&model, &tokens, None).unwrap();
+
+        let mut base_cfg = cfg;
+        base_cfg.embedding_multiplier = 1.0;
+        base_cfg.residual_multiplier = 1.0;
+        base_cfg.attention_multiplier = None;
+        base_cfg.logits_scaling = 1.0;
+        let base_model = SyntheticLlamaModel::generate(base_cfg, 0x6A02);
+        let (ref_base, _) = forward_llama_fp32_with_calib(&base_model, &tokens, None).unwrap();
+        assert!(
+            cosine_f32(&ref_mup[4], &ref_base[4]) < 0.995,
+            "Granite muP multipliers must change reference logits"
+        );
+
+        let (_logits, calib) = calibrate_llama_smooth_fp32(&model, &tokens, None, 0.0, 8).unwrap();
+        let opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            prefill_batch: 32,
+            ..Default::default()
+        };
+        let (pack, _) = compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib)).unwrap();
+        let rep = verify_llama_mxqpack(&model, &pack, &tokens).unwrap();
+        assert!(
+            rep.mean_logit_cosine > 0.999,
+            "Granite verify cosine too low: {:.6}",
+            rep.mean_logit_cosine
+        );
+        let eval = eval_llm_mxqpack_chunks(&model, &pack, &[&tokens]).unwrap();
+        assert!(
+            eval.mean_kl_div < 0.01,
+            "Granite eval KL too high: {:.6}",
+            eval.mean_kl_div
+        );
     }
 }
