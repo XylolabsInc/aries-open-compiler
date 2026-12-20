@@ -19,8 +19,6 @@
 
 <p align="center"><b>Rust ONNX-to-MXQ compiler (<code>mxcc</code>) for Mobilint ARIES (MLA100) NPUs</b></p>
 
-<p align="center"><a href="docs/README.md">Docs</a> · <a href="docs/isa.md">ISA</a> · <a href="docs/simulator.md">Simulator</a> · <a href="docs/quantization.md">Quantization</a> · <a href="docs/llm-and-validation.md">LLM &amp; silicon</a> · <a href="docs/gemma4.md">Gemma 4</a> · <a href="FORMAT.md">FORMAT.md</a></p>
-
 Compiles ONNX models and Hugging Face LLMs to `.MXQ` v7/v8 containers and `.mxqpack` bundles for Mobilint ARIES (MLA100 / `aries-rb`) NPUs in Rust with no vendor compiler binaries. Outputs run on [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver).
 
 Install the prebuilt Linux `x86_64` binary in one command (no Rust toolchain needed):
