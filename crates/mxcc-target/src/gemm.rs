@@ -4,7 +4,8 @@
 //! ARIES MLA100 native GEMM `.mxq` compiler (`Y = X @ W^T + b`).
 //!
 //! Supports arbitrary `(M, K, N)` in **W2xA8** (`0x8000`), **W4xA8** (`OC_pair_B32`), and
-//! **W8xA8** (INT8) across `Single` (1 core), `Global4` (1-doorbell 4-core Cluster-0 gang-dispatch),
+//! **W8xA8** (INT8), plus **W6 planes** (a W4 and a W2 plane concatenated along `K`, one
+//! accumulator, A16 input `[4q ; q]`), across `Single` (1 core), `Global4` (1-doorbell 4-core Cluster-0 gang-dispatch),
 //! and `Global8` (2-doorbell 8-core dual-cluster gang-dispatch) while keeping IMEM compact
 //! (`< 6 KiB` even for `102400 x 4096` `lm_head`) via hardware `BR_6b` ping-pong loops over
 //! `<= 128`-OC-tile `0xFF44` Param SRAM chunks (`<= 64 KiB`) and `<= 32`-K-tile Weight SRAM
@@ -26,7 +27,8 @@ use mxcc_quant::{
     ARIES_O16_HEADROOM_LOG2_MAX, ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_SHIFT_OFFSET, align_up,
     check_o8_param_tile, check_o16_param_tile, encode_post_mac_params,
     encode_post_mac_params_per_channel, pack_weights_aries_int2_with_interleave,
-    pack_weights_aries_int4_with_interleave, pack_weights_aries_int8, widen_o16_param_tile,
+    pack_weights_aries_int4_with_interleave, pack_weights_aries_int8,
+    pack_weights_aries_w6_with_interleave, widen_o16_param_tile,
 };
 
 use crate::{CoreMode, SimOp, SimOpKind, SimPlan, TargetError};
@@ -157,6 +159,134 @@ fn gemm_weight_mode(bits: u8, knobs: AriesGemmIsaKnobs) -> (u32, u32, u32) {
     }
 }
 
+/// One K-chunk of a GEMM: `tiles` 64-input tiles whose weights are packed at `bits` (`2`, `4` or
+/// `8`). Every `MAC_EXEC` of the chunk selects that width in its own `regs[6]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KChunk {
+    tiles: u32,
+    bits: u8,
+}
+
+/// Weight K-planes `(tiles, bits)` of a GEMM whose MAC sees `mac_k_tiles` input tiles. A W6
+/// projection (`bits == 6`) is the K-concatenation of a W4 plane (the high part `h`) and a W2
+/// plane (the low part `l`) of `mac_k_tiles / 2` tiles each; every other width is one plane.
+fn weight_planes(bits: u8, mac_k_tiles: u32) -> Vec<(u32, u8)> {
+    if bits == 6 {
+        let half = mac_k_tiles / 2;
+        vec![(half, 4), (half, 2)]
+    } else {
+        vec![(mac_k_tiles, bits)]
+    }
+}
+
+/// Split every weight plane into `<= super_lim`-tile chunks. Chunks never straddle a plane
+/// boundary, so each chunk is one packed super-tile of a single width.
+fn m1_k_chunks(bits: u8, mac_k_tiles: u32, super_lim: u32) -> Vec<KChunk> {
+    let mut out = Vec::new();
+    for (tiles, plane_bits) in weight_planes(bits, mac_k_tiles) {
+        let mut rem = tiles;
+        while rem > 0 {
+            let take = rem.min(super_lim);
+            out.push(KChunk {
+                tiles: take,
+                bits: plane_bits,
+            });
+            rem -= take;
+        }
+    }
+    out
+}
+
+/// Packed `@WEG` bytes per 64x64 logical weight tile (`3,072` for W6: a W4 and a W2 tile).
+#[inline]
+const fn packed_tile_bytes(bits: u8) -> usize {
+    match bits {
+        2 => 1024,
+        4 => 2048,
+        6 => 3072,
+        _ => 4096,
+    }
+}
+
+/// Padded `K` the MAC accumulates over: `2K` for W6 (`[H | L]` against `[4q ; q]`), else `K`.
+#[inline]
+const fn mac_k_pad(bits: u8, k_pad: usize) -> usize {
+    if bits == 6 { 2 * k_pad } else { k_pad }
+}
+
+/// Pack `[N, K]` codes for `bits` (`2`, `4`, `6` or `8`) into the native `@WEG` layout.
+fn pack_spec_weights(spec: &AriesGemmSpec<'_>, bank_interleaved: bool) -> Vec<u8> {
+    match spec.bits {
+        2 => pack_weights_aries_int2_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        4 => pack_weights_aries_int4_with_interleave(
+            spec.w_q,
+            spec.n,
+            spec.k,
+            1,
+            1,
+            bank_interleaved,
+        ),
+        6 => pack_weights_aries_w6_with_interleave(spec.w_q, spec.n, spec.k, bank_interleaved),
+        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
+    }
+}
+
+/// Check the W6-plane constraints of a spec (no-op for other widths): 16-bit input activations,
+/// `K` a multiple of 128 (an even number of 64-input tiles per plane, so every K-chunk but the
+/// last has an even tile count and the activation parity layout matches the chunk list), and
+/// codes inside `[-34, 29]`.
+fn validate_w6_spec(spec: &AriesGemmSpec<'_>) -> crate::Result<()> {
+    if spec.bits != 6 {
+        return Ok(());
+    }
+    let err = |message: String| TargetError::Lowering {
+        node: spec.name.to_string(),
+        message,
+    };
+    if !spec.knobs.in_is_16() {
+        return Err(err(
+            "W6 planes need 16-bit input activations (the second plane reads 4q, |q| <= 8159)"
+                .to_string(),
+        ));
+    }
+    if !spec.k.is_multiple_of(128) {
+        return Err(err(format!(
+            "W6 planes need K to be a multiple of 128 (an even number of 64-input tiles), got K={} ({} tiles)",
+            spec.k,
+            spec.k.div_ceil(64)
+        )));
+    }
+    if let Some(&c) = spec
+        .w_q
+        .iter()
+        .find(|&&c| !(mxcc_quant::ARIES_W6_QMIN..=mxcc_quant::ARIES_W6_QMAX).contains(&c))
+    {
+        return Err(err(format!(
+            "W6 weight code {c} outside [{}, {}]",
+            mxcc_quant::ARIES_W6_QMIN,
+            mxcc_quant::ARIES_W6_QMAX
+        )));
+    }
+    Ok(())
+}
+
+/// `@MMA.mxcc_sim.w6_planes_v1` record of a W6 projection: the logical `K` (the MAC sees `2K`),
+/// the W4-plane factor and the A16 input code limit the host must apply.
+fn w6_planes_meta(k: usize) -> serde_json::Value {
+    serde_json::json!({
+        "k": k,
+        "factor": mxcc_quant::ARIES_W6_PLANE_FACTOR,
+        "a16_code_max": mxcc_quant::ARIES_W6_A16_CODE_MAX,
+    })
+}
+
 /// Specification for compiling one Linear/GEMM projection `Y[M, N] = X[M, K] @ W[N, K]^T + b[N]`
 /// into a standalone ARIES MLA100 `.mxq` subgraph.
 pub struct AriesGemmSpec<'a> {
@@ -167,9 +297,11 @@ pub struct AriesGemmSpec<'a> {
     pub k: usize,
     /// Output feature dimension `N`.
     pub n: usize,
-    /// Weight bitwidth: `2` (W2xA8), `4` (W4xA8 `OC_pair_B32`), or `8` (W8xA8 INT8).
+    /// Weight bitwidth: `2` (W2xA8), `4` (W4xA8 `OC_pair_B32`), `6` (W6 planes: a W4 and a W2
+    /// plane concatenated along `K`, A16 input only), or `8` (W8xA8 INT8).
     pub bits: u8,
-    /// Quantized weights `[N, K]` row-major (`[-2, 1]` for W2, `[-8, 7]` for W4, `[-127, 127]` for W8).
+    /// Quantized weights `[N, K]` row-major (`[-2, 1]` for W2, `[-8, 7]` for W4, `[-34, 29]` for
+    /// W6, `[-127, 127]` for W8).
     pub w_q: &'a [i8],
     /// Per-output-channel weight scales `[N]`.
     pub w_scales: &'a [f32],
@@ -346,11 +478,7 @@ pub fn packed_weight_bank_budget(
 ) -> (u64, u64, CoreMode) {
     let oc_tiles = align_up(oc.max(1), 64) / 64;
     let k_tiles = align_up(ic.max(1), 64) / 64;
-    let tile_bytes: u64 = match bits {
-        2 => 1024,
-        4 => 2048,
-        _ => 4096,
-    };
+    let tile_bytes = packed_tile_bytes(bits) as u64;
     let oc_tile_bytes = (k_tiles as u64).saturating_mul(tile_bytes);
     let total_packed = (oc_tiles as u64).saturating_mul(oc_tile_bytes);
     let effective_mode = match requested_mode {
@@ -391,11 +519,7 @@ pub fn packed_resident_bank_budget(
 ) -> (u64, u64, CoreMode) {
     let oc_tiles = align_up(oc.max(1), 64) / 64;
     let k_tiles = align_up(ic.max(1), 64) / 64;
-    let tile_bytes: u64 = match bits {
-        2 => 1024,
-        4 => 2048,
-        _ => 4096,
-    };
+    let tile_bytes = packed_tile_bytes(bits) as u64;
     let oc_tile_bytes = (k_tiles as u64).saturating_mul(tile_bytes);
     let effective_mode = match requested_mode {
         CoreMode::Global8 if oc_tiles >= 8 => CoreMode::Global8,
@@ -443,20 +567,29 @@ pub fn packed_resident_bank_budget(
     let in_tile_bytes = knobs.in_tile_bytes();
     let mut total_inst_bytes = 0u64;
     let k_tiles_u32 = (k_tiles as u32).max(1);
+    let mac_k_tiles_u32 = (mac_k_pad(bits, k_tiles) as u32).max(1);
     let mut variant_chunk_counts: Vec<(u64, u64)> = Vec::with_capacity(1 + prefill_rows.len());
     variant_chunk_counts.push((
-        k_tiles.div_ceil(PACKED_WEIGHT_SUPER_TILE_K as usize).max(1) as u64,
+        if bits == 6 {
+            m1_k_chunks(bits, mac_k_tiles_u32, PACKED_WEIGHT_SUPER_TILE_K).len() as u64
+        } else {
+            k_tiles.div_ceil(PACKED_WEIGHT_SUPER_TILE_K as usize).max(1) as u64
+        },
         0,
     ));
     for &m in prefill_rows {
         if m > 1 {
             let m_u32 = (m as u32).min(u32::from(u16::MAX));
             let chunks = build_batched_k_chunks(
-                k_tiles_u32,
+                if bits == 6 {
+                    mac_k_tiles_u32
+                } else {
+                    k_tiles_u32
+                },
                 m_u32,
                 in_tile_bytes,
-                tile_bytes as u32,
-                knobs.max_k_tiles_per_super_chunk,
+                bits,
+                knobs,
             );
             let combined = chunks.iter().filter(|c| c.parity_pass.is_none()).count() as u64;
             let single_parity = chunks.iter().filter(|c| c.parity_pass.is_some()).count() as u64;
@@ -959,8 +1092,7 @@ fn emit_one_oc_tile_step(
     w_addr: u64,
     out_addr: u64,
     k_tiles: u32,
-    k_chunks: &[u32],
-    bits: u8,
+    k_chunks: &[KChunk],
     knobs: AriesGemmIsaKnobs,
     bank_parity: u8, // 0 -> Bank 0A; 1 -> Bank 0B
     is_first_global: bool,
@@ -968,7 +1100,6 @@ fn emit_one_oc_tile_step(
     is_last_global: bool,
     is_global: bool,
 ) {
-    let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(bits, knobs);
     let in_is_16 = knobs.in_is_16();
     let in_tile_bytes = knobs.in_tile_bytes();
     let out_tile_bytes = knobs.out_tile_bytes();
@@ -996,9 +1127,12 @@ fn emit_one_oc_tile_step(
     let mut k_acc_start = 0u32;
     let mut act_half_off = 0u32;
 
-    for (ci, &chunk_tiles) in k_chunks.iter().enumerate() {
+    for (ci, &chunk) in k_chunks.iter().enumerate() {
         let is_first_chunk = ci == 0;
         let is_last_chunk = ci + 1 == k_chunks.len();
+        let chunk_tiles = chunk.tiles;
+        // Each chunk carries its own weight width (a W6 GEMM runs W4 chunks, then W2 chunks).
+        let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(chunk.bits, knobs);
         let even_tiles = chunk_tiles.div_ceil(2);
         let odd_tiles = chunk_tiles - even_tiles;
         let chunk_w_bytes = chunk_tiles * tile_bytes;
@@ -1314,15 +1448,10 @@ fn emit_general_gemm_m1_body(
         SRAM_ACT_1B
     };
 
-    // Partition K-tiles into <= 32-tile super-chunks (exact match to pack.rs 2048-IC super-tiles)
+    // Partition K-tiles into <= 32-tile super-chunks (exact match to pack.rs 2048-IC super-tiles),
+    // per weight plane: a W6 GEMM (`k_pad` = 2K) chunks its W4 plane, then its W2 plane.
     let super_lim = knobs.max_k_tiles_per_super_chunk.max(2) as u32;
-    let mut k_chunks = Vec::new();
-    let mut rem_k = k_tiles;
-    while rem_k > 0 {
-        let take = rem_k.min(super_lim);
-        k_chunks.push(take);
-        rem_k -= take;
-    }
+    let k_chunks = m1_k_chunks(bits, k_tiles, super_lim);
 
     // 1. Load all even K-tiles into ActSRAM Bank A and all odd K-tiles into Bank B
     insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
@@ -1538,7 +1667,7 @@ fn emit_general_gemm_m1_body(
         if cur == 0 {
             let is_last = oc_tiles == 1;
             emit_one_oc_tile_step(
-                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 0, true, false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, knobs, 0, true, false,
                 is_last, is_global,
             );
             cur += 1;
@@ -1551,7 +1680,6 @@ fn emit_general_gemm_m1_body(
                 out_addr,
                 k_tiles,
                 &k_chunks,
-                bits,
                 knobs,
                 (cur % 2) as u8,
                 false,
@@ -1566,7 +1694,7 @@ fn emit_general_gemm_m1_body(
         let loop_end_raw = chunk_end - reserve_last;
         if cur < loop_end_raw && (cur % 2 == 1) {
             emit_one_oc_tile_step(
-                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 1, false, false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, knobs, 1, false, false,
                 false, is_global,
             );
             cur += 1;
@@ -1578,11 +1706,11 @@ fn emit_general_gemm_m1_body(
             insts.push(Instruction::movi(45, pair_target));
             let loop_pc = (insts.len() * 8) as u32;
             emit_one_oc_tile_step(
-                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 0, false, false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, knobs, 0, false, false,
                 false, is_global,
             );
             emit_one_oc_tile_step(
-                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, bits, knobs, 1, false, false,
+                insts, patches, w_addr, out_addr, k_tiles, &k_chunks, knobs, 1, false, false,
                 false, is_global,
             );
             insts.push(Instruction::branch_lt(5, 45, loop_pc));
@@ -1598,7 +1726,6 @@ fn emit_general_gemm_m1_body(
                 out_addr,
                 k_tiles,
                 &k_chunks,
-                bits,
                 knobs,
                 (cur % 2) as u8,
                 false,
@@ -1851,14 +1978,15 @@ fn emit_single_tile_stream(
 
 /// Compile one quantized Linear/GEMM projection into a validated, self-contained ARIES `.mxq`.
 ///
-/// Supports `bits = 2` (`W2xA8`), `4` (`W4xA8`), and `8` (`W8xA8`), and `CoreMode::Single`,
+/// Supports `bits = 2` (`W2xA8`), `4` (`W4xA8`), `6` (W6 planes, A16 input), and `8` (`W8xA8`),
+/// and `CoreMode::Single`,
 /// `CoreMode::Global4` (1-doorbell 4-core Cluster-0 gang-dispatch when `M == 1 && n_pad >= 256`),
 /// and `CoreMode::Global8` (2-doorbell 8-core dual-cluster gang-dispatch when `M == 1 && n_pad >= 512`).
 pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
-    if !matches!(spec.bits, 2 | 4 | 8) {
+    if !matches!(spec.bits, 2 | 4 | 6 | 8) {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
-            message: format!("unsupported bits {} (expected 2, 4, or 8)", spec.bits),
+            message: format!("unsupported bits {} (expected 2, 4, 6, or 8)", spec.bits),
         });
     }
     if !matches!(spec.knobs.in_act_bits, 8 | 16) || !matches!(spec.knobs.out_act_bits, 8 | 16) {
@@ -1903,8 +2031,11 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             message: "weight or scale buffer length mismatch".to_string(),
         });
     }
+    validate_w6_spec(spec)?;
 
     let k_pad = align_up(spec.k, 64);
+    // The MAC (and the `@IPT` input) sees `2K` for W6 planes: `[H | L]` against `[4q ; q]`.
+    let mac_k = mac_k_pad(spec.bits, k_pad);
     let n_pad = align_up(spec.n, 64);
     let oc_tiles = n_pad / 64;
     let k_tiles = k_pad / 64;
@@ -1917,25 +2048,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     };
     let is_single_tile = effective_mode == CoreMode::Single && spec.k <= 64 && spec.n <= 64;
 
-    let w_packed = match spec.bits {
-        2 => pack_weights_aries_int2_with_interleave(
-            spec.w_q,
-            spec.n,
-            spec.k,
-            1,
-            1,
-            bank_interleaved,
-        ),
-        4 => pack_weights_aries_int4_with_interleave(
-            spec.w_q,
-            spec.n,
-            spec.k,
-            1,
-            1,
-            bank_interleaved,
-        ),
-        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
-    };
+    let w_packed = pack_spec_weights(spec, bank_interleaved);
 
     let bias_vec: Vec<f32> = match spec.bias {
         Some(b) => b.to_vec(),
@@ -1989,9 +2102,9 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
     let in_elem_bytes = usize::from(spec.knobs.in_act_bits / 8);
     let out_elem_bytes = usize::from(spec.knobs.out_act_bits / 8);
     let mut arena = GemmArena::new();
-    let in_addr = arena.alloc(spec.m * k_pad * in_elem_bytes, 4096, 1, spec.name)?;
+    let in_addr = arena.alloc(spec.m * mac_k * in_elem_bytes, 4096, 1, spec.name)?;
     let out_addr = arena.alloc(spec.m * n_pad * out_elem_bytes, 4096, 2, spec.name)?;
-    let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
+    let tile_bytes = packed_tile_bytes(spec.bits);
 
     let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
         CoreMode::Single => {
@@ -2006,7 +2119,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             let is_global8 = effective_mode == CoreMode::Global8;
             let n_clusters = if is_global8 { 2usize } else { 1usize };
             let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
-            let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+            let oc_tile_bytes = k_tiles * tile_bytes;
             let mut w_addrs = [0u64; 4];
             let mut w_blobs = Vec::with_capacity(4);
             for (b, slot_addr) in w_addrs.iter_mut().enumerate() {
@@ -2050,7 +2163,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                     )
                 } else {
                     emit_general_gemm_m1_stream(
-                        in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, spec.bits, spec.knobs,
+                        in_addr, out_addr, w_addr, p_addr, mac_k, n_pad, spec.bits, spec.knobs,
                     )
                 };
                 let isa_bytes = encode_stream(&insts);
@@ -2096,7 +2209,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                 let isa_slot: u32 = mode_mask;
                 let boot_slot: u32 = 0x10 | mode_mask;
                 let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
-                let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+                let oc_tile_bytes = k_tiles * tile_bytes;
                 let mut entries = Vec::with_capacity(n_clusters * 6);
                 let mut core_cfgs = Vec::with_capacity(n_clusters * 5);
 
@@ -2138,7 +2251,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                             out_byte_off,
                             w_byte_off,
                             p_byte_off,
-                            k_pad,
+                            mac_k,
                             tile_count,
                             spec.bits,
                             spec.knobs,
@@ -2282,8 +2395,9 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         TailSection::V7Rlc(rlc_groups)
     };
 
-    let in_hwc = [spec.m as u32, 1, spec.k as u32];
-    let in_hwc_pad = [spec.m as u32, 1, (k_pad * in_elem_bytes) as u32];
+    let in_k = if spec.bits == 6 { 2 * spec.k } else { spec.k };
+    let in_hwc = [spec.m as u32, 1, in_k as u32];
+    let in_hwc_pad = [spec.m as u32, 1, (mac_k * in_elem_bytes) as u32];
     let out_hwc = [spec.m as u32, 1, spec.n as u32];
     let out_hwc_pad = [spec.m as u32, 1, (n_pad * out_elem_bytes) as u32];
     let in_map_len = if spec.knobs.in_is_16() {
@@ -2396,6 +2510,13 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
         }],
     };
 
+    let mut sim_val = serde_json::to_value(&sim_plan).unwrap_or(serde_json::Value::Null);
+    if spec.bits == 6
+        && let Some(obj) = sim_val.as_object_mut()
+    {
+        obj.insert("w6_planes_v1".to_string(), w6_planes_meta(spec.k));
+    }
+
     let mma_json = serde_json::json!({
         // Populate non-null recurrentStates and srcShapeMap for MXQv7 metadata readers while
         // preserving the native mxcc-llm source tag (not claiming ONNX origin).
@@ -2429,7 +2550,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
             "outputList": ["output"],
             "removeActList": [],
         },
-        "mxcc_sim": sim_plan,
+        "mxcc_sim": sim_val,
     });
 
     let mut file = MxqFile {
@@ -2820,6 +2941,8 @@ pub fn pack_batched_activations_parity_chunk_row(
 #[derive(Clone, Copy, Debug)]
 struct BatchedKChunk {
     chunk_tiles: u32,
+    /// Weight width of this chunk's plane (`2`, `4` or `8`; a W6 GEMM has W4 then W2 chunks).
+    bits: u8,
     even_tiles: u32,
     odd_tiles: u32,
     /// `None` = combined even+odd 32-tile block; `Some(0)` = even-only sub-pass; `Some(1)` = odd-only sub-pass.
@@ -2832,17 +2955,42 @@ struct BatchedKChunk {
     advance_w_bytes: u32,
 }
 
+/// Build the batched K-chunk list for a GEMM whose MAC sees `k_tiles` input tiles. Each weight
+/// plane ([`weight_planes`]: one for W2/W4/W8, a W4 then a W2 plane for W6) is chunked on its own
+/// fixed 32-tile packed super-tiles, so no chunk straddles a plane boundary.
 fn build_batched_k_chunks(
     k_tiles: u32,
     m_rows: u32,
     in_tile_bytes: u32,
-    tile_bytes: u32,
-    _max_k_tiles_per_super_chunk: usize,
+    bits: u8,
+    knobs: AriesGemmIsaKnobs,
 ) -> Vec<BatchedKChunk> {
+    let mut chunks = Vec::new();
+    for (plane_tiles, plane_bits) in weight_planes(bits, k_tiles) {
+        let (tile_bytes, _, _) = gemm_weight_mode(plane_bits, knobs);
+        push_batched_plane_chunks(
+            &mut chunks,
+            plane_tiles,
+            plane_bits,
+            m_rows,
+            in_tile_bytes,
+            tile_bytes,
+        );
+    }
+    chunks
+}
+
+fn push_batched_plane_chunks(
+    chunks: &mut Vec<BatchedKChunk>,
+    k_tiles: u32,
+    bits: u8,
+    m_rows: u32,
+    in_tile_bytes: u32,
+    tile_bytes: u32,
+) {
     let pack_lim = PACKED_WEIGHT_SUPER_TILE_K;
     let row_tile = m_rows.saturating_mul(in_tile_bytes).max(1);
     let max_per_parity = (MAX_ACTSRAM_SLOT_BYTES / row_tile).max(1);
-    let mut chunks = Vec::new();
     let mut pack_base = 0u32;
     while pack_base < k_tiles {
         let pack_len = (k_tiles - pack_base).min(pack_lim);
@@ -2851,6 +2999,7 @@ fn build_batched_k_chunks(
         if pack_even <= max_per_parity {
             chunks.push(BatchedKChunk {
                 chunk_tiles: pack_len,
+                bits,
                 even_tiles: pack_even,
                 odd_tiles: pack_odd,
                 parity_pass: None,
@@ -2868,6 +3017,7 @@ fn build_batched_k_chunks(
                 let is_last_block_sub = pack_odd == 0 && (off + take == pack_even);
                 chunks.push(BatchedKChunk {
                     chunk_tiles: take,
+                    bits,
                     even_tiles: take,
                     odd_tiles: 0,
                     parity_pass: Some(0),
@@ -2889,6 +3039,7 @@ fn build_batched_k_chunks(
                     let is_last_block_sub = odd_off + take == pack_odd;
                     chunks.push(BatchedKChunk {
                         chunk_tiles: take,
+                        bits,
                         even_tiles: 0,
                         odd_tiles: take,
                         parity_pass: Some(1),
@@ -2905,7 +3056,6 @@ fn build_batched_k_chunks(
         }
         pack_base += pack_len;
     }
-    chunks
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2920,7 +3070,6 @@ fn emit_one_oc_tile_step_batched(
     k_chunks: &[BatchedKChunk],
     even_total_bytes: u32,
     act_reload_per_chunk: bool,
-    bits: u8,
     knobs: AriesGemmIsaKnobs,
     bank_parity: u8,
     is_first_global: bool,
@@ -2928,7 +3077,6 @@ fn emit_one_oc_tile_step_batched(
     is_last_global: bool,
     is_global: bool,
 ) {
-    let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(bits, knobs);
     let in_is_16 = knobs.in_is_16();
     let in_tile_bytes = knobs.in_tile_bytes();
     let out_tile_bytes = knobs.out_tile_bytes();
@@ -2964,6 +3112,8 @@ fn emit_one_oc_tile_step_batched(
         let is_first_chunk = ci == 0;
         let is_last_chunk = ci + 1 == k_chunks.len();
         let chunk_tiles = chunk.chunk_tiles;
+        // Each chunk carries its own weight width (a W6 GEMM runs W4 chunks, then W2 chunks).
+        let (tile_bytes, reg6_shift, reg6_flag) = gemm_weight_mode(chunk.bits, knobs);
 
         let w_bank_idx = if k_chunks.len().is_multiple_of(2) {
             ci % 2
@@ -3511,14 +3661,7 @@ fn emit_general_gemm_batched_body(
         SRAM_ACT_1B
     };
 
-    let (tile_bytes, _, _) = gemm_weight_mode(bits, knobs);
-    let k_chunks = build_batched_k_chunks(
-        k_tiles,
-        m_rows,
-        in_tile_bytes,
-        tile_bytes,
-        knobs.max_k_tiles_per_super_chunk,
-    );
+    let k_chunks = build_batched_k_chunks(k_tiles, m_rows, in_tile_bytes, bits, knobs);
 
     let even_total_bytes = m_rows * total_even_k * in_tile_bytes;
     let act_reload_per_chunk = even_total_bytes > MAX_ACTSRAM_SLOT_BYTES;
@@ -3890,7 +4033,6 @@ fn emit_general_gemm_batched_body(
                 &k_chunks,
                 even_total_bytes,
                 act_reload_per_chunk,
-                bits,
                 knobs,
                 0,
                 true,
@@ -3912,7 +4054,6 @@ fn emit_general_gemm_batched_body(
                 &k_chunks,
                 even_total_bytes,
                 act_reload_per_chunk,
-                bits,
                 knobs,
                 (cur % 2) as u8,
                 false,
@@ -3937,7 +4078,6 @@ fn emit_general_gemm_batched_body(
                 &k_chunks,
                 even_total_bytes,
                 act_reload_per_chunk,
-                bits,
                 knobs,
                 1,
                 false,
@@ -3964,7 +4104,6 @@ fn emit_general_gemm_batched_body(
                 &k_chunks,
                 even_total_bytes,
                 act_reload_per_chunk,
-                bits,
                 knobs,
                 0,
                 false,
@@ -3983,7 +4122,6 @@ fn emit_general_gemm_batched_body(
                 &k_chunks,
                 even_total_bytes,
                 act_reload_per_chunk,
-                bits,
                 knobs,
                 1,
                 false,
@@ -4008,7 +4146,6 @@ fn emit_general_gemm_batched_body(
                 &k_chunks,
                 even_total_bytes,
                 act_reload_per_chunk,
-                bits,
                 knobs,
                 (cur % 2) as u8,
                 false,
@@ -4250,11 +4387,11 @@ pub fn compile_aries_gemm_batched(
     spec: &AriesGemmSpec<'_>,
     batched: &BatchedGemmKnobs,
 ) -> crate::Result<MxqFile> {
-    if !matches!(spec.bits, 2 | 4 | 8) {
+    if !matches!(spec.bits, 2 | 4 | 6 | 8) {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
             message: format!(
-                "unsupported weight bits {} (expected 2, 4, or 8)",
+                "unsupported weight bits {} (expected 2, 4, 6, or 8)",
                 spec.bits
             ),
         });
@@ -4292,14 +4429,26 @@ pub fn compile_aries_gemm_batched(
             message: "weight or scale buffer length mismatch".to_string(),
         });
     }
+    validate_w6_spec(spec)?;
+    if spec.bits == 6 && batched.act_layout != BatchedActLayout::PlanarTileMajor {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "W6 planes support only the PlanarTileMajor batched input layout (got {:?})",
+                batched.act_layout
+            ),
+        });
+    }
 
     let k_pad = align_up(spec.k, 64);
+    // The MAC (and the `@IPT` input) sees `2K` for W6 planes: `[H | L]` against `[4q ; q]`.
+    let mac_k = mac_k_pad(spec.bits, k_pad);
     let n_pad = align_up(spec.n, 64);
     let oc_tiles = n_pad / 64;
     let k_tiles = k_pad / 64;
     let bank_interleaved = k_pad >= 128;
     let (batched_in_bytes, batched_out_bytes) =
-        validate_batched_m_rows(spec.name, spec.m, k_pad, n_pad, spec.knobs)?;
+        validate_batched_m_rows(spec.name, spec.m, mac_k, n_pad, spec.knobs)?;
 
     let effective_mode = match spec.core_mode {
         CoreMode::Global8 if oc_tiles >= 8 => CoreMode::Global8,
@@ -4320,25 +4469,7 @@ pub fn compile_aries_gemm_batched(
         }
     }
 
-    let w_packed = match spec.bits {
-        2 => pack_weights_aries_int2_with_interleave(
-            spec.w_q,
-            spec.n,
-            spec.k,
-            1,
-            1,
-            bank_interleaved,
-        ),
-        4 => pack_weights_aries_int4_with_interleave(
-            spec.w_q,
-            spec.n,
-            spec.k,
-            1,
-            1,
-            bank_interleaved,
-        ),
-        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
-    };
+    let w_packed = pack_spec_weights(spec, bank_interleaved);
 
     let (mut p_bytes, base_shift) = if let Some(ref raw_p) = batched.raw_params_override {
         if raw_p.len() < oc_tiles * 512 {
@@ -4404,7 +4535,7 @@ pub fn compile_aries_gemm_batched(
     let mut arena = GemmArena::new();
     let in_addr = arena.alloc(batched_in_bytes, 4096, 1, spec.name)?;
     let out_addr = arena.alloc(batched_out_bytes, 4096, 2, spec.name)?;
-    let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
+    let tile_bytes = packed_tile_bytes(spec.bits);
 
     let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
         CoreMode::Single => {
@@ -4416,7 +4547,7 @@ pub fn compile_aries_gemm_batched(
             let is_global8 = effective_mode == CoreMode::Global8;
             let n_clusters = if is_global8 { 2usize } else { 1usize };
             let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
-            let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+            let oc_tile_bytes = k_tiles * tile_bytes;
             let mut w_addrs = [0u64; 4];
             let mut w_blobs = Vec::with_capacity(4);
             for (b, slot_addr) in w_addrs.iter_mut().enumerate() {
@@ -4474,7 +4605,7 @@ pub fn compile_aries_gemm_batched(
                         0,
                         0,
                         spec.m as u32,
-                        k_pad,
+                        mac_k,
                         n_pad,
                         oc_tiles,
                         spec.bits,
@@ -4528,7 +4659,7 @@ pub fn compile_aries_gemm_batched(
                 let isa_slot: u32 = mode_mask;
                 let boot_slot: u32 = 0x10 | mode_mask;
                 let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
-                let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+                let oc_tile_bytes = k_tiles * tile_bytes;
                 let mut entries = Vec::with_capacity(n_clusters * 6);
                 let mut core_cfgs = Vec::with_capacity(n_clusters * 5);
 
@@ -4571,7 +4702,7 @@ pub fn compile_aries_gemm_batched(
                             w_byte_off,
                             p_byte_off,
                             spec.m as u32,
-                            k_pad,
+                            mac_k,
                             n_pad,
                             tile_count,
                             spec.bits,
@@ -4716,8 +4847,9 @@ pub fn compile_aries_gemm_batched(
         TailSection::V7Rlc(rlc_groups)
     };
 
-    let in_hwc = [spec.m as u32, 1, spec.k as u32];
-    let in_hwc_pad = [spec.m as u32, 1, (k_pad * in_elem_bytes) as u32];
+    let in_k = if spec.bits == 6 { 2 * spec.k } else { spec.k };
+    let in_hwc = [spec.m as u32, 1, in_k as u32];
+    let in_hwc_pad = [spec.m as u32, 1, (mac_k * in_elem_bytes) as u32];
     let out_hwc = [spec.m as u32, 1, spec.n as u32];
     let out_hwc_pad = [spec.m as u32, 1, (n_pad * out_elem_bytes) as u32];
     let planar_in = spec.m > 1 && batched.act_layout != BatchedActLayout::RowMajor;
@@ -4832,6 +4964,13 @@ pub fn compile_aries_gemm_batched(
         }],
     };
 
+    let mut sim_val = serde_json::to_value(&sim_plan).unwrap_or(serde_json::Value::Null);
+    if spec.bits == 6
+        && let Some(obj) = sim_val.as_object_mut()
+    {
+        obj.insert("w6_planes_v1".to_string(), w6_planes_meta(spec.k));
+    }
+
     let mma_json = serde_json::json!({
         "info": {
             "infTypeMap": { "sg1": "Deeplearning" },
@@ -4866,7 +5005,7 @@ pub fn compile_aries_gemm_batched(
             "outputList": ["output"],
             "removeActList": [],
         },
-        "mxcc_sim": sim_plan,
+        "mxcc_sim": sim_val,
     });
 
     let mut file = MxqFile {
@@ -4983,7 +5122,7 @@ pub fn compile_aries_gemm_variants(
     }
     let max_m = *prefill_rows.last().unwrap();
 
-    if spec.k == 0 || spec.n == 0 || !matches!(spec.bits, 2 | 4 | 8) {
+    if spec.k == 0 || spec.n == 0 || !matches!(spec.bits, 2 | 4 | 6 | 8) {
         return Err(TargetError::Lowering {
             node: spec.name.to_string(),
             message: format!(
@@ -5026,15 +5165,27 @@ pub fn compile_aries_gemm_variants(
         });
     }
     validate_k_super_chunk_limit(spec.name, spec.knobs.max_k_tiles_per_super_chunk)?;
+    validate_w6_spec(spec)?;
+    if spec.bits == 6 && batched.act_layout != BatchedActLayout::PlanarTileMajor {
+        return Err(TargetError::Lowering {
+            node: spec.name.to_string(),
+            message: format!(
+                "W6 planes support only the PlanarTileMajor batched input layout (got {:?})",
+                batched.act_layout
+            ),
+        });
+    }
 
     let k_pad = align_up(spec.k, 64);
+    // The MAC (and the `@IPT` input) sees `2K` for W6 planes: `[H | L]` against `[4q ; q]`.
+    let mac_k = mac_k_pad(spec.bits, k_pad);
     let n_pad = align_up(spec.n, 64);
     let k_tiles = k_pad / 64;
     let oc_tiles = n_pad / 64;
     let mut max_in_bytes = 0usize;
     let mut max_out_bytes = 0usize;
     for &m in prefill_rows {
-        let (ib, ob) = validate_batched_m_rows(spec.name, m, k_pad, n_pad, spec.knobs)?;
+        let (ib, ob) = validate_batched_m_rows(spec.name, m, mac_k, n_pad, spec.knobs)?;
         max_in_bytes = max_in_bytes.max(ib);
         max_out_bytes = max_out_bytes.max(ob);
     }
@@ -5055,25 +5206,7 @@ pub fn compile_aries_gemm_variants(
     let bank_interleaved = !is_single_tile && k_tiles >= 2;
 
     // 1. Pack 0xFF4C weights ONCE (shared across all variants; 0 duplicate bytes).
-    let w_packed = match spec.bits {
-        2 => pack_weights_aries_int2_with_interleave(
-            spec.w_q,
-            spec.n,
-            spec.k,
-            1,
-            1,
-            bank_interleaved,
-        ),
-        4 => pack_weights_aries_int4_with_interleave(
-            spec.w_q,
-            spec.n,
-            spec.k,
-            1,
-            1,
-            bank_interleaved,
-        ),
-        _ => pack_weights_aries_int8(spec.w_q, spec.n, spec.k, 1, 1, bank_interleaved),
-    };
+    let w_packed = pack_spec_weights(spec, bank_interleaved);
 
     // 2. Encode 0xFF44 post-MAC parameters ONCE (shared across all variants).
     let bias_vec = vec![0.0f32; spec.n];
@@ -5115,7 +5248,7 @@ pub fn compile_aries_gemm_variants(
     let mut arena = GemmArena::new();
     let in_addr = arena.alloc(max_in_bytes, 4096, 1, spec.name)?;
     let out_addr = arena.alloc(max_out_bytes, 4096, 2, spec.name)?;
-    let (tile_bytes, _, _) = gemm_weight_mode(spec.bits, spec.knobs);
+    let tile_bytes = packed_tile_bytes(spec.bits);
 
     let (w_blobs_raw, w_bank_addrs, p_addr) = match effective_mode {
         CoreMode::Single => {
@@ -5127,7 +5260,7 @@ pub fn compile_aries_gemm_variants(
             let is_global8 = effective_mode == CoreMode::Global8;
             let n_clusters = if is_global8 { 2usize } else { 1usize };
             let slices = partition_oc_tiles(oc_tiles, n_clusters * 4);
-            let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+            let oc_tile_bytes = k_tiles * tile_bytes;
             let mut w_addrs = [0u64; 4];
             let mut w_blobs = Vec::with_capacity(4);
             for (b, slot_addr) in w_addrs.iter_mut().enumerate() {
@@ -5200,7 +5333,7 @@ pub fn compile_aries_gemm_variants(
                         )
                     } else {
                         emit_general_gemm_m1_stream(
-                            in_addr, out_addr, w_addr, p_addr, k_pad, n_pad, spec.bits, spec.knobs,
+                            in_addr, out_addr, w_addr, p_addr, mac_k, n_pad, spec.bits, spec.knobs,
                         )
                     }
                 } else if is_single_tile {
@@ -5229,7 +5362,7 @@ pub fn compile_aries_gemm_variants(
                         0,
                         0,
                         m_rows as u32,
-                        k_pad,
+                        mac_k,
                         n_pad,
                         oc_tiles,
                         spec.bits,
@@ -5276,7 +5409,7 @@ pub fn compile_aries_gemm_variants(
                 let n_clusters = if var_is_global8 { 2usize } else { 1usize };
                 let mode_mask: u32 = if is_global8 { 0x04 } else { 0x03 };
                 let slices = partition_oc_tiles(oc_tiles, if is_global8 { 8 } else { 4 });
-                let oc_tile_bytes = k_tiles * (tile_bytes as usize);
+                let oc_tile_bytes = k_tiles * tile_bytes;
 
                 for cl in 0..n_clusters {
                     let boot_imem = if cl == 0 {
@@ -5320,7 +5453,7 @@ pub fn compile_aries_gemm_variants(
                                 out_byte_off,
                                 w_byte_off,
                                 p_byte_off,
-                                k_pad,
+                                mac_k,
                                 tile_count,
                                 spec.bits,
                                 spec.knobs,
@@ -5338,7 +5471,7 @@ pub fn compile_aries_gemm_variants(
                                 w_byte_off,
                                 p_byte_off,
                                 m_rows as u32,
-                                k_pad,
+                                mac_k,
                                 n_pad,
                                 tile_count,
                                 spec.bits,
@@ -5503,8 +5636,9 @@ pub fn compile_aries_gemm_variants(
     };
 
     // Decode-compatible [1, 1, K] / [1, 1, N] shared tensor descriptors.
-    let in_hwc = [1u32, 1, spec.k as u32];
-    let in_hwc_pad = [1u32, 1, (k_pad * in_elem_bytes) as u32];
+    let in_k = if spec.bits == 6 { 2 * spec.k } else { spec.k };
+    let in_hwc = [1u32, 1, in_k as u32];
+    let in_hwc_pad = [1u32, 1, (mac_k * in_elem_bytes) as u32];
     let out_hwc = [1u32, 1, spec.n as u32];
     let out_hwc_pad = [1u32, 1, (n_pad * out_elem_bytes) as u32];
     let in_map_len = if spec.knobs.in_is_16() {
@@ -5626,6 +5760,9 @@ pub fn compile_aries_gemm_variants(
                 "variants": meta_variants,
             }),
         );
+        if spec.bits == 6 {
+            obj.insert("w6_planes_v1".to_string(), w6_planes_meta(spec.k));
+        }
     }
 
     let mma_json = serde_json::json!({

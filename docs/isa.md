@@ -156,6 +156,8 @@ Native weight tile size is `64` output channels x `64` input channels (`crates/m
   - High nibble `(byte >> 4) & 0x0F`: odd output channel `2 * c + 1`
 - INT2 (`W2xA8`, `regs[6] = (byte_off << 12) | 0x8000`): Silicon-confirmed bit-exact on single-tile `64 x 64` (`p2_03f` 64/64) and multi-tile `256 x 128` with Bank B0/B1 double-buffering and K-accumulation (`p2_03g` 128/128). Uses `16` bytes per input-channel lane (`1,024` bytes per `64 x 64` tile, 4x smaller than W8). Byte `ii * 16 + c` (`c in 0..16`) packs 4 consecutive output channels `4*c .. 4*c + 3` from LSB to MSB in 2-bit two's complement (`0b00 = 0`, `0b01 = +1`, `0b10 = -2`, `0b11 = -1`).
 
+- W6 planes (compiler construct, no separate width mode): a W4 plane and a W2 plane of one projection run as consecutive K-chunks of one GEMM, each `MAC_EXEC` with its own `regs[6]` width and `regs[3]` accumulation progress over `K' = 2K`, so the accumulator carries across passes of different widths and commits once ([FORMAT_EXT.md](../FORMAT_EXT.md#w6-planes-weight_bits--6)). `AriesVm` decodes each pass's width from its own `MAC_EXEC`; mixed-width programs have not run on silicon yet.
+
 ### `0xFF44` post-MAC parameters (512 B standard and 640 B inline PWL LUT)
 
 Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte stripes (or `640` bytes / 10 lines when inline PWL LUT is enabled; `crates/mxcc-quant/src/pack.rs`, probes `03..11`, `p2_02`):
