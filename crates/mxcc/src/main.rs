@@ -15,17 +15,18 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileGemma4MmOptions, CompileLlmOptions, Gemma4AudioConfig, Gemma4SafetensorsDir,
-    Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, LlamaConfig, LlamaWeightSource,
-    O16Headroom, SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
-    calibrate_llama_smooth_fp32_chunks_rot, check_accuracy, compile_file_with_outputs,
-    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
-    compile_llama_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
-    export_gemma4_layer0_probes, export_layer0_silicon_probes, forward_gemma4_audio_fp32,
-    forward_gemma4_fp32_with_hooks, forward_gemma4_unified_audio_fp32,
-    forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32, is_gemma4_config_json,
+    CompileGemma4MmOptions, CompileLlmOptions, CompileOnnxPackOptions, Gemma4AudioConfig,
+    Gemma4SafetensorsDir, Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource,
+    LlamaConfig, LlamaWeightSource, O16Headroom, SafetensorsDir, SyntheticLlamaModel,
+    calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot, check_accuracy_multi,
+    compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack, eval_gemma4_mxqpack_chunks,
+    eval_llm_mxqpack_chunks, eval_onnx_pack_bytes, export_gemma4_layer0_probes,
+    export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
+    forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
+    forward_gemma4_vision_fp32, is_gemma4_config_json, load_calibration_samples_multi,
     load_sim_plan, parse_a16_proj_spec, parse_layer_spec, parse_proj_spec, runtime_order,
-    simulate_outputs, verify_llama_mxqpack,
+    simulate_outputs_multi, verify_llama_mxqpack,
 };
 
 /// Parse `--o16-out-headroom` (1, 2 or 4).
@@ -73,9 +74,9 @@ enum Command {
         /// Output .mxq file path.
         #[arg(short, long)]
         output: PathBuf,
-        /// Optional float32 .npy calibration samples (batch on axis 0).
-        #[arg(long)]
-        calib: Option<PathBuf>,
+        /// Optional float32 .npy calibration samples (batch on axis 0; repeatable or comma-separated for multi-input ONNX).
+        #[arg(long, value_delimiter = ',')]
+        calib: Vec<PathBuf>,
         /// Number of synthetic calibration samples if --calib is omitted.
         #[arg(long, default_value_t = 4)]
         calib_samples: usize,
@@ -222,6 +223,9 @@ enum Command {
     Check {
         model: PathBuf,
         mxq: PathBuf,
+        /// Optional float32 .npy evaluation input(s), comma-separated or repeatable for multi-input models.
+        #[arg(long = "inputs", value_delimiter = ',')]
+        inputs: Vec<PathBuf>,
         #[arg(long)]
         input: Option<PathBuf>,
         #[arg(long, default_value_t = 2)]
@@ -564,6 +568,67 @@ enum Command {
         core_mode: String,
     },
 
+    /// Compile any single- or multi-input ONNX model into a silicon-executable .mxqpack bundle.
+    ///
+    /// Dense `Conv2d` (`1x1` and `kxk` via tiled `im2col`) and `Linear`/`Gemm` layers compile to
+    /// silicon-verified ARIES MLA100 GEMM `.mxq` subgraphs, while depthwise convolutions,
+    /// elementwise ops, normalizations, and N-D spatial ops (`Concat`, `Split`, `Slice`, `Resize`)
+    /// run in the structured host graph plan.
+    CompileOnnxPack {
+        /// Input ONNX model file.
+        model: PathBuf,
+        /// Output .mxqpack file path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional float32 .npy calibration samples (batch on axis 0; repeatable or comma-separated for multi-input ONNX).
+        #[arg(long, value_delimiter = ',')]
+        calib: Vec<PathBuf>,
+        /// Number of synthetic calibration samples if --calib is omitted.
+        #[arg(long, default_value_t = 4)]
+        calib_samples: usize,
+        /// Weight quantization method: minmax, mse.
+        #[arg(long, default_value = "mse")]
+        weights: String,
+        /// Weight bitwidth: 8 or 4.
+        #[arg(long, default_value_t = 8)]
+        bits: u8,
+        /// Target ARIES core mode: single, global4, global8.
+        #[arg(long, default_value = "global8")]
+        mode: String,
+        /// Maximum spatial/batch rows per batched NPU GEMM dispatch.
+        #[arg(long, default_value_t = 512)]
+        max_m_chunk: usize,
+        /// Minimum MAC count required to offload a dense Conv2d/Linear node to NPU silicon (0 = all).
+        #[arg(long, default_value_t = 0)]
+        min_npu_macs: u64,
+        /// Headroom multiplier on calibrated per-channel output scales.
+        #[arg(long, default_value_t = 1.35)]
+        out_headroom: f32,
+        /// Use A16->O16 (PL_HL_S8S8) for M=1 NPU Linear layers.
+        #[arg(long)]
+        a16_linear: bool,
+        /// Optional JSON summary output path.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+
+    /// Compare FP32 ONNX output against simulated execution of an ONNX .mxqpack bundle.
+    CheckOnnxPack {
+        /// Reference ONNX model file.
+        model: PathBuf,
+        /// Compiled .mxqpack file.
+        pack: PathBuf,
+        /// Optional float32 .npy evaluation input(s), comma-separated or repeatable for multi-input models.
+        #[arg(long = "inputs", value_delimiter = ',')]
+        inputs: Vec<PathBuf>,
+        /// Number of synthetic samples if --inputs is omitted.
+        #[arg(long, default_value_t = 2)]
+        samples: usize,
+        /// Fail if mean cosine similarity falls below this threshold.
+        #[arg(long, default_value_t = 0.99)]
+        min_cosine: f64,
+    },
+
     /// Verify exact FP32 Gemma 4 multimodal encoder output against a PyTorch golden JSON.
     CheckGemma4MmGolden {
         /// Local Hugging Face Gemma 4 model directory.
@@ -681,14 +746,9 @@ fn main() -> Result<()> {
                 mxq_version,
                 ..Default::default()
             };
-            let res = compile_file_with_outputs(
-                &model,
-                calib.as_deref(),
-                calib_samples,
-                &qcfg,
-                &opts,
-                yolo_heads,
-            )?;
+            let calib_refs: Vec<&Path> = calib.iter().map(PathBuf::as_path).collect();
+            let res =
+                compile_file_multi(&model, &calib_refs, calib_samples, &qcfg, &opts, yolo_heads)?;
             let bytes = res.mxq.to_bytes();
             if let Some(parent) = output.parent()
                 && !parent.as_os_str().is_empty()
@@ -707,16 +767,29 @@ fn main() -> Result<()> {
                 bits,
                 opts.core_mode,
             );
-            println!(
-                "  Input {:?} -> Output {:?} | Fusions: conv+bn={}, rmsnorm={}, swiglu={}, gqa={}, act={}",
-                res.input_shape,
-                res.output_shape,
-                res.opt_summary.conv_bn_fused,
-                res.opt_summary.rmsnorm_fused,
-                res.opt_summary.swiglu_fused,
-                res.opt_summary.gqa_fused,
-                res.opt_summary.activations_fused,
-            );
+            if res.input_shapes.len() > 1 || res.output_shapes.len() > 1 {
+                println!(
+                    "  Inputs {:?} -> Outputs {:?} | Fusions: conv+bn={}, rmsnorm={}, swiglu={}, gqa={}, act={}",
+                    res.input_shapes,
+                    res.output_shapes,
+                    res.opt_summary.conv_bn_fused,
+                    res.opt_summary.rmsnorm_fused,
+                    res.opt_summary.swiglu_fused,
+                    res.opt_summary.gqa_fused,
+                    res.opt_summary.activations_fused,
+                );
+            } else {
+                println!(
+                    "  Input {:?} -> Output {:?} | Fusions: conv+bn={}, rmsnorm={}, swiglu={}, gqa={}, act={}",
+                    res.input_shape,
+                    res.output_shape,
+                    res.opt_summary.conv_bn_fused,
+                    res.opt_summary.rmsnorm_fused,
+                    res.opt_summary.swiglu_fused,
+                    res.opt_summary.gqa_fused,
+                    res.opt_summary.activations_fused,
+                );
+            }
             if yolo_heads {
                 println!(
                     "  Raw detection outputs {:?}",
@@ -1333,33 +1406,56 @@ fn main() -> Result<()> {
             } else {
                 // Graph-level SimPlan fallback for host-reference-only containers or --engine plan
                 let plan = load_sim_plan(&mxq).map_err(anyhow::Error::msg)?;
-                let inp = if let Some(spec) = input_specs.first() {
-                    let bundle = mxq
-                        .bundles
-                        .first()
-                        .ok_or_else(|| anyhow::anyhow!("MXQ has no bundles"))?;
-                    if let Some(desc) = bundle.inputs.first() {
-                        let loaded = load_input_for_desc(spec, desc, raw_i8)?;
-                        let scale = desc.scales.first().copied().unwrap_or(plan.input_scale);
-                        TensorF32 {
-                            shape: plan.input_shape.clone(),
-                            data: loaded.to_f32(scale),
+                let bundle = mxq
+                    .bundles
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("MXQ has no bundles"))?;
+                let in_shapes: Vec<Vec<usize>> = if plan.input_shapes.is_empty() {
+                    vec![plan.input_shape.clone()]
+                } else {
+                    plan.input_shapes.clone()
+                };
+                if !input_specs.is_empty() && input_specs.len() != in_shapes.len() {
+                    bail!(
+                        "expected {} input(s) matching model inputs, got {}",
+                        in_shapes.len(),
+                        input_specs.len()
+                    );
+                }
+                let mut inp_tensors: Vec<TensorF32> = Vec::with_capacity(in_shapes.len());
+                for (idx, sh) in in_shapes.iter().enumerate() {
+                    let t = if let Some(spec) = input_specs.get(idx) {
+                        if let Some(desc) = bundle.inputs.get(idx) {
+                            let loaded = load_input_for_desc(spec, desc, raw_i8)?;
+                            let scale = desc
+                                .scales
+                                .first()
+                                .copied()
+                                .or_else(|| plan.input_scales.get(idx).copied())
+                                .unwrap_or(plan.input_scale);
+                            TensorF32 {
+                                shape: sh.clone(),
+                                data: loaded.to_f32(scale),
+                            }
+                        } else {
+                            let arr = read_npy_f32(spec)?;
+                            TensorF32 {
+                                shape: arr.shape,
+                                data: arr.data,
+                            }
                         }
                     } else {
-                        let arr = read_npy_f32(spec)?;
-                        TensorF32 {
-                            shape: arr.shape,
-                            data: arr.data,
-                        }
-                    }
-                } else {
-                    generate_synthetic_calib(&plan.input_shape, 1, 101)
-                        .pop()
-                        .expect("sample")
-                };
-                let results = simulate_outputs(&mxq, &inp).map_err(anyhow::Error::msg)?;
+                        generate_synthetic_calib(sh, 1, 101 + idx as u64)
+                            .pop()
+                            .expect("sample")
+                    };
+                    inp_tensors.push(t);
+                }
+                let results =
+                    simulate_outputs_multi(&mxq, &inp_tensors).map_err(anyhow::Error::msg)?;
                 if let Some(p) = &runtime_input {
-                    let bytes: Vec<_> = runtime_order(&inp.shape, &inp.data)
+                    let inp0 = &inp_tensors[0];
+                    let bytes: Vec<_> = runtime_order(&inp0.shape, &inp0.data)
                         .into_iter()
                         .flat_map(f32::to_le_bytes)
                         .collect();
@@ -1450,6 +1546,7 @@ fn main() -> Result<()> {
         Command::Check {
             model,
             mxq,
+            inputs,
             input,
             samples,
             min_cosine,
@@ -1463,16 +1560,45 @@ fn main() -> Result<()> {
             if plan.output_vids.len() == 6 && onnx_model.outputs.len() == 1 {
                 mxcc_onnx::select_yolo_heads(&mut onnx_model).map_err(anyhow::Error::msg)?;
             }
-            let test_samples = if let Some(p) = input {
-                let arr = read_npy_f32(&p)?;
-                vec![TensorF32 {
-                    shape: arr.shape,
-                    data: arr.data,
-                }]
+            let in_shapes: Vec<Vec<usize>> = if plan.input_shapes.is_empty() {
+                vec![plan.input_shape.clone()]
             } else {
-                generate_synthetic_calib(&plan.input_shape, samples, 2026)
+                plan.input_shapes.clone()
             };
-            let rep = check_accuracy(&onnx_model, &mxq_file, &test_samples)?;
+            let mut input_paths = inputs;
+            if input_paths.is_empty()
+                && let Some(p) = input
+            {
+                input_paths.push(p);
+            }
+            let test_samples: Vec<Vec<TensorF32>> = if !input_paths.is_empty() {
+                if input_paths.len() != in_shapes.len() {
+                    bail!(
+                        "expected {} evaluation input(s), got {}",
+                        in_shapes.len(),
+                        input_paths.len()
+                    );
+                }
+                let mut one = Vec::with_capacity(input_paths.len());
+                for p in &input_paths {
+                    let arr = read_npy_f32(p)?;
+                    one.push(TensorF32 {
+                        shape: arr.shape,
+                        data: arr.data,
+                    });
+                }
+                vec![one]
+            } else {
+                let per_input: Vec<Vec<TensorF32>> = in_shapes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sh)| generate_synthetic_calib(sh, samples, 2026 + i as u64 * 31))
+                    .collect();
+                (0..samples)
+                    .map(|s| per_input.iter().map(|v| v[s].clone()).collect())
+                    .collect()
+            };
+            let rep = check_accuracy_multi(&onnx_model, &mxq_file, &test_samples)?;
             println!(
                 "Check {} vs {} ({} sample(s)): mean_cos={:.6}, min_cos={:.6}, rmse={:.6}, max_abs={:.6}, argmax_matches={}/{}",
                 model.display(),
@@ -2718,6 +2844,185 @@ fn main() -> Result<()> {
                 (summary.npu_weight_bytes as f64) / (1024.0 * 1024.0),
                 summary.sim_vs_fp32_cosine,
             );
+        }
+
+        Command::CompileOnnxPack {
+            model,
+            output,
+            calib,
+            calib_samples,
+            weights,
+            bits,
+            mode,
+            max_m_chunk,
+            min_npu_macs,
+            out_headroom,
+            a16_linear,
+            json_out,
+        } => {
+            if bits != 8 && bits != 4 {
+                bail!("unsupported --bits {bits}; expected 8 or 4");
+            }
+            let weight_method = parse_weight_method(&weights)?;
+            let core_mode = match parse_core_mode(&mode)? {
+                CoreMode::Single => CoreMode::Single,
+                CoreMode::Global4 => CoreMode::Global4,
+                CoreMode::Global8 | CoreMode::Multi | CoreMode::All => CoreMode::Global8,
+            };
+            let opts = CompileOnnxPackOptions {
+                bits,
+                weight_method,
+                core_mode,
+                max_m_chunk,
+                min_npu_macs,
+                out_headroom,
+                a16_linear,
+            };
+            let calib_refs: Vec<&Path> = calib.iter().map(PathBuf::as_path).collect();
+            let (bytes, summary) =
+                compile_onnx_file_to_mxqpack(&model, &calib_refs, calib_samples, &opts)?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            println!(
+                "Compiled ONNX pack {} -> {} ({:.2} MiB, INT{}, mode={:?})",
+                model.display(),
+                output.display(),
+                bytes.len() as f64 / (1024.0 * 1024.0),
+                bits,
+                core_mode,
+            );
+            println!(
+                "  Inputs {:?} -> Outputs {:?}",
+                summary.input_shapes, summary.output_shapes
+            );
+            println!(
+                "  NPU subgraphs: {} | Host ops: {} | NPU MACs: {:.2}M / {:.2}M ({:.2}%)",
+                summary.npu_subgraphs,
+                summary.host_ops,
+                summary.npu_macs as f64 / 1e6,
+                summary.total_macs as f64 / 1e6,
+                summary.npu_mac_pct,
+            );
+            println!(
+                "  Calib check (sample 0 vs FP32): cosine={:.6} (max_m_chunk={}, min_npu_macs={}, out_headroom={:.2})",
+                summary.sim_vs_fp32_cosine, max_m_chunk, min_npu_macs, out_headroom,
+            );
+            if let Some(jp) = json_out {
+                let val = serde_json::json!({
+                    "model": model.display().to_string(),
+                    "output": output.display().to_string(),
+                    "bundle_bytes": summary.bundle_bytes,
+                    "bits": bits,
+                    "core_mode": format!("{core_mode:?}"),
+                    "input_shapes": summary.input_shapes,
+                    "output_shapes": summary.output_shapes,
+                    "npu_subgraphs": summary.npu_subgraphs,
+                    "host_ops": summary.host_ops,
+                    "npu_macs": summary.npu_macs,
+                    "total_macs": summary.total_macs,
+                    "npu_mac_pct": summary.npu_mac_pct,
+                    "sim_vs_fp32_cosine": summary.sim_vs_fp32_cosine,
+                });
+                std::fs::write(&jp, serde_json::to_string_pretty(&val)?)
+                    .with_context(|| format!("writing {}", jp.display()))?;
+            }
+        }
+
+        Command::CheckOnnxPack {
+            model,
+            pack,
+            inputs,
+            samples,
+            min_cosine,
+        } => {
+            let onnx = load_file(&model)?;
+            let mut graph = mxcc_ir::from_onnx(&onnx)?;
+            mxcc_ir::passes::fuse_conv_bn(&mut graph);
+            mxcc_ir::passes::eliminate_identities_and_dce(&mut graph);
+            mxcc_ir::infer_shapes(&mut graph)?;
+            let input_shapes: Vec<Vec<usize>> = graph
+                .inputs
+                .iter()
+                .map(|&vid| graph.value(vid).ty.shape.clone())
+                .collect();
+            let input_refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
+            let eval_samples = load_calibration_samples_multi(&input_refs, &input_shapes, samples)?;
+            let pack_bytes =
+                std::fs::read(&pack).with_context(|| format!("reading {}", pack.display()))?;
+            let mut cos_sum = 0.0f64;
+            let mut cos_min = 1.0f64;
+            let mut pcc_sum = 0.0f64;
+            let mut pcc_min = 1.0f64;
+            for (si, sample) in eval_samples.iter().enumerate() {
+                let mut feed = std::collections::HashMap::with_capacity(graph.inputs.len());
+                for (&vid, tensor) in graph.inputs.iter().zip(sample.iter()) {
+                    feed.insert(vid, tensor.clone());
+                }
+                let fp32 = mxcc_calib::eval_graph_f32(&graph, &feed).map_err(anyhow::Error::msg)?;
+                let pack_outs = eval_onnx_pack_bytes(&pack_bytes, sample)?;
+                let mut ref_flat = Vec::new();
+                let mut got_flat = Vec::new();
+                for &vid in &graph.outputs {
+                    ref_flat.extend_from_slice(&fp32[&vid].data);
+                }
+                for out in &pack_outs {
+                    got_flat.extend_from_slice(&out.data);
+                }
+                if ref_flat.len() != got_flat.len() {
+                    bail!(
+                        "sample {si}: output length mismatch (fp32={} vs pack={})",
+                        ref_flat.len(),
+                        got_flat.len()
+                    );
+                }
+                let n = ref_flat.len() as f64;
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                let mut ma = 0.0f64;
+                let mut mb = 0.0f64;
+                for (&a, &b) in ref_flat.iter().zip(got_flat.iter()) {
+                    let fa = f64::from(a);
+                    let fb = f64::from(b);
+                    dot += fa * fb;
+                    na += fa * fa;
+                    nb += fb * fb;
+                    ma += fa;
+                    mb += fb;
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+                ma /= n.max(1.0);
+                mb /= n.max(1.0);
+                let mut cov = 0.0f64;
+                let mut va = 0.0f64;
+                let mut vb = 0.0f64;
+                for (&a, &b) in ref_flat.iter().zip(got_flat.iter()) {
+                    let da = f64::from(a) - ma;
+                    let db = f64::from(b) - mb;
+                    cov += da * db;
+                    va += da * da;
+                    vb += db * db;
+                }
+                let pcc = cov / (va.sqrt() * vb.sqrt()).max(1e-30);
+                cos_sum += cos;
+                cos_min = cos_min.min(cos);
+                pcc_sum += pcc;
+                pcc_min = pcc_min.min(pcc);
+            }
+            let mean_cos = cos_sum / eval_samples.len() as f64;
+            let mean_pcc = pcc_sum / eval_samples.len() as f64;
+            println!(
+                "CheckOnnxPack ({} sample(s)): mean_cos={mean_cos:.6} min_cos={cos_min:.6} mean_pcc={mean_pcc:.6} min_pcc={pcc_min:.6}",
+                eval_samples.len()
+            );
+            if mean_cos < min_cosine {
+                bail!("mean cosine {mean_cos:.6} < required {min_cosine:.6}");
+            }
         }
 
         Command::CheckGemma4MmGolden {

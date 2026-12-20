@@ -196,11 +196,57 @@ pub fn decode_tensor(tp: &TensorProto) -> Result<OnnxTensor> {
             }
             f32_data = i64_data.iter().map(|&v| v as f32).collect();
         }
+        DTYPE_INT16 => {
+            if !tp.int32_data.is_empty() {
+                i64_data = tp.int32_data.iter().map(|&v| i64::from(v as i16)).collect();
+            } else if !tp.raw_data.is_empty() {
+                i64_data = tp
+                    .raw_data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from(i16::from_le_bytes(*c)))
+                    .collect();
+            }
+            f32_data = i64_data.iter().map(|&v| v as f32).collect();
+        }
+        DTYPE_UINT16 => {
+            if !tp.int32_data.is_empty() {
+                i64_data = tp.int32_data.iter().map(|&v| i64::from(v as u16)).collect();
+            } else if !tp.raw_data.is_empty() {
+                i64_data = tp
+                    .raw_data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i64::from(u16::from_le_bytes(*c)))
+                    .collect();
+            }
+            f32_data = i64_data.iter().map(|&v| v as f32).collect();
+        }
         DTYPE_INT8 => {
-            f32_data = tp.raw_data.iter().map(|&b| f32::from(b as i8)).collect();
+            if !tp.int32_data.is_empty() {
+                i64_data = tp.int32_data.iter().map(|&v| i64::from(v as i8)).collect();
+            } else {
+                i64_data = tp.raw_data.iter().map(|&b| i64::from(b as i8)).collect();
+            }
+            f32_data = i64_data.iter().map(|&v| v as f32).collect();
         }
         DTYPE_UINT8 => {
-            f32_data = tp.raw_data.iter().map(|&b| f32::from(b)).collect();
+            if !tp.int32_data.is_empty() {
+                i64_data = tp.int32_data.iter().map(|&v| i64::from(v as u8)).collect();
+            } else {
+                i64_data = tp.raw_data.iter().map(|&b| i64::from(b)).collect();
+            }
+            f32_data = i64_data.iter().map(|&v| v as f32).collect();
+        }
+        DTYPE_BOOL => {
+            if !tp.int32_data.is_empty() {
+                i64_data = tp.int32_data.iter().map(|&v| i64::from(v != 0)).collect();
+            } else {
+                i64_data = tp.raw_data.iter().map(|&b| i64::from(b != 0)).collect();
+            }
+            f32_data = i64_data.iter().map(|&v| v as f32).collect();
         }
         other => {
             return Err(OnnxError::TensorData {
@@ -214,7 +260,7 @@ pub fn decode_tensor(tp: &TensorProto) -> Result<OnnxTensor> {
     let width = match tp.data_type {
         DTYPE_FLOAT | DTYPE_INT32 => 4,
         DTYPE_INT64 | DTYPE_DOUBLE => 8,
-        DTYPE_FLOAT16 | DTYPE_BFLOAT16 => 2,
+        DTYPE_FLOAT16 | DTYPE_BFLOAT16 | DTYPE_INT16 | DTYPE_UINT16 => 2,
         _ => 1,
     };
     if tp.dims.iter().any(|&d| d < 0)

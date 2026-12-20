@@ -89,15 +89,19 @@ pub(super) fn boundary(
 /// Reuse the smallest free slot large enough for the next intermediate.
 pub(super) fn allocate(
     graph: &Graph,
-    input: &TensorDesc,
+    inputs: &[TensorDesc],
     outputs: &[TensorDesc],
     arena: &mut DdrArena,
 ) -> Result<Vec<u64>> {
     let mut address = vec![0; graph.values.len()];
     let mut last = vec![0; address.len()];
-    address[graph.inputs[0].0] = input.locs[0].npu_addr;
-    for (id, t) in graph.outputs.iter().zip(outputs) {
+    for (id, t) in graph.inputs.iter().zip(inputs) {
         address[id.0] = t.locs[0].npu_addr;
+    }
+    for (id, t) in graph.outputs.iter().zip(outputs) {
+        if address[id.0] == 0 {
+            address[id.0] = t.locs[0].npu_addr;
+        }
     }
     for (idx, node) in graph.nodes.iter().enumerate() {
         for id in &node.inputs {

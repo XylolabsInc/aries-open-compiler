@@ -174,8 +174,8 @@ impl DdrArena {
 fn shape_to_hwc(shape: &[usize]) -> ([u32; 3], [u32; 3]) {
     match shape.len() {
         4 => {
-            // NCHW -> NHWC
-            let h = shape[2] as u32;
+            // NCHW -> NHWC (fold N > 1 into H so H*W*C == numel)
+            let h = (shape[0] * shape[2]) as u32;
             let w = shape[3] as u32;
             let c = shape[1] as u32;
             let w_pad = align_up(w as usize, 64) as u32;
@@ -189,14 +189,23 @@ fn shape_to_hwc(shape: &[usize]) -> ([u32; 3], [u32; 3]) {
             ([h, w, c], [h, w, c_pad])
         }
         2 => {
+            let h = 1u32;
+            let w = shape[0] as u32;
             let c = shape[1] as u32;
             let c_pad = align_up(c as usize, 64) as u32;
-            ([1, 1, c], [1, 1, c_pad])
+            ([h, w, c], [h, w, c_pad])
         }
         1 => {
             let c = shape[0] as u32;
             let c_pad = align_up(c as usize, 64) as u32;
             ([1, 1, c], [1, 1, c_pad])
+        }
+        n if n > 4 => {
+            let h = shape[..n - 2].iter().product::<usize>() as u32;
+            let w = shape[n - 2] as u32;
+            let c = shape[n - 1] as u32;
+            let c_pad = align_up(c as usize, 64) as u32;
+            ([h, w, c], [h, w, c_pad])
         }
         _ => ([1, 1, 1], [1, 1, 64]),
     }
@@ -400,13 +409,18 @@ impl Target for AriesMla100 {
                 .unwrap_or(1.0 / 127.0)
                 .max(1e-6)
         };
-        let ipt = layout::boundary(inp_info, true, scale_of(inp_vid), &cores, &mut arena)?;
+        let inputs = graph
+            .inputs
+            .iter()
+            .map(|&v| layout::boundary(graph.value(v), true, scale_of(v), &cores, &mut arena))
+            .collect::<Result<Vec<_>>>()?;
         let mut outputs = graph
             .outputs
             .iter()
             .map(|&v| layout::boundary(graph.value(v), false, scale_of(v), &cores, &mut arena))
             .collect::<Result<Vec<_>>>()?;
-        let addresses = layout::allocate(graph, &ipt, &outputs, &mut arena)?;
+        let addresses = layout::allocate(graph, &inputs, &outputs, &mut arena)?;
+        let input_names: Vec<_> = inputs.iter().map(|t| t.name.clone()).collect();
         let output_names: Vec<_> = outputs.iter().map(|t| t.name.clone()).collect();
 
         // Quantize weights, pack 0xFF4C blobs, build 0xFF44 post-MAC params and 0xFF48 LUTs
@@ -741,6 +755,8 @@ impl Target for AriesMla100 {
                     lut_buf.extend(build_activation_lut_i8(FusedAct::Silu, in_scale, out_scale));
                     SimOpKind::Lut { byte_offset }
                 }
+                Op::Elu { alpha } => SimOpKind::Elu { alpha: *alpha },
+                Op::Tanh => SimOpKind::Tanh,
                 Op::Sigmoid => {
                     let byte_offset = lut_buf.len();
                     lut_buf.extend((0..=255u8).map(|v| {
@@ -751,18 +767,70 @@ impl Target for AriesMla100 {
                     }));
                     SimOpKind::Lut { byte_offset }
                 }
-                Op::Softmax { .. } => SimOpKind::Softmax,
+                Op::Softmax { axis } => {
+                    if *axis == -1 {
+                        SimOpKind::Softmax
+                    } else {
+                        SimOpKind::SoftmaxAxis { axis: *axis }
+                    }
+                }
+                Op::Pad { pads, value, mode } => SimOpKind::Pad {
+                    pads: pads.clone(),
+                    value: *value,
+                    mode: *mode,
+                },
                 Op::Add => SimOpKind::Add,
                 Op::Sub => SimOpKind::Sub,
                 Op::Mul => SimOpKind::Mul,
                 Op::Div => SimOpKind::Div,
+                Op::Pow => SimOpKind::Pow,
+                Op::Sqrt => SimOpKind::Sqrt,
+                Op::ReduceMean { axes, keepdims } => SimOpKind::ReduceMean {
+                    axes: axes.clone(),
+                    keepdims: *keepdims,
+                },
+                Op::ReduceSum { axes, keepdims } => SimOpKind::ReduceSum {
+                    axes: axes.clone(),
+                    keepdims: *keepdims,
+                },
+                Op::ReduceMax { axes, keepdims } => SimOpKind::ReduceMax {
+                    axes: axes.clone(),
+                    keepdims: *keepdims,
+                },
+                Op::ReduceL2 { axes, keepdims } => SimOpKind::ReduceL2 {
+                    axes: axes.clone(),
+                    keepdims: *keepdims,
+                },
+                Op::Squeeze { .. } => SimOpKind::Squeeze,
+                Op::Unsqueeze { .. } => SimOpKind::Unsqueeze,
+                Op::Expand { .. } => SimOpKind::Expand,
+                Op::Gather { axis } => SimOpKind::Gather { axis: *axis },
+                Op::GatherNd { batch_dims } => SimOpKind::GatherNd {
+                    batch_dims: *batch_dims,
+                },
+                Op::Where => SimOpKind::Where,
+                Op::Tile { repeats } => SimOpKind::Tile {
+                    repeats: repeats.clone(),
+                },
                 Op::MatMul => SimOpKind::MatMul,
                 Op::Flatten { axis } => SimOpKind::Flatten { axis: *axis },
                 Op::Reshape { .. } => SimOpKind::Reshape,
                 Op::Transpose { perm } => SimOpKind::Transpose { perm: perm.clone() },
                 Op::Constant(wt) => SimOpKind::Constant {
                     shape: wt.dims.clone(),
-                    data: wt.data.clone(),
+                    data: wt
+                        .data
+                        .iter()
+                        .map(|&v| {
+                            if v == f32::NEG_INFINITY {
+                                -1e30
+                            } else if v == f32::INFINITY {
+                                1e30
+                            } else {
+                                v
+                            }
+                        })
+                        .collect(),
                 },
                 Op::Identity => SimOpKind::Identity,
                 other => {
@@ -813,17 +881,37 @@ impl Target for AriesMla100 {
             None
         };
 
+        let multi_in = graph.inputs.len() > 1;
         let sim_plan = SimPlan {
             paired_shifts: true,
             in_act_bits: 8,
             out_act_bits: 8,
             input_vid: inp_vid.0,
+            input_vids: if multi_in {
+                graph.inputs.iter().map(|v| v.0).collect()
+            } else {
+                Vec::new()
+            },
             output_vid: out_vid.0,
             output_vids: graph.outputs.iter().map(|v| v.0).collect(),
             addresses,
             input_shape: inp_info.ty.shape.clone(),
+            input_shapes: if multi_in {
+                graph
+                    .inputs
+                    .iter()
+                    .map(|&v| graph.value(v).ty.shape.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             output_shape: out_info.ty.shape.clone(),
             input_scale: scale_of(inp_vid),
+            input_scales: if multi_in {
+                graph.inputs.iter().map(|&v| scale_of(v)).collect()
+            } else {
+                Vec::new()
+            },
             output_scale: scale_of(out_vid),
             params_blob_idx,
             lut_blob_idx,
@@ -935,7 +1023,7 @@ impl Target for AriesMla100 {
             "info": {
                 "infTypeMap": { "sg1": "Deeplearning" },
                 "layerOrder": ["sg1"],
-                "modelInputList": [ipt.name],
+                "modelInputList": input_names,
                 "modelOutputList": output_names,
                 "opset": graph.opset,
                 "recurrentStates": {},
@@ -952,7 +1040,7 @@ impl Target for AriesMla100 {
             },
             "sg1": {
                 "bundleIndex": 0,
-                "inputList": [ipt.name],
+                "inputList": input_names,
                 "isUnsupported": true,
                 "layerName": "sg1",
                 "layerType": "DeepLearning",
@@ -963,7 +1051,7 @@ impl Target for AriesMla100 {
         });
 
         let tail = if opts.mxq_version >= 8 {
-            let ivg = ipt
+            let ivg = inputs[0]
                 .locs
                 .iter()
                 .map(|loc| IvgMode {
@@ -1014,7 +1102,7 @@ impl Target for AriesMla100 {
             bundles: vec![Bundle {
                 mta: [0, 0],
                 cores,
-                inputs: vec![ipt],
+                inputs,
                 outputs,
                 sql: vec![],
                 blobs,

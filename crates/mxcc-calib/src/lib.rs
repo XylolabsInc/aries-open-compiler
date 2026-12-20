@@ -8,7 +8,7 @@ pub mod eval;
 pub mod npy;
 
 pub use eval::{
-    CalibrationStats, TensorF32, apply_fused_act, calibrate, eval_graph_f32,
+    CalibrationStats, TensorF32, apply_fused_act, calibrate, calibrate_multi, eval_graph_f32,
     generate_synthetic_calib,
 };
 pub use npy::{NpyArray, NpyError, read_npy_f32, write_npy_f32};

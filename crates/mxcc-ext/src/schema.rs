@@ -193,6 +193,7 @@ pub enum ArchFamily {
     DepthAnything,
     DinoV2,
     Classifier,
+    OnnxGraph,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

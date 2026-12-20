@@ -55,6 +55,13 @@ pub enum FusedAct {
     Silu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PadMode {
+    Constant,
+    Reflect,
+    Edge,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     Conv2d {
@@ -110,9 +117,18 @@ pub enum Op {
     },
     Gelu,
     Silu,
+    Elu {
+        alpha: f32,
+    },
+    Tanh,
     Sigmoid,
     Softmax {
         axis: i32,
+    },
+    Pad {
+        pads: Vec<i64>,
+        value: f32,
+        mode: PadMode,
     },
     MaxPool2d {
         kernel: [usize; 2],
@@ -136,11 +152,44 @@ pub enum Op {
         axes: Vec<i64>,
         keepdims: bool,
     },
+    ReduceSum {
+        axes: Vec<i64>,
+        keepdims: bool,
+    },
+    ReduceMax {
+        axes: Vec<i64>,
+        keepdims: bool,
+    },
+    ReduceL2 {
+        axes: Vec<i64>,
+        keepdims: bool,
+    },
+    Squeeze {
+        axes: Vec<i64>,
+    },
+    Unsqueeze {
+        axes: Vec<i64>,
+    },
+    Expand {
+        shape: Vec<i64>,
+    },
+    Gather {
+        axis: i64,
+    },
+    GatherNd {
+        batch_dims: usize,
+    },
+    Where,
+    Tile {
+        repeats: Vec<i64>,
+    },
     Flatten {
         axis: usize,
     },
     Reshape {
         target: Vec<i64>,
+        #[serde(default)]
+        allowzero: bool,
     },
     Transpose {
         perm: Vec<usize>,
@@ -165,8 +214,11 @@ impl Op {
             Self::Clip { .. } => "Clip",
             Self::Gelu => "Gelu",
             Self::Silu => "Silu",
+            Self::Elu { .. } => "Elu",
+            Self::Tanh => "Tanh",
             Self::Sigmoid => "Sigmoid",
             Self::Softmax { .. } => "Softmax",
+            Self::Pad { .. } => "Pad",
             Self::MaxPool2d { .. } => "MaxPool2d",
             Self::AvgPool2d { .. } => "AvgPool2d",
             Self::Spatial(_) => "Spatial",
@@ -178,6 +230,16 @@ impl Op {
             Self::Pow => "Pow",
             Self::Sqrt => "Sqrt",
             Self::ReduceMean { .. } => "ReduceMean",
+            Self::ReduceSum { .. } => "ReduceSum",
+            Self::ReduceMax { .. } => "ReduceMax",
+            Self::ReduceL2 { .. } => "ReduceL2",
+            Self::Squeeze { .. } => "Squeeze",
+            Self::Unsqueeze { .. } => "Unsqueeze",
+            Self::Expand { .. } => "Expand",
+            Self::Gather { .. } => "Gather",
+            Self::GatherNd { .. } => "GatherNd",
+            Self::Where => "Where",
+            Self::Tile { .. } => "Tile",
             Self::Flatten { .. } => "Flatten",
             Self::Reshape { .. } => "Reshape",
             Self::Transpose { .. } => "Transpose",

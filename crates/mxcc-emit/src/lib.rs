@@ -6,13 +6,16 @@
 pub mod gemma4;
 pub mod gemma4_mm;
 pub mod llm;
+pub mod onnx_pack;
 pub mod sim;
 pub mod yolo;
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use mxcc_calib::{TensorF32, calibrate, eval_graph_f32, generate_synthetic_calib, read_npy_f32};
+use mxcc_calib::{
+    TensorF32, calibrate_multi, eval_graph_f32, generate_synthetic_calib, read_npy_f32,
+};
 use mxcc_container::MxqFile;
 use mxcc_ir::{OptSummary, from_onnx, optimize};
 use mxcc_isa::ValidationReport;
@@ -45,7 +48,14 @@ pub use llm::{
     hadamard_block_for_dim, parse_a16_proj_spec, parse_layer_spec, parse_proj_spec,
     verify_llama_mxqpack,
 };
-pub use sim::{load_sim_plan, runtime_order, simulate_mxq, simulate_outputs};
+pub use onnx_pack::{
+    CompileOnnxPackOptions, CompileOnnxPackSummary, ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION,
+    OnnxPackOp, OnnxPackOpKind, OnnxPackPlan, compile_onnx_file_to_mxqpack,
+    compile_onnx_to_mxqpack, eval_onnx_pack_bytes,
+};
+pub use sim::{
+    load_sim_plan, runtime_order, simulate_mxq, simulate_outputs, simulate_outputs_multi,
+};
 
 #[derive(Debug, Error)]
 pub enum EmitError {
@@ -69,7 +79,56 @@ pub struct CompileResult {
     pub opt_summary: OptSummary,
     pub validation: ValidationReport,
     pub input_shape: Vec<usize>,
+    pub input_shapes: Vec<Vec<usize>>,
     pub output_shape: Vec<usize>,
+    pub output_shapes: Vec<Vec<usize>>,
+}
+
+pub fn load_calibration_samples_multi(
+    calib_paths: &[&Path],
+    input_shapes: &[Vec<usize>],
+    num_synthetic: usize,
+) -> Result<Vec<Vec<TensorF32>>> {
+    if input_shapes.is_empty() {
+        return Err(EmitError::Other("model has no inputs".into()));
+    }
+    if !calib_paths.is_empty() {
+        if calib_paths.len() != input_shapes.len() {
+            return Err(EmitError::Other(format!(
+                "expected {} calibration .npy file(s) matching model inputs, got {}",
+                input_shapes.len(),
+                calib_paths.len()
+            )));
+        }
+        let mut per_input: Vec<Vec<TensorF32>> = Vec::with_capacity(input_shapes.len());
+        for (&p, sh) in calib_paths.iter().zip(input_shapes.iter()) {
+            per_input.push(load_calibration_samples(Some(p), sh, num_synthetic)?);
+        }
+        let n = per_input[0].len();
+        if per_input.iter().any(|v| v.len() != n) {
+            return Err(EmitError::Other(
+                "all multi-input calibration .npy files must contain the same sample count".into(),
+            ));
+        }
+        let mut samples = Vec::with_capacity(n);
+        for s_idx in 0..n {
+            samples.push(per_input.iter().map(|v| v[s_idx].clone()).collect());
+        }
+        return Ok(samples);
+    }
+    if num_synthetic == 0 {
+        return Err(EmitError::Other("empty calibration set".into()));
+    }
+    let per_input: Vec<Vec<TensorF32>> = input_shapes
+        .iter()
+        .enumerate()
+        .map(|(i, sh)| generate_synthetic_calib(sh, num_synthetic, 42 + i as u64 * 17))
+        .collect();
+    let mut samples = Vec::with_capacity(num_synthetic);
+    for s_idx in 0..num_synthetic {
+        samples.push(per_input.iter().map(|v| v[s_idx].clone()).collect());
+    }
+    Ok(samples)
 }
 
 pub fn load_calibration_samples(
@@ -106,10 +165,22 @@ pub fn load_calibration_samples(
     Ok(generate_synthetic_calib(input_shape, num_synthetic, 42))
 }
 
-/// Compile an in-memory ONNX model to an ARIES `.MXQ` container.
+/// Compile an in-memory ONNX model to an ARIES `.MXQ` container (single-input convenience API).
 pub fn compile_onnx_model(
     model: &OnnxModel,
     calib_samples: Option<&[TensorF32]>,
+    qcfg: &QuantConfig,
+    opts: &CompileTargetOptions,
+) -> Result<CompileResult> {
+    let multi: Option<Vec<Vec<TensorF32>>> =
+        calib_samples.map(|s| s.iter().map(|t| vec![t.clone()]).collect());
+    compile_graph(from_onnx(model)?, multi.as_deref(), qcfg, opts)
+}
+
+/// Compile an in-memory single- or multi-input ONNX model to an ARIES `.MXQ` container.
+pub fn compile_onnx_model_multi(
+    model: &OnnxModel,
+    calib_samples: Option<&[Vec<TensorF32>]>,
     qcfg: &QuantConfig,
     opts: &CompileTargetOptions,
 ) -> Result<CompileResult> {
@@ -118,27 +189,37 @@ pub fn compile_onnx_model(
 
 fn compile_graph(
     mut graph: mxcc_ir::Graph,
-    calib_samples: Option<&[TensorF32]>,
+    calib_samples: Option<&[Vec<TensorF32>]>,
     qcfg: &QuantConfig,
     opts: &CompileTargetOptions,
 ) -> Result<CompileResult> {
     let opt_summary = optimize(&mut graph)?;
 
-    let inp_shape = graph.value(graph.inputs[0]).ty.shape.clone();
-    let out_shape = graph.value(graph.outputs[0]).ty.shape.clone();
+    let input_shapes: Vec<Vec<usize>> = graph
+        .inputs
+        .iter()
+        .map(|&v| graph.value(v).ty.shape.clone())
+        .collect();
+    let output_shapes: Vec<Vec<usize>> = graph
+        .outputs
+        .iter()
+        .map(|&v| graph.value(v).ty.shape.clone())
+        .collect();
+    let inp_shape = input_shapes[0].clone();
+    let out_shape = output_shapes[0].clone();
 
     let owned_samples;
     let samples = match calib_samples {
         Some(s) => s,
         None => {
-            owned_samples = generate_synthetic_calib(&inp_shape, 4, 42);
+            owned_samples = load_calibration_samples_multi(&[], &input_shapes, 4)?;
             &owned_samples
         }
     };
 
     let need_hessians = matches!(qcfg.weight_method, WeightQuantMethod::Gptq { .. });
-    let stats =
-        calibrate(&graph, samples, qcfg.act_method, need_hessians).map_err(EmitError::Other)?;
+    let stats = calibrate_multi(&graph, samples, qcfg.act_method, need_hessians)
+        .map_err(EmitError::Other)?;
 
     let target = AriesMla100;
     let mxq = target.compile(&graph, &stats, qcfg, opts)?;
@@ -149,7 +230,9 @@ fn compile_graph(
         opt_summary,
         validation,
         input_shape: inp_shape,
+        input_shapes,
         output_shape: out_shape,
+        output_shapes,
     })
 }
 
@@ -178,14 +261,37 @@ pub fn compile_file_with_outputs(
     opts: &CompileTargetOptions,
     yolo_heads: bool,
 ) -> Result<CompileResult> {
+    let paths: Vec<&Path> = calib_path.into_iter().collect();
+    compile_file_multi(
+        onnx_path,
+        &paths,
+        num_synthetic_calib,
+        qcfg,
+        opts,
+        yolo_heads,
+    )
+}
+
+pub fn compile_file_multi(
+    onnx_path: &Path,
+    calib_paths: &[&Path],
+    num_synthetic_calib: usize,
+    qcfg: &QuantConfig,
+    opts: &CompileTargetOptions,
+    yolo_heads: bool,
+) -> Result<CompileResult> {
     let mut model = load_file(onnx_path)?;
     if yolo_heads {
         mxcc_onnx::select_yolo_heads(&mut model).map_err(EmitError::Other)?;
     }
     let g = from_onnx(&model)?;
-    let inp_shape = g.value(g.inputs[0]).ty.shape.clone();
+    let input_shapes: Vec<Vec<usize>> = g
+        .inputs
+        .iter()
+        .map(|&v| g.value(v).ty.shape.clone())
+        .collect();
     drop(model);
-    let samples = load_calibration_samples(calib_path, &inp_shape, num_synthetic_calib)?;
+    let samples = load_calibration_samples_multi(calib_paths, &input_shapes, num_synthetic_calib)?;
     compile_graph(g, Some(&samples), qcfg, opts)
 }
 
@@ -237,11 +343,20 @@ pub fn check_accuracy(
     mxq: &MxqFile,
     samples: &[TensorF32],
 ) -> Result<AccuracyReport> {
+    let multi: Vec<Vec<TensorF32>> = samples.iter().map(|s| vec![s.clone()]).collect();
+    check_accuracy_multi(model, mxq, &multi)
+}
+
+/// Compare FP32 ONNX reference output against `mxcc sim` for single- or multi-input ONNX models.
+pub fn check_accuracy_multi(
+    model: &OnnxModel,
+    mxq: &MxqFile,
+    samples: &[Vec<TensorF32>],
+) -> Result<AccuracyReport> {
     let graph = from_onnx(model)?;
     if samples.is_empty() {
         return Err(EmitError::Other("empty evaluation set".into()));
     }
-    let inp_vid = graph.inputs[0];
 
     let mut sum_cos = 0.0f64;
     let mut min_cos = 1.0f64;
@@ -250,17 +365,26 @@ pub fn check_accuracy(
     let mut max_abs = 0.0f32;
     let mut top1_matches = 0usize;
 
-    for s in samples {
-        if s.shape != graph.value(inp_vid).ty.shape
-            || s.data.len() != graph.value(inp_vid).ty.numel()
-            || s.data.iter().any(|x| !x.is_finite())
-        {
-            return Err(EmitError::Other("invalid evaluation input".into()));
+    for sample_inputs in samples {
+        if sample_inputs.len() != graph.inputs.len() {
+            return Err(EmitError::Other(format!(
+                "expected {} evaluation input(s), got {}",
+                graph.inputs.len(),
+                sample_inputs.len()
+            )));
         }
-        let mut feed = HashMap::new();
-        feed.insert(inp_vid, s.clone());
+        let mut feed = HashMap::with_capacity(graph.inputs.len());
+        for (&inp_vid, s) in graph.inputs.iter().zip(sample_inputs.iter()) {
+            if s.shape != graph.value(inp_vid).ty.shape
+                || s.data.len() != graph.value(inp_vid).ty.numel()
+                || s.data.iter().any(|x| !x.is_finite())
+            {
+                return Err(EmitError::Other("invalid evaluation input".into()));
+            }
+            feed.insert(inp_vid, s.clone());
+        }
         let env = eval_graph_f32(&graph, &feed).map_err(EmitError::Other)?;
-        let outputs = simulate_outputs(mxq, s).map_err(EmitError::Other)?;
+        let outputs = simulate_outputs_multi(mxq, sample_inputs).map_err(EmitError::Other)?;
         if graph.outputs.len() != outputs.len() {
             return Err(EmitError::Other("output count mismatch".into()));
         }
@@ -517,7 +641,8 @@ mod tests {
     #[test]
     fn detection_heads_gather_and_decode() {
         let mut model = load_bytes(&generate_synthetic_onnx("pyramid").unwrap()).unwrap();
-        assert!(from_onnx(&model).is_err());
+        let raw_graph = from_onnx(&model).expect("general N-D Concat/Split lowers pyramid");
+        assert_eq!(raw_graph.outputs.len(), 2);
         mxcc_onnx::select_yolo_heads(&mut model).unwrap();
         let result = compile_onnx_model(
             &model,

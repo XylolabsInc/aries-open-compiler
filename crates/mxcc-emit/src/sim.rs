@@ -21,7 +21,7 @@ use crate::EmitError;
 pub use mxcc_sim::{
     AriesVm, SimError, SimOutput, SimTensor, VmConfig, VmMode, VmOutputTensor, VmRunResult,
     load_sim_plan, requant_post_mac_o16, requant_post_mac_with_legacy, runtime_order, simulate_mxq,
-    simulate_outputs,
+    simulate_outputs, simulate_outputs_multi,
 };
 
 fn quantize_f32_to_i8(x: f32, scale: f32) -> i8 {

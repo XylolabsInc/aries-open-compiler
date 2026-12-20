@@ -42,6 +42,7 @@ pub use numerics::{
 };
 pub use plan::{
     SimOutput, SimTensor, load_sim_plan, runtime_order, simulate_mxq, simulate_outputs,
+    simulate_outputs_multi,
 };
 pub use vm::{
     AriesVm, LoadedProgram, VmConfig, VmMode, VmOutputTensor, VmRunResult, checked_tensor_len,

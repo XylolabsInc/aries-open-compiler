@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use mxcc_ir::{FusedAct, Graph, Op, ValueId};
+use mxcc_ir::{FusedAct, Graph, Op, PadMode, ValueId};
 use mxcc_quant::{ActQuantMethod, compute_activation_scale};
 use rayon::prelude::*;
 
@@ -120,22 +120,53 @@ fn eval_linear(
 }
 
 fn eval_matmul(a: &TensorF32, b: &TensorF32) -> TensorF32 {
-    let rank = a.shape.len();
-    let m = a.shape[rank - 2];
-    let k = a.shape[rank - 1];
-    let n = b.shape[b.shape.len() - 1];
-    let batch: usize = a.shape[..rank - 2].iter().product::<usize>().max(1);
-    let b_batch: usize = b.shape[..b.shape.len() - 2]
-        .iter()
-        .product::<usize>()
-        .max(1);
-    let mut out_shape = a.shape[..rank - 2].to_vec();
+    let ra = a.shape.len();
+    let rb = b.shape.len();
+    let m = a.shape[ra - 2];
+    let k = a.shape[ra - 1];
+    let n = b.shape[rb - 1];
+    let a_lead = &a.shape[..ra - 2];
+    let b_lead = &b.shape[..rb - 2];
+    let lead_rank = a_lead.len().max(b_lead.len());
+    let mut lead_out = vec![1usize; lead_rank];
+    let mut a_ext = vec![1usize; lead_rank];
+    let mut b_ext = vec![1usize; lead_rank];
+    for i in 0..lead_rank {
+        if i < a_lead.len() {
+            a_ext[lead_rank - 1 - i] = a_lead[a_lead.len() - 1 - i];
+        }
+        if i < b_lead.len() {
+            b_ext[lead_rank - 1 - i] = b_lead[b_lead.len() - 1 - i];
+        }
+        lead_out[lead_rank - 1 - i] = a_ext[lead_rank - 1 - i].max(b_ext[lead_rank - 1 - i]);
+    }
+    let mut a_str = vec![0usize; lead_rank];
+    let mut b_str = vec![0usize; lead_rank];
+    let mut sa = 1usize;
+    let mut sb = 1usize;
+    for i in (0..lead_rank).rev() {
+        a_str[i] = if a_ext[i] == 1 { 0 } else { sa };
+        b_str[i] = if b_ext[i] == 1 { 0 } else { sb };
+        sa *= a_ext[i];
+        sb *= b_ext[i];
+    }
+    let batch: usize = lead_out.iter().product::<usize>().max(1);
+    let mut out_shape = lead_out.clone();
     out_shape.push(m);
     out_shape.push(n);
     let mut out = vec![0.0f32; batch * m * n];
     for bi in 0..batch {
-        let a_off = bi * m * k;
-        let b_off = (bi % b_batch) * k * n;
+        let mut rem = bi;
+        let mut ab = 0usize;
+        let mut bb = 0usize;
+        for d in (0..lead_rank).rev() {
+            let c = rem % lead_out[d];
+            rem /= lead_out[d];
+            ab += c * a_str[d];
+            bb += c * b_str[d];
+        }
+        let a_off = ab * m * k;
+        let b_off = bb * k * n;
         let o_off = bi * m * n;
         for i in 0..m {
             for j in 0..n {
@@ -228,7 +259,7 @@ pub fn eval_graph_f32(
                     .collect();
                 TensorF32 {
                     shape: graph.value(node.output).ty.shape.clone(),
-                    data: op.apply(&inputs, |_, v| v)?,
+                    data: op.apply_f32(&inputs)?,
                 }
             }
             Op::Conv2d {
@@ -405,6 +436,30 @@ pub fn eval_graph_f32(
                         .collect(),
                 }
             }
+            Op::Elu { alpha } => {
+                let x = get(0)?;
+                TensorF32 {
+                    shape: x.shape.clone(),
+                    data: x
+                        .data
+                        .iter()
+                        .map(|&v| {
+                            if v >= 0.0 {
+                                v
+                            } else {
+                                *alpha * (v.exp() - 1.0)
+                            }
+                        })
+                        .collect(),
+                }
+            }
+            Op::Tanh => {
+                let x = get(0)?;
+                TensorF32 {
+                    shape: x.shape.clone(),
+                    data: x.data.iter().map(|&v| v.tanh()).collect(),
+                }
+            }
             Op::Sigmoid => {
                 let x = get(0)?;
                 TensorF32 {
@@ -412,7 +467,8 @@ pub fn eval_graph_f32(
                     data: x.data.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
                 }
             }
-            Op::Softmax { .. } => eval_softmax(get(0)?),
+            Op::Softmax { axis } => eval_softmax_axis(get(0)?, *axis),
+            Op::Pad { pads, value, mode } => eval_pad(get(0)?, pads, *value, *mode),
             Op::MaxPool2d {
                 kernel,
                 strides,
@@ -523,23 +579,35 @@ pub fn eval_graph_f32(
                     data: x.data.iter().map(|&v| v.sqrt()).collect(),
                 }
             }
-            Op::ReduceMean { .. } => {
+            Op::ReduceMean { axes, keepdims } => {
+                eval_reduce(get(0)?, axes, *keepdims, ReduceKind::Mean)
+            }
+            Op::ReduceSum { axes, keepdims } => {
+                eval_reduce(get(0)?, axes, *keepdims, ReduceKind::Sum)
+            }
+            Op::ReduceMax { axes, keepdims } => {
+                eval_reduce(get(0)?, axes, *keepdims, ReduceKind::Max)
+            }
+            Op::ReduceL2 { axes, keepdims } => {
+                eval_reduce(get(0)?, axes, *keepdims, ReduceKind::L2)
+            }
+            Op::Squeeze { .. } | Op::Unsqueeze { .. } => {
                 let x = get(0)?;
-                let d = *x.shape.last().unwrap_or(&1);
-                let mut out_shape = x.shape.clone();
-                if let Some(last) = out_shape.last_mut() {
-                    *last = 1;
-                }
-                let data: Vec<f32> = x
-                    .data
-                    .chunks_exact(d)
-                    .map(|row| row.iter().sum::<f32>() / d as f32)
-                    .collect();
+                let target = graph.value(node.output).ty.shape.clone();
                 TensorF32 {
-                    shape: out_shape,
-                    data,
+                    shape: target,
+                    data: x.data.clone(),
                 }
             }
+            Op::Expand { .. } => {
+                let x = get(0)?;
+                let out_shape = graph.value(node.output).ty.shape.clone();
+                eval_expand(x, &out_shape)
+            }
+            Op::Gather { axis } => eval_gather(get(0)?, get(1)?, *axis)?,
+            Op::GatherNd { batch_dims } => eval_gather_nd(get(0)?, get(1)?, *batch_dims)?,
+            Op::Where => eval_where(get(0)?, get(1)?, get(2)?),
+            Op::Tile { repeats } => eval_tile(get(0)?, repeats),
             Op::Flatten { axis } => {
                 let x = get(0)?;
                 let d0: usize = x.shape[..(*axis).min(x.shape.len())].iter().product();
@@ -566,19 +634,387 @@ pub fn eval_graph_f32(
 }
 
 fn eval_softmax(x: &TensorF32) -> TensorF32 {
-    let d = *x.shape.last().unwrap_or(&1);
+    eval_softmax_axis(x, -1)
+}
+
+fn eval_softmax_axis(x: &TensorF32, axis: i32) -> TensorF32 {
+    let rank = x.shape.len();
+    if rank == 0 {
+        return TensorF32 {
+            shape: x.shape.clone(),
+            data: vec![1.0; x.data.len()],
+        };
+    }
+    let ax = if axis < 0 {
+        (axis + rank as i32).clamp(0, rank as i32 - 1) as usize
+    } else {
+        (axis as usize).min(rank - 1)
+    };
+    let d = x.shape[ax];
+    let outer: usize = x.shape[..ax].iter().product::<usize>().max(1);
+    let inner: usize = x.shape[ax + 1..].iter().product::<usize>().max(1);
     let mut data = vec![0.0f32; x.data.len()];
-    for (r, row) in x.data.chunks_exact(d).enumerate() {
-        let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-        let exps: Vec<f32> = row.iter().map(|&v| (v - m).exp()).collect();
-        let sum: f32 = exps.iter().sum::<f32>().max(1e-12);
-        for j in 0..d {
-            data[r * d + j] = exps[j] / sum;
+    for o in 0..outer {
+        for i in 0..inner {
+            let mut m = f32::NEG_INFINITY;
+            for k in 0..d {
+                m = m.max(x.data[(o * d + k) * inner + i]);
+            }
+            let mut sum = 0.0f32;
+            for k in 0..d {
+                let e = (x.data[(o * d + k) * inner + i] - m).exp();
+                data[(o * d + k) * inner + i] = e;
+                sum += e;
+            }
+            let inv = 1.0 / sum.max(1e-12);
+            for k in 0..d {
+                data[(o * d + k) * inner + i] *= inv;
+            }
         }
     }
     TensorF32 {
         shape: x.shape.clone(),
         data,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReduceKind {
+    Mean,
+    Sum,
+    Max,
+    L2,
+}
+
+fn eval_reduce(x: &TensorF32, axes: &[i64], keepdims: bool, kind: ReduceKind) -> TensorF32 {
+    let rank = x.shape.len();
+    let norm_axes: Vec<usize> = if axes.is_empty() {
+        (0..rank).collect()
+    } else {
+        axes.iter()
+            .map(|&a| {
+                if a < 0 {
+                    (a + rank as i64) as usize
+                } else {
+                    a as usize
+                }
+            })
+            .collect()
+    };
+    let mut is_reduced = vec![false; rank];
+    for &ax in &norm_axes {
+        if ax < rank {
+            is_reduced[ax] = true;
+        }
+    }
+    let mut kept_shape = Vec::with_capacity(rank);
+    let mut out_shape = Vec::new();
+    let mut red_count = 1usize;
+    for (d, &sz) in x.shape.iter().enumerate() {
+        if is_reduced[d] {
+            kept_shape.push(1);
+            if keepdims {
+                out_shape.push(1);
+            }
+            red_count *= sz;
+        } else {
+            kept_shape.push(sz);
+            out_shape.push(sz);
+        }
+    }
+    let out_numel: usize = kept_shape.iter().product::<usize>().max(1);
+    let init = match kind {
+        ReduceKind::Max => f32::NEG_INFINITY,
+        _ => 0.0f32,
+    };
+    let mut acc = vec![init; out_numel];
+    let mut kept_strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        kept_strides[d] = kept_strides[d + 1] * kept_shape[d + 1];
+    }
+    for (in_idx, &v) in x.data.iter().enumerate() {
+        let mut rem = in_idx;
+        let mut out_idx = 0usize;
+        for d in (0..rank).rev() {
+            let coord = rem % x.shape[d];
+            rem /= x.shape[d];
+            if !is_reduced[d] {
+                out_idx += coord * kept_strides[d];
+            }
+        }
+        match kind {
+            ReduceKind::Mean | ReduceKind::Sum => acc[out_idx] += v,
+            ReduceKind::Max => acc[out_idx] = acc[out_idx].max(v),
+            ReduceKind::L2 => acc[out_idx] += v * v,
+        }
+    }
+    match kind {
+        ReduceKind::Mean => {
+            let inv = 1.0 / red_count.max(1) as f32;
+            for v in &mut acc {
+                *v *= inv;
+            }
+        }
+        ReduceKind::L2 => {
+            for v in &mut acc {
+                *v = v.sqrt();
+            }
+        }
+        ReduceKind::Sum | ReduceKind::Max => {}
+    }
+    TensorF32 {
+        shape: out_shape,
+        data: acc,
+    }
+}
+
+fn eval_pad(x: &TensorF32, pads: &[i64], value: f32, mode: PadMode) -> TensorF32 {
+    let rank = x.shape.len();
+    let mut out_shape = Vec::with_capacity(rank);
+    for d in 0..rank {
+        out_shape.push(x.shape[d] + pads[d] as usize + pads[d + rank] as usize);
+    }
+    let mut in_strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        in_strides[d] = in_strides[d + 1] * x.shape[d + 1];
+    }
+    let total: usize = out_shape.iter().product::<usize>().max(1);
+    let mut out = vec![value; total];
+    for (out_idx, slot) in out.iter_mut().enumerate().take(total) {
+        let mut rem = out_idx;
+        let mut in_idx = 0usize;
+        let mut oob = false;
+        for d in (0..rank).rev() {
+            let oc = rem % out_shape[d];
+            rem /= out_shape[d];
+            let ic = oc as isize - pads[d] as isize;
+            let dim = x.shape[d] as isize;
+            let mapped = if ic >= 0 && ic < dim {
+                ic as usize
+            } else {
+                match mode {
+                    PadMode::Constant => {
+                        oob = true;
+                        0
+                    }
+                    PadMode::Edge => ic.clamp(0, dim - 1) as usize,
+                    PadMode::Reflect => {
+                        let mut r = ic;
+                        let span = (dim - 1).max(1);
+                        while r < 0 || r >= dim {
+                            if r < 0 {
+                                r = -r;
+                            }
+                            if r >= dim {
+                                r = 2 * span - r;
+                            }
+                        }
+                        r as usize
+                    }
+                }
+            };
+            in_idx += mapped * in_strides[d];
+        }
+        if !oob {
+            *slot = x.data[in_idx];
+        }
+    }
+    TensorF32 {
+        shape: out_shape,
+        data: out,
+    }
+}
+
+fn eval_expand(x: &TensorF32, out_shape: &[usize]) -> TensorF32 {
+    let rank = out_shape.len();
+    let mut x_ext = vec![1usize; rank];
+    for i in 0..x.shape.len() {
+        x_ext[rank - 1 - i] = x.shape[x.shape.len() - 1 - i];
+    }
+    let mut x_str = vec![0usize; rank];
+    let mut s = 1usize;
+    for d in (0..rank).rev() {
+        x_str[d] = if x_ext[d] == 1 { 0 } else { s };
+        s *= x_ext[d];
+    }
+    let total: usize = out_shape.iter().product::<usize>().max(1);
+    let mut out = vec![0.0f32; total];
+    for (idx, slot) in out.iter_mut().enumerate().take(total) {
+        let mut rem = idx;
+        let mut xi = 0usize;
+        for d in (0..rank).rev() {
+            let c = rem % out_shape[d];
+            rem /= out_shape[d];
+            xi += c * x_str[d];
+        }
+        *slot = x.data[xi];
+    }
+    TensorF32 {
+        shape: out_shape.to_vec(),
+        data: out,
+    }
+}
+
+fn eval_gather(data: &TensorF32, indices: &TensorF32, axis: i64) -> Result<TensorF32, String> {
+    let rank = data.shape.len();
+    let ax = if axis < 0 {
+        (axis + rank as i64) as usize
+    } else {
+        axis as usize
+    };
+    if ax >= rank {
+        return Err("Gather axis out of range".into());
+    }
+    let mut out_shape = Vec::with_capacity(rank - 1 + indices.shape.len());
+    out_shape.extend_from_slice(&data.shape[..ax]);
+    out_shape.extend_from_slice(&indices.shape);
+    out_shape.extend_from_slice(&data.shape[ax + 1..]);
+    let outer: usize = data.shape[..ax].iter().product::<usize>().max(1);
+    let inner: usize = data.shape[ax + 1..].iter().product::<usize>().max(1);
+    let axis_dim = data.shape[ax] as i64;
+    let idx_count = indices.data.len();
+    let mut out = Vec::with_capacity(outer * idx_count * inner);
+    for o in 0..outer {
+        for &raw_i in &indices.data {
+            let mut idx = raw_i.round() as i64;
+            if idx < 0 {
+                idx += axis_dim;
+            }
+            if idx < 0 || idx >= axis_dim {
+                return Err(format!(
+                    "Gather index {raw_i} out of bounds for dim {axis_dim}"
+                ));
+            }
+            let base = (o * data.shape[ax] + idx as usize) * inner;
+            out.extend_from_slice(&data.data[base..base + inner]);
+        }
+    }
+    Ok(TensorF32 {
+        shape: out_shape,
+        data: out,
+    })
+}
+
+fn eval_gather_nd(
+    data: &TensorF32,
+    indices: &TensorF32,
+    batch_dims: usize,
+) -> Result<TensorF32, String> {
+    let k = *indices.shape.last().ok_or("GatherND empty indices shape")?;
+    let mut out_shape = Vec::new();
+    out_shape.extend_from_slice(&indices.shape[..indices.shape.len() - 1]);
+    out_shape.extend_from_slice(&data.shape[batch_dims + k..]);
+
+    let batch_size: usize = data.shape[..batch_dims].iter().product::<usize>().max(1);
+    let idx_outer: usize = indices.shape[batch_dims..indices.shape.len() - 1]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    let slice_size: usize = data.shape[batch_dims + k..]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    let data_batch_stride: usize = data.shape[batch_dims..].iter().product::<usize>().max(1);
+    let mut k_strides = vec![slice_size; k];
+    for i in (0..k.saturating_sub(1)).rev() {
+        k_strides[i] = k_strides[i + 1] * data.shape[batch_dims + i + 1];
+    }
+
+    let mut out = Vec::with_capacity(batch_size * idx_outer * slice_size);
+    for b in 0..batch_size {
+        for j in 0..idx_outer {
+            let idx_base = (b * idx_outer + j) * k;
+            let mut data_off = b * data_batch_stride;
+            for i in 0..k {
+                let dim = data.shape[batch_dims + i] as i64;
+                let mut c = indices.data[idx_base + i].round() as i64;
+                if c < 0 {
+                    c += dim;
+                }
+                if c < 0 || c >= dim {
+                    return Err(format!("GatherND index {c} out of range for dim {dim}"));
+                }
+                data_off += c as usize * k_strides[i];
+            }
+            out.extend_from_slice(&data.data[data_off..data_off + slice_size]);
+        }
+    }
+    Ok(TensorF32 {
+        shape: out_shape,
+        data: out,
+    })
+}
+
+fn eval_where(cond: &TensorF32, x: &TensorF32, y: &TensorF32) -> TensorF32 {
+    let rank = cond.shape.len().max(x.shape.len()).max(y.shape.len());
+    let extend = |sh: &[usize]| -> (Vec<usize>, Vec<usize>) {
+        let mut ext = vec![1usize; rank];
+        for i in 0..sh.len() {
+            ext[rank - 1 - i] = sh[sh.len() - 1 - i];
+        }
+        let mut strd = vec![0usize; rank];
+        let mut s = 1usize;
+        for d in (0..rank).rev() {
+            strd[d] = if ext[d] == 1 { 0 } else { s };
+            s *= ext[d];
+        }
+        (ext, strd)
+    };
+    let (ce, cs) = extend(&cond.shape);
+    let (xe, xs) = extend(&x.shape);
+    let (ye, ys) = extend(&y.shape);
+    let out_shape: Vec<usize> = (0..rank).map(|d| ce[d].max(xe[d]).max(ye[d])).collect();
+    let total: usize = out_shape.iter().product::<usize>().max(1);
+    let mut out = vec![0.0f32; total];
+    for (idx, slot) in out.iter_mut().enumerate().take(total) {
+        let mut rem = idx;
+        let (mut ci, mut xi, mut yi) = (0usize, 0usize, 0usize);
+        for d in (0..rank).rev() {
+            let c = rem % out_shape[d];
+            rem /= out_shape[d];
+            ci += c * cs[d];
+            xi += c * xs[d];
+            yi += c * ys[d];
+        }
+        *slot = if cond.data[ci] != 0.0 {
+            x.data[xi]
+        } else {
+            y.data[yi]
+        };
+    }
+    TensorF32 {
+        shape: out_shape,
+        data: out,
+    }
+}
+
+fn eval_tile(x: &TensorF32, repeats: &[i64]) -> TensorF32 {
+    let rank = x.shape.len();
+    let out_shape: Vec<usize> = x
+        .shape
+        .iter()
+        .zip(repeats.iter())
+        .map(|(&d, &r)| d * r as usize)
+        .collect();
+    let mut in_strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        in_strides[d] = in_strides[d + 1] * x.shape[d + 1];
+    }
+    let total: usize = out_shape.iter().product::<usize>().max(1);
+    let mut out = vec![0.0f32; total];
+    for (idx, slot) in out.iter_mut().enumerate().take(total) {
+        let mut rem = idx;
+        let mut in_idx = 0usize;
+        for d in (0..rank).rev() {
+            let c = rem % out_shape[d];
+            rem /= out_shape[d];
+            in_idx += (c % x.shape[d]) * in_strides[d];
+        }
+        *slot = x.data[in_idx];
+    }
+    TensorF32 {
+        shape: out_shape,
+        data: out,
     }
 }
 
@@ -645,10 +1081,27 @@ pub fn generate_synthetic_calib(shape: &[usize], num_samples: usize, seed: u64) 
         .collect()
 }
 
-/// Run FP32 calibration across `samples` to collect activation scales, per-channel absmax, and Hessians.
+/// Run FP32 calibration across single-input `samples` to collect activation scales, per-channel absmax, and Hessians.
 pub fn calibrate(
     graph: &Graph,
     samples: &[TensorF32],
+    act_method: ActQuantMethod,
+    collect_hessians: bool,
+) -> Result<CalibrationStats, String> {
+    if graph.inputs.len() != 1 {
+        return Err(format!(
+            "graph has {} inputs; use calibrate_multi",
+            graph.inputs.len()
+        ));
+    }
+    let multi: Vec<Vec<TensorF32>> = samples.iter().map(|s| vec![s.clone()]).collect();
+    calibrate_multi(graph, &multi, act_method, collect_hessians)
+}
+
+/// Run FP32 calibration across multi-input `samples` (each sample provides one tensor per graph input).
+pub fn calibrate_multi(
+    graph: &Graph,
+    samples: &[Vec<TensorF32>],
     act_method: ActQuantMethod,
     collect_hessians: bool,
 ) -> Result<CalibrationStats, String> {
@@ -657,34 +1110,48 @@ pub fn calibrate(
     let mut hessians: HashMap<usize, Vec<f64>> = HashMap::new();
     let mut means_acc: HashMap<ValueId, (Vec<f64>, usize)> = HashMap::new();
 
-    let inp_id = *graph
-        .inputs
-        .first()
-        .ok_or_else(|| "graph has no inputs".to_string())?;
-
+    if graph.inputs.is_empty() {
+        return Err("graph has no inputs".to_string());
+    }
     if samples.is_empty() {
         return Err("empty calibration set".into());
     }
     // Cap storage independently of image count. MinMax observes every element.
     let quota = (65536 / samples.len()).clamp(1, 16384);
-    for (sample_idx, sample) in samples.iter().enumerate() {
-        if sample.shape != graph.value(inp_id).ty.shape
-            || sample.data.len() != graph.value(inp_id).ty.numel()
-        {
+    for (sample_idx, sample_inputs) in samples.iter().enumerate() {
+        if sample_inputs.len() != graph.inputs.len() {
             return Err(format!(
-                "calibration sample {sample_idx} does not match {:?}",
-                graph.value(inp_id).ty.shape
+                "calibration sample {sample_idx} has {} inputs, expected {}",
+                sample_inputs.len(),
+                graph.inputs.len()
             ));
         }
-        let mut feed = HashMap::new();
-        feed.insert(inp_id, sample.clone());
+        let mut feed = HashMap::with_capacity(graph.inputs.len());
+        for (&inp_id, sample) in graph.inputs.iter().zip(sample_inputs.iter()) {
+            if sample.shape != graph.value(inp_id).ty.shape
+                || sample.data.len() != graph.value(inp_id).ty.numel()
+            {
+                return Err(format!(
+                    "calibration sample {sample_idx} input {:?} does not match {:?}",
+                    graph.value(inp_id).name,
+                    graph.value(inp_id).ty.shape
+                ));
+            }
+            if sample.data.iter().any(|x| !x.is_finite()) {
+                return Err(format!(
+                    "non-finite calibration input at {}",
+                    graph.value(inp_id).name
+                ));
+            }
+            feed.insert(inp_id, sample.clone());
+        }
         let env = eval_graph_f32(graph, &feed)?;
 
         for (&vid, t) in &env {
             let entry = pooled.entry(vid).or_default();
-            if t.data.iter().any(|x| !x.is_finite()) {
+            if t.data.iter().any(|x| x.is_nan()) {
                 return Err(format!(
-                    "non-finite calibration value at {}",
+                    "NaN calibration value at {}",
                     graph.value(vid).name
                 ));
             }
@@ -695,7 +1162,8 @@ pub fn calibrate(
                         .iter()
                         .skip(sample_idx % stride)
                         .step_by(stride)
-                        .copied(),
+                        .copied()
+                        .filter(|v| v.is_finite()),
                 );
             }
 
@@ -711,23 +1179,34 @@ pub fn calibrate(
                 .or_insert_with(|| (vec![0.0; c_dim], 0));
             if t.shape.len() == 4 {
                 let hw = t.shape[2] * t.shape[3];
-                for ch in 0..c_dim {
-                    let sl = &t.data[ch * hw..(ch + 1) * hw];
-                    let mut m = am[ch];
-                    let mut s = 0.0f64;
-                    for &v in sl {
-                        m = m.max(v.abs());
-                        s += f64::from(v);
+                for b in 0..t.shape[0] {
+                    for ch in 0..c_dim {
+                        let base = (b * c_dim + ch) * hw;
+                        let sl = &t.data[base..base + hw];
+                        let mut m = am[ch];
+                        let mut s = 0.0f64;
+                        let mut cnt = 0usize;
+                        for &v in sl {
+                            if v.is_finite() {
+                                m = m.max(v.abs());
+                                s += f64::from(v);
+                                cnt += 1;
+                            }
+                        }
+                        am[ch] = m;
+                        ma[ch] += s / cnt.max(1) as f64;
                     }
-                    am[ch] = m;
-                    ma[ch] += s / hw.max(1) as f64;
+                    *mc += 1;
                 }
-                *mc += 1;
-            } else if let Some(rows) = t.data.len().checked_div(c_dim) {
+            } else if c_dim > 0
+                && let Some(rows) = t.data.len().checked_div(c_dim)
+            {
                 for row in t.data.chunks_exact(c_dim) {
                     for j in 0..c_dim {
-                        am[j] = am[j].max(row[j].abs());
-                        ma[j] += f64::from(row[j]);
+                        if row[j].is_finite() {
+                            am[j] = am[j].max(row[j].abs());
+                            ma[j] += f64::from(row[j]);
+                        }
                     }
                 }
                 *mc += rows;
@@ -773,7 +1252,12 @@ pub fn calibrate(
     for n in &graph.nodes {
         if matches!(
             n.op,
-            Op::Flatten { .. } | Op::Transpose { .. } | Op::Reshape { .. } | Op::Identity
+            Op::Flatten { .. }
+                | Op::Transpose { .. }
+                | Op::Reshape { .. }
+                | Op::Squeeze { .. }
+                | Op::Unsqueeze { .. }
+                | Op::Identity
         ) {
             value_scales.insert(n.output, value_scales[&n.inputs[0]]);
         }
