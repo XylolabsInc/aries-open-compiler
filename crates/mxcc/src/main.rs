@@ -25,8 +25,8 @@ use mxcc_emit::{
     export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
     forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
     forward_gemma4_vision_fp32, is_gemma4_config_json, load_calibration_samples_multi,
-    load_sim_plan, parse_a16_proj_spec, parse_layer_spec, parse_proj_spec, runtime_order,
-    simulate_outputs_multi, verify_llama_mxqpack,
+    load_sim_plan, parse_a16_proj_spec, parse_bits_map, parse_layer_spec, parse_proj_spec,
+    runtime_order, simulate_outputs_multi, verify_llama_mxqpack,
 };
 
 /// Parse `--o16-out-headroom` (1, 2 or 4).
@@ -452,6 +452,13 @@ enum Command {
         /// Promote selected projections to W8xA8 across all layers (e.g., `down_proj,o_proj,lm_head`).
         #[arg(long)]
         mixed_w8_projs: Option<String>,
+        /// Per-projection weight widths from a JSON file:
+        /// `{"rules": [{"layers": "*", "role": "gate_up_proj", "bits": 6}, ...]}`. `layers` takes
+        /// `*` or the --mixed-w8-layers syntax, `role` the --mixed-w8-projs role names, `bits`
+        /// 2, 4, 6 (W6 planes, 16-bit input only) or 8. Later rules override earlier ones, and
+        /// the map takes precedence over --bits, --lm-head-bits and the --mixed-w8-* options.
+        #[arg(long)]
+        bits_map: Option<PathBuf>,
         /// MXQ container version for each projection subgraph: 7 or 8.
         #[arg(long, default_value_t = 7)]
         mxq_version: u16,
@@ -2303,6 +2310,7 @@ fn main() -> Result<()> {
             core_mode,
             mixed_w8_layers,
             mixed_w8_projs,
+            bits_map,
             mxq_version,
             chunk_mib,
             compress,
@@ -2390,6 +2398,13 @@ fn main() -> Result<()> {
             };
             let weight_method = parse_weight_method(&weights)?;
             let parsed_core_mode = parse_core_mode(&core_mode)?;
+            let bits_map_json = match bits_map {
+                Some(ref path) => Some(
+                    std::fs::read_to_string(path)
+                        .with_context(|| format!("reading --bits-map {}", path.display()))?,
+                ),
+                None => None,
+            };
             let parsed_w8_projs = match mixed_w8_projs {
                 Some(ref s) => parse_proj_spec(s)?,
                 None => Default::default(),
@@ -2440,6 +2455,10 @@ fn main() -> Result<()> {
                     .min(model.config.num_hidden_layers);
                 if let Some(ref spec) = mixed_w8_layers {
                     opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                }
+                if let Some(ref json) = bits_map_json {
+                    opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                    opts.validate_bits_map(n_layers_eff)?;
                 }
                 let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
                 let (_, calib_data) = calibrate_llama_smooth_fp32_chunks_rot(
@@ -2495,6 +2514,10 @@ fn main() -> Result<()> {
                         .min(src.config().num_hidden_layers);
                     if let Some(ref spec) = mixed_w8_layers {
                         opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.validate_bits_map(n_layers_eff)?;
                     }
                     let calib_toks_ref = parsed_calib_tokens.clone();
                     let calib_data = if let Some(ref toks) = calib_toks_ref {
@@ -2554,6 +2577,10 @@ fn main() -> Result<()> {
                         .min(src.config().num_hidden_layers);
                     if let Some(ref spec) = mixed_w8_layers {
                         opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.validate_bits_map(n_layers_eff)?;
                     }
                     let calib_toks_ref = parsed_calib_tokens.clone();
                     let calib_data = if let Some(ref toks) = calib_toks_ref {
@@ -2620,6 +2647,12 @@ fn main() -> Result<()> {
                 opts.a16_projs.len(),
                 opts.o16_projs.len(),
             );
+            if !opts.bits_map.is_empty() {
+                println!(
+                    "  --bits-map: {} rules; per-projection widths are in xylo_quant.layers",
+                    opts.bits_map.len()
+                );
+            }
             if o16_out_headroom != O16Headroom::X1 {
                 let (tiles, folded) = mxcc_target::o16_tile_stats();
                 if tiles == 0 {

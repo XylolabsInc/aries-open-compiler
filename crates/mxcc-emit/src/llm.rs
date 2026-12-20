@@ -23,12 +23,12 @@ use mxcc_container::MxqFile;
 use mxcc_ext::{
     ArchComponentRef, ArchFamily, CompressionKind, HostOpKind, HostTensorDtype, HybridNode,
     HybridNodeKind, LayerQuantMeta, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
-    MxqPackValidator, QuantMethodTag, QuantScheme, TensorLayout, XyloArch, XyloDynParams, XyloExt,
-    XyloHybridGraph, XyloIoHints, XyloQuant,
+    MxqPackValidator, QuantMethodTag, QuantScheme, TensorLayout, W6PlanesMeta, XyloArch,
+    XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints, XyloQuant,
 };
 use mxcc_quant::{
-    WeightQuantMethod, quantize_gptq_from_activations, quantize_per_channel_minmax,
-    quantize_per_channel_mse,
+    ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, WeightQuantMethod,
+    quantize_gptq_from_activations, quantize_per_channel_minmax, quantize_per_channel_mse,
 };
 use mxcc_sim::validate_container;
 use mxcc_target::{
@@ -867,6 +867,84 @@ pub fn parse_a16_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
     parse_proj_spec(spec)
 }
 
+/// One `--bits-map` rule: role `role` in every layer of `layers` uses `bits` weight bits
+/// (`2`, `4`, `6` or `8`). A rule on `lm_head` ignores `layers` (the head has no layer index).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitsRule {
+    pub layers: BTreeSet<usize>,
+    pub role: String,
+    pub bits: u8,
+}
+
+/// Fused projection roles and their member roles (`--fuse-qkv-mlp`).
+const FUSED_ROLE_GROUPS: [(&str, &[&str]); 4] = [
+    ("qkv_proj", &["q_proj", "k_proj", "v_proj"]),
+    ("qk_proj", &["q_proj", "k_proj"]),
+    ("gate_up_proj", &["gate_proj", "up_proj"]),
+    ("gdn_in_proj", &["gdn_qkv_proj", "gdn_z_proj"]),
+];
+
+fn fused_members(role: &str) -> Option<&'static [&'static str]> {
+    FUSED_ROLE_GROUPS
+        .iter()
+        .find(|(fused, _)| *fused == role)
+        .map(|&(_, members)| members)
+}
+
+/// Parse a `--bits-map` JSON document `{"rules": [{"layers": "*", "role": "gate_up_proj",
+/// "bits": 6}, ...]}` for a model with `n_layers` layers. `layers` takes `"*"` (every layer) or
+/// the `--mixed-w8-layers` syntax (`edges`, `first2`, `last2`, `0,1,-1`, `0..2`); `role` takes
+/// the projection role names of `--mixed-w8-projs`. Later rules override earlier ones.
+pub fn parse_bits_map(json: &str, n_layers: usize) -> Result<Vec<BitsRule>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawRule {
+        layers: String,
+        role: String,
+        bits: u8,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawMap {
+        rules: Vec<RawRule>,
+    }
+    let raw: RawMap = serde_json::from_str(json)
+        .map_err(|e| EmitError::Other(format!("invalid --bits-map JSON: {e}")))?;
+    let mut rules = Vec::with_capacity(raw.rules.len());
+    for (i, r) in raw.rules.into_iter().enumerate() {
+        if !matches!(r.bits, 2 | 4 | 6 | 8) {
+            return Err(EmitError::Other(format!(
+                "--bits-map rule {i}: unsupported bits {} (expected 2, 4, 6, or 8)",
+                r.bits
+            )));
+        }
+        let roles = parse_proj_spec(&r.role)
+            .map_err(|e| EmitError::Other(format!("--bits-map rule {i}: {e}")))?;
+        let role = match roles.into_iter().collect::<Vec<_>>().as_slice() {
+            [one] => one.clone(),
+            _ => {
+                return Err(EmitError::Other(format!(
+                    "--bits-map rule {i}: role must name exactly one projection role, got '{}'",
+                    r.role
+                )));
+            }
+        };
+        let spec = r.layers.trim();
+        let layers = if spec == "*" {
+            (0..n_layers).collect()
+        } else {
+            parse_layer_spec(spec, n_layers)
+                .map_err(|e| EmitError::Other(format!("--bits-map rule {i}: {e}")))?
+        };
+        rules.push(BitsRule {
+            layers,
+            role,
+            bits: r.bits,
+        });
+    }
+    Ok(rules)
+}
+
 /// Options controlling `compile_llama_to_mxqpack`.
 #[derive(Debug, Clone)]
 pub struct CompileLlmOptions {
@@ -896,6 +974,9 @@ pub struct CompileLlmOptions {
     pub mixed_w8_layers: BTreeSet<usize>,
     /// Projection roles promoted to `W8xA8` across all layers (e.g., `down_proj`, `o_proj`, `v_proj`, `lm_head`).
     pub mixed_w8_projs: BTreeSet<String>,
+    /// Per-projection weight widths from `--bits-map` ([`parse_bits_map`]); they take precedence
+    /// over `bits`, `lm_head_bits`, `mixed_w8_layers` and `mixed_w8_projs`. Empty = unused.
+    pub bits_map: Vec<BitsRule>,
     /// Projection roles promoted to 16-bit `PL_HL_S8S8` input activations (`"*"` = all).
     pub a16_projs: BTreeSet<String>,
     /// Projection roles promoted to 16-bit `PL_HL_S8S8` output activations (`"*"` = all).
@@ -941,6 +1022,7 @@ impl Default for CompileLlmOptions {
             fuse_qkv_mlp: false,
             mixed_w8_layers: BTreeSet::new(),
             mixed_w8_projs: BTreeSet::new(),
+            bits_map: Vec::new(),
             a16_projs: BTreeSet::new(),
             o16_projs: BTreeSet::new(),
             hadamard_max_block: 0,
@@ -1017,9 +1099,89 @@ impl CompileLlmOptions {
             || !self.o16_projs.is_empty()
     }
 
-    /// Resolve effective weight bitwidth (`2`, `4`, or `8`) for `(layer, role)` honoring
-    /// `mixed_w8_layers` and `mixed_w8_projs`.
+    /// Resolve effective weight bitwidth (`2`, `4`, `6`, or `8`) for `(layer, role)`: the
+    /// `bits_map` rule that applies last wins, otherwise `mixed_w8_layers`, `mixed_w8_projs` and
+    /// the global widths decide. A fused role takes its members' common width; members that
+    /// disagree are refused by [`Self::validate_bits_map`].
     pub fn effective_bits_for(&self, layer: Option<usize>, role: &str) -> u8 {
+        match self.bits_map_bits_for(layer, role) {
+            Ok(Some(bits)) => bits,
+            _ => self.legacy_bits_for(layer, role),
+        }
+    }
+
+    fn bits_rule_matches(rule: &BitsRule, layer: Option<usize>, role: &str) -> bool {
+        if role == "lm_head" {
+            return rule.role == "lm_head";
+        }
+        let in_layer = layer.is_some_and(|l| rule.layers.contains(&l));
+        in_layer
+            && (rule.role == role
+                || fused_members(&rule.role).is_some_and(|members| members.contains(&role)))
+    }
+
+    /// The `bits_map` width of `(layer, role)`, `Ok(None)` when no rule applies. For a fused
+    /// role every member resolves on its own (a rule on the fused role sets every member, a
+    /// member without a rule keeps its width without the map) and they must agree.
+    fn bits_map_bits_for(&self, layer: Option<usize>, role: &str) -> Result<Option<u8>> {
+        if self.bits_map.is_empty() {
+            return Ok(None);
+        }
+        let last = |r: &str| {
+            self.bits_map
+                .iter()
+                .rev()
+                .find(|rule| Self::bits_rule_matches(rule, layer, r))
+                .map(|rule| rule.bits)
+        };
+        let Some(members) = fused_members(role) else {
+            return Ok(last(role));
+        };
+        let resolved: Vec<(&str, Option<u8>)> = members
+            .iter()
+            .map(|&m| {
+                let direct = self.bits_map.iter().rev().find(|rule| {
+                    Self::bits_rule_matches(rule, layer, m) || {
+                        rule.role == role && layer.is_some_and(|l| rule.layers.contains(&l))
+                    }
+                });
+                (m, direct.map(|rule| rule.bits))
+            })
+            .collect();
+        if resolved.iter().all(|(_, b)| b.is_none()) {
+            return Ok(None);
+        }
+        let widths: Vec<(&str, u8)> = resolved
+            .iter()
+            .map(|&(m, b)| (m, b.unwrap_or_else(|| self.legacy_bits_for(layer, m))))
+            .collect();
+        if widths.iter().all(|&(_, b)| b == widths[0].1) {
+            return Ok(Some(widths[0].1));
+        }
+        let detail: Vec<String> = widths.iter().map(|(m, b)| format!("{m}={b}")).collect();
+        Err(EmitError::Other(format!(
+            "--bits-map: fused {role} in layer {} needs one width for all members, got {} (set every member, or put the rule on {role})",
+            layer.map_or_else(|| "-".to_string(), |l| l.to_string()),
+            detail.join(", ")
+        )))
+    }
+
+    /// Refuse `bits_map` rules that give the members of a fused projection different widths
+    /// (only fused roles are checked, and only with `fuse_qkv_mlp`).
+    pub fn validate_bits_map(&self, n_layers: usize) -> Result<()> {
+        if self.bits_map.is_empty() || !self.fuse_qkv_mlp {
+            return Ok(());
+        }
+        for l in 0..n_layers {
+            for (fused, _) in FUSED_ROLE_GROUPS {
+                self.bits_map_bits_for(Some(l), fused)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Width without `bits_map`: `mixed_w8_layers`, `mixed_w8_projs`, `bits` and `lm_head_bits`.
+    fn legacy_bits_for(&self, layer: Option<usize>, role: &str) -> u8 {
         if role == "lm_head" {
             return if self.mixed_w8_projs.contains("lm_head") {
                 8
@@ -3257,6 +3419,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         .max_layers
         .unwrap_or(cfg.num_hidden_layers)
         .min(cfg.num_hidden_layers);
+    opts.validate_bits_map(n_layers)?;
     let oc_shards = opts.oc_shards.max(1);
 
     let mut builder = MxqPackBuilder::new(&cfg.model_name)
@@ -3386,12 +3549,23 @@ pub fn compile_llama_to_mxqpack_calibrated(
         }
 
         let (in_act_bits, out_act_bits) = opts.effective_act_bits_for(role);
+        if bits == 6 && in_act_bits != 16 {
+            return Err(EmitError::Other(format!(
+                "projection '{proj_name}' (role '{role}') uses W6 planes, which need 16-bit input activations (--act-bits 16 or --a16-projs {role})"
+            )));
+        }
         if in_act_bits == 16 || out_act_bits == 16 {
             builder.require_a16_activations();
         }
+        if bits == 6 {
+            builder.require_w6_planes();
+        }
         let w_row_rms = matrix_row_rms(&w_f32, oc, ic);
         let est_out_rms = (in_rms_hint * w_row_rms).max(1e-4);
-        let in_scale = if in_act_bits == 16 {
+        let in_scale = if bits == 6 {
+            // W6 planes read `[4q ; q]`, so the host limits A16 codes to `|q| <= 8159`.
+            1.0f32 / ARIES_W6_A16_CODE_MAX as f32
+        } else if in_act_bits == 16 {
             1.0f32 / 32_639.0f32
         } else {
             1.0f32 / 127.0f32
@@ -3589,6 +3763,11 @@ pub fn compile_llama_to_mxqpack_calibrated(
             zero_points: Vec::new(),
             smooth_scales: Vec::new(),
             outlier_channels: Vec::new(),
+            w6_planes: (bits == 6).then_some(W6PlanesMeta {
+                k: ic as u32,
+                factor: ARIES_W6_PLANE_FACTOR as u32,
+                a16_code_max: ARIES_W6_A16_CODE_MAX as u32,
+            }),
         });
         Ok(est_out_rms)
     };
@@ -7174,5 +7353,262 @@ mod tests {
             "Granite eval KL too high: {:.6}",
             eval.mean_kl_div
         );
+    }
+
+    #[test]
+    fn bits_map_rules_take_precedence_and_fused_members_must_agree() {
+        let parse = |json: &str| parse_bits_map(json, 4);
+        let rules = parse(
+            r#"{"rules": [
+                {"layers": "*", "role": "down", "bits": 6},
+                {"layers": "0", "role": "down_proj", "bits": 2},
+                {"layers": "edges", "role": "o_proj", "bits": 8},
+                {"layers": "-1", "role": "lm_head", "bits": 6}
+            ]}"#,
+        )
+        .expect("parse");
+        assert_eq!(rules[0].layers, (0..4).collect());
+        assert_eq!(rules[1].layers, BTreeSet::from([0]));
+        assert_eq!(rules[2].layers, BTreeSet::from([0, 1, 2, 3]));
+        let opts = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 8,
+            mixed_w8_projs: BTreeSet::from(["down_proj".to_string()]),
+            mixed_w8_layers: BTreeSet::from([3]),
+            bits_map: rules,
+            ..CompileLlmOptions::default()
+        };
+        // Later rules win, and the map beats --mixed-w8-projs / --mixed-w8-layers.
+        assert_eq!(opts.effective_bits_for(Some(0), "down_proj"), 2);
+        assert_eq!(opts.effective_bits_for(Some(1), "down_proj"), 6);
+        assert_eq!(opts.effective_bits_for(Some(3), "down_proj"), 6);
+        assert_eq!(opts.effective_bits_for(Some(2), "o_proj"), 8);
+        // Roles without a rule keep the old resolution.
+        assert_eq!(opts.effective_bits_for(Some(1), "q_proj"), 4);
+        assert_eq!(opts.effective_bits_for(Some(3), "q_proj"), 8);
+        // lm_head rules ignore layers.
+        assert_eq!(opts.effective_bits_for(None, "lm_head"), 6);
+        // No map: unchanged.
+        let plain = CompileLlmOptions {
+            bits_map: Vec::new(),
+            ..opts.clone()
+        };
+        assert_eq!(plain.effective_bits_for(Some(1), "down_proj"), 8);
+        assert_eq!(plain.effective_bits_for(None, "lm_head"), 8);
+
+        // Fused groups: a member rule alone disagrees with the other members.
+        let fused = |json: &str| CompileLlmOptions {
+            bits: 8,
+            fuse_qkv_mlp: true,
+            bits_map: parse(json).unwrap(),
+            ..CompileLlmOptions::default()
+        };
+        let lone_v = fused(r#"{"rules": [{"layers": "*", "role": "v_proj", "bits": 6}]}"#);
+        let err = lone_v.validate_bits_map(4).unwrap_err().to_string();
+        assert!(
+            err.contains("qkv_proj") && err.contains("v_proj=6"),
+            "{err}"
+        );
+        let all = fused(
+            r#"{"rules": [{"layers": "*", "role": "q_proj", "bits": 6},
+                          {"layers": "*", "role": "k_proj", "bits": 6},
+                          {"layers": "*", "role": "v_proj", "bits": 6}]}"#,
+        );
+        all.validate_bits_map(4).unwrap();
+        assert_eq!(all.effective_bits_for(Some(2), "qkv_proj"), 6);
+        let group = fused(r#"{"rules": [{"layers": "1", "role": "gate_up", "bits": 6}]}"#);
+        group.validate_bits_map(4).unwrap();
+        assert_eq!(group.effective_bits_for(Some(1), "gate_up_proj"), 6);
+        assert_eq!(group.effective_bits_for(Some(1), "up_proj"), 6);
+        assert_eq!(group.effective_bits_for(Some(0), "gate_up_proj"), 8);
+        // A later member rule splitting a fused group is refused.
+        let split = fused(
+            r#"{"rules": [{"layers": "*", "role": "gate_up_proj", "bits": 6},
+                          {"layers": "2", "role": "up_proj", "bits": 4}]}"#,
+        );
+        let err = split.validate_bits_map(4).unwrap_err().to_string();
+        assert!(
+            err.contains("layer 2") && err.contains("gate_up_proj"),
+            "{err}"
+        );
+        // Unfused builds resolve members on their own.
+        let unfused = CompileLlmOptions {
+            fuse_qkv_mlp: false,
+            ..lone_v
+        };
+        unfused.validate_bits_map(4).unwrap();
+        assert_eq!(unfused.effective_bits_for(Some(0), "v_proj"), 6);
+        assert_eq!(unfused.effective_bits_for(Some(0), "q_proj"), 8);
+
+        for bad in [
+            r#"{"rules": [{"layers": "*", "role": "down_proj", "bits": 5}]}"#,
+            r#"{"rules": [{"layers": "*", "role": "mlp", "bits": 6}]}"#,
+            r#"{"rules": [{"layers": "*", "role": "q_proj,k_proj", "bits": 6}]}"#,
+            r#"{"rules": [{"layers": "9", "role": "q_proj", "bits": 6}]}"#,
+            r#"{"rules": [{"layers": "*", "role": "q_proj", "bits": 6, "x": 1}]}"#,
+            r#"{"rule": []}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A one-layer Qwen3-shaped model with `K = 2048` on every projection, the widths the
+    /// real Qwen3-1.7B W6 build uses (`K' = 4096` has a rule 5b replay precedent).
+    fn w6_test_config() -> LlamaConfig {
+        LlamaConfig {
+            model_name: "synthetic-qwen3-1L-2048".to_string(),
+            hidden_size: 2048,
+            intermediate_size: 2048,
+            num_hidden_layers: 1,
+            num_attention_heads: 16,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            vocab_size: 256,
+            ..LlamaConfig::synthetic_qwen3_tiny()
+        }
+    }
+
+    #[test]
+    fn w6_bits_map_pack_carries_plane_metadata_and_cached_sim_matches_vm() {
+        let model = SyntheticLlamaModel::generate(w6_test_config(), 7);
+        let tokens = [2usize, 7, 13, 29];
+        let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[tokens.as_slice()],
+            Some(1),
+            0.0,
+            8,
+            false,
+            0,
+        )
+        .expect("calibrate");
+        let w8 = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global8,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            prefill_batch: 64,
+            weight_method: WeightQuantMethod::MseClip,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            ..CompileLlmOptions::default()
+        };
+        let w6 = CompileLlmOptions {
+            bits_map: parse_bits_map(
+                r#"{"rules": [{"layers": "*", "role": "qkv_proj", "bits": 6},
+                              {"layers": "*", "role": "o_proj", "bits": 6},
+                              {"layers": "*", "role": "gate_up_proj", "bits": 6},
+                              {"layers": "*", "role": "down_proj", "bits": 6}]}"#,
+                1,
+            )
+            .unwrap(),
+            ..w8.clone()
+        };
+        let (w8_pack, _) = compile_llama_to_mxqpack_calibrated(&model, &w8, Some(&calib)).unwrap();
+        let (w6_pack, w6_sum) =
+            compile_llama_to_mxqpack_calibrated(&model, &w6, Some(&calib)).unwrap();
+        assert_ne!(w8_pack, w6_pack);
+        // NPU weights: 4 W6 projections of 2048 x {3072, 2048, 4096, 2048} plus a W8 head.
+        let w6_bytes = (2048 * (3072 + 2048 + 4096 + 2048) * 6 / 8 + 256 * 2048) as u64;
+        assert_eq!(w6_sum.total_npu_weight_bytes, w6_bytes);
+
+        let w8_reader = MxqPackReader::parse(&w8_pack).unwrap();
+        assert!(
+            !w8_reader
+                .manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_W6_PLANES_V1)
+        );
+        let reader = MxqPackReader::parse(&w6_pack).unwrap();
+        MxqPackValidator::verify_all(&reader).unwrap();
+        assert!(
+            reader
+                .manifest
+                .required_features
+                .iter()
+                .any(|f| f == mxcc_ext::FEATURE_W6_PLANES_V1)
+        );
+        let layers = &reader
+            .manifest
+            .xylo_ext
+            .xylo_quant
+            .as_ref()
+            .expect("xylo_quant")
+            .layers;
+        for l in layers {
+            let w6_proj = l.name != "lm_head";
+            assert_eq!(l.weight_bits, if w6_proj { 6 } else { 8 }, "{}", l.name);
+            assert_eq!(
+                l.w6_planes,
+                w6_proj.then_some(W6PlanesMeta {
+                    k: 2048,
+                    factor: 4,
+                    a16_code_max: 8159
+                }),
+                "{}",
+                l.name
+            );
+        }
+        let read = |name: &str| MxqFile::parse(&reader.read_entry(name).unwrap()).unwrap();
+        let head = read("lm_head.mxq");
+        assert!(head.mma[0].decode_json().unwrap()["mxcc_sim"]["w6_planes_v1"].is_null());
+
+        let o_proj = read("layer_00_o_proj.mxq");
+        let mma = o_proj.mma[0].decode_json().unwrap();
+        assert_eq!(
+            mma["mxcc_sim"]["w6_planes_v1"],
+            serde_json::json!({"k": 2048, "factor": 4, "a16_code_max": 8159})
+        );
+        let ipt = &o_proj.bundles[0].inputs[0];
+        assert_eq!((ipt.logical_shape[2], ipt.padded_shape[2]), (4096, 8192));
+        assert_eq!(ipt.scales, vec![1.0 / 8159.0]);
+
+        // CachedAriesLinear (the eval/verify simulator) vs AriesVm, bit for bit.
+        let lin = CachedAriesLinear::from_mxq(&o_proj).expect("W6 cached linear");
+        assert!(lin.w6 && lin.ic == 2048 && lin.in_act_bits == 16);
+        let mut vm = mxcc_sim::AriesVm::new(mxcc_sim::VmConfig::default()).unwrap();
+        let mut prog = vm.load_mxq_variant(&o_proj, 1).unwrap();
+        for seed in 0..3u32 {
+            let x: Vec<f32> = (0..2048u32)
+                .map(|i| {
+                    let v = (i.wrapping_mul(2_654_435_761).wrapping_add(seed * 977) >> 8) as f32;
+                    (v / 8_388_608.0 - 1.0) * if i % 97 == 0 { 9.0 } else { 1.0 }
+                })
+                .collect();
+            let y = lin.run_batch_dynamic(std::slice::from_ref(&x)).remove(0);
+            let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let l2 = x
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt() as f32;
+            let dyn_in = (amax / 8159.0)
+                .max(l2 * lin.max_w_l2 / mxcc_quant::ARIES_ACC_I30_GUARD_MAX)
+                .max(1e-9);
+            let q: Vec<i32> = x
+                .iter()
+                .map(|&v| (v * (1.0 / dyn_in)).round().clamp(-8159.0, 8159.0) as i32)
+                .collect();
+            let xp: Vec<i32> = q.iter().map(|&v| 4 * v).chain(q.iter().copied()).collect();
+            let input: Vec<i8> = mxcc_quant::encode_a16_s8s8_vec(&xp)
+                .iter()
+                .map(|&b| b as i8)
+                .collect();
+            let res = vm.execute_loaded(&mut prog, &[&input]).unwrap();
+            let raw: Vec<u8> = res.outputs[0].data_i8.iter().map(|&b| b as u8).collect();
+            let codes = mxcc_quant::decode_a16_s8s8_vec(&raw, 2048);
+            let inv_ratio = dyn_in / lin.in_scale;
+            for (o, (&code, &got)) in codes.iter().zip(y.iter()).enumerate() {
+                let want = (code as f32) * (lin.out_scales[o] * inv_ratio);
+                assert_eq!(got.to_bits(), want.to_bits(), "seed {seed} ch {o}");
+            }
+        }
+
+        // The host-simulated logits follow the W8 build closely.
+        let rep8 = verify_llama_mxqpack(&model, &w8_pack, &tokens).unwrap();
+        let rep6 = verify_llama_mxqpack(&model, &w6_pack, &tokens).unwrap();
+        assert!(rep6.mean_kl_div.is_finite() && rep8.mean_kl_div.is_finite());
+        assert!(rep6.min_logit_cosine > 0.99, "{rep6:?} vs {rep8:?}");
     }
 }

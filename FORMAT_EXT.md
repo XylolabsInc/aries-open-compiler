@@ -80,7 +80,17 @@ Host pre/post-processing and tiling hints:
 Quantization metadata across layers and groups:
 
 - Global `scheme` (`W8A8`, `W4A8`, `W4A16`, `Int8`, `MixedBit`), `default_weight_bits`, `default_act_bits`, `default_group_size`.
-- Per-layer `LayerQuantMeta`: `name`, `weight_bits`, `act_bits`, `group_size`, `method` (`MinMax`, `Mse`, `SmoothQuant`, `Gptq`, `Awq`, `Mixed`), `scales`, `zero_points`, `smooth_scales`, `outlier_channels`.
+- Per-layer `LayerQuantMeta`: `name`, `weight_bits`, `act_bits`, `group_size`, `method` (`MinMax`, `Mse`, `SmoothQuant`, `Gptq`, `Awq`, `Mixed`), `scales`, `zero_points`, `smooth_scales`, `outlier_channels`, and `w6_planes` on W6-plane projections.
+
+#### W6 planes (`weight_bits = 6`)
+
+A W6 projection stores codes `c` in `[-34, 29]` (one symmetric scale per output channel) as a W4 plane `h = floor((c + 2) / 4)` in `[-8, 7]` and a W2 plane `l = c - 4h` in `{-2, -1, 0, +1}`. Each of its subgraphs is a GEMM over `K' = 2K`: the weights are `[H | L]` and the host writes the A16 input `[4q ; q]` with `|q| <= 8159`, so one accumulator sums `sum_k c_k q_k` and the `0xFF44` record requantizes once with the per-channel scale of `c`. The host never adds plane outputs.
+
+- `LayerQuantMeta.w6_planes`: `{"k": K, "factor": 4, "a16_code_max": 8159}` (absent on every other projection).
+- Each subgraph's `@MMA.mxcc_sim` carries the same record as `w6_planes_v1`; its `@IPT` has `2K` channels and `@MMA.mxcc_sim.ops[0].kind.Linear.bits = 6`. A runtime identifies W6 subgraphs by this record, never by blob sizes.
+- `@WEG`, per 64-output block: the W4 plane of the K-wide block, packed and bank-interleaved exactly as a W4 projection packs it (`K/64 * 2048` B), immediately followed by the W2 plane packed as a W2 projection packs it (`K/64 * 1024` B).
+- The instruction stream chunks each plane on its own into `<= 32`-tile chunks (W4 chunks, then W2 chunks, `K/64` even), and every `MAC_EXEC` selects its chunk's width in its own `regs[6]`.
+- The bundle declares `required_features: ["w6_planes_v1"]` (`MXQP` v2) whenever it contains a W6 projection.
 
 ### 1.7 `xylo_mesh`
 

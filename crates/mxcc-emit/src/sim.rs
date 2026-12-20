@@ -10,8 +10,10 @@ use mxcc_container::{BlobKind, MxqFile};
 use mxcc_ir::FusedAct;
 use mxcc_quant::{
     ARIES_A16_MAX, ARIES_A16_MIN, ARIES_ACC_I30_GUARD_MAX, ARIES_ACC_I30_MAX, ARIES_ACC_I30_MIN,
-    decode_post_mac_params, max_weight_row_l2, unpack_weights_aries_int2_with_interleave,
+    ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, decode_post_mac_params, max_weight_row_l2,
+    max_weight_row_l2_w6, unpack_weights_aries_int2_with_interleave,
     unpack_weights_aries_int4_with_interleave, unpack_weights_aries_int8,
+    unpack_weights_aries_w6_planes,
 };
 use mxcc_target::SimOpKind;
 use rayon::prelude::*;
@@ -39,6 +41,9 @@ pub(crate) struct CachedAriesLinear {
     pub(crate) in_scale: f32,
     pub(crate) out_scales: Vec<f32>,
     pub(crate) max_w_l2: f32,
+    /// W6 planes: `w_q` rows are `[h | l]` (`2 * ic` codes) and the input is `[4q ; q]` with
+    /// `|q| <= 8159`, accumulated in that order like the MAC passes.
+    pub(crate) w6: bool,
     w_q: Vec<i8>,
     ch_params: Vec<mxcc_quant::PostMacChannelParam>,
     base_shift: i32,
@@ -75,9 +80,10 @@ impl CachedAriesLinear {
             return Err("CachedAriesLinear does not support inline smooth_scales".into());
         }
         let expected_w_bytes = oc.div_ceil(64) * ic.div_ceil(64) * 512 * usize::from(*bits);
-        if !matches!(*bits, 2 | 4 | 8) {
+        if !matches!(*bits, 2 | 4 | 6 | 8) {
             return Err("invalid weight bitwidth".into());
         }
+        let w6 = *bits == 6;
         let first_w = bundle
             .blobs
             .get(*weight_blob_idx)
@@ -107,7 +113,19 @@ impl CachedAriesLinear {
             }
             Cow::Owned(merged)
         };
+        let mut w6_planes = None;
         let w_q = match *bits {
+            6 => {
+                let (h, l) = unpack_weights_aries_w6_planes(&w_blob, *oc, *ic, *bank_interleaved)
+                    .ok_or("invalid W6 weight blob length")?;
+                let mut rows = Vec::with_capacity(2 * oc * ic);
+                for (hr, lr) in h.chunks_exact(*ic).zip(l.chunks_exact(*ic)) {
+                    rows.extend_from_slice(hr);
+                    rows.extend_from_slice(lr);
+                }
+                w6_planes = Some((h, l));
+                rows
+            }
             2 => unpack_weights_aries_int2_with_interleave(
                 &w_blob,
                 *oc,
@@ -184,6 +202,15 @@ impl CachedAriesLinear {
         } else {
             8
         };
+        if w6 {
+            // The subgraph takes `2K` A16 channels `[4q ; q]`.
+            let in_ok = bundle.inputs.first().is_some_and(|t| {
+                t.logical_shape[2] as usize == 2 * ic && t.padded_shape[2] as usize == 4 * ic
+            });
+            if in_act_bits != 16 || !in_ok || !ic.is_multiple_of(128) {
+                return Err("W6 planes need a 2K-channel A16 input".into());
+            }
+        }
         let out_act_bits = if plan.out_act_bits == 16
             || bundle
                 .outputs
@@ -201,7 +228,9 @@ impl CachedAriesLinear {
                 mxcc_quant::check_o16_param_tile(tile).map_err(|m| format!("O16 tile {t}: {m}"))?;
             }
         }
-        let max_w_l2 = if in_act_bits == 16 {
+        let max_w_l2 = if let Some((h, l)) = &w6_planes {
+            max_weight_row_l2_w6(h, l, *oc, *ic)
+        } else if in_act_bits == 16 {
             max_weight_row_l2(&w_q, *oc, *ic)
         } else {
             0.0
@@ -215,6 +244,7 @@ impl CachedAriesLinear {
             in_scale,
             out_scales,
             max_w_l2,
+            w6,
             w_q,
             ch_params,
             base_shift: *base_shift,
@@ -253,7 +283,14 @@ impl CachedAriesLinear {
         let lut = self.lut.as_deref();
 
         if in_is_16 || out_is_16 {
-            let mut x_q_all = vec![0i32; n_tok * ic];
+            // W6: the MAC input is `[4q ; q]` (2K codes) against weight rows `[h | l]`.
+            let row_k = if self.w6 { 2 * ic } else { ic };
+            let (code_min, code_max) = if self.w6 {
+                (-ARIES_W6_A16_CODE_MAX, ARIES_W6_A16_CODE_MAX)
+            } else {
+                (ARIES_A16_MIN, ARIES_A16_MAX)
+            };
+            let mut x_q_all = vec![0i32; n_tok * row_k];
             let mut inv_ratios = vec![1.0f32; n_tok];
             for (t, x) in xs.iter().enumerate() {
                 if in_is_16 {
@@ -269,15 +306,22 @@ impl CachedAriesLinear {
                     } else {
                         0.0
                     };
-                    let dyn_in = (amax / (ARIES_A16_MAX as f32)).max(guard_min).max(1e-9);
+                    let dyn_in = (amax / (code_max as f32)).max(guard_min).max(1e-9);
                     let inv_dyn = 1.0 / dyn_in;
                     inv_ratios[t] = dyn_in / in_scale.max(1e-12);
-                    let dst = &mut x_q_all[t * ic..(t + 1) * ic];
-                    for (d, &v) in dst.iter_mut().zip(x.iter()) {
+                    let dst = &mut x_q_all[t * row_k..(t + 1) * row_k];
+                    for (d, &v) in dst[..ic].iter_mut().zip(x.iter()) {
                         *d = (v * inv_dyn)
                             .round()
-                            .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32)
+                            .clamp(code_min as f32, code_max as f32)
                             as i32;
+                    }
+                    if self.w6 {
+                        let (hi, lo) = dst.split_at_mut(ic);
+                        for (h4, q) in hi.iter_mut().zip(lo.iter_mut()) {
+                            *q = *h4;
+                            *h4 *= ARIES_W6_PLANE_FACTOR;
+                        }
                     }
                 } else {
                     let amax = x.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
@@ -296,7 +340,7 @@ impl CachedAriesLinear {
                 .par_chunks_mut(n_tok)
                 .enumerate()
                 .for_each(|(o, row_out)| {
-                    let w_row = &self.w_q[o * ic..(o + 1) * ic];
+                    let w_row = &self.w_q[o * row_k..(o + 1) * row_k];
                     let p = self.ch_params[o];
                     let os = if per_ch {
                         self.out_scales[o]
@@ -304,7 +348,7 @@ impl CachedAriesLinear {
                         scalar_out
                     };
                     for t in 0..n_tok {
-                        let x_row = &x_q_all[t * ic..(t + 1) * ic];
+                        let x_row = &x_q_all[t * row_k..(t + 1) * row_k];
                         let mut dot = 0i64;
                         if in_is_16 {
                             for (&xi, &wi) in x_row.iter().zip(w_row.iter()) {
@@ -442,6 +486,7 @@ pub(crate) fn run_shards_batch(
                                 if let SimShard::Fast(c) = c
                                     && c.in_act_bits == 16
                                     && c.ic == sh.ic
+                                    && c.w6 == sh.w6
                                     && c.in_scale.to_bits() == sh.in_scale.to_bits()
                                 {
                                     Some(c.max_w_l2)
@@ -509,6 +554,7 @@ mod tests {
             in_scale: 1.0,
             out_scales: vec![1.0],
             max_w_l2: max_weight_row_l2(&w_q, 1, ic),
+            w6: false,
             w_q,
             ch_params: vec![mxcc_quant::PostMacChannelParam {
                 bias_i24: 0,
@@ -578,6 +624,7 @@ mod tests {
             in_scale,
             out_scales: vec![out_scale],
             max_w_l2: 1.0,
+            w6: false,
             w_q: vec![1],
             ch_params: vec![mxcc_quant::PostMacChannelParam {
                 bias_i24: 0,

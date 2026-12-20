@@ -594,6 +594,7 @@ fn compile_w8_sharded_proj(
         zero_points: Vec::new(),
         smooth_scales: Vec::new(),
         outlier_channels: Vec::new(),
+        w6_planes: None,
     });
     Ok(sim_shards)
 }

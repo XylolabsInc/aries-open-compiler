@@ -49,6 +49,11 @@ pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
 pub const FEATURE_A16_S8S8_V1: &str = "a16_s8s8_v1";
 /// Manifest `required_features` tag for multi-variant batched prefill MXQv8 GEMM carriers.
 pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
+/// Manifest `required_features` tag for W6-plane projections: a W4 and a W2 weight plane
+/// concatenated along `K` (the MAC sees `2K`) against host-written A16 input `[4q ; q]`,
+/// `|q| <= 8159`. Each such subgraph marks itself in `@MMA.mxcc_sim.w6_planes_v1` and its
+/// projection in `xylo_quant.layers[].w6_planes`.
+pub const FEATURE_W6_PLANES_V1: &str = "w6_planes_v1";
 
 /// Per-chunk or per-entry compression algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -701,6 +706,11 @@ impl MxqPackBuilder {
         self.require_feature(FEATURE_BATCHED_GEMM_V1)
     }
 
+    /// Require `w6_planes_v1` W6-plane projection support (upgrades header to MXQP v2).
+    pub fn require_w6_planes(&mut self) -> &mut Self {
+        self.require_feature(FEATURE_W6_PLANES_V1)
+    }
+
     pub fn with_chunk_bytes(mut self, chunk_bytes: u64) -> Result<Self> {
         if chunk_bytes == 0 || chunk_bytes > MAX_STREAM_CHUNK_BYTES {
             return Err(ExtError::InvalidChunkSize {
@@ -1208,6 +1218,7 @@ impl<'a> MxqPackReader<'a> {
                 if feat != FEATURE_HADAMARD_BLOCK_V1
                     && feat != FEATURE_A16_S8S8_V1
                     && feat != FEATURE_BATCHED_GEMM_V1
+                    && feat != FEATURE_W6_PLANES_V1
                 {
                     return Err(ExtError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"

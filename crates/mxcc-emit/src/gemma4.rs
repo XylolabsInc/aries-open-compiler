@@ -25,11 +25,11 @@ use mxcc_container::MxqFile;
 use mxcc_ext::{
     ArchComponentRef, ArchFamily, HostOpKind, HostTensorDtype, HybridNode, HybridNodeKind,
     LayerQuantMeta, MxqPackBuilder, MxqPackReader, QuantMethodTag, QuantScheme, TensorLayout,
-    XyloArch, XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints, XyloQuant,
+    W6PlanesMeta, XyloArch, XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints, XyloQuant,
 };
 use mxcc_quant::{
-    WeightQuantMethod, quantize_gptq_from_activations, quantize_per_channel_minmax,
-    quantize_per_channel_mse,
+    ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, WeightQuantMethod,
+    quantize_gptq_from_activations, quantize_per_channel_minmax, quantize_per_channel_mse,
 };
 use mxcc_sim::validate_container;
 use mxcc_target::{AriesGemmSpec, CoreMode, ProbeManifestEntry, compile_aries_gemm};
@@ -2170,6 +2170,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         .max_layers
         .unwrap_or(cfg.num_hidden_layers)
         .min(cfg.num_hidden_layers);
+    opts.validate_bits_map(n_layers)?;
     let h = cfg.hidden_size;
     let oc_shards = opts.oc_shards.max(1);
     let verbose = std::env::var("MXCC_LLM_PROGRESS").is_ok();
@@ -2304,12 +2305,23 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
         }
 
         let (in_act_bits, out_act_bits) = opts.effective_act_bits_for(role);
+        if bits == 6 && in_act_bits != 16 {
+            return Err(EmitError::Other(format!(
+                "projection '{proj_name}' (role '{role}') uses W6 planes, which need 16-bit input activations (--act-bits 16 or --a16-projs {role})"
+            )));
+        }
         if in_act_bits == 16 || out_act_bits == 16 {
             builder.require_a16_activations();
         }
+        if bits == 6 {
+            builder.require_w6_planes();
+        }
         let w_row_rms = matrix_row_rms(&w_f32, oc, ic);
         let est_out_rms = (in_rms_hint * w_row_rms).max(1e-4);
-        let in_scale = if in_act_bits == 16 {
+        let in_scale = if bits == 6 {
+            // W6 planes read `[4q ; q]`, so the host limits A16 codes to `|q| <= 8159`.
+            1.0f32 / ARIES_W6_A16_CODE_MAX as f32
+        } else if in_act_bits == 16 {
             1.0f32 / 32_639.0f32
         } else {
             1.0f32 / 127.0f32
@@ -2492,6 +2504,11 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             zero_points: Vec::new(),
             smooth_scales: Vec::new(),
             outlier_channels: Vec::new(),
+            w6_planes: (bits == 6).then_some(W6PlanesMeta {
+                k: ic as u32,
+                factor: ARIES_W6_PLANE_FACTOR as u32,
+                a16_code_max: ARIES_W6_A16_CODE_MAX as u32,
+            }),
         });
         Ok(est_out_rms)
     };

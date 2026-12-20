@@ -397,6 +397,20 @@ pub enum QuantMethodTag {
     Mixed,
 }
 
+/// W6-plane layout of one projection (`LayerQuantMeta.weight_bits = 6`): codes `c = 4h + l` in
+/// `[-34, 29]` stored as a W4 plane `h` and a W2 plane `l` concatenated along `K`, so every
+/// subgraph of the projection takes `2k` A16 input channels `[factor * q ; q]` with
+/// `|q| <= a16_code_max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct W6PlanesMeta {
+    /// Logical input channels `K` of the projection (the subgraphs see `2K`).
+    pub k: u32,
+    /// Weight of the W4 plane (`4`).
+    pub factor: u32,
+    /// Largest A16 input code `q` the host may write (`8159`).
+    pub a16_code_max: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerQuantMeta {
     pub name: String,
@@ -412,6 +426,9 @@ pub struct LayerQuantMeta {
     pub smooth_scales: Vec<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outlier_channels: Vec<u32>,
+    /// Present only on W6-plane projections (`weight_bits = 6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w6_planes: Option<W6PlanesMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
