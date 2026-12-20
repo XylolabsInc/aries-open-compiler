@@ -10,6 +10,13 @@
 
 <h1 align="center">aries-open-compiler</h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
+  <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
+  <a href="https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
+
 <p align="center"><b>Rust ONNX-to-MXQ compiler (<code>mxcc</code>) for Mobilint ARIES (MLA100) NPUs</b></p>
 
 <p align="center"><a href="docs/README.md">Docs</a> · <a href="docs/isa.md">ISA</a> · <a href="docs/simulator.md">Simulator</a> · <a href="docs/quantization.md">Quantization</a> · <a href="docs/llm-and-validation.md">LLM &amp; silicon</a> · <a href="docs/gemma4.md">Gemma 4</a> · <a href="FORMAT.md">FORMAT.md</a></p>
@@ -72,7 +79,7 @@ mxcc inspect-bundle qwen3.mxqpack --verify
 
 | Area | Current state |
 | --- | --- |
-| `.MXQ` v7/v8 codec & validator | Byte-identical round-trip and zero structural errors (`mxcc_isa::validate_container`) across 6 public `mobilint/*` HF `.mxq` files (525.9 MB, 10.3M instructions, 387K relocs). `mxcc validate` also enforces [MLA100 rules 1–5](docs/simulator.md#silicon-rules-and-archived-replay) on runnable code. |
+| `.MXQ` v7/v8 codec & validator | Byte-identical round-trip and zero structural errors (`mxcc_isa::validate_container`) across 6 public `mobilint/*` HF `.mxq` files (525.9 MB, 10.3M instructions, 387K relocs). `mxcc validate` also enforces [MLA100 rules 1 to 5](docs/simulator.md#silicon-rules-and-archived-replay) on runnable code. |
 | Weight & bootstrap formats | Silicon-confirmed `0xFF4C` INT8/W4 packing, `0xFF44` planar `i24`/Q0.16 post-MAC stripes, and bit-exact 128-byte `0xFF14` single/global IMEM bootstrap |
 | ONNX compile & vision | Cosine >= 0.999 vs FP32 on synthetic blocks and AlexNet; ResNet-50, MobileNetV2, EfficientNet-B0 (`0xFF48` depthwise, skip adds, SE) and YOLOv8n (`--yolo-heads`, DFL, COCO AP) compile and host-simulate |
 | LLM native GEMM bundles | `compile-llm` compiles streaming HF `LlamaForCausalLM` and Gemma 4 checkpoints ([docs/gemma4.md](docs/gemma4.md)) into SmoothQuant W8A8/W4A8 `.mxqpack` bundles with QKV/MLP fusion and 8-core `--oc-shards` |
