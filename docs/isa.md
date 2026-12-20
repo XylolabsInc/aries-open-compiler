@@ -8,7 +8,7 @@ Sources: `crates/mxcc-isa/src/isa.rs`, `crates/mxcc-isa/src/validate.rs`, `crate
 
 This is the instruction set of the NPU cores, local and global. It is Mobilint's own 64-bit format, not RISC-V. The die also has a RISC-V CPU block (Mobilint, ISSCC 2026) that this reference does not cover; Mobilint's Linux driver says it flips the per-core done bits in `NPU_DONE_TOGGLE`. The Mobilint material we read does not name that core (the ISSCC die plot labels it only "RISC-V"); SEMIFIVE's 14 nm AI Inference SoC Platform, on which ARIES is built, carries four SiFive U74 cores ([lineage and sources](https://github.com/XylolabsInc/aries-open-suite/blob/main/docs/hardware-architecture.md#soc-lineage-and-ip)).
 
-Mobilint lists 1, 2, 3, 4 and 8-bit weights and 8 and 16-bit activations for its NPU ([NPU architecture](https://www.mobilint.com/products/npu-architecture)). This reference decodes 8, 4 and 2-bit weights and 8 and 16-bit activations; the 1-bit and 3-bit weight encodings are open.
+Mobilint lists 1, 2, 3, 4 and 8-bit weights and 8 and 16-bit activations for its NPU ([NPU architecture](https://www.mobilint.com/products/npu-architecture)). This reference decodes 8, 4 and 2-bit weights and 8 and 16-bit activations. The `MAC_EXEC` weight-width field has no 1-bit or 3-bit code ([`regs[6]`](#mac_exec-0x100x13)); whether those widths exist in another field is open.
 
 ## Word format and register file
 
@@ -116,10 +116,15 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 | `regs[3]` | `[42:38]` | K-accumulation progress (`0` on Pass 1 / single-pass; `total_K_tiles - 1` on final pass) |
 | `regs[4]` | `[37:33]` | `oc_tile` index (`0 .. N/64 - 1`, or `OC` in single-tile Conv2D) |
 | `regs[5]` | `[32:28]` | Total `K` input channels (multiple of 64) |
-| `regs[6]` | `[27:23]` | Bits 15–14 select precision. W8 = `byte_off << 10`, W4 = `(byte_off << 11) \| 0x4000` and W2 = `(byte_off << 12) \| 0x8000`. Bit 13 has no effect on the W5W pairs. `0xC000` and `0xE000` on the P2-03e geometry use [resident lines 96–127](char-suite/w5-format.md#mac-r26). |
+| `regs[6]` | `[27:23]` | Bits 15:14 select precision. W8 = `byte_off << 10`, W4 = `(byte_off << 11) \| 0x4000` and W2 = `(byte_off << 12) \| 0x8000`. Bit 13 has no effect on the W5W pairs. `0xC000` and `0xE000` on the P2-03e geometry use [resident lines 96 to 127](char-suite/w5-format.md#mac-r26). |
 | `regs[7]` | `[22:18]` | Conv2D padding config `(pad_top << 24) \| (pad_bottom << 16) \| (pad_left << 8) \| pad_right` (`0x0101_0101` silicon-confirmed by `p2_04` 1024/1024 exact; `r0 = 0` for 1x1 / linear) |
 | `regs[8]` | `[17:13]` | Linear: `((K_tiles_this_pass - 1) << 16)`. Conv2D: `((KH-1)<<24) \| ((KW-1)<<16) \| ((SH-1)<<8) \| (SW-1)` (`0x0202_0000` silicon-confirmed for 3x3 s=1 by `p2_04` 1024/1024 exact) |
 | `regs[9]` | `[12:8]` | Activation config (`r0 = 0` for INT8; `0x0080` bit-7 alone keeps INT8 behavior per `p2_03d`; full A16 requires dual-bank activation pass) |
+
+Two card probes (`fw 1.2.8`, 2026-12-21) measured what the width field does:
+
+- The width can change inside one K-accumulation chain. With each layer-0 projection of Qwen3-1.7B stored as a W4 plane followed by a W2 plane in a single chain, all four projections matched `CpuSim` exactly at 64 rows, cold and warm. The accumulator is not reset at the width switch, so a 6-bit weight can be built from a W4 and a W2 plane. `mxcc` and runtime support for that is in progress.
+- Code `0b11` (`0xC000`, `0xE000`) is not a width. Copies of `p2_03a` and `p2_03e` that load 32 KiB (8 x 4,096 B) of known tag bytes (4 controls, 18 probes with code `0b11`) showed it reads fixed weight-SRAM lines by the W5b2 rule in [w5-format.md](char-suite/w5-format.md#mac-r26), with offset bit 16 or 19 set or clear, and none of the predicted 1-bit or 3-bit decodings matched. A 3-bit tile (1,536 B) is not `4,096 >> code` for any code either, so this field holds only W8, W4 and W2.
 
 ### `VEC_EXEC` (`0x14..0x17`)
 
@@ -159,7 +164,7 @@ Stored as `512` bytes per 64 output channels across 8 channel-planar 64-byte str
 | `+0x140 .. +0x1BF` | `5..6` | 16-bit unsigned normalized Q0.16 negative multiplier (`[32768..65535]`, planar `lo[64]`, `hi[64]`) |
 | `+0x1C0 .. +0x1DF` | `7` (`[448..479]`) | Packed 4-bit per-channel relative shift nibbles (`0..15`): byte `448 + lane / 2` stores `(odd_nib << 4) \| even_nib` |
 | `+0x1E0 .. +0x1EF` | `7` (`[480..495]`) | Zero for standard linear/ReLU; packed 2-bit per-channel LUT selector (`0..3`) for 64 channels when bit 7 of `byte[496]` is set |
-| `+0x1F0` (`496`) | `7` (`byte[496]`) | Bits 5–0 carry the hardware base shift used by the native shift calculation. Bit 6 is ignored by that calculation. Bit 7 enables the inline PWL LUT (`bytes[497..511]` are zero) |
+| `+0x1F0` (`496`) | `7` (`byte[496]`) | Bits 5:0 carry the hardware base shift used by the native shift calculation. Bit 6 is ignored by that calculation. Bit 7 enables the inline PWL LUT (`bytes[497..511]` are zero) |
 | `+0x200 .. +0x27F` | `8..9` (optional) | Inline 4 x 16 piecewise-linear activation LUT (`128 B`, enabled with `MAC_EXEC fl=0x03` and `byte[496] \| 0x80`). Each 16-bit LE entry encodes `(y0_q2 << 6) \| (slope & 0x3F)`, indexed by `idx = ((x_i8 as u8) >> 4) & 0xF` (`0..7` positive, `8..15` negative); hardware interpolates in Q2 and rounds halves toward +infinity (`(y_q2 + 2) >> 2`, confirmed by `p2_02`) |
 
 Select the multiplier by the sign after adding the signed i24 bias. Let `P` be that biased accumulator times the selected unsigned gain. Apply the lane nibble before flooring the shift at zero, then wrap the count to six bits.
@@ -169,7 +174,7 @@ d = 7 (O8) or 15 (O16)
 exp = max(0, (byte[496] & 63) + nib - d) & 63
 ```
 
-For `exp = 0` the shifted value equals `P`. For `1 <= exp <= 48` the value is `(P + 2^(exp-1)) >> exp`, with ties toward positive infinity. For shifts 49–63 the value is −1 when `P` is negative and bit `exp-17` of `P` is clear, and zero otherwise. Apply the output clamp after shifting.
+For `exp = 0` the shifted value equals `P`. For `1 <= exp <= 48` the value is `(P + 2^(exp-1)) >> exp`, with ties toward positive infinity. For shifts 49 to 63 the value is −1 when `P` is negative and bit `exp-17` of `P` is clear, and zero otherwise. Apply the output clamp after shifting.
 
 The cached O8 evaluator (`SimPlan` and `CachedAriesLinear`) still rounds exact negative `.5` ties away from zero for `exp >= 1`, as the simulator did before the G2 probes, so those ties come out one below the silicon result. For `exp <= 0` it applies no scale, like the hardware. The compiler emits no O8 or O16 lane shift above 48.
 
@@ -242,7 +247,7 @@ Parts of the ARIES ISA not yet reduced to bit-exact compiler formulas:
 4. `0x54` / `0x56` `PARAM_CFG` and `0x30` / `0x32` `LOOP_AGEN`: full sub-opcode and register maps are not yet established.
 5. On-chip dynamic KV-cache attention emission: how precompiled MXQv8 `decoder.mxq` streams read BAR4 `@RMI` (`seq_len`, `cache_end`) to index causal masks, RoPE tables, and `@CAD` KV appends inside NPU instructions has not been decoded for `mxcc` emission.
 6. Hardware accumulator rounding corner cases: standard post-MAC scaling, `A16`/`O16` `PL_HL_S8S8` rounding, `i30` accumulator saturation, post-bias `pm`/`nm` sign selection, and inline PWL LUT round-half-up (`p2_02`) match live silicon, while exhaustive 24-bit bias saturation corner sweeps remain open.
-7. Encodings for the 1-bit and 3-bit weights Mobilint lists, and the `MAC_EXEC` rate at 4 and 2 bits relative to INT8 (the [MLA100 guide](https://docs.mobilint.com/manuals/mla100-pcie-card/Mobilint_MLA100_User_Guide_v3.1_EN.pdf) labels 80 TOPS as INT8, the [MLA10 M.2 guide](https://docs.mobilint.com/manuals/mla10-m2/Mobilint_MLA10_M.2_User_Guide_v2_EN.pdf) labels the same 80 TOPS at the same clock as INT4, and the [architecture page](https://www.mobilint.com/products/npu-architecture) gives 160 TOPS without a precision).
+7. Whether the 1-bit and 3-bit weights Mobilint lists exist outside the `regs[6]` width field (for example in the `MAC_EXEC` flags byte, spare `regs[0]`/`regs[9]` bits or `PARAM_CFG`), and the `MAC_EXEC` rate at 4 and 2 bits relative to INT8 (the [MLA100 guide](https://docs.mobilint.com/manuals/mla100-pcie-card/Mobilint_MLA100_User_Guide_v3.1_EN.pdf) labels 80 TOPS as INT8, the [MLA10 M.2 guide](https://docs.mobilint.com/manuals/mla10-m2/Mobilint_MLA10_M.2_User_Guide_v2_EN.pdf) labels the same 80 TOPS at the same clock as INT4, and the [architecture page](https://www.mobilint.com/products/npu-architecture) gives 160 TOPS without a precision).
 
 ## Trademarks
 
