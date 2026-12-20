@@ -23,13 +23,20 @@
 
 Compiles ONNX models and Hugging Face LLMs to `.MXQ` v7/v8 containers and `.mxqpack` bundles for Mobilint ARIES (MLA100 / `aries-rb`) NPUs in Rust with no vendor compiler binaries. Outputs run on [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver).
 
+Install the prebuilt Linux `x86_64` binary in one command (no Rust toolchain needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/aries-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt
+```
+
 ## Install and first run
 
-Requires Rust 1.98+ (Edition 2024). No NPU hardware is needed to build, compile, validate, or host-simulate.
+Prebuilt Linux `x86_64` binaries need no Rust toolchain (`--prebuilt`); building from source requires Rust 1.98+ (Edition 2024). No NPU hardware is needed to build, compile, validate, or host-simulate.
 
 ```sh
 git clone https://github.com/XylolabsInc/aries-open-compiler.git && cd aries-open-compiler
-./scripts/install.sh                 # builds release mxcc and installs to ~/.local/bin/mxcc
+./scripts/install.sh --prebuilt      # downloads verified Linux x86_64 release tarball to ~/.local/bin
+./scripts/install.sh                 # or builds release mxcc from source and installs to ~/.local/bin/mxcc
 ./scripts/quickstart.sh              # synthetic ONNX -> compile -> validate -> FP32 cosine check
 ```
 
