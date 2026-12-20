@@ -59,19 +59,24 @@ pub fn qmax_for_bits(bits: u8) -> f32 {
     match bits {
         2 => 1.0,
         4 => 7.0,
+        6 => 29.0,
         _ => 127.0,
     }
 }
 
-/// Hardware signed integer quantization bounds `(qmin, qmax)` for ARIES `bits` (`2`, `4`, or `8`).
+/// Hardware signed integer quantization bounds `(qmin, qmax)` for ARIES `bits` (`2`, `4`, `6`,
+/// or `8`).
 ///
 /// Native `W2xA8` (`regs[6] = 0x8000`) unpacks 2-bit two's complement values `{-2, -1, 0, +1}`,
 /// so `bits == 2` uses asymmetric bounds `(-2.0, 1.0)` for 4 distinct levels instead of 3.
+/// `bits == 6` is the W6 plane code range `[-34, 29]` (64 levels, `c = 4h + l` with a W4 plane
+/// `h` and a W2 plane `l`, see [`crate::split_w6_code`]); its scale bases use `qmax = 29`.
 #[inline]
 pub fn qbounds_for_bits(bits: u8) -> (f32, f32) {
     match bits {
         2 => (-2.0, 1.0),
         4 => (-7.0, 7.0),
+        6 => (-34.0, 29.0),
         _ => (-127.0, 127.0),
     }
 }
@@ -97,7 +102,7 @@ fn base_scale_for_row(row: &[f32], qmin: f32, qmax: f32) -> f32 {
     s_pos.max(s_neg)
 }
 
-/// Per-channel min-max quantization over `[OC, K]` (supports 2, 4, and 8 bits).
+/// Per-channel min-max quantization over `[OC, K]` (supports 2, 4, 6, and 8 bits).
 pub fn quantize_per_channel_minmax(
     weights: &[f32],
     oc: usize,

@@ -14,6 +14,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w6_codes_split_into_w4_and_w2_planes() {
+        assert_eq!(qbounds_for_bits(6), (-34.0, 29.0));
+        assert_eq!(qmax_for_bits(6), 29.0);
+        for c in ARIES_W6_QMIN..=ARIES_W6_QMAX {
+            let (h, l) = split_w6_code(c);
+            assert!((-8..=7).contains(&h), "c={c} h={h}");
+            assert!((-2..=1).contains(&l), "c={c} l={l}");
+            assert_eq!(
+                i32::from(h) * ARIES_W6_PLANE_FACTOR + i32::from(l),
+                i32::from(c)
+            );
+            assert_eq!(i32::from(h), (i32::from(c) + 2).div_euclid(4));
+        }
+        assert_eq!(4 * ARIES_W6_A16_CODE_MAX, 32_636);
+        const { assert!(4 * ARIES_W6_A16_CODE_MAX <= ARIES_A16_MAX) };
+        const { assert!(-4 * ARIES_W6_A16_CODE_MAX >= ARIES_A16_MIN) };
+    }
+
+    #[test]
+    fn w6_pack_is_w4_plane_then_w2_plane_per_oc_block_and_roundtrips() {
+        // OC = 130 pads the last block; K = 4224 (66 tiles) spans three 32-tile super-tiles.
+        for (oc, ic) in [(130usize, 4224usize), (64, 128), (192, 256)] {
+            let q: Vec<i8> = (0..oc * ic)
+                .map(|i| ((i * 37 + i / 7) % 64) as i8 + ARIES_W6_QMIN)
+                .collect();
+            let packed = pack_weights_aries_w6_with_interleave(&q, oc, ic, true);
+            let (h, l) = split_w6_planes(&q);
+            let hp = pack_weights_aries_int4_with_interleave(&h, oc, ic, 1, 1, true);
+            let lp = pack_weights_aries_int2_with_interleave(&l, oc, ic, 1, 1, true);
+            let kt = ic.div_ceil(64);
+            let (hb, lb) = (kt * 2048, kt * 1024);
+            assert_eq!(packed.len(), oc.div_ceil(64) * kt * 3072);
+            for ob in 0..oc.div_ceil(64) {
+                let blk = &packed[ob * (hb + lb)..(ob + 1) * (hb + lb)];
+                assert_eq!(
+                    &blk[..hb],
+                    &hp[ob * hb..(ob + 1) * hb],
+                    "W4 plane block {ob}"
+                );
+                assert_eq!(
+                    &blk[hb..],
+                    &lp[ob * lb..(ob + 1) * lb],
+                    "W2 plane block {ob}"
+                );
+            }
+            let (uh, ul) = unpack_weights_aries_w6_planes(&packed, oc, ic, true).unwrap();
+            assert_eq!((uh, ul), (h.clone(), l.clone()));
+            assert!(unpack_weights_aries_w6_planes(&packed[1..], oc, ic, true).is_none());
+            // The guard norm covers the W4-plane partial sums and the composite codes.
+            let bound = max_weight_row_l2_w6(&h, &l, oc, ic);
+            for (r, (hr, lr)) in h.chunks_exact(ic).zip(l.chunks_exact(ic)).enumerate() {
+                let sq_c: i64 = hr
+                    .iter()
+                    .zip(lr)
+                    .map(|(&a, &b)| (4 * i64::from(a) + i64::from(b)).pow(2))
+                    .sum();
+                let sq_h: i64 = hr.iter().map(|&a| (4 * i64::from(a)).pow(2)).sum();
+                assert!((sq_c.max(sq_h) as f32).sqrt() <= bound * 1.0001, "row {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn w6_quantizers_stay_inside_the_plane_code_range() {
+        let (oc, k) = (8usize, 256usize);
+        let w: Vec<f32> = (0..oc * k)
+            .map(|i| ((i * 2654435761usize) % 1000) as f32 / 500.0 - 1.0)
+            .collect();
+        let acts: Vec<Vec<f32>> = (0..32)
+            .map(|t| {
+                (0..k)
+                    .map(|j| (((t * 31 + j * 17) % 97) as f32) / 48.0 - 1.0)
+                    .collect()
+            })
+            .collect();
+        for qw in [
+            quantize_per_channel_minmax(&w, oc, k, 6),
+            quantize_per_channel_mse(&w, oc, k, 6),
+            quantize_gptq_from_activations(&w, oc, k, &acts, 6, 0.01, true, 128),
+        ] {
+            assert!(
+                qw.qdata
+                    .iter()
+                    .all(|&c| (ARIES_W6_QMIN..=ARIES_W6_QMAX).contains(&c))
+            );
+            assert!(
+                qw.qdata.iter().any(|&c| !(-8..=7).contains(&c)),
+                "uses more than W4 range"
+            );
+        }
+        // Min-max takes its scale base from qmax = 29.
+        let mm = quantize_per_channel_minmax(&w, oc, k, 6);
+        let amax = w[..k].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert_eq!(mm.scales[0], (amax / 29.0).max(1e-8));
+    }
+
+    #[test]
     fn o16_tile_widening_rounds_half_up_and_refuses_unsupported_factors() {
         let tile_with = |base: u8, m0: u16, m1: u16| {
             let mut t = vec![0u8; 512];

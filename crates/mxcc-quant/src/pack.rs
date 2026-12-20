@@ -903,3 +903,96 @@ pub fn max_weight_row_l2(w_q: &[i8], oc: usize, ic: usize) -> f32 {
     }
     (max_sq as f64).sqrt() as f32
 }
+
+/// Lowest W6 weight code (`c = 4h + l` with `h = -8`, `l = -2`).
+pub const ARIES_W6_QMIN: i8 = -34;
+/// Highest W6 weight code (`c = 4h + l` with `h = 7`, `l = 1`).
+pub const ARIES_W6_QMAX: i8 = 29;
+/// Weight of the W4 plane in a W6 projection: the MAC sees `[H | L]` against `[4q ; q]`.
+pub const ARIES_W6_PLANE_FACTOR: i32 = 4;
+/// Largest A16 input code a W6 projection accepts, so that `4q` stays inside the A16 range
+/// (`4 * 8159 = 32636 <= 32639`).
+pub const ARIES_W6_A16_CODE_MAX: i32 = 8159;
+
+/// Split a W6 code `c` in `[-34, 29]` into its W4 plane `h = floor((c + 2) / 4)` in `[-8, 7]` and
+/// its W2 plane `l = c - 4h` in `{-2, -1, 0, 1}`, so `c = 4h + l`.
+#[inline]
+pub fn split_w6_code(c: i8) -> (i8, i8) {
+    let c = i32::from(c.clamp(ARIES_W6_QMIN, ARIES_W6_QMAX));
+    let h = (c + 2).div_euclid(ARIES_W6_PLANE_FACTOR);
+    let l = c - ARIES_W6_PLANE_FACTOR * h;
+    (h as i8, l as i8)
+}
+
+/// Split row-major W6 codes `[OC, IC]` into the W4 plane `h` and the W2 plane `l`.
+pub fn split_w6_planes(q: &[i8]) -> (Vec<i8>, Vec<i8>) {
+    q.iter().map(|&c| split_w6_code(c)).unzip()
+}
+
+/// Pack W6 codes `[OC, IC]` (`[-34, 29]`) into the W6 `@WEG` layout: for every 64-output block,
+/// the W4 plane exactly as [`pack_weights_aries_int4_with_interleave`] packs that K-wide block,
+/// immediately followed by the W2 plane as [`pack_weights_aries_int2_with_interleave`] packs it
+/// (`3,072` bytes per `64 x 64` tile).
+pub fn pack_weights_aries_w6_with_interleave(
+    q: &[i8],
+    oc: usize,
+    ic: usize,
+    bank_interleave_fc: bool,
+) -> Vec<u8> {
+    let (h, l) = split_w6_planes(q);
+    let hp = pack_weights_aries_int4_with_interleave(&h, oc, ic, 1, 1, bank_interleave_fc);
+    let lp = pack_weights_aries_int2_with_interleave(&l, oc, ic, 1, 1, bank_interleave_fc);
+    let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
+    let (hb, lb) = (ic_blocks * 2048, ic_blocks * 1024);
+    let mut out = Vec::with_capacity(hp.len() + lp.len());
+    for (hblk, lblk) in hp.chunks_exact(hb).zip(lp.chunks_exact(lb)) {
+        out.extend_from_slice(hblk);
+        out.extend_from_slice(lblk);
+    }
+    out
+}
+
+/// Unpack a W6 `@WEG` blob (see [`pack_weights_aries_w6_with_interleave`]) into its W4 plane `h`
+/// and W2 plane `l`, both row-major `[OC, IC]`. `None` when the blob length does not match.
+pub fn unpack_weights_aries_w6_planes(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    bank_interleave_fc: bool,
+) -> Option<(Vec<i8>, Vec<i8>)> {
+    let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
+    let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
+    let (hb, lb) = (ic_blocks * 2048, ic_blocks * 1024);
+    if packed.len() != oc_blocks * (hb + lb) {
+        return None;
+    }
+    let mut hp = Vec::with_capacity(oc_blocks * hb);
+    let mut lp = Vec::with_capacity(oc_blocks * lb);
+    for blk in packed.chunks_exact(hb + lb) {
+        hp.extend_from_slice(&blk[..hb]);
+        lp.extend_from_slice(&blk[hb..]);
+    }
+    Some((
+        unpack_weights_aries_int4_with_interleave(&hp, oc, ic, 1, 1, bank_interleave_fc),
+        unpack_weights_aries_int2_with_interleave(&lp, oc, ic, 1, 1, bank_interleave_fc),
+    ))
+}
+
+/// Accumulator bound per weight row for a W6 projection: `max_n sqrt(sum_k max(c^2, 16 h^2))`
+/// with `c = 4h + l`. With `||q||_2 * bound` under the `i30` guard, every partial sum the MAC
+/// forms over `[H | L] . [4q ; q]` stays bounded: any subset of the W4-plane terms `4 h_k q_k`,
+/// and the whole W4 plane plus any subset of the W2-plane terms (`sum_S c_k q_k + sum_not_S
+/// 4 h_k q_k`), by Cauchy-Schwarz.
+pub fn max_weight_row_l2_w6(h: &[i8], l: &[i8], oc: usize, ic: usize) -> f32 {
+    let mut max_sq = 0u64;
+    for (hr, lr) in h.chunks_exact(ic).zip(l.chunks_exact(ic)).take(oc) {
+        let mut sq = 0u64;
+        for (&hv, &lv) in hr.iter().zip(lr) {
+            let h4 = ARIES_W6_PLANE_FACTOR as i64 * i64::from(hv);
+            let c = h4 + i64::from(lv);
+            sq += (c * c).max(h4 * h4) as u64;
+        }
+        max_sq = max_sq.max(sq);
+    }
+    (max_sq as f64).sqrt() as f32
+}
