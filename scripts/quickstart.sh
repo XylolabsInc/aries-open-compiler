@@ -11,9 +11,11 @@ MXCC="${MXCC:-}"
 if [[ -z $MXCC ]]; then
     if command -v mxcc >/dev/null 2>&1; then
         MXCC=$(command -v mxcc)
+    elif [[ -x "${PREFIX:-$HOME/.local}/bin/mxcc" ]]; then
+        MXCC="${PREFIX:-$HOME/.local}/bin/mxcc"
     elif [[ -x "$HERE/target/release/mxcc" ]]; then
         MXCC="$HERE/target/release/mxcc"
-    elif [[ -x "${CARGO_TARGET_DIR:-}/release/mxcc" ]]; then
+    elif [[ -n ${CARGO_TARGET_DIR:-} && -x "$CARGO_TARGET_DIR/release/mxcc" ]]; then
         MXCC="${CARGO_TARGET_DIR}/release/mxcc"
     else
         echo "mxcc not found. Run ./scripts/install.sh first." >&2
@@ -21,7 +23,7 @@ if [[ -z $MXCC ]]; then
     fi
 fi
 
-WORK=$(mktemp -d /tmp/mxcc-quickstart.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/mxcc-quickstart.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 echo "[1/4] Generating synthetic ONNX ($KIND)..."

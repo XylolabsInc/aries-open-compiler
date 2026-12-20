@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! COCO bbox evaluation for a fixed image manifest, all areas, maxDets=100.

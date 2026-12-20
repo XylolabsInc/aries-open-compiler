@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # MLA100 characterization suite exclusions
 
 The sweep uses a sparse grid. The manifest records each emitted width, shape, stride, alignment, dependency style, and loop count. Timing sweeps include a reference pass where needed to define the output at count zero.

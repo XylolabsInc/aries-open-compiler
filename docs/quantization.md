@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # Quantization
 
 Weight quantization, activation calibration, homogeneous dynamic A8 scaling, and unsupported precision modes in `aries-open-compiler` (`crates/mxcc-quant/`, `crates/mxcc-calib/`, `crates/mxcc-emit/src/llm.rs`).

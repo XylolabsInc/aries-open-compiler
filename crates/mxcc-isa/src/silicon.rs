@@ -9,7 +9,10 @@ use crate::Instruction;
 use crate::scalar::{ScalarRegisters, alu_result, branch_registers};
 
 pub const SRAM_REGION_MIN_ALIGN: u32 = 0x1000;
-pub const LOCAL_CORE_KICK_MMIO_BASE: u32 = 0x1030_0008;
+// Each local core has a 256-byte register block. The kick register is at byte 8.
+const LOCAL_CORE_MMIO_WINDOW: u32 = 0x1030 << 16;
+const LOCAL_CORE_STRIDE: u32 = 0x100;
+pub const LOCAL_CORE_KICK_MMIO_BASE: u32 = LOCAL_CORE_MMIO_WINDOW + 8;
 
 /// Address of a local core's kick register, when the DMA word is an MMIO write.
 pub fn local_core_kick(word: Instruction, dst: u32) -> Option<usize> {
@@ -17,7 +20,8 @@ pub fn local_core_kick(word: Instruction, dst: u32) -> Option<usize> {
         return None;
     }
     let offset = dst.checked_sub(LOCAL_CORE_KICK_MMIO_BASE)?;
-    (offset < 0x400 && offset.is_multiple_of(0x100)).then_some((offset / 0x100) as usize)
+    (offset < 4 * LOCAL_CORE_STRIDE && offset.is_multiple_of(LOCAL_CORE_STRIDE))
+        .then_some((offset / LOCAL_CORE_STRIDE) as usize)
 }
 
 /// `DMA_SYNC` on unit 0.

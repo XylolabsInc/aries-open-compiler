@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # `.mxq` v7/v8 container and `.mxqpack` bundle format
 
 Reference for `.mxq` v7/v8 containers, `@MMA xylo_ext` metadata, and `.mxqpack` (`MXQP` v1) unified bundles (`crates/mxcc-container/`, `crates/mxcc-ext/`, `FORMAT.md`, `FORMAT_EXT.md`).

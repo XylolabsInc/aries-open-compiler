@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # aries-open-compiler documentation
 
 Reference for `aries-open-compiler` (`mxcc`), the pure-Rust (`Apache-2.0`) `.mxq` v7/v8 compiler, 64-bit ARIES ISA encoder/disassembler, quantizer, and `.mxqpack` bundler for Mobilint ARIES (MLA100 / `aries-rb`) NPUs.

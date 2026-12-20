@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Relocatable bring-up streams. DMA/MAC templates retain the provisional

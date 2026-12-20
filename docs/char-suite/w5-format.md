@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # W5 arithmetic and resident state
 
 W5, W5b, W5b2, W5c and W5d exercise the 1 × 1, unit-stride W1 P2 carriers. Line

@@ -424,23 +424,23 @@ mod tests {
 
     #[test]
     fn excluded_dirs_match_only_directories_below_the_root() {
-        let root = Path::new("/data/private/corpus");
+        let root = Path::new("/data/skipped/corpus");
         for path in [
-            Path::new("run0/private/a.mxq"),
-            Path::new("/data/private/corpus/run0/private/a.mxq"),
+            Path::new("run0/skipped/a.mxq"),
+            Path::new("/data/skipped/corpus/run0/skipped/a.mxq"),
         ] {
-            assert!(path_has_listed_dir(root, path, "private"), "{path:?}");
-            assert!(path_has_listed_dir(root, path, " other , private "));
+            assert!(path_has_listed_dir(root, path, "skipped"), "{path:?}");
+            assert!(path_has_listed_dir(root, path, " other , skipped "));
             assert!(path_has_listed_dir(root, path, "run0"));
         }
-        let file = Path::new("/data/private/corpus/run0/a.mxq");
+        let file = Path::new("/data/skipped/corpus/run0/a.mxq");
         // Parents of the root, the root itself, the file name and partial names never match.
         for list in [
             "",
             " , ",
-            "priv",
+            "skip",
             "data",
-            "private",
+            "skipped",
             "corpus",
             "a.mxq",
             "run0/a.mxq",

@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # LLM compilation (`skt/A.X-3.1-Light`) and silicon micro-probe validation
 
 LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`mxcc probe-suite`), and vision lowering status on `main` (`d900098`) in `aries-open-compiler`.

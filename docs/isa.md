@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # 64-bit ARIES instruction set architecture (decoded reference)
 
 Decoded reference for the 64-bit Mobilint ARIES (MLA100 / `aries-rb`) ISA. It covers the hardware scoreboard, the native payload formats (`0xFF4C`, `0xFF44`, `0xFF48`, `0xFF14`, `0x8003`), Single-mode MXQv7 compliance, `Global4`/`Global8` cluster gang-dispatch, relocation patching, and open fields.
