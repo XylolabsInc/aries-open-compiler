@@ -327,34 +327,36 @@ fn replay_arch(
 
 /// aries-offload ISA windows (2026-12-21, firmware 1.2.8, stock open driver): the SFU F3 exp and
 /// reciprocal tables, the VEC column-max chain, two-plane E0 and E8 operations whose seeds set
-/// the state the next operation reads, and the VEC 0x10, 0x12 and 0x38 programs. Each window replays in capture order on one VM and
-/// compares every call, except the cold call of its first program: that call can read state an
-/// earlier program left on the card, which a fresh VM does not hold. The flag allows the
-/// extrapolated E8 products these windows measured.
-const OFFLOAD: [(&str, bool, usize); 7] = [
-    ("off-f3sm", false, 35),
-    ("off-cmax", false, 9),
-    ("off-e0", false, 56),
-    ("off-e8", true, 65),
-    ("off-v10", false, 8),
-    ("off-v12", false, 6),
-    ("off-v38", false, 6),
+/// the state the next operation reads, and the VEC 0x10, 0x12 and 0x38 programs. Each window
+/// replays in capture order on one VM and compares every call, with one exception: the E0 and E8
+/// windows open with a P2-16c canary whose 31 calls recur on its own output, starting from state
+/// an earlier program left on the card, which a fresh VM does not hold. That first record runs
+/// but is not compared. The flag allows the extrapolated E8 products these windows measured.
+const OFFLOAD: [(&str, bool, usize, bool); 7] = [
+    ("off-f3sm", false, 35, false),
+    ("off-cmax", false, 9, false),
+    ("off-e0", false, 56, true),
+    ("off-e8", true, 65, true),
+    ("off-v10", false, 8, false),
+    ("off-v12", false, 6, false),
+    ("off-v38", false, 6, false),
 ];
 
-fn replay_offload(windows: &[(&str, bool, Vec<Replay>)]) -> Result<()> {
+fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
     let (mut records, mut exact) = (0, 0);
-    for ((window, e8, jobs), (_, _, expected)) in windows.iter().zip(OFFLOAD) {
+    for ((window, e8, skip_first, jobs), (_, _, expected, _)) in windows.iter().zip(OFFLOAD) {
         let mut vm = AriesVm::new(VmConfig {
             allow_experimental_e8: *e8,
             ..VmConfig::default()
         })?;
-        let (mut matched, mut stale) = (0, 0);
+        let mut matched = 0;
         for (k, job) in jobs.iter().enumerate() {
             vm.config.mode = mode(&job.entry);
             let input: Vec<_> = job.input()?.into_iter().map(|b| b as i8).collect();
             let mut prog = vm.load_mxq(&job.mxq()?).map_err(|err| job.error(err))?;
             let dumps = job.dumps()?;
             let calls = &job.record.calls;
+            let compared = !(*skip_first && k == 0);
             let mut diff = None;
             for (i, &id) in calls.out_ids.iter().enumerate() {
                 let run = execute(&mut vm, &mut prog, &input, job, i)?;
@@ -363,23 +365,25 @@ fn replay_offload(windows: &[(&str, bool, Vec<Replay>)]) -> Result<()> {
                     Some(card) => out != card.as_slice(),
                     None => archive::hash(out) != calls.out_hashes[id],
                 };
-                if k == 0 && i == 0 {
-                    stale += usize::from(differs);
-                } else if differs && diff.is_none() {
+                if compared && differs && diff.is_none() {
                     diff = Some(i);
                 }
             }
-            match diff {
-                Some(i) => println!("DIFF {} call={i}", job.context),
-                None => matched += 1,
+            match (compared, diff) {
+                (true, Some(i)) => println!("DIFF {} call={i}", job.context),
+                (true, None) => matched += 1,
+                (false, _) => {}
             }
         }
+        let skipped = usize::from(*skip_first);
         println!(
-            "{window} TOTAL {} EXACT={matched} skipped_cold=1 stale_cold={stale}",
+            "{window} TOTAL {} EXACT={matched} skipped_first={skipped}",
             jobs.len()
         );
-        if (jobs.len(), matched) != (expected, expected) {
-            return Err(format!("{window}: expected {expected} records, all exact").into());
+        if (jobs.len(), matched + skipped) != (expected, expected) {
+            return Err(
+                format!("{window}: expected {expected} records, all compared ones exact").into(),
+            );
         }
         records += jobs.len();
         exact += matched;
@@ -523,7 +527,7 @@ fn archived_silicon() -> Result<()> {
         .collect::<Result<_>>()?;
     let offload: Vec<_> = OFFLOAD
         .iter()
-        .map(|&(w, e8, _)| collect(&root, &[w]).map(|jobs| (w, e8, jobs)))
+        .map(|&(w, e8, _, skip)| collect(&root, &[w]).map(|jobs| (w, e8, skip, jobs)))
         .collect::<Result<_>>()?;
 
     let mut repeatability = BTreeMap::<(String, String), Repeatability>::new();
