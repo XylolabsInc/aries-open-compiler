@@ -570,3 +570,35 @@ fn qwen3_w8a16_gptq_pack_is_byte_identical() {
         "2bc96e86ae90c1350cf7716e156041491af19b5b694de09750d371bf86c7678d"
     );
 }
+
+#[test]
+fn synthetic_llama_defaults_to_global8_and_single_core_still_refuses() {
+    let dir = std::env::temp_dir().join(format!("mxcc_synthetic_default_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("synthetic.mxqpack");
+    let run = |extra: &[&str]| {
+        Command::new(mxcc_bin())
+            .args(["compile-llm", "--synthetic-llama"])
+            .args(extra)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .expect("run mxcc compile-llm")
+    };
+    // Without --core-mode the synthetic model builds in Global8 and passes validation.
+    let res = run(&[]);
+    assert!(
+        res.status.success(),
+        "default synthetic build failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(stdout.contains("mode=Global8"), "{stdout}");
+    assert!(MxqPackReader::parse(&std::fs::read(&out).unwrap()).is_ok());
+    // An explicit single-core build is still refused by validation.
+    let res = run(&["--core-mode", "single"]);
+    assert!(!res.status.success(), "single-core synthetic build passed");
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(stderr.contains("no clean silicon precedent"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

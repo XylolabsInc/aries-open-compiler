@@ -513,8 +513,10 @@ enum Command {
         #[arg(long)]
         w4_full_range: bool,
         /// Core dispatch mode: single, global4 (1-doorbell 4-core), or global8 (2-doorbell 8-core).
-        #[arg(long, default_value = "single")]
-        core_mode: String,
+        /// Default single, or global8 with --synthetic-llama: its single-core layout has an
+        /// instruction geometry with no clean silicon run, which validation refuses.
+        #[arg(long)]
+        core_mode: Option<String>,
         /// Promote selected layers to W8xA8 (e.g., `edges`, `first2`, `last2`, `0,1,-1`, `0..2`).
         #[arg(long)]
         mixed_w8_layers: Option<String>,
@@ -2615,6 +2617,8 @@ fn main() -> Result<()> {
             if w4_full_range && !matches!(weight_method, WeightQuantMethod::Gptq { .. }) {
                 bail!("--w4-full-range requires --weights gptq");
             }
+            let core_mode = core_mode
+                .unwrap_or_else(|| if synthetic_llama { "global8" } else { "single" }.to_string());
             let parsed_core_mode = parse_core_mode(&core_mode)?;
             let bits_map_json = match bits_map {
                 Some(ref path) => Some(
