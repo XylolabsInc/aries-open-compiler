@@ -2599,6 +2599,42 @@ fn execute_vec_exec(
     let pad_left = ((pad_cfg >> 8) & 0xff) as usize;
     let pad_right = (pad_cfg & 0xff) as usize;
 
+    if matches!(flags, 0x10 | 0x12 | 0x38) {
+        let unsupported = |detail: String| SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "VEC_EXEC",
+            detail,
+            raw_hi: hi,
+            raw_lo: lo,
+        };
+        let operands = (lut_line, w_in, h_in, in_stride, out_stride, pad_cfg, kcfg);
+        let rows = if flags == 0x38 {
+            vec_row_sort(core, sram, operands, src_base, dst_base).map_err(|e| match e {
+                VecMove::Outside(detail) => unsupported(detail),
+                VecMove::Sram(err) => err,
+            })?
+        } else {
+            vec_key_transpose(core, sram, flags, operands, src_base, dst_base).map_err(
+                |e| match e {
+                    VecMove::Outside(detail) => unsupported(detail),
+                    VecMove::Sram(err) => err,
+                },
+            )?
+        };
+        if let Some(trace) = &mut sram.trace {
+            trace.work(Work::Vec {
+                pixels: rows,
+                taps: 1,
+                visits: trace.visits,
+                scattered_rows: 0,
+                pwl: false,
+            });
+        }
+        core.timeline.record_vec(cal, rows, 1, flags, trace);
+        return Ok(());
+    }
+
     // Hardware bounds guard (prevents unsigned loop underflow / core_st hang)
     if w_in + pad_left + pad_right < kw || h_in + pad_top + pad_bottom < kh {
         return Err(SimError::MalformedDescriptor {
@@ -2752,6 +2788,124 @@ fn execute_vec_exec(
     }
 
     Ok(())
+}
+
+/// LUT line, W, H, input and output step, pad word and kernel word of a VEC_EXEC.
+type VecOperands = (u32, usize, usize, usize, usize, u32, u32);
+
+enum VecMove {
+    /// Operands outside what the aries-offload windows measured.
+    Outside(String),
+    Sram(SimError),
+}
+
+impl From<SimError> for VecMove {
+    fn from(err: SimError) -> Self {
+        Self::Sram(err)
+    }
+}
+
+/// VEC 0x10 and 0x12, measured in the aries-offload v10 and v12 windows (2026-12-21): byte `d` of
+/// key row `h` (64 B at `src + h * in_step`) lands at `dst + d * out_step + h`, so with 64 B steps
+/// row `h` becomes column `h` of a 64 x 64 byte tile, counted from `dst`. 0x10 leaves every other
+/// tile byte as it was; 0x12 starts from an aligned tile and zeroes the rest of it. Only the
+/// measured operand forms are accepted: W = 64, 64 B steps, no pad or kernel word, and rows that
+/// stay inside their tile line. Returns the row count.
+fn vec_key_transpose(
+    core: &CoreExecState,
+    sram: &mut ComputeMemory<'_>,
+    flags: u8,
+    (lut_line, w_in, h_in, in_stride, out_stride, pad_cfg, kcfg): VecOperands,
+    src: u32,
+    dst: u32,
+) -> Result<u64, VecMove> {
+    let column = (dst % 64) as usize;
+    let measured = lut_line == 1
+        && (w_in, in_stride, out_stride, pad_cfg, kcfg) == (64, 64, 64, 0, 0)
+        && core.regs[63] == 0
+        && h_in >= 1
+        && column + h_in <= 64
+        && (flags == 0x10 || column == 0);
+    if !measured {
+        return Err(VecMove::Outside(format!(
+            "VEC_EXEC 0x{flags:02x} outside the measured forms (lut={lut_line} W={w_in} H={h_in} steps={in_stride}/{out_stride} pad=0x{pad_cfg:x} kernel=0x{kcfg:x} r63=0x{:x} column={column})",
+            core.regs[63]
+        )));
+    }
+    let mut keys = vec![[0u8; 64]; h_in];
+    for (h, key) in keys.iter_mut().enumerate() {
+        sram.read(&core.name, src.wrapping_add((h * in_stride) as u32), key)?;
+    }
+    if flags == 0x12 {
+        for d in 0..64 {
+            sram.write(
+                &core.name,
+                dst.wrapping_add((d * out_stride) as u32),
+                &[0; 64],
+            )?;
+        }
+    }
+    for d in 0..64 {
+        let column: Vec<u8> = keys.iter().map(|key| key[d]).collect();
+        sram.write(
+            &core.name,
+            dst.wrapping_add((d * out_stride) as u32),
+            &column,
+        )?;
+    }
+    Ok(h_in as u64)
+}
+
+/// VEC 0x38, measured in the aries-offload v38 window (2026-12-21) with LUT header 0x3000, W = 1,
+/// unit steps, pad word 0x2000 and kernel word `(K << 24) | 0x10000`: each of the H rows holds
+/// 16-bit values as a high plane (`src + h * 64`) and a low plane `r63 & 0xffff` lines later. The
+/// output row is the first K values sorted in descending order, then zeros, written with the same
+/// layout at `dst` and the plane distance `r63 >> 16`. Returns the row count.
+fn vec_row_sort(
+    core: &CoreExecState,
+    sram: &mut ComputeMemory<'_>,
+    (lut_line, w_in, h_in, in_stride, out_stride, pad_cfg, kcfg): VecOperands,
+    src: u32,
+    dst: u32,
+) -> Result<u64, VecMove> {
+    let lanes = (kcfg >> 24) as usize;
+    let r63 = core.regs[63];
+    let (in_planes, out_planes) = ((r63 & 0xffff) as usize, (r63 >> 16) as usize);
+    let measured = lut_line == 0x3000
+        && (w_in, in_stride, out_stride, pad_cfg, kcfg & 0x00ff_ffff)
+            == (1, 1, 1, 0x2000, 0x1_0000)
+        && (1..=64).contains(&lanes)
+        && (1..=in_planes).contains(&h_in)
+        && h_in <= out_planes;
+    if !measured {
+        return Err(VecMove::Outside(format!(
+            "VEC_EXEC 0x38 outside the measured form (lut=0x{lut_line:x} W={w_in} H={h_in} steps={in_stride}/{out_stride} pad=0x{pad_cfg:x} kernel=0x{kcfg:x} r63=0x{r63:x})"
+        )));
+    }
+    for h in 0..h_in {
+        let (mut high, mut low) = ([0u8; 64], [0u8; 64]);
+        sram.read(&core.name, src.wrapping_add((h * 64) as u32), &mut high)?;
+        sram.read(
+            &core.name,
+            src.wrapping_add(((in_planes + h) * 64) as u32),
+            &mut low,
+        )?;
+        let value = |d: usize| 256 * i32::from(high[d] as i8) + i32::from(low[d] as i8);
+        let mut order: Vec<usize> = (0..lanes).collect();
+        order.sort_by_key(|&d| std::cmp::Reverse(value(d)));
+        let (mut out_high, mut out_low) = ([0u8; 64], [0u8; 64]);
+        for (lane, &d) in order.iter().enumerate() {
+            out_high[lane] = high[d];
+            out_low[lane] = low[d];
+        }
+        sram.write(&core.name, dst.wrapping_add((h * 64) as u32), &out_high)?;
+        sram.write(
+            &core.name,
+            dst.wrapping_add(((out_planes + h) * 64) as u32),
+            &out_low,
+        )?;
+    }
+    Ok(h_in as u64)
 }
 
 fn execute_sfu_exec(

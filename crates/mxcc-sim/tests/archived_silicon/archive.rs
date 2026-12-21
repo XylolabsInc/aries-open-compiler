@@ -307,6 +307,9 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
     ("off-cmax", &[run("_c", 9, 1)]),
     ("off-e0", &[run("_c", 8, 1), run("_a", 48, 1)]),
     ("off-e8", &[run("_c", 9, 1), run("_a", 56, 1)]),
+    ("off-v10", &[run("_c", 3, 1), run("_a", 5, 1)]),
+    ("off-v12", &[run("_c", 3, 1), run("_a", 3, 1)]),
+    ("off-v38", &[run("_c", 2, 1), run("_a", 4, 1)]),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

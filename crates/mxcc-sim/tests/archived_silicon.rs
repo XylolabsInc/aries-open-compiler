@@ -326,16 +326,19 @@ fn replay_arch(
 }
 
 /// aries-offload ISA windows (2026-12-21, firmware 1.2.8, stock open driver): the SFU F3 exp and
-/// reciprocal tables, the VEC column-max chain, and two-plane E0 and E8 operations whose seeds
-/// set the state the next operation reads. Each window replays in capture order on one VM and
+/// reciprocal tables, the VEC column-max chain, two-plane E0 and E8 operations whose seeds set
+/// the state the next operation reads, and the VEC 0x10, 0x12 and 0x38 programs. Each window replays in capture order on one VM and
 /// compares every call, except the cold call of its first program: that call can read state an
 /// earlier program left on the card, which a fresh VM does not hold. The flag allows the
 /// extrapolated E8 products these windows measured.
-const OFFLOAD: [(&str, bool, usize); 4] = [
+const OFFLOAD: [(&str, bool, usize); 7] = [
     ("off-f3sm", false, 35),
     ("off-cmax", false, 9),
     ("off-e0", false, 56),
     ("off-e8", true, 65),
+    ("off-v10", false, 8),
+    ("off-v12", false, 6),
+    ("off-v38", false, 6),
 ];
 
 fn replay_offload(windows: &[(&str, bool, Vec<Replay>)]) -> Result<()> {
