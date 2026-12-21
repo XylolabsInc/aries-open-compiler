@@ -27,7 +27,7 @@ Options:
   --prebuilt     Download prebuilt Linux x86_64 release tarball (no Rust toolchain needed)
   --version TAG  Release tag to download with --prebuilt (default: latest)
   --prefix DIR   Install prefix (default: \$HOME/.local)
-  --check        Run cargo test --workspace --release after install (source build)
+  --check        Run cargo test --locked --workspace --release after install (source build)
   -h, --help     Show this help
 EOF
 }
@@ -99,7 +99,7 @@ else
     command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
 
     TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
-    cargo build --release --manifest-path "$HERE/Cargo.toml" -p mxcc
+    cargo build --locked --release --manifest-path "$HERE/Cargo.toml" -p mxcc
 
     mkdir -p "$BIN_DIR"
     install -m 0755 "$TARGET_DIR/release/mxcc" "$BIN_DIR/mxcc"
@@ -107,7 +107,7 @@ else
     "$BIN_DIR/mxcc" --help >/dev/null
 
     if [[ $RUN_CHECK -eq 1 ]]; then
-        cargo test --workspace --release --manifest-path "$HERE/Cargo.toml"
+        cargo test --locked --workspace --release --manifest-path "$HERE/Cargo.toml"
     fi
 fi
 
