@@ -4180,7 +4180,7 @@ pub fn imatrix_group_key(input: ImatrixInput) -> String {
 
 /// Calibration input group of projection `proj_name` with `role`; `None` for the Gated DeltaNet
 /// and ShortConv projections, which have no llama.cpp imatrix mapping here.
-fn proj_input_group(proj_name: &str, role: &str) -> Option<String> {
+pub(crate) fn proj_input_group(proj_name: &str, role: &str) -> Option<String> {
     if role == "lm_head" {
         return Some("lm_head".to_string());
     }
@@ -4266,15 +4266,15 @@ fn report_imatrix(imx: &Imatrix, resolved: &ResolvedImportance) {
 }
 
 /// `--imatrix` columns of one projection for [`quantize_projection`].
-struct ProjImatrix<'a> {
+pub(crate) struct ProjImatrix<'a> {
     /// Importance per column in the rotated basis, before the SmoothQuant fold.
-    cols: &'a [f64],
+    pub(crate) cols: &'a [f64],
     /// Calibration mean squares in the same basis (`None` without calibration).
-    calib: Option<Vec<f64>>,
+    pub(crate) calib: Option<Vec<f64>>,
     /// Blend weight `W`.
-    weight: f64,
+    pub(crate) weight: f64,
     /// GPTQ prior strength.
-    lambda: f64,
+    pub(crate) lambda: f64,
 }
 
 /// Quantize the prepared (rotated and SmoothQuant-folded) weights `w_f32` (`[oc, ic]`) of one
@@ -4282,7 +4282,7 @@ struct ProjImatrix<'a> {
 /// falls back to the clip search. With `imx`, the clip search weighs columns by the blend of the
 /// imatrix and calibration diagonals, and GPTQ also adds the imatrix prior to its Hessian.
 #[allow(clippy::too_many_arguments)]
-fn quantize_projection(
+pub(crate) fn quantize_projection(
     method: WeightQuantMethod,
     w4: W4GptqOptions,
     w_f32: &[f32],

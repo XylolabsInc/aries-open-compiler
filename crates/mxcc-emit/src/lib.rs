@@ -3,6 +3,7 @@
 
 //! End-to-end compilation pipeline (`ONNX -> IR -> Calib -> Quant -> ARIES -> .MXQ`) and accuracy checker.
 
+pub mod bits_search;
 pub mod gemma4;
 pub mod gemma4_mm;
 pub mod llm;
@@ -26,6 +27,11 @@ use mxcc_sim::validate_container;
 use mxcc_target::{AriesMla100, CompileTargetOptions, Target};
 use thiserror::Error;
 
+pub use bits_search::{
+    BitsChoice, BitsSearchOptions, BitsSearchReport, ExternalSensitivity, SearchProjection,
+    SensitivityRow, apply_external_sensitivity, bits_map_json, search_llama_bits,
+    solve_bits_budget, weight_bytes,
+};
 pub use gemma4::{
     Gemma4Config, Gemma4ForwardOutput, Gemma4SafetensorsDir, Gemma4WeightSource,
     SyntheticGemma4Model, calibrate_gemma4_fp32_chunks_rot, compile_gemma4_to_mxqpack_calibrated,

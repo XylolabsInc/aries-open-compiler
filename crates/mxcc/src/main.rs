@@ -15,13 +15,14 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    CompileGemma4MmOptions, CompileLlmOptions, CompileOnnxPackOptions, Gemma4AudioConfig,
-    Gemma4SafetensorsDir, Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource,
-    ImatrixOptions, LlamaCalibData, LlamaConfig, LlamaWeightSource, O16Headroom,
-    Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SafetensorsDir, SyntheticLlamaModel,
-    bits_map_meta, calib_to_imatrix, calibrate_gemma4_fp32_chunks_rot,
-    calibrate_llama_smooth_fp32_chunks_rot, calibrate_raon_fp32_chunks_rot, check_accuracy_multi,
-    compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    BitsSearchOptions, BitsSearchReport, CompileGemma4MmOptions, CompileLlmOptions,
+    CompileOnnxPackOptions, ExternalSensitivity, Gemma4AudioConfig, Gemma4SafetensorsDir,
+    Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, ImatrixOptions, LlamaCalibData,
+    LlamaConfig, LlamaWeightSource, O16Headroom, Raon1NanoSafetensorsDir, Raon1NanoWeightSource,
+    SafetensorsDir, SyntheticLlamaModel, bits_map_meta, calib_to_imatrix,
+    calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot,
+    calibrate_raon_fp32_chunks_rot, check_accuracy_multi, compile_file_multi,
+    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
     compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
     compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
     eval_onnx_pack_bytes, eval_raon_mxqpack_chunks, export_gemma4_layer0_probes,
@@ -29,7 +30,8 @@ use mxcc_emit::{
     forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
     forward_gemma4_vision_fp32, is_gemma4_config_json, is_raon1_nano_config_json,
     load_calibration_samples_multi, load_sim_plan, parse_a16_proj_spec, parse_bits_map,
-    parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs_multi, verify_llama_mxqpack,
+    parse_layer_spec, parse_proj_spec, runtime_order, search_llama_bits, simulate_outputs_multi,
+    verify_llama_mxqpack,
 };
 
 /// Parse `--o16-out-headroom` (1, 2 or 4).
@@ -69,6 +71,50 @@ use mxcc_target::{
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
+}
+
+/// `compile-llm` importance-matrix and mixed-precision search options.
+#[derive(clap::Args)]
+struct LlmQuantArgs {
+    /// llama.cpp importance matrix (`llama-imatrix` output, GGUF or legacy .dat). Its
+    /// per-column mean square inputs weight the MSE clip search, and GPTQ also adds them to
+    /// its Hessian as a diagonal prior. Entries map by llama.cpp tensor name (attn_q/k/v,
+    /// attn_output, ffn_gate/up, ffn_down, output); with --hadamard the importance is
+    /// averaged over each rotation block. Llama and Qwen models only.
+    #[arg(long)]
+    imatrix: Option<PathBuf>,
+    /// Weight W in [0, 1] of the --imatrix importance against the calibration diagonal
+    /// (each normalized to mean 1, then (1 - W) * calib + W * imatrix). Default 1.
+    #[arg(long)]
+    imatrix_weight: Option<f64>,
+    /// Strength of the --imatrix prior that GPTQ adds to its Hessian before damping:
+    /// W * lambda * diag(imatrix), scaled to the mean of diag(H). Default 0.1.
+    #[arg(long)]
+    imatrix_lambda: Option<f64>,
+    /// Write the calibration input statistics as a llama.cpp GGUF importance matrix
+    /// (unrotated, llama.cpp tensor names; needs calibration tokens).
+    #[arg(long)]
+    imatrix_out: Option<PathBuf>,
+    /// Search one weight width per projection for this budget, in bits per NPU weight
+    /// averaged over every projection (lm_head included), and write it as a --bits-map JSON
+    /// to --bits-search-out instead of building a pack. Sensitivity is the relative output
+    /// error tr(dW H dW^T) / tr(W H W^T) of each projection quantized at each width with
+    /// --weights (and --imatrix) over the calibration inputs, unless
+    /// --bits-search-sensitivity gives it. Llama and Qwen models only.
+    #[arg(long)]
+    bits_search_budget: Option<f64>,
+    /// Candidate widths for --bits-search-budget, from 2, 4, 6 and 8 (default 8,6,4). W6 is a
+    /// candidate only for projections with 16-bit inputs.
+    #[arg(long)]
+    bits_search_widths: Option<String>,
+    /// Where --bits-search-budget writes the --bits-map JSON.
+    #[arg(long)]
+    bits_search_out: Option<PathBuf>,
+    /// External sensitivity for --bits-search-budget in place of the proxy: a JSON array of
+    /// {"layer", "role", "bits", "kl"} rows (layer -1 or absent for lm_head), or a llama.cpp
+    /// imatrix GGUF with a degrade-one dKL probe block.
+    #[arg(long)]
+    bits_search_sensitivity: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -432,9 +478,9 @@ enum Command {
         /// Compile a deterministic synthetic 2-layer Llama (h=256, int=512, kv_heads=4) for testing.
         #[arg(long)]
         synthetic_llama: bool,
-        /// Output .mxqpack bundle path.
+        /// Output .mxqpack bundle path (required unless --bits-search-budget is given).
         #[arg(short, long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         /// Weight bitwidth for transformer projections: 2 (W2xA8), 4 (W4xA8 OC_pair_B32), or 8 (W8xA8).
         #[arg(long, default_value_t = 4)]
         bits: u8,
@@ -477,25 +523,8 @@ enum Command {
         /// the map takes precedence over --bits, --lm-head-bits and the --mixed-w8-* options.
         #[arg(long)]
         bits_map: Option<PathBuf>,
-        /// llama.cpp importance matrix (`llama-imatrix` output, GGUF or legacy .dat). Its
-        /// per-column mean square inputs weight the MSE clip search, and GPTQ also adds them to
-        /// its Hessian as a diagonal prior. Entries map by llama.cpp tensor name (attn_q/k/v,
-        /// attn_output, ffn_gate/up, ffn_down, output); with --hadamard the importance is
-        /// averaged over each rotation block. Llama and Qwen models only.
-        #[arg(long)]
-        imatrix: Option<PathBuf>,
-        /// Weight W in [0, 1] of the --imatrix importance against the calibration diagonal
-        /// (each normalized to mean 1, then (1 - W) * calib + W * imatrix). Default 1.
-        #[arg(long)]
-        imatrix_weight: Option<f64>,
-        /// Strength of the --imatrix prior that GPTQ adds to its Hessian before damping:
-        /// W * lambda * diag(imatrix), scaled to the mean of diag(H). Default 0.1.
-        #[arg(long)]
-        imatrix_lambda: Option<f64>,
-        /// Write the calibration input statistics as a llama.cpp GGUF importance matrix
-        /// (unrotated, llama.cpp tensor names; needs calibration tokens).
-        #[arg(long)]
-        imatrix_out: Option<PathBuf>,
+        #[command(flatten)]
+        quant: Box<LlmQuantArgs>,
         /// MXQ container version for each projection subgraph: 7 or 8.
         #[arg(long, default_value_t = 7)]
         mxq_version: u16,
@@ -720,6 +749,67 @@ fn load_imatrix_options(
         weight,
         lambda,
     })
+}
+
+/// Parse `--bits-search-widths` (`8,6,4`): widths from 2, 4, 6 and 8.
+fn parse_bits_widths(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let w: u8 = tok
+            .parse()
+            .with_context(|| format!("invalid --bits-search-widths entry {tok:?}"))?;
+        if !matches!(w, 2 | 4 | 6 | 8) {
+            bail!("--bits-search-widths: {w} is not 2, 4, 6 or 8");
+        }
+        if !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    if out.is_empty() {
+        bail!("--bits-search-widths is empty");
+    }
+    Ok(out)
+}
+
+fn print_bits_search(report: &BitsSearchReport, search: &BitsSearchOptions, out: &Path) {
+    let mib = |b: f64| b / (1024.0 * 1024.0);
+    let source = match search.sensitivity {
+        None => "proxy relative output error",
+        Some(ExternalSensitivity::Table(_)) => "external table",
+        Some(ExternalSensitivity::Probe(_)) => "imatrix dKL probe",
+    };
+    let mut counts: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+    for &w in &report.choice.widths {
+        *counts.entry(w).or_default() += 1;
+    }
+    let counts: Vec<String> = counts
+        .iter()
+        .rev()
+        .map(|(w, n)| format!("W{w} x{n}"))
+        .collect();
+    println!(
+        "Bits search: {} projections, budget {:.3} bpw ({:.2} MiB), chose {:.2} MiB ({:.3} bpw): {}; summed sensitivity {:.6e} ({source})",
+        report.projections.len(),
+        search.budget_bpw,
+        mib(report.budget_bytes),
+        mib(report.choice.bytes),
+        report.choice.bytes * 8.0 / report.total_params.max(1) as f64,
+        counts.join(", "),
+        report.choice.objective,
+    );
+    if report.w6_skipped > 0 {
+        println!(
+            "  {} projections have 8-bit inputs, so W6 was no candidate for them",
+            report.w6_skipped
+        );
+    }
+    if report.without_data > 0 {
+        println!(
+            "  {} projections had no external sensitivity and keep the widest width",
+            report.without_data
+        );
+    }
+    println!("  --bits-search-out: {}", out.display());
 }
 
 /// `imatrix.datasets` entry for the calibration tokens: the file name of `--calib-tokens-file`,
@@ -2425,10 +2515,7 @@ fn main() -> Result<()> {
             mixed_w8_layers,
             mixed_w8_projs,
             bits_map,
-            imatrix,
-            imatrix_weight,
-            imatrix_lambda,
-            imatrix_out,
+            quant,
             mxq_version,
             chunk_mib,
             compress,
@@ -2538,6 +2625,16 @@ fn main() -> Result<()> {
                 Some(ref s) => parse_a16_proj_spec(s)?,
                 None => Default::default(),
             };
+            let LlmQuantArgs {
+                imatrix,
+                imatrix_weight,
+                imatrix_lambda,
+                imatrix_out,
+                bits_search_budget,
+                bits_search_widths,
+                bits_search_out,
+                bits_search_sensitivity,
+            } = *quant;
             if imatrix.is_none() && (imatrix_weight.is_some() || imatrix_lambda.is_some()) {
                 bail!("--imatrix-weight and --imatrix-lambda need --imatrix");
             }
@@ -2582,6 +2679,155 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
+
+            if bits_search_budget.is_none()
+                && (bits_search_widths.is_some()
+                    || bits_search_out.is_some()
+                    || bits_search_sensitivity.is_some())
+            {
+                bail!(
+                    "--bits-search-widths, --bits-search-out and --bits-search-sensitivity need --bits-search-budget"
+                );
+            }
+            if let Some(budget_bpw) = bits_search_budget {
+                if !budget_bpw.is_finite() || budget_bpw <= 0.0 {
+                    bail!(
+                        "--bits-search-budget {budget_bpw} must be a positive number of bits per weight"
+                    );
+                }
+                if bits_map_json.is_some() {
+                    bail!("--bits-search-budget writes a --bits-map; it does not take one");
+                }
+                if verify || export_layer0_probes.is_some() {
+                    bail!(
+                        "--bits-search-budget builds no pack: drop --verify and --export-layer0-probes"
+                    );
+                }
+                let out_path = bits_search_out
+                    .clone()
+                    .context("--bits-search-budget needs --bits-search-out FILE")?;
+                let sensitivity = match bits_search_sensitivity {
+                    Some(ref path) => {
+                        let raw = std::fs::read(path).with_context(|| {
+                            format!("reading --bits-search-sensitivity {}", path.display())
+                        })?;
+                        Some(ExternalSensitivity::parse(&raw)?)
+                    }
+                    None => None,
+                };
+                let search = BitsSearchOptions {
+                    budget_bpw,
+                    widths: parse_bits_widths(bits_search_widths.as_deref().unwrap_or("8,6,4"))?,
+                    sensitivity,
+                };
+                // The proxy measures over calibration inputs; external sensitivity needs none.
+                let calibrate = search.sensitivity.is_none() || imatrix_out.is_some();
+                let report = if synthetic_llama {
+                    let model =
+                        SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
+                    let n_layers_eff = max_layers
+                        .unwrap_or(model.config.num_hidden_layers)
+                        .min(model.config.num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    let calib_name = if parsed_calib_tokens.is_some() {
+                        calib_dataset_name(calib_tokens_file.as_deref())
+                    } else {
+                        "synthetic".to_string()
+                    };
+                    let calib_toks = parsed_calib_tokens
+                        .clone()
+                        .unwrap_or_else(|| vec![3, 17, 42, 101]);
+                    let calib_data = if calibrate {
+                        let (_, cd) = calibrate_llama_smooth_fp32_chunks_rot(
+                            &model,
+                            &[calib_toks.as_slice()],
+                            max_layers,
+                            eff_alpha,
+                            opts.effective_bits_for(None, "lm_head"),
+                            true,
+                            opts.hadamard_max_block,
+                        )?;
+                        if let Some(ref path) = imatrix_out {
+                            write_calib_imatrix(
+                                path,
+                                &model.config,
+                                &cd,
+                                n_layers_eff,
+                                calib_name,
+                                (1, calib_toks.len()),
+                            )?;
+                        }
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    search_llama_bits(&model, &opts, calib_data.as_ref(), &search)?
+                } else {
+                    let dir = if let Some(ref d) = model_dir {
+                        d.clone()
+                    } else if let Some(ref repo) = hf {
+                        SafetensorsDir::resolve_hf_cache_dir(repo)?
+                    } else {
+                        bail!(
+                            "specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama"
+                        );
+                    };
+                    if is_gemma4_config_json(&dir.join("config.json")) {
+                        bail!("--bits-search-budget supports Llama and Qwen models, not Gemma 4");
+                    }
+                    let src = SafetensorsDir::open(&dir)?;
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    let calib_data = match parsed_calib_tokens {
+                        Some(ref toks) if calibrate => {
+                            let chunk_slices: Vec<&[usize]> =
+                                toks.chunks(calib_chunk_len).collect();
+                            let (_, cd) = calibrate_llama_smooth_fp32_chunks_rot(
+                                &src,
+                                &chunk_slices,
+                                max_layers,
+                                eff_alpha,
+                                opts.effective_bits_for(None, "lm_head"),
+                                true,
+                                opts.hadamard_max_block,
+                            )?;
+                            if let Some(ref path) = imatrix_out {
+                                write_calib_imatrix(
+                                    path,
+                                    src.config(),
+                                    &cd,
+                                    n_layers_eff,
+                                    calib_dataset_name(calib_tokens_file.as_deref()),
+                                    (chunk_slices.len(), calib_chunk_len.min(toks.len())),
+                                )?;
+                            }
+                            Some(cd)
+                        }
+                        _ if imatrix_out.is_some() => bail!(
+                            "--imatrix-out needs calibration tokens (--calib-tokens-file or --calib-tokens)"
+                        ),
+                        _ => None,
+                    };
+                    search_llama_bits(&src, &opts, calib_data.as_ref(), &search)?
+                };
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out_path, &report.bits_map_json)
+                    .with_context(|| format!("writing {}", out_path.display()))?;
+                print_bits_search(&report, &search, &out_path);
+                return Ok(());
+            }
+            let output =
+                output.context("--output (-o) is required unless --bits-search-budget is given")?;
 
             let (pack_bytes, summary, verify_rep, layer0_cos) = if synthetic_llama {
                 let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
