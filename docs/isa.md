@@ -87,7 +87,7 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Region coherency tracker: `hi = 0x0800_0000 \| (ch<<20) \| (r_slot<<14) \| (r_um<<8) \| (r_z<<2) \| (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) \| (r_len<<22) \| 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 \| (u<<21) \| (r_src<<15) \| (r_sstr<<9) \| (r_len<<3) \| (r_lines>>3)`, `lo = ((r_lines&7)<<29) \| (r_dst<<23) \| (r_dstr<<17) \| (bank_src<<8) \| bank_dst`. Banks: `8` = DDR, `0` = local SRAM, `1` = cluster SRAM/IMEM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 \| (u<<21)`, `lo = 0x0001_0000` |
 | `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 W8/W4/W2, ReLU, PWL LUT, 3x3 s=1/s=2 Conv2D) | 10-register MAC (`bits[63:58] = 0b000100`); details below |
-| `0x14..0x17` | `VEC_EXEC` | W1 `0x00` and `0x18` exact, `0x30` partially decoded | 10-register vector/spatial engine (`bits[63:58] = 0b000101`) |
+| `0x14..0x17` | `VEC_EXEC` | W1 `0x00` and `0x18` exact, `0x10`, `0x12` and `0x38` exact in their measured forms, `0x30` partially decoded | 10-register vector/spatial engine (`bits[63:58] = 0b000101`) |
 | `0x18..0x1B` | `SFU_EXEC` | W1 and W5-family replay exact for defined outputs | 10-register special function unit (`bits[63:58] = 0b000110`) |
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` |
@@ -135,6 +135,7 @@ Silicon-confirmed across `p2_08a` (1x1 copy 64/64), `p2_08b` (3x1 s=2 MaxPool 25
 
 - Hardware bounds contract: `regs[1] = W_in` and `regs[2] = H_in` must satisfy `W_in >= KW` and `H_in >= KH` (where `KW = ((regs[8] >> 24) & 0xFF) + 1`, `KH = ((regs[8] >> 16) & 0xFF) + 1`). Passing `H_out < KH` causes an unsigned hardware loop underflow and hangs `core_st=0x001b0000` (statically guarded in `verify_probe_scoreboard`).
 - Register slots: `regs[0]` = `0xFF48` line / mode (`(mode << 12) | lut_line`, e.g., `0x2000` MaxPool, `0x0000` DWConv/copy, `0x3000` `fl=0x30`); `regs[1] = W_in`; `regs[2] = H_in`; `regs[3] = src_sram`; `regs[4] = dst_sram`; `regs[5] = in_row_stride_tiles`; `regs[6] = out_row_stride_tiles`; `regs[7]` = padding / shift (`0x0000_0009` for AvgPool div-4); `regs[8] = ((KW-1)<<24) | ((KH-1)<<16) | ((SW-1)<<8) | (SH-1)`; `regs[9]` = aux mode / multiplier (`0x1` AvgPool mult=1; `0x0a00_0001` `fl=0x30`).
+- The aries-offload windows of 2026-12-21 measured three more flags, each with W, steps, pad and kernel words fixed as run. `0x10` writes byte `d` of key row `h` (64 B at `src + 64h`) to `dst + 64d + h`, so each row becomes one column of a 64 x 64 byte tile counted from `dst`, and leaves every other byte alone (columns 1 to 63, one or two rows). `0x12` does the same from an aligned `dst` and zeroes the rest of the tile (1, 17 and 64 rows). `0x38` (LUT word `0x3000`, W = 1, pad word `0x2000`, kernel word `(K << 24) | 0x10000`) takes H rows of 16-bit values, a high plane at `src + 64h` and a low plane `r63 & 0xffff` lines later, and writes each row's first K values in descending order followed by zeros, with the same layout at `dst` and plane distance `r63 >> 16` (H = 7, K = 1, 17, 37 and 64). The VM refuses other operand forms of these flags.
 - P2-08a/b and P2-12 use `0x00` for copy, MaxPool and strided copy. P2-09 and P2-10 use `0x18` for depthwise Conv2D and AvgPool. P2-11 `0x30` has a measured [two-value response](char-suite/w5-format.md#vec-30) with `r63 = 0x0001_0001`. It loads four LUT lines. Resident lines 5 and 7 also affect the result.
 
 ### `SFU_EXEC` (`0x18..0x1B`)
@@ -191,7 +192,7 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 
 - P2-09 depthwise Conv2D (`VEC fl=0x18`, 256/256 exact) uses 512 bytes of post-MAC parameters followed by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights. Inline PWL adds 128 bytes before the taps.
 - SFU headers start at H (`regs[0]`). Byte 48 gives the base shift. F3 uses H+11…H+16 for 128 packed 24-bit PWL entries. The P2-11 VEC `0x30` load covers four lines. Its general transfer function remains open.
-- Binary SFU offsets follow H, followed by bias and two little-endian gains. For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
+- Binary SFU offsets follow H, followed by bias and two little-endian gains. A one-plane bias is a signed byte; a two-plane bias is the unsigned low byte plus 256 times the signed high byte, so bytes (0xff, 2) give +767 (aries-offload E0 and E8 windows, 2026-12-21). For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
 
 ### `0xFF14` IMEM bootstrap, engine priming, and `Global4` / `Global8` gang-dispatch
 
