@@ -126,6 +126,11 @@ impl F3Function {
         Self::Square,
     ];
 
+    /// The function whose [`name`](Self::name) is `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.name() == name)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Silu => "silu",

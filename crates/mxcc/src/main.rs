@@ -440,6 +440,10 @@ enum Command {
         /// Empty directory for manifest_c.json, manifest_a.json and their files.
         #[arg(short, long)]
         out: PathBuf,
+        /// Tables to include, comma separated (silu, gelu_tanh, exp, rsqrt, reciprocal,
+        /// square). Default: all six.
+        #[arg(long, value_delimiter = ',')]
+        functions: Vec<String>,
     },
 
     /// Generate the NPU-offload two-plane SFU E8 or E0 probes on P2-16c.
@@ -2517,7 +2521,21 @@ fn main() -> Result<()> {
         Command::ProbeSuiteW5b { out } => probe_suite_w5b::run(&out)?,
         Command::ProbeSuiteW5c { out } => probe_suite_w5b::run_w5c(&out)?,
         Command::ProbeSuiteW5d { out } => probe_suite_w5b::run_w5d(&out)?,
-        Command::ProbeSuiteOffloadF3 { out } => probe_suite_w5b::run_offload_f3(&out)?,
+        Command::ProbeSuiteOffloadF3 { out, functions } => {
+            let selected = if functions.is_empty() {
+                mxcc_target::offload::F3Function::ALL.to_vec()
+            } else {
+                functions
+                    .iter()
+                    .map(|name| {
+                        mxcc_target::offload::F3Function::from_name(name).with_context(|| {
+                            format!("unknown F3 table {name}; expected silu, gelu_tanh, exp, rsqrt, reciprocal or square")
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+            probe_suite_w5b::run_offload_f3(&out, &selected)?
+        }
         Command::ProbeSuiteOffloadSfu2 { out, op } => {
             let flag = match op.as_str() {
                 "e8" => mxcc_target::offload::SFU_E8,

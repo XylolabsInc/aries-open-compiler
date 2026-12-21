@@ -114,14 +114,20 @@ pub(crate) fn run_vm(mxq: &MxqFile, input: &[u8]) -> Result<Vec<u8>> {
     Ok(cold.outputs[0].data_i8.iter().map(|&v| v as u8).collect())
 }
 
-pub(super) fn build() -> Result<Suite> {
+/// The F3 suite for `functions`, in [`F3Function::ALL`] order; an empty or
+/// duplicated selection is refused.
+pub(super) fn build(functions: &[F3Function]) -> Result<Suite> {
+    ensure!(!functions.is_empty(), "no F3 table selected");
+    for (i, f) in functions.iter().enumerate() {
+        ensure!(!functions[..i].contains(f), "{} selected twice", f.name());
+    }
     let base = carrier()?;
     let bases = generate_phase2_wave1_probes();
     let mut s = Suite::new("Offf3");
     // The unchanged carrier first, byte-identical to W1 and W5b2.
     s.program(&bases, "14", Edit::Base)?;
     let mut expected = Vec::new();
-    for f in F3Function::ALL {
+    for f in F3Function::ALL.into_iter().filter(|f| functions.contains(f)) {
         let table = F3Table::fit(f);
         let bytes = twin(&base, &table)?;
         let mxq = MxqFile::parse(&bytes)?;
@@ -463,7 +469,7 @@ mod tests {
 
     #[test]
     fn offload_f3_suite_is_data_only_and_vm_exact() -> Result<()> {
-        let s = build()?;
+        let s = build(&F3Function::ALL)?;
         assert_eq!(s.canaries.len(), 1 + F3Function::ALL.len());
         assert_eq!(s.measurements.len(), F3Function::ALL.len() * VECTORS);
         let base = carrier()?;
@@ -493,6 +499,23 @@ mod tests {
             let out = run_vm(&mxq, &s.files[&e.input])?;
             assert_eq!(&out, &s.files[e.expected.as_ref().unwrap()]);
         }
+        Ok(())
+    }
+
+    /// A subset keeps the carrier canary and the selected tables' files
+    /// byte-identical to the full suite.
+    #[test]
+    fn offload_f3_subset_matches_full_suite() -> Result<()> {
+        let full = build(&F3Function::ALL)?;
+        let sub = build(&[F3Function::Reciprocal, F3Function::Exp])?;
+        assert_eq!(sub.canaries.len(), 3);
+        assert_eq!(sub.measurements.len(), 2 * VECTORS);
+        for (name, bytes) in &sub.files {
+            assert_eq!(full.files.get(name), Some(bytes), "{name}");
+        }
+        assert!(sub.files.keys().all(|n| !n.contains("silu") && !n.contains("square")));
+        assert!(build(&[]).is_err());
+        assert!(build(&[F3Function::Exp, F3Function::Exp]).is_err());
         Ok(())
     }
 
