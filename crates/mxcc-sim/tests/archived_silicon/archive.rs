@@ -255,6 +255,53 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
             run("_a2", 384, 1),
         ],
     ),
+    // Architecture probes (2026-12-21): arch-mac and arch-dma, then the arch-gap follow-ups.
+    (
+        "amac",
+        &[
+            run("_a", 44, 2),
+            run("_b", 40, 2),
+            run("_c", 11, 1),
+            run("_d", 10, 1),
+        ],
+    ),
+    (
+        "adma",
+        &[
+            run("_a1", 68, 2),
+            run("_a2", 16, 2),
+            run("_c0", 10, 1),
+            run("_c1", 7, 1),
+            run("_c2", 4, 1),
+        ],
+    ),
+    (
+        "dma2",
+        &[
+            run("_a", 56, 2),
+            run("_c0", 2, 1),
+            run("_c1", 3, 1),
+            run("_c2", 9, 1),
+        ],
+    ),
+    (
+        "mac2",
+        &[run("_a", 96, 2), run("_c0", 6, 1), run("_c1", 18, 1)],
+    ),
+    (
+        "o8k",
+        &[run("_a", 16, 2), run("_c0", 1, 1), run("_c1", 3, 1)],
+    ),
+    (
+        "mac2n",
+        &[
+            run("_a", 60, 2),
+            run("_c0", 3, 1),
+            run("_c1", 2, 1),
+            run("_c2", 2, 1),
+            run("_c3", 8, 1),
+        ],
+    ),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

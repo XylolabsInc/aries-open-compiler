@@ -163,6 +163,7 @@ pub(super) fn scalar(
             period_ns: period * 1000.0,
             phase_ns: phase * 1000.0,
             threshold_ns: best.1[3] * 1000.0,
+            tail_ns: None,
         },
         add_cycles: best.1[0],
         loop_cycles: best.1[1],
@@ -187,6 +188,7 @@ mod tests {
             period_ns: 10_500.0,
             phase_ns: 11_500.0,
             threshold_ns: 4500.0,
+            tail_ns: None,
         };
         let observations: Vec<_> = [1, 4, 16]
             .into_iter()

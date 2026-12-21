@@ -831,6 +831,7 @@ fn pack_warm_halt_uses_mode_term_and_ignores_completion_lattice() {
         phase_ns: 100_000.0,
         period_ns: 10_000.0,
         threshold_ns: 4_000.0,
+        tail_ns: None,
     });
     let profile = PackDispatchProfile::mla100_fw128(25.0, 0.0);
     for (mode, host) in [
@@ -896,6 +897,7 @@ fn report_and_perfetto_order_are_repeatable() {
         phase_ns: 11_000.0,
         period_ns: 10_500.0,
         threshold_ns: 4000.0,
+        tail_ns: None,
     });
     let quantized = replay(&t, &cal).unwrap();
     assert_eq!(quantized.cycles, r.cycles);
@@ -943,4 +945,22 @@ fn token_only_mac_diagnostic_classifies_unsatisfied_join() {
         replay(&trace, &Calibration::unit()),
         Err(TimingError::MacMapping(_))
     ));
+}
+
+#[test]
+fn completion_tail_stops_the_lattice_after_its_second_level() {
+    let tail = CompletionModel {
+        period_ns: 11_000.0,
+        phase_ns: 11_000.0,
+        threshold_ns: 3_750.0,
+        tail_ns: Some(13_860.0),
+    };
+    assert_eq!(tail.predict_ns(3_000.0), 11_000.0);
+    assert_eq!(tail.predict_ns(5_000.0), 22_000.0);
+    assert_eq!(tail.predict_ns(20_000.0), 33_860.0);
+    let lattice = CompletionModel {
+        tail_ns: None,
+        ..tail
+    };
+    assert_eq!(lattice.predict_ns(20_000.0), 33_000.0);
 }

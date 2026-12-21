@@ -31,10 +31,11 @@ pub use probes_a16::{
     ActWidthMode, a16_probe_export_check, generate_a16_probe_suite, validate_a16_probe_mxq,
 };
 pub use probes_char::{
-    CHAR_LOOPS, CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase,
-    CharFamily, CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, KT_TILE_BYTES,
-    OFFLOAD_CMAX_GEOMETRIES, OffloadVecOp, QKT_VARIANTS, ROW_MAX_LADDER, ROW_MAX_VARIANTS,
-    SFU_ROWS_VARIANTS, TilePattern, check_exec_operands, generate_arch_dma_probe_suite,
+    ARCH_GAP_LOOPS, ARCH_GAP_NEW_GEOMETRIES, ARCH_LOOPS, ArchGap, CHAR_LOOPS, CHAR_MAX_BYTES,
+    CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase, CharFamily, CharManifestEntry,
+    CharMode, CharProbe, CharSuiteManifest, KT_TILE_BYTES, OFFLOAD_CMAX_GEOMETRIES, OffloadVecOp,
+    QKT_VARIANTS, ROW_MAX_LADDER, ROW_MAX_VARIANTS, SFU_ROWS_VARIANTS, TilePattern,
+    check_exec_operands, generate_arch_dma_probe_suite, generate_arch_gap_probe_suite,
     generate_arch_mac_probe_suite, generate_arch_spm_probe_suite, generate_char_probe_suite,
     generate_offload_cmax_probe_suite, generate_offload_vec_probe_suite, generate_w4b_probe_suite,
     generate_w4c_probe_suite, kt_key_rows, kt_program, n7_source_channel1, offload_cmax_input,

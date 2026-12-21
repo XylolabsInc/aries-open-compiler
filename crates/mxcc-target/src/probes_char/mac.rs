@@ -197,10 +197,15 @@ fn is_region(word: Instruction, channel: u32) -> bool {
 /// the out token through u=4 and u=5, so the repeated block leaves no unconsumed store token.
 /// Returns the replayed words, each with the index of the original word it copies verbatim (so
 /// relocation sites inside the copied range can be re-registered for the replayed copy).
+///
+/// With `zero_release`, each replayed `MOVI r52` (the activation release size, read only when
+/// r51 = 1) is written as 0. The replayed MACs then carry r52 = 0 like the non-releasing MACs of
+/// model packs, whose geometries are in the rule 5b clean list at M = 1, 32 and 64.
 fn replay_instructions(
     words: &[Instruction],
     first_mac: usize,
     store: usize,
+    zero_release: bool,
 ) -> Result<Vec<(Instruction, Option<usize>)>, String> {
     let region = words[..first_mac]
         .iter()
@@ -221,6 +226,8 @@ fn replay_instructions(
     for (i, &word) in mac.iter().enumerate() {
         if word == Instruction::movi(51, 1) {
             replay.push((Instruction::movi(51, 0), None));
+        } else if zero_release && word.major_opcode() == 0x20 && word.hi & 0x3f == 52 {
+            replay.push((Instruction::movi(52, 0), None));
         } else if word == Instruction::dma_sync(3)
             || mac.get(i + 1) == Some(&Instruction::dma_sync(3))
         {
@@ -419,6 +426,7 @@ fn append_resident_loop(
     count: usize,
     fence: bool,
     partner: Option<(Partner, u64)>,
+    zero_release: bool,
 ) -> Result<(), String> {
     let bundle = &mut mxq.bundles[0];
     let TailSection::V7Rlc(groups) = &mut bundle.tail else {
@@ -444,7 +452,7 @@ fn append_resident_loop(
         if words[store + 1..].iter().any(|w| real_mac(*w)) {
             return Err("resident loop requires one output tile per core".into());
         }
-        let replay = replay_instructions(&words, first_mac, store)?;
+        let replay = replay_instructions(&words, first_mac, store, zero_release)?;
         let insert = store + 1;
         let mut block = words[..insert].to_vec();
         let mut side_patches = crate::probes::PatchBuilder::default();
@@ -604,10 +612,51 @@ fn timing_mac(
     id: &str,
     mode: CharMode,
     widths: Widths,
+    shape: (usize, usize),
+    count: usize,
+    fence: bool,
+    side: Option<Partner>,
+) -> Carrier {
+    timing_mac_opts(id, mode, widths, shape, count, fence, side, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn timing_mac_opts(
+    id: &str,
+    mode: CharMode,
+    widths: Widths,
     (rows, k_tiles): (usize, usize),
     count: usize,
     fence: bool,
     side: Option<Partner>,
+    zero_release: bool,
+) -> Carrier {
+    let (mut mxq, input) = timing_gemm(id, mode, widths, (rows, k_tiles))?;
+    let partner = if let Some(side) = side {
+        let bundle = &mut mxq.bundles[0];
+        let addr = add_ddr_region(bundle, side.bytes(), 5)?;
+        let mut loc = bundle.inputs[0].locs[0];
+        loc.npu_addr = addr;
+        bundle.blobs.push(BinBlob::new(
+            BlobKind::Weights,
+            vec![loc],
+            pattern(side.bytes()),
+        ));
+        Some((side, addr))
+    } else {
+        None
+    };
+    append_resident_loop(&mut mxq, count, fence, partner, zero_release)?;
+    let input = timing_io(&mut mxq, input)?;
+    Ok((mxq, input))
+}
+
+/// The one-output-tile GEMM behind the C3/C6 MAC carriers, before the resident loop is added.
+fn timing_gemm(
+    id: &str,
+    mode: CharMode,
+    widths: Widths,
+    (rows, k_tiles): (usize, usize),
 ) -> Carrier {
     let k = k_tiles * 64;
     let cols = mode.cores() * 64;
@@ -628,7 +677,7 @@ fn timing_mac(
     let params = crate::probes_a16::TileParamSpec::uniform(widths.unity_base())
         .encode(0)
         .repeat(mode.cores());
-    let (mut mxq, input) = GemmData {
+    GemmData {
         rows,
         k,
         cols,
@@ -638,24 +687,7 @@ fn timing_mac(
         input,
         params,
     }
-    .compile(id)?;
-    let partner = if let Some(side) = side {
-        let bundle = &mut mxq.bundles[0];
-        let addr = add_ddr_region(bundle, side.bytes(), 5)?;
-        let mut loc = bundle.inputs[0].locs[0];
-        loc.npu_addr = addr;
-        bundle.blobs.push(BinBlob::new(
-            BlobKind::Weights,
-            vec![loc],
-            pattern(side.bytes()),
-        ));
-        Some((side, addr))
-    } else {
-        None
-    };
-    append_resident_loop(&mut mxq, count, fence, partner)?;
-    let input = timing_io(&mut mxq, input)?;
-    Ok((mxq, input))
+    .compile(id)
 }
 
 pub(super) fn add_timing_cases(cases: &mut Vec<CharCase>, mode: CharMode) {
@@ -770,6 +802,70 @@ fn add_arch_case(cases: &mut Vec<CharCase>, widths: Widths, rows: usize, k: usiz
     ));
 }
 
+/// Arch-gap MAC grid: resident loops at M = 32 and 64 with 2, 12 and 16 K tiles per pass, A8/O16,
+/// at W8, W4 and W2, with r52 = 0 on the replayed passes (`zero_release`). Each replay geometry
+/// `[19, M, 64k, 0, 128M, 128M, 64M, 64M]` is in the rule 5b clean list (model-pack precedent).
+/// The (2, 16) and (16, 16) arch-mac programs come first as byte-identical anchors.
+pub(super) fn add_arch_gap_mac_cases(cases: &mut Vec<CharCase>) {
+    for (rows, k) in [(2, 16), (16, 16)] {
+        for w in [8, 4, 2] {
+            add_arch_case(cases, Widths { w, a: 8, o: 16 }, rows, k);
+        }
+    }
+    for rows in [32, 64] {
+        for k in [4, 24, 32] {
+            for w in [8, 4, 2] {
+                add_arch_gap_case(cases, Widths { w, a: 8, o: 16 }, rows, k);
+            }
+        }
+    }
+}
+
+/// Arch-gap O8 shape: M = 64, 32 K tiles (16 per pass), A8/O8 at W8, W4 and W2, r52 = 0 on the
+/// replayed passes; geometry `[19, 64, 2048, 0, 4096, 4096, 4096, 4096]` is in the clean list.
+/// Its O16 twin is in the arch-gap MAC grid. The arch-mac (4, 1) O8 W8 program is the anchor.
+pub(super) fn add_arch_gap_o8_cases(cases: &mut Vec<CharCase>) {
+    add_arch_case(cases, Widths { w: 8, a: 8, o: 8 }, 4, 1);
+    for w in [8, 4, 2] {
+        add_arch_gap_case(cases, Widths { w, a: 8, o: 8 }, 64, 32);
+    }
+}
+
+/// Arch-gap MAC loops at M = 8 and 4 with 2 and 8 K tiles per pass, A8/O16, W8/W4/W2, r52 = 0 on
+/// the replayed passes. Their replay geometries are `ARCH_GAP_NEW_GEOMETRIES`, without clean
+/// silicon precedent; the arch-mac (16, 16) programs come first as byte-identical anchors.
+pub(super) fn add_arch_gap_mac_new_cases(cases: &mut Vec<CharCase>) {
+    for w in [8, 4, 2] {
+        add_arch_case(cases, Widths { w, a: 8, o: 16 }, 16, 16);
+    }
+    for rows in [8, 4] {
+        for k in [4, 16] {
+            for w in [8, 4, 2] {
+                add_arch_gap_case(cases, Widths { w, a: 8, o: 16 }, rows, k);
+                let case = cases.last_mut().expect("case");
+                case.params["rule5b_precedent"] = json!("none");
+            }
+        }
+    }
+}
+
+fn add_arch_gap_case(cases: &mut Vec<CharCase>, widths: Widths, rows: usize, k: usize) {
+    let mode = CharMode::Single;
+    cases.push(CharCase::new(
+        CharFamily::C3,
+        format!("archgap_{}_m{rows}_kt{k}_r52z", widths.label()),
+        mode,
+        super::ARCH_LOOPS,
+        json!({"operation": "mac", "suite": "arch-gap", "weight_bits": widths.w,
+               "in_act_bits": widths.a, "out_act_bits": widths.o, "m": rows, "k": k * 64,
+               "k_tiles": k, "k_tiles_per_pass": k.div_ceil(2), "even_k_tiles": k.div_ceil(2),
+               "odd_k_tiles": k / 2, "output_channels": 64, "local_cores": 1,
+               "dependency": "independent", "mac_out_self_wait": true, "reference_passes": 1,
+               "output_store_per_iteration": true, "replay_r52": 0}),
+        move |id, count| timing_mac_opts(id, mode, widths, (rows, k), count, false, None, true),
+    ));
+}
+
 pub(super) fn add_overlap_cases(cases: &mut Vec<CharCase>) {
     let mode = CharMode::Single;
     let widths = Widths { w: 8, a: 8, o: 8 };
@@ -811,6 +907,64 @@ pub(super) fn add_overlap_cases(cases: &mut Vec<CharCase>) {
                     },
                 ),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod arch_gap_tests {
+    use mxcc_sim::{AriesVm, VmConfig};
+
+    use super::*;
+
+    fn run(mxq: &MxqFile, input: &[u8]) -> Vec<u8> {
+        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+        let mut loaded = vm.load_mxq(mxq).unwrap();
+        let input: Vec<i8> = input.iter().map(|&b| b as i8).collect();
+        let result = vm.execute_loaded(&mut loaded, &[&input]).unwrap();
+        result.outputs[0].data_i8.iter().map(|&b| b as u8).collect()
+    }
+
+    /// The replayed passes with r52 = 0 leave the output of the straight GEMM unchanged.
+    #[test]
+    fn zero_release_replay_matches_the_straight_gemm() {
+        for (rows, k, o) in [(32, 4, 16), (64, 32, 8)] {
+            for w in [8, 2] {
+                let widths = Widths { w, a: 8, o };
+                let mode = CharMode::Single;
+                let (mut straight, packed) = timing_gemm("t", mode, widths, (rows, k)).unwrap();
+                let input = timing_io(&mut straight, packed).unwrap();
+                let expected = run(&straight, &input);
+                let (looped, input) =
+                    timing_mac_opts("t", mode, widths, (rows, k), 4, false, None, true).unwrap();
+                assert_eq!(run(&looped, &input), expected, "m{rows} kt{k} w{w} o{o}");
+                assert!(expected.iter().any(|&b| b != 0), "m{rows} kt{k} w{w} o{o}");
+            }
+        }
+    }
+
+    /// Only the r52 immediates of the replayed passes differ from the plain resident loop.
+    #[test]
+    fn zero_release_changes_only_the_replayed_r52_immediates() {
+        let (widths, mode) = (Widths { w: 4, a: 8, o: 16 }, CharMode::Single);
+        let words = |zero: bool| {
+            let (mxq, _) =
+                timing_mac_opts("t", mode, widths, (32, 4), 4, false, None, zero).unwrap();
+            let blob = mxq.bundles[0]
+                .blobs
+                .iter()
+                .find(|b| b.kind == BlobKind::Instructions)
+                .unwrap()
+                .clone();
+            decode_stream(&blob.data).unwrap()
+        };
+        let (plain, zero) = (words(false), words(true));
+        assert_eq!(plain.len(), zero.len());
+        let diffs: Vec<_> = plain.iter().zip(&zero).filter(|(a, b)| a != b).collect();
+        assert_eq!(diffs.len(), 2, "one MOVI r52 per replayed pass");
+        for (a, b) in diffs {
+            assert_eq!((a.major_opcode(), a.hi & 0x3f), (0x20, 52));
+            assert_eq!(*b, Instruction::movi(52, 0));
         }
     }
 }

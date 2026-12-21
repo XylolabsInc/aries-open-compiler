@@ -909,6 +909,40 @@ impl<'a> Run<'a> {
         g
     }
 
+    /// Line length of a 2-D DMA job, if the job is one.
+    fn dma_line(&self, j: JobId) -> Option<u32> {
+        match self.step(self.jobs[j].step).work {
+            super::Work::Dma { geometry, .. } => Some(geometry.len),
+            _ => None,
+        }
+    }
+
+    /// With `dma.pair.serial_line` in the calibration, a u0 transfer and a u5 transfer on the same
+    /// core whose lines are both longer than that many bytes do not run at the same time: the later
+    /// one starts when the earlier one retires. Shorter lines keep running side by side.
+    fn pair_guard(&self, c: usize, j: JobId, g: &mut Guard) -> Result<(), TimingError> {
+        const KEY: &str = "dma.pair.serial_line";
+        let other = match self.jobs[j].unit {
+            Unit::Dma(0) => Unit::Dma(5),
+            Unit::Dma(5) => Unit::Dma(0),
+            _ => return Ok(()),
+        };
+        if !self.cal.contains(KEY) {
+            return Ok(());
+        }
+        let limit = self.cal.get(KEY)?;
+        let wide = |k: JobId| self.dma_line(k).is_some_and(|len| f64::from(len) > limit);
+        if !wide(j) {
+            return Ok(());
+        }
+        // A timing rule, not a data dependency: it blocks the start but adds no ordering edge,
+        // so the hazard checker still sees the two transfers as unordered.
+        if self.cores[c].queue(other).active.iter().any(|&k| wide(k)) {
+            g.block(Stall::Fabric);
+        }
+        Ok(())
+    }
+
     fn start_head(&mut self, c: usize, unit: Unit) -> Result<bool, TimingError> {
         let Some(&j) = self.cores[c].queue(unit).waiting.front() else {
             return Ok(false);
@@ -925,6 +959,7 @@ impl<'a> Run<'a> {
                 g.block(reason);
             }
         }
+        self.pair_guard(c, j, &mut g)?;
         for job in [Some(j), peer].into_iter().flatten() {
             let q = self.cores[c].queue(self.jobs[job].unit);
             if g.reason.is_none() {

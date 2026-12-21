@@ -129,16 +129,22 @@ pub struct CompletionModel {
     pub period_ns: f64,
     pub phase_ns: f64,
     pub threshold_ns: f64,
+    /// With a tail, the lattice stops after its second level: past the threshold a program
+    /// completes at the later of that level and HALT plus the tail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail_ns: Option<f64>,
 }
 
 impl CompletionModel {
     /// Project HALT onto the measured completion lattice without changing device cycles.
     pub fn predict_ns(self, halt_ns: f64) -> f64 {
-        self.phase_ns
-            + self.period_ns
-                * ((halt_ns - self.threshold_ns) / self.period_ns)
-                    .ceil()
-                    .max(0.0)
+        let level = ((halt_ns - self.threshold_ns) / self.period_ns)
+            .ceil()
+            .max(0.0);
+        match self.tail_ns {
+            Some(tail) if level >= 1.0 => (self.phase_ns + self.period_ns).max(halt_ns + tail),
+            _ => self.phase_ns + self.period_ns * level,
+        }
     }
 }
 
@@ -483,9 +489,18 @@ fn extra(name: &str) -> Option<Spec> {
     let parts: Vec<_> = name.split('.').collect();
     match parts.as_slice() {
         ["clock", "mhz"] => Some(CLOCK),
+        ["dma", "pair", "serial_line"] => Some(Spec {
+            unit: "B",
+            range: [0.0, 1_048_576.0],
+        }),
+        ["mac", "L", "floor", "A8" | "A16"] => Some(slope("cycle/tile")),
+        ["mac", "L", "floor_row", "A8" | "A16"] => Some(slope("cycle/row/tile")),
         ["Q" | "A", unit] if UNITS.iter().any(|u| u.to_string() == *unit) => Some(COUNT),
         ["fit", "scalar", "add" | "loop" | "stall"] => Some(DELAY),
-        ["completion", "period_ns" | "phase_ns" | "threshold_ns"]
+        [
+            "completion",
+            "period_ns" | "phase_ns" | "threshold_ns" | "tail_ns",
+        ]
         | [
             "host",
             "single" | "global4" | "global8",
@@ -724,10 +739,16 @@ pub fn load(json: &[u8], platform: &Platform) -> Result<Calibration, TimingError
         if period_ns < 1.0 || threshold_ns > phase_ns {
             return Err(invalid("invalid completion lattice"));
         }
+        let tail_ns = if doc.params.contains_key("completion.tail_ns") {
+            Some(get("completion.tail_ns")?)
+        } else {
+            None
+        };
         Some(CompletionModel {
             period_ns,
             phase_ns,
             threshold_ns,
+            tail_ns,
         })
     } else {
         None

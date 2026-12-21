@@ -73,6 +73,14 @@ struct Cli {
     cmd: Command,
 }
 
+/// `probe-suite-char --arch-gap` suite names.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ArchGapArg {
+    Dma,
+    Mac,
+    O8,
+}
+
 /// `compile-llm` importance-matrix and mixed-precision search options.
 #[derive(clap::Args)]
 struct LlmQuantArgs {
@@ -389,14 +397,14 @@ enum Command {
         ax31: bool,
     },
 
-    /// Generate the Phase-2 (Wave 1+2) ARIES ISA truth micro-probe suite (all < 32 KiB, risk-ordered).
+    /// Generate the 30-probe `P2-01..P2-20` ARIES ISA truth micro-probe suite (all < 32 KiB, risk-ordered).
     ProbeSuiteP2 {
-        /// Output directory for generated Phase-2 .mxq probes, vectors, and manifest.json.
+        /// Output directory for generated P2 .mxq probes, vectors, and manifest.json.
         #[arg(short, long)]
         out: PathBuf,
     },
 
-    /// Generate the Phase-2A ARIES A16/O16 activation behaviour-and-timing micro-probe suite.
+    /// Generate the ARIES A16/O16 activation behaviour-and-timing micro-probe suite.
     ProbeSuiteA16 {
         /// Output directory for generated A16 .mxq probes, raw vectors, and a16_manifest.json.
         #[arg(short, long)]
@@ -480,6 +488,11 @@ enum Command {
         /// Generate only the arch-spm cluster L2 window copy probes.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma"])]
         arch_spm: bool,
+        /// Generate only one arch-gap follow-up suite: dma (u0/u5 overlap at 384-768 B), mac
+        /// (resident MAC loops at M = 32 and 64 with several K tiles per pass) or o8 (one O8
+        /// shape with 16 K tiles per pass).
+        #[arg(long, value_enum, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm", "offload_cmax", "offload_vec"])]
+        arch_gap: Option<ArchGapArg>,
         /// Generate only the NPU-offload column-max (softmax row max) MaxPool probes.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm"])]
         offload_cmax: bool,
@@ -2190,7 +2203,7 @@ fn main() -> Result<()> {
 
         Command::ProbeSuiteP2 { out } => {
             std::fs::create_dir_all(&out)
-                .with_context(|| format!("creating Phase-2 probe dir {}", out.display()))?;
+                .with_context(|| format!("creating P2 probe dir {}", out.display()))?;
             let probes = generate_phase2_wave1_probes();
             let mut manifest = Vec::with_capacity(probes.len());
             for item in &probes {
@@ -2203,7 +2216,7 @@ fn main() -> Result<()> {
                 };
                 if mxq_bytes.len() >= size_cap {
                     bail!(
-                        "Phase-2 probe {} is {} bytes (>= {} B cap)",
+                        "P2 probe {} is {} bytes (>= {} B cap)",
                         p.name,
                         mxq_bytes.len(),
                         size_cap
@@ -2212,13 +2225,13 @@ fn main() -> Result<()> {
                 let rep = validate_container(&p.mxq);
                 if !rep.is_ok() {
                     bail!(
-                        "Phase-2 probe {} failed static validation: {:?}",
+                        "P2 probe {} failed static validation: {:?}",
                         p.name,
                         rep.errors().collect::<Vec<_>>()
                     );
                 }
                 verify_global_cluster_contract(&p.mxq).map_err(|e| {
-                    anyhow::anyhow!("Phase-2 probe {} global cluster contract: {e}", p.name)
+                    anyhow::anyhow!("P2 probe {} global cluster contract: {e}", p.name)
                 })?;
                 let isa_blobs: Vec<_> = p.mxq.bundles[0]
                     .blobs
@@ -2296,7 +2309,7 @@ fn main() -> Result<()> {
             let manifest_path = out.join("manifest.json");
             std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
             println!(
-                "Generated {} Phase-2 (Wave 1+2) ARIES ISA probes in {} (manifest: {})",
+                "Generated {} P2 ARIES ISA probes in {} (manifest: {})",
                 manifest.len(),
                 out.display(),
                 manifest_path.display()
@@ -2564,6 +2577,7 @@ fn main() -> Result<()> {
             arch_spm,
             offload_cmax,
             offload_vec,
+            arch_gap,
             max_programs,
         } => {
             if let Some(op) = offload_vec {
@@ -2582,7 +2596,12 @@ fn main() -> Result<()> {
                 probe_suite_char::run_offload_vec(&out, op)?;
             } else {
                 let arch = (arch_mac, arch_dma, arch_spm, offload_cmax);
-                probe_suite_char::run(&out, &family, w4b, w4c, arch, max_programs)?;
+                let gap = arch_gap.map(|g| match g {
+                    ArchGapArg::Dma => mxcc_target::ArchGap::Dma,
+                    ArchGapArg::Mac => mxcc_target::ArchGap::Mac,
+                    ArchGapArg::O8 => mxcc_target::ArchGap::O8,
+                });
+                probe_suite_char::run(&out, &family, w4b, w4c, arch, gap, max_programs)?;
             }
         }
 
