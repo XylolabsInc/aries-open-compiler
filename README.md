@@ -37,11 +37,12 @@ command -v cc         # a path such as /usr/bin/cc (the bundled zstd is C)
 df -Pk . | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'   # disk-ok
 ```
 
-Build release `v0.1.1` into a fresh prefix. The repository has no
-`Cargo.lock`, so Cargo picks the newest crates that support Rust 1.98.
+Build `main` into a fresh prefix. `install.sh` runs `cargo build --locked`,
+so the crates come from the committed `Cargo.lock`.
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
+export CARGO_HOME="$(mktemp -d)"   # shared or NFS hosts: one crate cache per job
+git clone --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
 cd aries-open-compiler
 prefix=$(mktemp -d "${TMPDIR:-/tmp}/mxcc.XXXXXX")
 ./scripts/install.sh --prefix "$prefix"   # prints Installed: <prefix>/bin/mxcc
@@ -79,7 +80,7 @@ Common failures:
 - `Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust with rustup, or on Linux x86-64 add `--prebuilt --version v0.1.1` to `install.sh`.
 - `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
 - `mxcc not found. Run ./scripts/install.sh first.` → set `MXCC="$prefix/bin/mxcc"` or put `$prefix/bin` on `PATH`.
-- `failed to unpack package` ... `File exists (os error 17)` → two builds share one `CARGO_HOME` on NFS; give each its own `CARGO_HOME`.
+- `failed to unpack package` ... `File exists (os error 17)` → two builds share one `CARGO_HOME` on NFS; give each its own, as in the first install line.
 
 Outputs:
 
