@@ -290,6 +290,39 @@ fn replay_w6w(root: &Path, jobs: &[Replay], threads: &rayon::ThreadPool) -> Resu
     Ok(())
 }
 
+/// Architecture probe windows (2026-12-21, firmware 1.2.8, stock open driver): arch-mac and
+/// arch-dma, then the arch-gap DMA, MAC and O8 follow-ups. Every record was EXACT or NO_EXPECTED
+/// on the card. Each program is replayed on its own, like W3a2.
+const ARCH: [&str; 5] = ["amac", "adma", "dma2", "mac2", "o8k"];
+
+/// Exact and unwritten records per architecture window, in `ARCH` order. The unwritten arch-dma
+/// records are the u1 weight-load baselines, which write no output.
+const ARCH_EXPECTED: [(usize, usize); 5] = [(189, 0), (162, 27), (126, 0), (216, 0), (36, 0)];
+
+fn replay_arch(
+    root: &Path,
+    windows: &[(&str, Vec<Replay>)],
+    threads: &rayon::ThreadPool,
+) -> Result<()> {
+    let (mut records, mut exact, mut diff) = (0, 0, 0);
+    for ((window, jobs), expected) in windows.iter().zip(ARCH_EXPECTED) {
+        let replay = replay_independent(root, window, jobs, threads)?;
+        let unwritten = jobs.len() - replay.exact - replay.diff;
+        if (replay.exact, replay.diff, unwritten) != (expected.0, 0, expected.1) {
+            return Err(format!(
+                "{window}: expected {} exact, zero differences and {} unwritten records",
+                expected.0, expected.1
+            )
+            .into());
+        }
+        records += jobs.len();
+        exact += replay.exact;
+        diff += replay.diff;
+    }
+    println!("ARCH TOTAL {records} EXACT={exact} DIFF={diff}");
+    Ok(())
+}
+
 /// Raw FF44 base bytes above 63 and post-MAC lane shifts above 48 in a
 /// record's parameter tiles. The compiler refuses both in O8 and O16 tiles,
 /// and the cached evaluator refuses O16 tiles outside them. The VM must
@@ -419,6 +452,10 @@ fn archived_silicon() -> Result<()> {
     let w5c = collect(&root, &["w5c"])?;
     let w5d = collect(&root, &["w5d"])?;
     let w6w = collect(&root, &["w6w"])?;
+    let arch: Vec<_> = ARCH
+        .iter()
+        .map(|&w| collect(&root, &[w]).map(|jobs| (w, jobs)))
+        .collect::<Result<_>>()?;
 
     let mut repeatability = BTreeMap::<(String, String), Repeatability>::new();
     for job in &w5 {
@@ -462,8 +499,9 @@ fn archived_silicon() -> Result<()> {
         defined_exact += exact;
         defined_diff += diff;
     }
-    // W6W is reported separately, outside the published totals.
+    // W6W and the architecture probes are reported separately, outside the published totals.
     replay_w6w(&root, &w6w, &threads)?;
+    replay_arch(&root, &arch, &threads)?;
     let (exact, diff, fitted) = ordered::run(
         &w1,
         &w5,
