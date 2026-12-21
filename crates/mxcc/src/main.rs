@@ -600,6 +600,11 @@ enum Command {
         /// Verify compiled .mxqpack logits against exact FP32 reference on CPU (best for synthetic/small models).
         #[arg(long)]
         verify: bool,
+        /// Move the per-token host ops (embedding, norms, RoPE, attention, residual adds, SiLU)
+        /// onto the NPU. Refused while any of their instruction layouts lacks a clean silicon
+        /// run (rule 5); the error lists them. Without the flag the build is unchanged.
+        #[arg(long)]
+        npu_offload: bool,
     },
 
     /// Evaluate host-simulated WikiText/held-out KL and PPL of a .mxqpack LLM vs FP32 safetensors
@@ -2555,7 +2560,11 @@ fn main() -> Result<()> {
             decode_global4,
             export_layer0_probes,
             verify,
+            npu_offload,
         } => {
+            if npu_offload && let Some(refusal) = mxcc_target::offload::npu_offload_refusal() {
+                bail!("{refusal}");
+            }
             if !matches!(bits, 2 | 4 | 8) {
                 bail!("unsupported --bits {bits}; expected 2, 4, or 8");
             }

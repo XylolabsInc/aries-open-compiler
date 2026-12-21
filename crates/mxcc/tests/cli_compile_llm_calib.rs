@@ -602,3 +602,22 @@ fn synthetic_llama_defaults_to_global8_and_single_core_still_refuses() {
     assert!(stderr.contains("no clean silicon precedent"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn npu_offload_is_refused_until_its_layouts_have_silicon_runs() {
+    let dir = std::env::temp_dir().join(format!("mxcc_npu_offload_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("offload.mxqpack");
+    let res = Command::new(mxcc_bin())
+        .args(["compile-llm", "--synthetic-llama", "--npu-offload", "-o"])
+        .arg(&out)
+        .output()
+        .expect("run mxcc compile-llm");
+    assert!(!res.status.success(), "--npu-offload build passed");
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    for needle in ["rule 5", "embedding", "rmsnorm", "attention_qk", "silu_mul"] {
+        assert!(stderr.contains(needle), "{needle}: {stderr}");
+    }
+    assert!(!out.exists(), "refused build wrote a pack");
+    let _ = std::fs::remove_dir_all(&dir);
+}
