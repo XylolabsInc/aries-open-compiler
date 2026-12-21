@@ -204,9 +204,8 @@ impl State {
                     raw_hi: hi,
                     raw_lo: lo,
                 };
-                let allow_canonical_new = std::env::var_os("MXCC_ALLOW_NEW_RULE5B")
-                    .is_some_and(|v| v == "1")
-                    && {
+                let allow_canonical_new =
+                    std::env::var_os("MXCC_ALLOW_NEW_RULE5B").is_some_and(|v| v == "1") && {
                         let [op, m, k, r52, r53, r56, r60, r61] = geometry;
                         op == 19
                             && matches!(m, 1 | 32 | 64 | 128)

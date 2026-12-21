@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use mxcc_container::MxqFile;
 use mxcc_ext::{
-    ArchComponentRef, ArchFamily, HostTensorDtype, MxqPackBuilder, MxqPackReader, LayerQuantMeta,
+    ArchComponentRef, ArchFamily, HostTensorDtype, LayerQuantMeta, MxqPackBuilder, MxqPackReader,
     QuantMethodTag, QuantScheme, TensorLayout, W6PlanesMeta, XyloArch, XyloDynParams, XyloExt,
     XyloIoHints, XyloQuant,
 };
@@ -1312,7 +1312,8 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
     drop(ple_global);
 
     for l in 0..n_layers {
-        let (_, in_ln) = src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
+        let (_, in_ln) =
+            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
         let (_, post_ln) =
             src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
         let attn_mhc = load_mhc_site(src, &format!("model.layers.{l}.self_attn_raon_mhc"), n_s, h)?;
@@ -1324,26 +1325,38 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
             let hd = cfg.rda_head_dim;
             let ksz = cfg.rda_conv_kernel_size;
             let dr = cfg.rda_decay_rank;
-            let (_, q_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
-            let (_, k_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
-            let (_, v_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
-            let (_, g_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.g_proj.weight"))?;
+            let (_, q_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
+            let (_, k_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
+            let (_, v_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
+            let (_, g_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.g_proj.weight"))?;
             let mut rda_in_w = Vec::with_capacity(4 * ps * h);
             rda_in_w.extend_from_slice(&q_w);
             rda_in_w.extend_from_slice(&k_w);
             rda_in_w.extend_from_slice(&v_w);
             rda_in_w.extend_from_slice(&g_w);
-            let (_, o_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
-            let (_, q_cw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_conv1d.weight"))?;
-            let (_, k_cw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_conv1d.weight"))?;
-            let (_, v_cw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_conv1d.weight"))?;
-            let (_, fa_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_a_proj.weight"))?;
-            let (_, fb_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_b_proj.weight"))?;
-            let (_, b_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.b_proj.weight"))?;
+            let (_, o_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
+            let (_, q_cw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_conv1d.weight"))?;
+            let (_, k_cw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_conv1d.weight"))?;
+            let (_, v_cw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_conv1d.weight"))?;
+            let (_, fa_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_a_proj.weight"))?;
+            let (_, fb_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_b_proj.weight"))?;
+            let (_, b_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.b_proj.weight"))?;
             let (_, rw_w) =
                 src.read_tensor_f32(&format!("model.layers.{l}.self_attn.rda_w_proj.weight"))?;
             let (_, a_log) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.A_log"))?;
-            let (_, dt_bias) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.dt_bias"))?;
+            let (_, dt_bias) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.dt_bias"))?;
             let (_, o_norm) =
                 src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_norm.weight"))?;
 
@@ -1422,7 +1435,8 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
                         }
                         let br = beta_raw[t][head];
                         let beta = sigmoid_f32(br);
-                        let ratio = (logsigmoid_f32(br + rda_delta[t][head]) - logsigmoid_f32(br)).exp();
+                        let ratio =
+                            (logsigmoid_f32(br + rda_delta[t][head]) - logsigmoid_f32(br)).exp();
 
                         let st_h = &mut state[head * hd * hd..(head + 1) * hd * hd];
                         let mut out_h = vec![0.0f32; hd];
@@ -1795,7 +1809,13 @@ pub fn calibrate_raon_fp32_chunks_rot<S: Raon1NanoWeightSource>(
     collect_gptq_inputs: bool,
     hadamard_max_block: usize,
 ) -> Result<(Vec<Vec<f32>>, LlamaCalibData)> {
-    forward_raon_fp32_chunks(src, chunks, max_layers, collect_gptq_inputs, hadamard_max_block)
+    forward_raon_fp32_chunks(
+        src,
+        chunks,
+        max_layers,
+        collect_gptq_inputs,
+        hadamard_max_block,
+    )
 }
 
 // ============================================================================
@@ -1835,7 +1855,8 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
     let mut observed_bits: BTreeSet<u8> = BTreeSet::new();
 
     // 1. Q8 embed_tokens
-    let (emb_q8, emb_scales, emb_shape) = src.quantize_rows_q8("model.embed_tokens.weight", h, h)?;
+    let (emb_q8, emb_scales, emb_shape) =
+        src.quantize_rows_q8("model.embed_tokens.weight", h, h)?;
     builder
         .add_host_tensor("embed_tokens", HostTensorDtype::Q8, emb_shape, &emb_q8)
         .map_err(|e| EmitError::Other(e.to_string()))?;
@@ -1928,7 +1949,11 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
             None
         };
         let eff_per_ch_out = scaled_per_ch_out.as_deref().or(per_ch_out);
-        if pack_uses_a16 && eff_per_ch_out.is_none() && fallback_override.is_none() && !opts.allow_uncalibrated_a16 {
+        if pack_uses_a16
+            && eff_per_ch_out.is_none()
+            && fallback_override.is_none()
+            && !opts.allow_uncalibrated_a16
+        {
             return Err(EmitError::Other(format!(
                 "projection '{proj_name}' missing calibrated output scale"
             )));
@@ -2130,7 +2155,8 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
             .map_err(|e| EmitError::Other(e.to_string()))?;
         host_tensors_emitted += 1;
 
-        let (_, proj_w_full) = src.read_tensor_f32("model.per_layer_inputs.embedding_projection")?;
+        let (_, proj_w_full) =
+            src.read_tensor_f32("model.per_layer_inputs.embedding_projection")?;
         let proj_w = proj_w_full[..keep_cols * h].to_vec();
         compile_proj(
             &mut builder,
@@ -2154,7 +2180,8 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
                 if cfg.is_rda_layer(l) { "RDA" } else { "MLA" }
             );
         }
-        let (_, in_ln) = src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
+        let (_, in_ln) =
+            src.read_tensor_f32(&format!("model.layers.{l}.input_layernorm.weight"))?;
         let (_, post_ln) =
             src.read_tensor_f32(&format!("model.layers.{l}.post_attention_layernorm.weight"))?;
         let attn_mhc = load_mhc_site(src, &format!("model.layers.{l}.self_attn_raon_mhc"), n_s, h)?;
@@ -2163,7 +2190,11 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
         let mlp_mhc_p = mlp_mhc.pack_params();
 
         for (name, shape, data) in [
-            (format!("layer_{l:02}_input_layernorm"), vec![h as u64], &in_ln),
+            (
+                format!("layer_{l:02}_input_layernorm"),
+                vec![h as u64],
+                &in_ln,
+            ),
             (
                 format!("layer_{l:02}_post_attention_layernorm"),
                 vec![h as u64],
@@ -2209,10 +2240,14 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
             let ksz = cfg.rda_conv_kernel_size;
             let dr = cfg.rda_decay_rank;
 
-            let (_, q_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
-            let (_, k_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
-            let (_, v_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
-            let (_, g_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.g_proj.weight"))?;
+            let (_, q_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_proj.weight"))?;
+            let (_, k_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_proj.weight"))?;
+            let (_, v_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_proj.weight"))?;
+            let (_, g_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.g_proj.weight"))?;
             let mut rda_in_w = Vec::with_capacity(4 * ps * h);
             rda_in_w.extend_from_slice(&q_w);
             rda_in_w.extend_from_slice(&k_w);
@@ -2231,29 +2266,68 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
                 false,
             )?;
 
-            let (_, q_cw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_conv1d.weight"))?;
-            let (_, k_cw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_conv1d.weight"))?;
-            let (_, v_cw) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_conv1d.weight"))?;
-            let (_, fa_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_a_proj.weight"))?;
-            let (_, fb_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_b_proj.weight"))?;
-            let (_, b_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.b_proj.weight"))?;
+            let (_, q_cw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.q_conv1d.weight"))?;
+            let (_, k_cw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.k_conv1d.weight"))?;
+            let (_, v_cw) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.v_conv1d.weight"))?;
+            let (_, fa_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_a_proj.weight"))?;
+            let (_, fb_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.f_b_proj.weight"))?;
+            let (_, b_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.b_proj.weight"))?;
             let (_, rw_w) =
                 src.read_tensor_f32(&format!("model.layers.{l}.self_attn.rda_w_proj.weight"))?;
             let (_, a_log) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.A_log"))?;
-            let (_, dt_bias) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.dt_bias"))?;
+            let (_, dt_bias) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.dt_bias"))?;
             let (_, o_norm) =
                 src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_norm.weight"))?;
 
             for (name, shape, data) in [
-                (format!("layer_{l:02}_rda_q_conv1d"), vec![ps as u64, ksz as u64], &q_cw),
-                (format!("layer_{l:02}_rda_k_conv1d"), vec![ps as u64, ksz as u64], &k_cw),
-                (format!("layer_{l:02}_rda_v_conv1d"), vec![ps as u64, ksz as u64], &v_cw),
-                (format!("layer_{l:02}_rda_f_a_proj"), vec![dr as u64, h as u64], &fa_w),
-                (format!("layer_{l:02}_rda_f_b_proj"), vec![ps as u64, dr as u64], &fb_w),
-                (format!("layer_{l:02}_rda_b_proj"), vec![nh as u64, h as u64], &b_w),
-                (format!("layer_{l:02}_rda_w_proj"), vec![nh as u64, h as u64], &rw_w),
+                (
+                    format!("layer_{l:02}_rda_q_conv1d"),
+                    vec![ps as u64, ksz as u64],
+                    &q_cw,
+                ),
+                (
+                    format!("layer_{l:02}_rda_k_conv1d"),
+                    vec![ps as u64, ksz as u64],
+                    &k_cw,
+                ),
+                (
+                    format!("layer_{l:02}_rda_v_conv1d"),
+                    vec![ps as u64, ksz as u64],
+                    &v_cw,
+                ),
+                (
+                    format!("layer_{l:02}_rda_f_a_proj"),
+                    vec![dr as u64, h as u64],
+                    &fa_w,
+                ),
+                (
+                    format!("layer_{l:02}_rda_f_b_proj"),
+                    vec![ps as u64, dr as u64],
+                    &fb_w,
+                ),
+                (
+                    format!("layer_{l:02}_rda_b_proj"),
+                    vec![nh as u64, h as u64],
+                    &b_w,
+                ),
+                (
+                    format!("layer_{l:02}_rda_w_proj"),
+                    vec![nh as u64, h as u64],
+                    &rw_w,
+                ),
                 (format!("layer_{l:02}_rda_a_log"), vec![nh as u64], &a_log),
-                (format!("layer_{l:02}_rda_dt_bias"), vec![ps as u64], &dt_bias),
+                (
+                    format!("layer_{l:02}_rda_dt_bias"),
+                    vec![ps as u64],
+                    &dt_bias,
+                ),
                 (format!("layer_{l:02}_rda_o_norm"), vec![hd as u64], &o_norm),
             ] {
                 builder
@@ -2267,7 +2341,8 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
                 host_tensors_emitted += 1;
             }
 
-            let (_, o_w) = src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
+            let (_, o_w) =
+                src.read_tensor_f32(&format!("model.layers.{l}.self_attn.o_proj.weight"))?;
             compile_proj(
                 &mut builder,
                 &format!("layer_{l:02}_o_proj"),
@@ -2313,8 +2388,16 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
             let (_, kva_ln) =
                 src.read_tensor_f32(&format!("model.layers.{l}.self_attn.kv_a_layernorm.weight"))?;
             for (name, shape, data) in [
-                (format!("layer_{l:02}_q_a_layernorm"), vec![ql as u64], &qa_ln),
-                (format!("layer_{l:02}_kv_a_layernorm"), vec![kvl as u64], &kva_ln),
+                (
+                    format!("layer_{l:02}_q_a_layernorm"),
+                    vec![ql as u64],
+                    &qa_ln,
+                ),
+                (
+                    format!("layer_{l:02}_kv_a_layernorm"),
+                    vec![kvl as u64],
+                    &kva_ln,
+                ),
             ] {
                 builder
                     .add_host_tensor(
@@ -2663,15 +2746,15 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
     pack_bytes: &[u8],
     chunks: &[&[usize]],
 ) -> Result<LlmEvalReport> {
-    let reader = MxqPackReader::parse(pack_bytes)
-        .map_err(|e| EmitError::Other(e.to_string()))?;
+    let reader = MxqPackReader::parse(pack_bytes).map_err(|e| EmitError::Other(e.to_string()))?;
     let cfg_bytes = reader
         .read_entry("raon1_nano_config.json")
         .map_err(|e| EmitError::Other(e.to_string()))?;
     let cfg: Raon1NanoConfig = serde_json::from_slice(&cfg_bytes)
         .map_err(|e| EmitError::Other(format!("parsing raon1_nano_config.json: {e}")))?;
 
-    let (ref_logits, _) = forward_raon_fp32_chunks(src, chunks, Some(cfg.num_hidden_layers), false, 0)?;
+    let (ref_logits, _) =
+        forward_raon_fp32_chunks(src, chunks, Some(cfg.num_hidden_layers), false, 0)?;
 
     let hadamard_blk = if reader.manifest.find_entry("hadamard_max_block").is_some() {
         let raw = reader
@@ -2742,7 +2825,8 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
                     let off = l * ple_d;
                     let normed = rms_norm_f32(&raw[off..off + ple_d], pnorm, cfg.rms_norm_eps);
                     for d in 0..ple_d {
-                        combined[off + d] = (normed[d] + tbl_rows[ti][off + d] * scale_tbl) * inv_sqrt2;
+                        combined[off + d] =
+                            (normed[d] + tbl_rows[ti][off + d] * scale_tbl) * inv_sqrt2;
                     }
                 }
                 ple_c.push(combined);

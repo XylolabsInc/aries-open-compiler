@@ -4630,20 +4630,39 @@ mod tests {
                 },
             )
             .unwrap();
-            let w_ref: usize = g8_ref.bundles[0].blobs.iter().filter(|b| b.kind == BlobKind::Weights).map(|b| b.data.len()).sum();
-            let w_hyb: usize = hybrid.bundles[0].blobs.iter().filter(|b| b.kind == BlobKind::Weights).map(|b| b.data.len()).sum();
+            let w_ref: usize = g8_ref.bundles[0]
+                .blobs
+                .iter()
+                .filter(|b| b.kind == BlobKind::Weights)
+                .map(|b| b.data.len())
+                .sum();
+            let w_hyb: usize = hybrid.bundles[0]
+                .blobs
+                .iter()
+                .filter(|b| b.kind == BlobKind::Weights)
+                .map(|b| b.data.len())
+                .sum();
             assert_eq!(w_ref, w_hyb);
             let rep_ref = crate::validate_container(&g8_ref);
             let rep = crate::validate_container(&hybrid);
             let ref_errs: Vec<_> = rep_ref.errors().map(|f| f.message.clone()).collect();
             let hyb_errs: Vec<_> = rep.errors().map(|f| f.message.clone()).collect();
-            assert_eq!(hyb_errs, ref_errs, "hybrid introduced validation error beyond g8_ref (k={k} n={n} bits={bits} out={out_bits})");
+            assert_eq!(
+                hyb_errs, ref_errs,
+                "hybrid introduced validation error beyond g8_ref (k={k} n={n} bits={bits} out={out_bits})"
+            );
             if bits == 8 {
-                assert!(rep.is_ok(), "W8A16O16 hybrid must pass strict validation with 0 errors: {:?}", hyb_errs);
+                assert!(
+                    rep.is_ok(),
+                    "W8A16O16 hybrid must pass strict validation with 0 errors: {:?}",
+                    hyb_errs
+                );
             }
 
             let row_in_bytes = if in_bits == 16 { (k / 64) * 128 } else { k };
-            let x_row: Vec<i8> = (0..row_in_bytes).map(|i| ((i * 19 + 5) % 21) as i8 - 10).collect();
+            let x_row: Vec<i8> = (0..row_in_bytes)
+                .map(|i| ((i * 19 + 5) % 21) as i8 - 10)
+                .collect();
 
             let mut vm_ref = AriesVm::new(VmConfig::default()).unwrap();
             let mut p_ref = vm_ref.load_mxq_variant(&g8_ref, 1).unwrap();
@@ -4654,7 +4673,10 @@ mod tests {
             let mut p_hyb = vm_hyb.load_mxq_variant(&hybrid, 1).unwrap();
             assert_eq!(p_hyb.mode, LatencyExecMode::Global4);
             let o_hyb = vm_hyb.execute_loaded(&mut p_hyb, &[&x_row]).unwrap();
-            assert_eq!(o_ref.outputs[0].data_i8, o_hyb.outputs[0].data_i8, "decode mismatch k={k} n={n} bits={bits} out={out_bits}");
+            assert_eq!(
+                o_ref.outputs[0].data_i8, o_hyb.outputs[0].data_i8,
+                "decode mismatch k={k} n={n} bits={bits} out={out_bits}"
+            );
 
             let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
             let p_pre = vm_pre.load_mxq_variant(&hybrid, m_batch).unwrap();

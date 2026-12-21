@@ -169,10 +169,7 @@ pub struct LlamaConfig {
     pub sliding_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sliding_rope_theta: Option<f64>,
-    #[serde(
-        default = "default_partial_rotary",
-        skip_serializing_if = "is_one_f64"
-    )]
+    #[serde(default = "default_partial_rotary", skip_serializing_if = "is_one_f64")]
     pub sliding_partial_rotary_factor: f64,
     #[serde(
         default,
@@ -183,7 +180,10 @@ pub struct LlamaConfig {
     pub conv_l_cache: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub use_sandwich_norm: bool,
-    #[serde(default = "default_num_loops", skip_serializing_if = "is_default_num_loops")]
+    #[serde(
+        default = "default_num_loops",
+        skip_serializing_if = "is_default_num_loops"
+    )]
     pub num_loops: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub skip_loop_final_norm: bool,
@@ -250,7 +250,11 @@ impl LlamaConfig {
             let r = ((self.head_dim as f64) * prf).round() as usize;
             (theta, prf, r.clamp(2, self.head_dim) & !1)
         } else {
-            (self.rope_theta, self.partial_rotary_factor, self.rotary_dim())
+            (
+                self.rope_theta,
+                self.partial_rotary_factor,
+                self.rotary_dim(),
+            )
         }
     }
 
@@ -2060,7 +2064,10 @@ impl SyntheticLlamaModel {
             tensors.insert(config.tkey(&post_ln_s), make_norm(&mut st, h, zc));
             tensors.insert(config.tkey(&gate_s), make_mat(&mut st, inter, h, inv_h));
             tensors.insert(config.tkey(&up_s), make_mat(&mut st, inter, h, inv_h));
-            tensors.insert(config.tkey(&down_s), make_mat(&mut st, h, inter, inv_i * 0.7));
+            tensors.insert(
+                config.tkey(&down_s),
+                make_mat(&mut st, h, inter, inv_i * 0.7),
+            );
             if config.use_sandwich_norm {
                 tensors.insert(
                     config.tkey(&format!("layers.{l}.post_ffn_norm.weight")),
@@ -3182,508 +3189,555 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
 
     for loop_idx in 0..num_loops {
         for l in 0..n_layers {
-        let is_short_conv = cfg.is_short_conv_layer(l);
-        let is_gdn = cfg.is_linear_attn_layer(l);
-        if verbose {
-            eprintln!(
-                "  [calib-smooth] loop {loop_idx}/{num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
-                if is_short_conv {
-                    "conv"
-                } else if is_gdn {
-                    "gdn"
-                } else if cfg.is_sliding_attn_layer(l) {
-                    "swa"
-                } else {
-                    "attn"
-                },
-                chunks.len()
-            );
-        }
-        let in_ln = adjust_zero_centered(
-            src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
-            cfg.zero_centered_norm,
-        );
-        let post_op_norm = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")))?
-            .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-        let post_ln = adjust_zero_centered(
-            src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
-            cfg.zero_centered_norm,
-        );
-        let post_ffn_norm = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
-            .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-        let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
-        let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
-        let (_, dw) = src.read_tensor_f32(&cfg.mlp_down_key(src, l))?;
-
-        let xns: Vec<Vec<f32>> = h_states
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
-            .collect();
-        add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_qkv"), &xns, false);
-
-        let (xns_cal, attns_cal, s_qkv, s_o) = if is_short_conv {
-            let conv_k = cfg.conv_l_cache.max(1);
-            let (_, in_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.in_proj.weight")))?;
-            let (_, conv_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.conv.weight")))?;
-            let (_, out_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.out_proj.weight")))?;
-
-            let bcx = matmul_batch_f32(&xns, &in_w, 3 * cfg.hidden_size, cfg.hidden_size);
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let c_out = short_conv_chunk_f32(
-                    &bcx[cursor..cursor + clen],
-                    &conv_w,
-                    cfg.hidden_size,
-                    conv_k,
-                );
-                attns.extend(c_out);
-                cursor += clen;
-            }
-            add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_o"), &attns, false);
-            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, cfg.hidden_size);
-            add_post_norm_residual_rows(
-                &mut h_states,
-                &os,
-                post_op_norm.as_deref(),
-                cfg.rms_norm_eps,
-                cfg.residual_multiplier,
-            );
-            let xns_cal = if hadamard_max_block > 1 {
-                fwht_vecs(&xns, hadamard_max_block)
-            } else {
-                xns
-            };
-            let attns_cal = if hadamard_max_block > 1 {
-                fwht_vecs(&attns, hadamard_max_block)
-            } else {
-                attns
-            };
-            let s_qkv = calib
-                .smooth_scales
-                .get(&format!("layer_{l:02}_qkv"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    compute_smooth_group(
-                        &xns_cal,
-                        &[(&in_w, 3 * cfg.hidden_size, cfg.hidden_size)],
-                        smooth_alpha,
-                    )
-                });
-            let s_o = calib
-                .smooth_scales
-                .get(&format!("layer_{l:02}_o"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    compute_smooth_group(
-                        &attns_cal,
-                        &[(&out_w, cfg.hidden_size, cfg.hidden_size)],
-                        smooth_alpha,
-                    )
-                });
-            merge_out_scales(
-                &mut calib.out_scales,
-                format!("layer_{l:02}_conv_in_proj"),
-                compute_per_channel_out_scales(&xns_cal, &bcx, &s_qkv, 3 * cfg.hidden_size),
-            );
-            merge_out_scales(
-                &mut calib.out_scales,
-                format!("layer_{l:02}_conv_out_proj"),
-                compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
-            );
-            (xns_cal, attns_cal, s_qkv, s_o)
-        } else if is_gdn {
-            let conv_dim = cfg.gdn_qkv_dim();
-            let val_dim = cfg.gdn_val_dim();
-            let hv = cfg.linear_num_value_heads;
-            let (_, qkv_w) = src.read_tensor_f32(
-                &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
-            )?;
-            let (_, z_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")))?;
-            let (_, a_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
-            let (_, b_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
-            let (_, conv_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
-            let (_, a_log) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
-            let (_, dt_bias) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
-            let (_, gdn_norm) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
-            let (_, out_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")))?;
-
-            let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
-            let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
-            let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
-            let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
-
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let c_out = gdn_chunk_f32(
-                    &qkv_raw[cursor..cursor + clen],
-                    &zs[cursor..cursor + clen],
-                    &as_[cursor..cursor + clen],
-                    &bs_[cursor..cursor + clen],
-                    &conv_w,
-                    &a_log,
-                    &dt_bias,
-                    &gdn_norm,
-                    cfg.linear_num_key_heads,
-                    hv,
-                    cfg.linear_key_head_dim,
-                    cfg.linear_value_head_dim,
-                    cfg.linear_conv_kernel_dim,
-                    cfg.rms_norm_eps,
-                );
-                attns.extend(c_out);
-                cursor += clen;
-            }
-            add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_o"), &attns, false);
-            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
-            add_residual_rows(&mut h_states, &os, cfg.residual_multiplier);
-            let xns_cal = if hadamard_max_block > 1 {
-                fwht_vecs(&xns, hadamard_max_block)
-            } else {
-                xns
-            };
-            let attns_cal = if hadamard_max_block > 1 {
-                fwht_vecs(&attns, hadamard_max_block)
-            } else {
-                attns
-            };
-            let s_qkv = calib
-                .smooth_scales
-                .get(&format!("layer_{l:02}_qkv"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    compute_smooth_group(
-                        &xns_cal,
-                        &[
-                            (&qkv_w, conv_dim, cfg.hidden_size),
-                            (&z_w, val_dim, cfg.hidden_size),
-                        ],
-                        smooth_alpha,
-                    )
-                });
-            let s_o = calib
-                .smooth_scales
-                .get(&format!("layer_{l:02}_o"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    compute_smooth_group(
-                        &attns_cal,
-                        &[(&out_w, cfg.hidden_size, val_dim)],
-                        smooth_alpha,
-                    )
-                });
-            merge_out_scales(
-                &mut calib.out_scales,
-                format!("layer_{l:02}_gdn_qkv_proj"),
-                compute_per_channel_out_scales(&xns_cal, &qkv_raw, &s_qkv, conv_dim),
-            );
-            merge_out_scales(
-                &mut calib.out_scales,
-                format!("layer_{l:02}_gdn_z_proj"),
-                compute_per_channel_out_scales(&xns_cal, &zs, &s_qkv, val_dim),
-            );
-            merge_out_scales(
-                &mut calib.out_scales,
-                format!("layer_{l:02}_gdn_out_proj"),
-                compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
-            );
-            (xns_cal, attns_cal, s_qkv, s_o)
-        } else {
-            let (_, qw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
-            let (_, kw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
-            let (_, vw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
-            let q_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")))?
-                .map(|(_, v)| v);
-            let k_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")))?
-                .map(|(_, v)| v);
-            let v_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")))?
-                .map(|(_, v)| v);
-            let q_norm = src
-                .read_optional_tensor_f32(&cfg.q_norm_key(src, l))?
-                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-            let k_norm = src
-                .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
-                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-            let head_gate = src
-                .read_optional_tensor_f32(
-                    &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-                )?
-                .map(|(_, v)| v);
-            let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
-            let sw = cfg.sliding_window_for_layer(l);
-
-            let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
-            let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
-            let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
-
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-                for pos in 0..clen {
-                    let idx = cursor + pos;
-                    let mut q_raw = qs[idx].clone();
-                    let mut k = ks[idx].clone();
-                    let mut v = vs[idx].clone();
-                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
-                    add_bias_inplace(&mut k, k_bias.as_deref());
-                    add_bias_inplace(&mut v, v_bias.as_deref());
-                    let (mut q, gate_opt) = if cfg.attn_output_gate {
-                        let (qq, gg) =
-                            split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
-                        (qq, Some(gg))
+            let is_short_conv = cfg.is_short_conv_layer(l);
+            let is_gdn = cfg.is_linear_attn_layer(l);
+            if verbose {
+                eprintln!(
+                    "  [calib-smooth] loop {loop_idx}/{num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens in {} chunks, alpha={smooth_alpha:.2})...",
+                    if is_short_conv {
+                        "conv"
+                    } else if is_gdn {
+                        "gdn"
+                    } else if cfg.is_sliding_attn_layer(l) {
+                        "swa"
                     } else {
-                        (q_raw, None)
-                    };
-                    if let Some(ref qn) = q_norm {
-                        rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
-                    }
-                    if let Some(ref kn) = k_norm {
-                        rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
-                    }
-                    rope_inplace_for_layer(&mut q, cfg, l, pos);
-                    rope_inplace_for_layer(&mut k, cfg, l, pos);
-                    k_cache.push(k);
-                    v_cache.push(v);
-                    let mut attn = attention_step_f32_windowed(
-                        &q,
-                        &k_cache,
-                        &v_cache,
-                        cfg.num_attention_heads,
-                        cfg.num_key_value_heads,
-                        cfg.head_dim,
-                        cfg.attn_scale(),
-                        sw,
-                    );
-                    if let Some(ref gate) = gate_opt {
-                        apply_sigmoid_gate_inplace(&mut attn, gate);
-                    }
-                    if let Some(ref hg) = head_gate {
-                        apply_head_gate_inplace(
-                            &mut attn,
-                            &xns[idx],
-                            hg,
-                            cfg.num_attention_heads,
-                            cfg.head_dim,
-                        );
-                    }
-                    attns.push(attn);
-                }
-                cursor += clen;
+                        "attn"
+                    },
+                    chunks.len()
+                );
             }
+            let in_ln = adjust_zero_centered(
+                src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
+                cfg.zero_centered_norm,
+            );
+            let post_op_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let post_ln = adjust_zero_centered(
+                src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
+                cfg.zero_centered_norm,
+            );
+            let post_ffn_norm = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
+            let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
+            let (_, dw) = src.read_tensor_f32(&cfg.mlp_down_key(src, l))?;
 
-            add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_o"), &attns, false);
-            let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+            let xns: Vec<Vec<f32>> = h_states
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
+                .collect();
+            add_input_stats(
+                &mut calib.input_stats,
+                format!("layer_{l:02}_qkv"),
+                &xns,
+                false,
+            );
+
+            let (xns_cal, attns_cal, s_qkv, s_o) = if is_short_conv {
+                let conv_k = cfg.conv_l_cache.max(1);
+                let (_, in_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.in_proj.weight")))?;
+                let (_, conv_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.conv.weight")))?;
+                let (_, out_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.out_proj.weight")))?;
+
+                let bcx = matmul_batch_f32(&xns, &in_w, 3 * cfg.hidden_size, cfg.hidden_size);
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let c_out = short_conv_chunk_f32(
+                        &bcx[cursor..cursor + clen],
+                        &conv_w,
+                        cfg.hidden_size,
+                        conv_k,
+                    );
+                    attns.extend(c_out);
+                    cursor += clen;
+                }
+                add_input_stats(
+                    &mut calib.input_stats,
+                    format!("layer_{l:02}_o"),
+                    &attns,
+                    false,
+                );
+                let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, cfg.hidden_size);
+                add_post_norm_residual_rows(
+                    &mut h_states,
+                    &os,
+                    post_op_norm.as_deref(),
+                    cfg.rms_norm_eps,
+                    cfg.residual_multiplier,
+                );
+                let xns_cal = if hadamard_max_block > 1 {
+                    fwht_vecs(&xns, hadamard_max_block)
+                } else {
+                    xns
+                };
+                let attns_cal = if hadamard_max_block > 1 {
+                    fwht_vecs(&attns, hadamard_max_block)
+                } else {
+                    attns
+                };
+                let s_qkv = calib
+                    .smooth_scales
+                    .get(&format!("layer_{l:02}_qkv"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_smooth_group(
+                            &xns_cal,
+                            &[(&in_w, 3 * cfg.hidden_size, cfg.hidden_size)],
+                            smooth_alpha,
+                        )
+                    });
+                let s_o = calib
+                    .smooth_scales
+                    .get(&format!("layer_{l:02}_o"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_smooth_group(
+                            &attns_cal,
+                            &[(&out_w, cfg.hidden_size, cfg.hidden_size)],
+                            smooth_alpha,
+                        )
+                    });
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_conv_in_proj"),
+                    compute_per_channel_out_scales(&xns_cal, &bcx, &s_qkv, 3 * cfg.hidden_size),
+                );
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_conv_out_proj"),
+                    compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
+                );
+                (xns_cal, attns_cal, s_qkv, s_o)
+            } else if is_gdn {
+                let conv_dim = cfg.gdn_qkv_dim();
+                let val_dim = cfg.gdn_val_dim();
+                let hv = cfg.linear_num_value_heads;
+                let (_, qkv_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+                )?;
+                let (_, z_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")),
+                )?;
+                let (_, a_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")),
+                )?;
+                let (_, b_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")),
+                )?;
+                let (_, conv_w) = src
+                    .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+                let (_, a_log) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+                let (_, dt_bias) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+                let (_, gdn_norm) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+                let (_, out_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")),
+                )?;
+
+                let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
+                let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
+                let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
+                let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
+
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let c_out = gdn_chunk_f32(
+                        &qkv_raw[cursor..cursor + clen],
+                        &zs[cursor..cursor + clen],
+                        &as_[cursor..cursor + clen],
+                        &bs_[cursor..cursor + clen],
+                        &conv_w,
+                        &a_log,
+                        &dt_bias,
+                        &gdn_norm,
+                        cfg.linear_num_key_heads,
+                        hv,
+                        cfg.linear_key_head_dim,
+                        cfg.linear_value_head_dim,
+                        cfg.linear_conv_kernel_dim,
+                        cfg.rms_norm_eps,
+                    );
+                    attns.extend(c_out);
+                    cursor += clen;
+                }
+                add_input_stats(
+                    &mut calib.input_stats,
+                    format!("layer_{l:02}_o"),
+                    &attns,
+                    false,
+                );
+                let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
+                add_residual_rows(&mut h_states, &os, cfg.residual_multiplier);
+                let xns_cal = if hadamard_max_block > 1 {
+                    fwht_vecs(&xns, hadamard_max_block)
+                } else {
+                    xns
+                };
+                let attns_cal = if hadamard_max_block > 1 {
+                    fwht_vecs(&attns, hadamard_max_block)
+                } else {
+                    attns
+                };
+                let s_qkv = calib
+                    .smooth_scales
+                    .get(&format!("layer_{l:02}_qkv"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_smooth_group(
+                            &xns_cal,
+                            &[
+                                (&qkv_w, conv_dim, cfg.hidden_size),
+                                (&z_w, val_dim, cfg.hidden_size),
+                            ],
+                            smooth_alpha,
+                        )
+                    });
+                let s_o = calib
+                    .smooth_scales
+                    .get(&format!("layer_{l:02}_o"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_smooth_group(
+                            &attns_cal,
+                            &[(&out_w, cfg.hidden_size, val_dim)],
+                            smooth_alpha,
+                        )
+                    });
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_gdn_qkv_proj"),
+                    compute_per_channel_out_scales(&xns_cal, &qkv_raw, &s_qkv, conv_dim),
+                );
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_gdn_z_proj"),
+                    compute_per_channel_out_scales(&xns_cal, &zs, &s_qkv, val_dim),
+                );
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_gdn_out_proj"),
+                    compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
+                );
+                (xns_cal, attns_cal, s_qkv, s_o)
+            } else {
+                let (_, qw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+                let (_, kw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+                let (_, vw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+                let q_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let k_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let v_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let q_norm = src
+                    .read_optional_tensor_f32(&cfg.q_norm_key(src, l))?
+                    .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+                let k_norm = src
+                    .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
+                    .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+                let head_gate = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
+                    )?
+                    .map(|(_, v)| v);
+                let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
+                let sw = cfg.sliding_window_for_layer(l);
+
+                let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
+                let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
+                let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                    let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                    for pos in 0..clen {
+                        let idx = cursor + pos;
+                        let mut q_raw = qs[idx].clone();
+                        let mut k = ks[idx].clone();
+                        let mut v = vs[idx].clone();
+                        add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                        add_bias_inplace(&mut k, k_bias.as_deref());
+                        add_bias_inplace(&mut v, v_bias.as_deref());
+                        let (mut q, gate_opt) = if cfg.attn_output_gate {
+                            let (qq, gg) =
+                                split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
+                            (qq, Some(gg))
+                        } else {
+                            (q_raw, None)
+                        };
+                        if let Some(ref qn) = q_norm {
+                            rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                        }
+                        if let Some(ref kn) = k_norm {
+                            rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                        }
+                        rope_inplace_for_layer(&mut q, cfg, l, pos);
+                        rope_inplace_for_layer(&mut k, cfg, l, pos);
+                        k_cache.push(k);
+                        v_cache.push(v);
+                        let mut attn = attention_step_f32_windowed(
+                            &q,
+                            &k_cache,
+                            &v_cache,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            cfg.attn_scale(),
+                            sw,
+                        );
+                        if let Some(ref gate) = gate_opt {
+                            apply_sigmoid_gate_inplace(&mut attn, gate);
+                        }
+                        if let Some(ref hg) = head_gate {
+                            apply_head_gate_inplace(
+                                &mut attn,
+                                &xns[idx],
+                                hg,
+                                cfg.num_attention_heads,
+                                cfg.head_dim,
+                            );
+                        }
+                        attns.push(attn);
+                    }
+                    cursor += clen;
+                }
+
+                add_input_stats(
+                    &mut calib.input_stats,
+                    format!("layer_{l:02}_o"),
+                    &attns,
+                    false,
+                );
+                let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+                add_post_norm_residual_rows(
+                    &mut h_states,
+                    &os,
+                    post_op_norm.as_deref(),
+                    cfg.rms_norm_eps,
+                    cfg.residual_multiplier,
+                );
+                let xns_cal = if hadamard_max_block > 1 {
+                    fwht_vecs(&xns, hadamard_max_block)
+                } else {
+                    xns
+                };
+                let attns_cal = if hadamard_max_block > 1 {
+                    fwht_vecs(&attns, hadamard_max_block)
+                } else {
+                    attns
+                };
+                let s_qkv = calib
+                    .smooth_scales
+                    .get(&format!("layer_{l:02}_qkv"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_smooth_group(
+                            &xns_cal,
+                            &[
+                                (&qw, q_proj_dim, cfg.hidden_size),
+                                (&kw, kv_dim, cfg.hidden_size),
+                                (&vw, kv_dim, cfg.hidden_size),
+                            ],
+                            smooth_alpha,
+                        )
+                    });
+                let s_o = calib
+                    .smooth_scales
+                    .get(&format!("layer_{l:02}_o"))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        compute_smooth_group(
+                            &attns_cal,
+                            &[(&ow, cfg.hidden_size, q_dim)],
+                            smooth_alpha,
+                        )
+                    });
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_q_proj"),
+                    compute_per_channel_out_scales(&xns_cal, &qs, &s_qkv, q_proj_dim),
+                );
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_k_proj"),
+                    compute_per_channel_out_scales(&xns_cal, &ks, &s_qkv, kv_dim),
+                );
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_v_proj"),
+                    compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
+                );
+                merge_out_scales(
+                    &mut calib.out_scales,
+                    format!("layer_{l:02}_o_proj"),
+                    compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
+                );
+                (xns_cal, attns_cal, s_qkv, s_o)
+            };
+
+            let xn2s: Vec<Vec<f32>> = h_states
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &post_ln, cfg.rms_norm_eps))
+                .collect();
+            let gs = matmul_batch_f32(&xn2s, &gw, cfg.intermediate_size, cfg.hidden_size);
+            let us = matmul_batch_f32(&xn2s, &uw, cfg.intermediate_size, cfg.hidden_size);
+            let sws: Vec<Vec<f32>> = gs
+                .iter()
+                .zip(us.iter())
+                .map(|(g, u)| swiglu_f32(g, u))
+                .collect();
+            let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
             add_post_norm_residual_rows(
                 &mut h_states,
-                &os,
-                post_op_norm.as_deref(),
+                &ds,
+                post_ffn_norm.as_deref(),
                 cfg.rms_norm_eps,
                 cfg.residual_multiplier,
             );
-            let xns_cal = if hadamard_max_block > 1 {
-                fwht_vecs(&xns, hadamard_max_block)
+            add_input_stats(
+                &mut calib.input_stats,
+                format!("layer_{l:02}_gu"),
+                &xn2s,
+                false,
+            );
+            add_input_stats(
+                &mut calib.input_stats,
+                format!("layer_{l:02}_down"),
+                &sws,
+                false,
+            );
+
+            let xn2s_cal = if hadamard_max_block > 1 {
+                fwht_vecs(&xn2s, hadamard_max_block)
             } else {
-                xns
+                xn2s
             };
-            let attns_cal = if hadamard_max_block > 1 {
-                fwht_vecs(&attns, hadamard_max_block)
+            let sws_cal = if hadamard_max_block > 1 {
+                fwht_vecs(&sws, hadamard_max_block)
             } else {
-                attns
+                sws
             };
-            let s_qkv = calib
+
+            let s_gu = calib
                 .smooth_scales
-                .get(&format!("layer_{l:02}_qkv"))
+                .get(&format!("layer_{l:02}_gu"))
                 .cloned()
                 .unwrap_or_else(|| {
                     compute_smooth_group(
-                        &xns_cal,
+                        &xn2s_cal,
                         &[
-                            (&qw, q_proj_dim, cfg.hidden_size),
-                            (&kw, kv_dim, cfg.hidden_size),
-                            (&vw, kv_dim, cfg.hidden_size),
+                            (&gw, cfg.intermediate_size, cfg.hidden_size),
+                            (&uw, cfg.intermediate_size, cfg.hidden_size),
                         ],
                         smooth_alpha,
                     )
                 });
-            let s_o = calib
+            let s_d = calib
                 .smooth_scales
-                .get(&format!("layer_{l:02}_o"))
+                .get(&format!("layer_{l:02}_down"))
                 .cloned()
                 .unwrap_or_else(|| {
                     compute_smooth_group(
-                        &attns_cal,
-                        &[(&ow, cfg.hidden_size, q_dim)],
+                        &sws_cal,
+                        &[(&dw, cfg.hidden_size, cfg.intermediate_size)],
                         smooth_alpha,
                     )
                 });
+
             merge_out_scales(
                 &mut calib.out_scales,
-                format!("layer_{l:02}_q_proj"),
-                compute_per_channel_out_scales(&xns_cal, &qs, &s_qkv, q_proj_dim),
+                format!("layer_{l:02}_gate_proj"),
+                compute_per_channel_out_scales(&xn2s_cal, &gs, &s_gu, cfg.intermediate_size),
             );
             merge_out_scales(
                 &mut calib.out_scales,
-                format!("layer_{l:02}_k_proj"),
-                compute_per_channel_out_scales(&xns_cal, &ks, &s_qkv, kv_dim),
+                format!("layer_{l:02}_up_proj"),
+                compute_per_channel_out_scales(&xn2s_cal, &us, &s_gu, cfg.intermediate_size),
             );
             merge_out_scales(
                 &mut calib.out_scales,
-                format!("layer_{l:02}_v_proj"),
-                compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
+                format!("layer_{l:02}_down_proj"),
+                compute_per_channel_out_scales(&sws_cal, &ds, &s_d, cfg.hidden_size),
             );
-            merge_out_scales(
-                &mut calib.out_scales,
-                format!("layer_{l:02}_o_proj"),
-                compute_per_channel_out_scales(&attns_cal, &os, &s_o, cfg.hidden_size),
-            );
-            (xns_cal, attns_cal, s_qkv, s_o)
-        };
 
-        let xn2s: Vec<Vec<f32>> = h_states
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &post_ln, cfg.rms_norm_eps))
-            .collect();
-        let gs = matmul_batch_f32(&xn2s, &gw, cfg.intermediate_size, cfg.hidden_size);
-        let us = matmul_batch_f32(&xn2s, &uw, cfg.intermediate_size, cfg.hidden_size);
-        let sws: Vec<Vec<f32>> = gs
-            .iter()
-            .zip(us.iter())
-            .map(|(g, u)| swiglu_f32(g, u))
-            .collect();
-        let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
-        add_post_norm_residual_rows(
-            &mut h_states,
-            &ds,
-            post_ffn_norm.as_deref(),
-            cfg.rms_norm_eps,
-            cfg.residual_multiplier,
-        );
-        add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_gu"), &xn2s, false);
-        add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_down"), &sws, false);
-
-        let xn2s_cal = if hadamard_max_block > 1 {
-            fwht_vecs(&xn2s, hadamard_max_block)
-        } else {
-            xn2s
-        };
-        let sws_cal = if hadamard_max_block > 1 {
-            fwht_vecs(&sws, hadamard_max_block)
-        } else {
-            sws
-        };
-
-        let s_gu = calib
-            .smooth_scales
-            .get(&format!("layer_{l:02}_gu"))
-            .cloned()
-            .unwrap_or_else(|| {
-                compute_smooth_group(
-                    &xn2s_cal,
-                    &[
-                        (&gw, cfg.intermediate_size, cfg.hidden_size),
-                        (&uw, cfg.intermediate_size, cfg.hidden_size),
-                    ],
-                    smooth_alpha,
-                )
-            });
-        let s_d = calib
-            .smooth_scales
-            .get(&format!("layer_{l:02}_down"))
-            .cloned()
-            .unwrap_or_else(|| {
-                compute_smooth_group(
-                    &sws_cal,
-                    &[(&dw, cfg.hidden_size, cfg.intermediate_size)],
-                    smooth_alpha,
-                )
-            });
-
-        merge_out_scales(
-            &mut calib.out_scales,
-            format!("layer_{l:02}_gate_proj"),
-            compute_per_channel_out_scales(&xn2s_cal, &gs, &s_gu, cfg.intermediate_size),
-        );
-        merge_out_scales(
-            &mut calib.out_scales,
-            format!("layer_{l:02}_up_proj"),
-            compute_per_channel_out_scales(&xn2s_cal, &us, &s_gu, cfg.intermediate_size),
-        );
-        merge_out_scales(
-            &mut calib.out_scales,
-            format!("layer_{l:02}_down_proj"),
-            compute_per_channel_out_scales(&sws_cal, &ds, &s_d, cfg.hidden_size),
-        );
-
-        calib
-            .smooth_scales
-            .entry(format!("layer_{l:02}_qkv"))
-            .or_insert(s_qkv);
-        calib
-            .smooth_scales
-            .entry(format!("layer_{l:02}_o"))
-            .or_insert(s_o);
-        calib
-            .smooth_scales
-            .entry(format!("layer_{l:02}_gu"))
-            .or_insert(s_gu);
-        calib
-            .smooth_scales
-            .entry(format!("layer_{l:02}_down"))
-            .or_insert(s_d);
-        if hadamard_max_block > 1 {
-            for (group, rows) in [
-                ("qkv", &xns_cal),
-                ("o", &attns_cal),
-                ("gu", &xn2s_cal),
-                ("down", &sws_cal),
-            ] {
-                add_input_stats(&mut calib.input_stats, format!("layer_{l:02}_{group}"), rows, true);
-            }
-        }
-        if collect_inputs {
             calib
-                .calib_inputs
+                .smooth_scales
                 .entry(format!("layer_{l:02}_qkv"))
-                .or_default()
-                .extend(xns_cal);
+                .or_insert(s_qkv);
             calib
-                .calib_inputs
+                .smooth_scales
                 .entry(format!("layer_{l:02}_o"))
-                .or_default()
-                .extend(attns_cal);
+                .or_insert(s_o);
             calib
-                .calib_inputs
+                .smooth_scales
                 .entry(format!("layer_{l:02}_gu"))
-                .or_default()
-                .extend(xn2s_cal);
+                .or_insert(s_gu);
             calib
-                .calib_inputs
+                .smooth_scales
                 .entry(format!("layer_{l:02}_down"))
-                .or_default()
-                .extend(sws_cal);
-        }
+                .or_insert(s_d);
+            if hadamard_max_block > 1 {
+                for (group, rows) in [
+                    ("qkv", &xns_cal),
+                    ("o", &attns_cal),
+                    ("gu", &xn2s_cal),
+                    ("down", &sws_cal),
+                ] {
+                    add_input_stats(
+                        &mut calib.input_stats,
+                        format!("layer_{l:02}_{group}"),
+                        rows,
+                        true,
+                    );
+                }
+            }
+            if collect_inputs {
+                calib
+                    .calib_inputs
+                    .entry(format!("layer_{l:02}_qkv"))
+                    .or_default()
+                    .extend(xns_cal);
+                calib
+                    .calib_inputs
+                    .entry(format!("layer_{l:02}_o"))
+                    .or_default()
+                    .extend(attns_cal);
+                calib
+                    .calib_inputs
+                    .entry(format!("layer_{l:02}_gu"))
+                    .or_default()
+                    .extend(xn2s_cal);
+                calib
+                    .calib_inputs
+                    .entry(format!("layer_{l:02}_down"))
+                    .or_default()
+                    .extend(sws_cal);
+            }
         }
         if loop_idx + 1 < num_loops && !cfg.skip_loop_final_norm {
             for hv in &mut h_states {
@@ -3883,236 +3937,249 @@ pub fn forward_llama_fp32_with_calib(
     let num_loops = cfg.num_loops.max(1);
     for loop_idx in 0..num_loops {
         for l in 0..n_layers {
-        let is_short_conv = cfg.is_short_conv_layer(l);
-        let is_gdn = cfg.is_linear_attn_layer(l);
-        if verbose {
-            eprintln!(
-                "  [calib] loop {loop_idx}/{num_loops} layer {l:02}/{n_layers:02} ({}, {} tokens)...",
-                if is_short_conv {
-                    "conv"
-                } else if is_gdn {
-                    "gdn"
-                } else if cfg.is_sliding_attn_layer(l) {
-                    "swa"
-                } else {
-                    "attn"
-                },
-                token_ids.len()
-            );
-        }
-        let in_ln = adjust_zero_centered(
-            src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
-            cfg.zero_centered_norm,
-        );
-        let post_op_norm = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")))?
-            .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-        let post_ln = adjust_zero_centered(
-            src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
-            cfg.zero_centered_norm,
-        );
-        let post_ffn_norm = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
-            .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-        let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
-        let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
-        let (_, dw) = src.read_tensor_f32(&cfg.mlp_down_key(src, l))?;
-
-        let xns: Vec<Vec<f32>> = h_states
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
-            .collect();
-
-        if is_short_conv {
-            let conv_k = cfg.conv_l_cache.max(1);
-            let (_, in_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.in_proj.weight")))?;
-            let (_, conv_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.conv.weight")))?;
-            let (_, out_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.out_proj.weight")))?;
-            let bcx = matmul_batch_f32(&xns, &in_w, 3 * cfg.hidden_size, cfg.hidden_size);
-            for t in 0..xns.len() {
-                track(&format!("layer_{l:02}_conv_in_proj"), &xns[t], &bcx[t]);
-            }
-            let attns = short_conv_chunk_f32(&bcx, &conv_w, cfg.hidden_size, conv_k);
-            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, cfg.hidden_size);
-            for t in 0..attns.len() {
-                track(&format!("layer_{l:02}_conv_out_proj"), &attns[t], &os[t]);
-            }
-            add_post_norm_residual_rows(
-                &mut h_states,
-                &os,
-                post_op_norm.as_deref(),
-                cfg.rms_norm_eps,
-                cfg.residual_multiplier,
-            );
-        } else if is_gdn {
-            let conv_dim = cfg.gdn_qkv_dim();
-            let val_dim = cfg.gdn_val_dim();
-            let hv = cfg.linear_num_value_heads;
-            let (_, qkv_w) = src.read_tensor_f32(
-                &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
-            )?;
-            let (_, z_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")))?;
-            let (_, a_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
-            let (_, b_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
-            let (_, conv_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
-            let (_, a_log) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
-            let (_, dt_bias) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
-            let (_, gdn_norm) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
-            let (_, out_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")))?;
-
-            let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
-            let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
-            let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
-            let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
-            for t in 0..xns.len() {
-                track(&format!("layer_{l:02}_gdn_qkv_proj"), &xns[t], &qkv_raw[t]);
-                track(&format!("layer_{l:02}_gdn_z_proj"), &xns[t], &zs[t]);
-            }
-            let attns = gdn_chunk_f32(
-                &qkv_raw,
-                &zs,
-                &as_,
-                &bs_,
-                &conv_w,
-                &a_log,
-                &dt_bias,
-                &gdn_norm,
-                cfg.linear_num_key_heads,
-                hv,
-                cfg.linear_key_head_dim,
-                cfg.linear_value_head_dim,
-                cfg.linear_conv_kernel_dim,
-                cfg.rms_norm_eps,
-            );
-            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
-            for t in 0..h_states.len() {
-                track(&format!("layer_{l:02}_gdn_out_proj"), &attns[t], &os[t]);
-                for i in 0..cfg.hidden_size {
-                    h_states[t][i] += os[t][i] * cfg.residual_multiplier;
-                }
-            }
-        } else {
-            let (_, qw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
-            let (_, kw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
-            let (_, vw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
-            let q_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")))?
-                .map(|(_, v)| v);
-            let k_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")))?
-                .map(|(_, v)| v);
-            let v_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")))?
-                .map(|(_, v)| v);
-            let q_norm = src
-                .read_optional_tensor_f32(&cfg.q_norm_key(src, l))?
-                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-            let k_norm = src
-                .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
-                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-            let head_gate = src
-                .read_optional_tensor_f32(
-                    &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-                )?
-                .map(|(_, v)| v);
-            let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
-            let sw = cfg.sliding_window_for_layer(l);
-
-            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-
-            for (pos, (h_vec, xn)) in h_states.iter_mut().zip(xns.iter()).enumerate() {
-                let mut q_raw = matvec_f32(xn, &qw, q_proj_dim, cfg.hidden_size);
-                let mut k = matvec_f32(xn, &kw, kv_dim, cfg.hidden_size);
-                let mut v = matvec_f32(xn, &vw, kv_dim, cfg.hidden_size);
-                track(&format!("layer_{l:02}_q_proj"), xn, &q_raw);
-                track(&format!("layer_{l:02}_k_proj"), xn, &k);
-                track(&format!("layer_{l:02}_v_proj"), xn, &v);
-                add_bias_inplace(&mut q_raw, q_bias.as_deref());
-                add_bias_inplace(&mut k, k_bias.as_deref());
-                add_bias_inplace(&mut v, v_bias.as_deref());
-
-                let (mut q, gate_opt) = if cfg.attn_output_gate {
-                    let (qq, gg) = split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
-                    (qq, Some(gg))
-                } else {
-                    (q_raw, None)
-                };
-                if let Some(ref qn) = q_norm {
-                    rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
-                }
-                if let Some(ref kn) = k_norm {
-                    rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
-                }
-                rope_inplace_for_layer(&mut q, cfg, l, pos);
-                rope_inplace_for_layer(&mut k, cfg, l, pos);
-                k_cache.push(k);
-                v_cache.push(v);
-
-                let mut attn = attention_step_f32_windowed(
-                    &q,
-                    &k_cache,
-                    &v_cache,
-                    cfg.num_attention_heads,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                    cfg.attn_scale(),
-                    sw,
+            let is_short_conv = cfg.is_short_conv_layer(l);
+            let is_gdn = cfg.is_linear_attn_layer(l);
+            if verbose {
+                eprintln!(
+                    "  [calib] loop {loop_idx}/{num_loops} layer {l:02}/{n_layers:02} ({}, {} tokens)...",
+                    if is_short_conv {
+                        "conv"
+                    } else if is_gdn {
+                        "gdn"
+                    } else if cfg.is_sliding_attn_layer(l) {
+                        "swa"
+                    } else {
+                        "attn"
+                    },
+                    token_ids.len()
                 );
-                if let Some(ref gate) = gate_opt {
-                    apply_sigmoid_gate_inplace(&mut attn, gate);
+            }
+            let in_ln = adjust_zero_centered(
+                src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
+                cfg.zero_centered_norm,
+            );
+            let post_op_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let post_ln = adjust_zero_centered(
+                src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
+                cfg.zero_centered_norm,
+            );
+            let post_ffn_norm = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
+            let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
+            let (_, dw) = src.read_tensor_f32(&cfg.mlp_down_key(src, l))?;
+
+            let xns: Vec<Vec<f32>> = h_states
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
+                .collect();
+
+            if is_short_conv {
+                let conv_k = cfg.conv_l_cache.max(1);
+                let (_, in_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.in_proj.weight")))?;
+                let (_, conv_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.conv.weight")))?;
+                let (_, out_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.out_proj.weight")))?;
+                let bcx = matmul_batch_f32(&xns, &in_w, 3 * cfg.hidden_size, cfg.hidden_size);
+                for t in 0..xns.len() {
+                    track(&format!("layer_{l:02}_conv_in_proj"), &xns[t], &bcx[t]);
                 }
-                if let Some(ref hg) = head_gate {
-                    apply_head_gate_inplace(
-                        &mut attn,
-                        xn,
-                        hg,
+                let attns = short_conv_chunk_f32(&bcx, &conv_w, cfg.hidden_size, conv_k);
+                let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, cfg.hidden_size);
+                for t in 0..attns.len() {
+                    track(&format!("layer_{l:02}_conv_out_proj"), &attns[t], &os[t]);
+                }
+                add_post_norm_residual_rows(
+                    &mut h_states,
+                    &os,
+                    post_op_norm.as_deref(),
+                    cfg.rms_norm_eps,
+                    cfg.residual_multiplier,
+                );
+            } else if is_gdn {
+                let conv_dim = cfg.gdn_qkv_dim();
+                let val_dim = cfg.gdn_val_dim();
+                let hv = cfg.linear_num_value_heads;
+                let (_, qkv_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+                )?;
+                let (_, z_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")),
+                )?;
+                let (_, a_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")),
+                )?;
+                let (_, b_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")),
+                )?;
+                let (_, conv_w) = src
+                    .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+                let (_, a_log) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+                let (_, dt_bias) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+                let (_, gdn_norm) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+                let (_, out_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")),
+                )?;
+
+                let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
+                let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
+                let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
+                let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
+                for t in 0..xns.len() {
+                    track(&format!("layer_{l:02}_gdn_qkv_proj"), &xns[t], &qkv_raw[t]);
+                    track(&format!("layer_{l:02}_gdn_z_proj"), &xns[t], &zs[t]);
+                }
+                let attns = gdn_chunk_f32(
+                    &qkv_raw,
+                    &zs,
+                    &as_,
+                    &bs_,
+                    &conv_w,
+                    &a_log,
+                    &dt_bias,
+                    &gdn_norm,
+                    cfg.linear_num_key_heads,
+                    hv,
+                    cfg.linear_key_head_dim,
+                    cfg.linear_value_head_dim,
+                    cfg.linear_conv_kernel_dim,
+                    cfg.rms_norm_eps,
+                );
+                let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
+                for t in 0..h_states.len() {
+                    track(&format!("layer_{l:02}_gdn_out_proj"), &attns[t], &os[t]);
+                    for i in 0..cfg.hidden_size {
+                        h_states[t][i] += os[t][i] * cfg.residual_multiplier;
+                    }
+                }
+            } else {
+                let (_, qw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+                let (_, kw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+                let (_, vw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+                let q_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let k_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let v_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let q_norm = src
+                    .read_optional_tensor_f32(&cfg.q_norm_key(src, l))?
+                    .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+                let k_norm = src
+                    .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
+                    .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+                let head_gate = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
+                    )?
+                    .map(|(_, v)| v);
+                let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
+                let sw = cfg.sliding_window_for_layer(l);
+
+                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+
+                for (pos, (h_vec, xn)) in h_states.iter_mut().zip(xns.iter()).enumerate() {
+                    let mut q_raw = matvec_f32(xn, &qw, q_proj_dim, cfg.hidden_size);
+                    let mut k = matvec_f32(xn, &kw, kv_dim, cfg.hidden_size);
+                    let mut v = matvec_f32(xn, &vw, kv_dim, cfg.hidden_size);
+                    track(&format!("layer_{l:02}_q_proj"), xn, &q_raw);
+                    track(&format!("layer_{l:02}_k_proj"), xn, &k);
+                    track(&format!("layer_{l:02}_v_proj"), xn, &v);
+                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                    add_bias_inplace(&mut k, k_bias.as_deref());
+                    add_bias_inplace(&mut v, v_bias.as_deref());
+
+                    let (mut q, gate_opt) = if cfg.attn_output_gate {
+                        let (qq, gg) =
+                            split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
+                        (qq, Some(gg))
+                    } else {
+                        (q_raw, None)
+                    };
+                    if let Some(ref qn) = q_norm {
+                        rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                    }
+                    if let Some(ref kn) = k_norm {
+                        rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                    }
+                    rope_inplace_for_layer(&mut q, cfg, l, pos);
+                    rope_inplace_for_layer(&mut k, cfg, l, pos);
+                    k_cache.push(k);
+                    v_cache.push(v);
+
+                    let mut attn = attention_step_f32_windowed(
+                        &q,
+                        &k_cache,
+                        &v_cache,
                         cfg.num_attention_heads,
+                        cfg.num_key_value_heads,
                         cfg.head_dim,
+                        cfg.attn_scale(),
+                        sw,
                     );
+                    if let Some(ref gate) = gate_opt {
+                        apply_sigmoid_gate_inplace(&mut attn, gate);
+                    }
+                    if let Some(ref hg) = head_gate {
+                        apply_head_gate_inplace(
+                            &mut attn,
+                            xn,
+                            hg,
+                            cfg.num_attention_heads,
+                            cfg.head_dim,
+                        );
+                    }
+                    let mut o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
+                    track(&format!("layer_{l:02}_o_proj"), &attn, &o_out);
+                    if let Some(ref pn) = post_op_norm {
+                        o_out = rms_norm_f32(&o_out, pn, cfg.rms_norm_eps);
+                    }
+                    for i in 0..cfg.hidden_size {
+                        h_vec[i] += o_out[i] * cfg.residual_multiplier;
+                    }
                 }
-                let mut o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
-                track(&format!("layer_{l:02}_o_proj"), &attn, &o_out);
-                if let Some(ref pn) = post_op_norm {
-                    o_out = rms_norm_f32(&o_out, pn, cfg.rms_norm_eps);
+            }
+
+            for h_vec in &mut h_states {
+                let xn2 = rms_norm_f32(h_vec, &post_ln, cfg.rms_norm_eps);
+                let gate = matvec_f32(&xn2, &gw, cfg.intermediate_size, cfg.hidden_size);
+                let up = matvec_f32(&xn2, &uw, cfg.intermediate_size, cfg.hidden_size);
+                track(&format!("layer_{l:02}_gate_proj"), &xn2, &gate);
+                track(&format!("layer_{l:02}_up_proj"), &xn2, &up);
+
+                let sw = swiglu_f32(&gate, &up);
+                let mut down = matvec_f32(&sw, &dw, cfg.hidden_size, cfg.intermediate_size);
+                track(&format!("layer_{l:02}_down_proj"), &sw, &down);
+                if let Some(ref pn) = post_ffn_norm {
+                    down = rms_norm_f32(&down, pn, cfg.rms_norm_eps);
                 }
                 for i in 0..cfg.hidden_size {
-                    h_vec[i] += o_out[i] * cfg.residual_multiplier;
+                    h_vec[i] += down[i] * cfg.residual_multiplier;
                 }
             }
-        }
-
-        for h_vec in &mut h_states {
-            let xn2 = rms_norm_f32(h_vec, &post_ln, cfg.rms_norm_eps);
-            let gate = matvec_f32(&xn2, &gw, cfg.intermediate_size, cfg.hidden_size);
-            let up = matvec_f32(&xn2, &uw, cfg.intermediate_size, cfg.hidden_size);
-            track(&format!("layer_{l:02}_gate_proj"), &xn2, &gate);
-            track(&format!("layer_{l:02}_up_proj"), &xn2, &up);
-
-            let sw = swiglu_f32(&gate, &up);
-            let mut down = matvec_f32(&sw, &dw, cfg.hidden_size, cfg.intermediate_size);
-            track(&format!("layer_{l:02}_down_proj"), &sw, &down);
-            if let Some(ref pn) = post_ffn_norm {
-                down = rms_norm_f32(&down, pn, cfg.rms_norm_eps);
-            }
-            for i in 0..cfg.hidden_size {
-                h_vec[i] += down[i] * cfg.residual_multiplier;
-            }
-        }
         }
         if loop_idx + 1 < num_loops && !cfg.skip_loop_final_norm {
             for h_vec in &mut h_states {
@@ -4711,7 +4778,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 } else {
                     opts.mxq_version
                 },
-                core_mode: if !emit_batched && opts.decode_global4 && opts.core_mode == CoreMode::Global8 {
+                core_mode: if !emit_batched
+                    && opts.decode_global4
+                    && opts.core_mode == CoreMode::Global8
+                {
                     CoreMode::Global4
                 } else {
                     opts.core_mode
@@ -5255,9 +5325,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
             )?;
         }
 
-        if let Some((_, pn_raw)) = src.read_optional_tensor_f32(
-            &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
-        )? {
+        if let Some((_, pn_raw)) = src
+            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")))?
+        {
             let pn = adjust_zero_centered(pn_raw, cfg.zero_centered_norm);
             builder
                 .add_host_tensor(
@@ -5934,244 +6004,256 @@ pub fn eval_llm_mxqpack_chunks(
     // Pass 1: Exact FP32 reference hidden states (layer-by-layer streaming, batched matmuls)
     for loop_idx in 0..fp32_num_loops {
         for l in 0..n_layers {
-        let is_short_conv = cfg.is_short_conv_layer(l);
-        let is_gdn = cfg.is_linear_attn_layer(l);
-        if verbose {
-            eprintln!(
-                "  [eval-fp32] loop {loop_idx}/{fp32_num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
-                if is_short_conv {
-                    "conv"
-                } else if is_gdn {
-                    "gdn"
-                } else if cfg.is_sliding_attn_layer(l) {
-                    "swa"
-                } else {
-                    "attn"
-                }
-            );
-        }
-        let in_ln = adjust_zero_centered(
-            src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
-            cfg.zero_centered_norm,
-        );
-        let post_op_norm = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")))?
-            .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-        let post_ln = adjust_zero_centered(
-            src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
-            cfg.zero_centered_norm,
-        );
-        let post_ffn_norm = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
-            .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-        let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
-        let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
-        let (_, dw) = src.read_tensor_f32(&cfg.mlp_down_key(src, l))?;
-
-        let xns: Vec<Vec<f32>> = h_fp32
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
-            .collect();
-
-        if is_short_conv {
-            let conv_k = cfg.conv_l_cache.max(1);
-            let (_, in_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.in_proj.weight")))?;
-            let (_, conv_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.conv.weight")))?;
-            let (_, out_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.out_proj.weight")))?;
-            let bcx = matmul_batch_f32(&xns, &in_w, 3 * cfg.hidden_size, cfg.hidden_size);
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                attns.extend(short_conv_chunk_f32(
-                    &bcx[cursor..cursor + clen],
-                    &conv_w,
-                    cfg.hidden_size,
-                    conv_k,
-                ));
-                cursor += clen;
-            }
-            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, cfg.hidden_size);
-            add_post_norm_residual_rows(
-                &mut h_fp32,
-                &os,
-                post_op_norm.as_deref(),
-                cfg.rms_norm_eps,
-                cfg.residual_multiplier,
-            );
-        } else if is_gdn {
-            let conv_dim = cfg.gdn_qkv_dim();
-            let val_dim = cfg.gdn_val_dim();
-            let hv = cfg.linear_num_value_heads;
-            let (_, qkv_w) = src.read_tensor_f32(
-                &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
-            )?;
-            let (_, z_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")))?;
-            let (_, a_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")))?;
-            let (_, b_w) = src
-                .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")))?;
-            let (_, conv_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
-            let (_, a_log) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
-            let (_, dt_bias) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
-            let (_, gdn_norm) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
-            let (_, out_w) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")))?;
-
-            let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
-            let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
-            let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
-            let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
-
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let c_out = gdn_chunk_f32(
-                    &qkv_raw[cursor..cursor + clen],
-                    &zs[cursor..cursor + clen],
-                    &as_[cursor..cursor + clen],
-                    &bs_[cursor..cursor + clen],
-                    &conv_w,
-                    &a_log,
-                    &dt_bias,
-                    &gdn_norm,
-                    cfg.linear_num_key_heads,
-                    hv,
-                    cfg.linear_key_head_dim,
-                    cfg.linear_value_head_dim,
-                    cfg.linear_conv_kernel_dim,
-                    cfg.rms_norm_eps,
-                );
-                attns.extend(c_out);
-                cursor += clen;
-            }
-            let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
-            add_residual_rows(&mut h_fp32, &os, cfg.residual_multiplier);
-        } else {
-            let (_, qw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
-            let (_, kw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
-            let (_, vw) =
-                src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
-            let q_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")))?
-                .map(|(_, v)| v);
-            let k_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")))?
-                .map(|(_, v)| v);
-            let v_bias = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")))?
-                .map(|(_, v)| v);
-            let q_norm = src
-                .read_optional_tensor_f32(&cfg.q_norm_key(src, l))?
-                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-            let k_norm = src
-                .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
-                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-            let head_gate = src
-                .read_optional_tensor_f32(
-                    &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-                )?
-                .map(|(_, v)| v);
-            let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
-            let sw = cfg.sliding_window_for_layer(l);
-
-            let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
-            let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
-            let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
-
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-                for pos in 0..clen {
-                    let idx = cursor + pos;
-                    let mut q_raw = qs[idx].clone();
-                    let mut k = ks[idx].clone();
-                    let mut v = vs[idx].clone();
-                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
-                    add_bias_inplace(&mut k, k_bias.as_deref());
-                    add_bias_inplace(&mut v, v_bias.as_deref());
-                    let (mut q, gate_opt) = if cfg.attn_output_gate {
-                        let (qq, gg) =
-                            split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
-                        (qq, Some(gg))
+            let is_short_conv = cfg.is_short_conv_layer(l);
+            let is_gdn = cfg.is_linear_attn_layer(l);
+            if verbose {
+                eprintln!(
+                    "  [eval-fp32] loop {loop_idx}/{fp32_num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
+                    if is_short_conv {
+                        "conv"
+                    } else if is_gdn {
+                        "gdn"
+                    } else if cfg.is_sliding_attn_layer(l) {
+                        "swa"
                     } else {
-                        (q_raw, None)
-                    };
-                    if let Some(ref qn) = q_norm {
-                        rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                        "attn"
                     }
-                    if let Some(ref kn) = k_norm {
-                        rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
-                    }
-                    rope_inplace_for_layer(&mut q, cfg, l, pos);
-                    rope_inplace_for_layer(&mut k, cfg, l, pos);
-                    k_cache.push(k);
-                    v_cache.push(v);
-                    let mut attn = attention_step_f32_windowed(
-                        &q,
-                        &k_cache,
-                        &v_cache,
-                        cfg.num_attention_heads,
-                        cfg.num_key_value_heads,
-                        cfg.head_dim,
-                        cfg.attn_scale(),
-                        sw,
-                    );
-                    if let Some(ref gate) = gate_opt {
-                        apply_sigmoid_gate_inplace(&mut attn, gate);
-                    }
-                    if let Some(ref hg) = head_gate {
-                        apply_head_gate_inplace(
-                            &mut attn,
-                            &xns[idx],
-                            hg,
-                            cfg.num_attention_heads,
-                            cfg.head_dim,
-                        );
-                    }
-                    attns.push(attn);
-                }
-                cursor += clen;
+                );
             }
-            let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+            let in_ln = adjust_zero_centered(
+                src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
+                cfg.zero_centered_norm,
+            );
+            let post_op_norm = src
+                .read_optional_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
+                )?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let post_ln = adjust_zero_centered(
+                src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
+                cfg.zero_centered_norm,
+            );
+            let post_ffn_norm = src
+                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
+                .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+            let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
+            let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
+            let (_, dw) = src.read_tensor_f32(&cfg.mlp_down_key(src, l))?;
+
+            let xns: Vec<Vec<f32>> = h_fp32
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &in_ln, cfg.rms_norm_eps))
+                .collect();
+
+            if is_short_conv {
+                let conv_k = cfg.conv_l_cache.max(1);
+                let (_, in_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.in_proj.weight")))?;
+                let (_, conv_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.conv.weight")))?;
+                let (_, out_w) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.conv.out_proj.weight")))?;
+                let bcx = matmul_batch_f32(&xns, &in_w, 3 * cfg.hidden_size, cfg.hidden_size);
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    attns.extend(short_conv_chunk_f32(
+                        &bcx[cursor..cursor + clen],
+                        &conv_w,
+                        cfg.hidden_size,
+                        conv_k,
+                    ));
+                    cursor += clen;
+                }
+                let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, cfg.hidden_size);
+                add_post_norm_residual_rows(
+                    &mut h_fp32,
+                    &os,
+                    post_op_norm.as_deref(),
+                    cfg.rms_norm_eps,
+                    cfg.residual_multiplier,
+                );
+            } else if is_gdn {
+                let conv_dim = cfg.gdn_qkv_dim();
+                let val_dim = cfg.gdn_val_dim();
+                let hv = cfg.linear_num_value_heads;
+                let (_, qkv_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_qkv.weight")),
+                )?;
+                let (_, z_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_z.weight")),
+                )?;
+                let (_, a_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_a.weight")),
+                )?;
+                let (_, b_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.in_proj_b.weight")),
+                )?;
+                let (_, conv_w) = src
+                    .read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.conv1d.weight")))?;
+                let (_, a_log) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.A_log")))?;
+                let (_, dt_bias) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.dt_bias")))?;
+                let (_, gdn_norm) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.linear_attn.norm.weight")))?;
+                let (_, out_w) = src.read_tensor_f32(
+                    &cfg.tkey(&format!("layers.{l}.linear_attn.out_proj.weight")),
+                )?;
+
+                let qkv_raw = matmul_batch_f32(&xns, &qkv_w, conv_dim, cfg.hidden_size);
+                let zs = matmul_batch_f32(&xns, &z_w, val_dim, cfg.hidden_size);
+                let as_ = matmul_batch_f32(&xns, &a_w, hv, cfg.hidden_size);
+                let bs_ = matmul_batch_f32(&xns, &b_w, hv, cfg.hidden_size);
+
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let c_out = gdn_chunk_f32(
+                        &qkv_raw[cursor..cursor + clen],
+                        &zs[cursor..cursor + clen],
+                        &as_[cursor..cursor + clen],
+                        &bs_[cursor..cursor + clen],
+                        &conv_w,
+                        &a_log,
+                        &dt_bias,
+                        &gdn_norm,
+                        cfg.linear_num_key_heads,
+                        hv,
+                        cfg.linear_key_head_dim,
+                        cfg.linear_value_head_dim,
+                        cfg.linear_conv_kernel_dim,
+                        cfg.rms_norm_eps,
+                    );
+                    attns.extend(c_out);
+                    cursor += clen;
+                }
+                let os = matmul_batch_f32(&attns, &out_w, cfg.hidden_size, val_dim);
+                add_residual_rows(&mut h_fp32, &os, cfg.residual_multiplier);
+            } else {
+                let (_, qw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.q_proj.weight")))?;
+                let (_, kw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.k_proj.weight")))?;
+                let (_, vw) =
+                    src.read_tensor_f32(&cfg.tkey(&format!("layers.{l}.self_attn.v_proj.weight")))?;
+                let q_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.q_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let k_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.k_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let v_bias = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.v_proj.bias")),
+                    )?
+                    .map(|(_, v)| v);
+                let q_norm = src
+                    .read_optional_tensor_f32(&cfg.q_norm_key(src, l))?
+                    .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+                let k_norm = src
+                    .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
+                    .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
+                let head_gate = src
+                    .read_optional_tensor_f32(
+                        &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
+                    )?
+                    .map(|(_, v)| v);
+                let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
+                let sw = cfg.sliding_window_for_layer(l);
+
+                let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
+                let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
+                let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                    let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                    for pos in 0..clen {
+                        let idx = cursor + pos;
+                        let mut q_raw = qs[idx].clone();
+                        let mut k = ks[idx].clone();
+                        let mut v = vs[idx].clone();
+                        add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                        add_bias_inplace(&mut k, k_bias.as_deref());
+                        add_bias_inplace(&mut v, v_bias.as_deref());
+                        let (mut q, gate_opt) = if cfg.attn_output_gate {
+                            let (qq, gg) =
+                                split_q_gate_f32(&q_raw, cfg.num_attention_heads, cfg.head_dim);
+                            (qq, Some(gg))
+                        } else {
+                            (q_raw, None)
+                        };
+                        if let Some(ref qn) = q_norm {
+                            rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                        }
+                        if let Some(ref kn) = k_norm {
+                            rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                        }
+                        rope_inplace_for_layer(&mut q, cfg, l, pos);
+                        rope_inplace_for_layer(&mut k, cfg, l, pos);
+                        k_cache.push(k);
+                        v_cache.push(v);
+                        let mut attn = attention_step_f32_windowed(
+                            &q,
+                            &k_cache,
+                            &v_cache,
+                            cfg.num_attention_heads,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            cfg.attn_scale(),
+                            sw,
+                        );
+                        if let Some(ref gate) = gate_opt {
+                            apply_sigmoid_gate_inplace(&mut attn, gate);
+                        }
+                        if let Some(ref hg) = head_gate {
+                            apply_head_gate_inplace(
+                                &mut attn,
+                                &xns[idx],
+                                hg,
+                                cfg.num_attention_heads,
+                                cfg.head_dim,
+                            );
+                        }
+                        attns.push(attn);
+                    }
+                    cursor += clen;
+                }
+                let os = matmul_batch_f32(&attns, &ow, cfg.hidden_size, q_dim);
+                add_post_norm_residual_rows(
+                    &mut h_fp32,
+                    &os,
+                    post_op_norm.as_deref(),
+                    cfg.rms_norm_eps,
+                    cfg.residual_multiplier,
+                );
+            }
+            let xn2s: Vec<Vec<f32>> = h_fp32
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &post_ln, cfg.rms_norm_eps))
+                .collect();
+            let gs = matmul_batch_f32(&xn2s, &gw, cfg.intermediate_size, cfg.hidden_size);
+            let us = matmul_batch_f32(&xn2s, &uw, cfg.intermediate_size, cfg.hidden_size);
+            let sws: Vec<Vec<f32>> = gs
+                .iter()
+                .zip(us.iter())
+                .map(|(g, u)| swiglu_f32(g, u))
+                .collect();
+            let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
             add_post_norm_residual_rows(
                 &mut h_fp32,
-                &os,
-                post_op_norm.as_deref(),
+                &ds,
+                post_ffn_norm.as_deref(),
                 cfg.rms_norm_eps,
                 cfg.residual_multiplier,
             );
-        }
-        let xn2s: Vec<Vec<f32>> = h_fp32
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &post_ln, cfg.rms_norm_eps))
-            .collect();
-        let gs = matmul_batch_f32(&xn2s, &gw, cfg.intermediate_size, cfg.hidden_size);
-        let us = matmul_batch_f32(&xn2s, &uw, cfg.intermediate_size, cfg.hidden_size);
-        let sws: Vec<Vec<f32>> = gs
-            .iter()
-            .zip(us.iter())
-            .map(|(g, u)| swiglu_f32(g, u))
-            .collect();
-        let ds = matmul_batch_f32(&sws, &dw, cfg.hidden_size, cfg.intermediate_size);
-        add_post_norm_residual_rows(
-            &mut h_fp32,
-            &ds,
-            post_ffn_norm.as_deref(),
-            cfg.rms_norm_eps,
-            cfg.residual_multiplier,
-        );
         }
         if loop_idx + 1 < fp32_num_loops && !cfg.skip_loop_final_norm {
             for hv in &mut h_fp32 {
@@ -6217,296 +6299,305 @@ pub fn eval_llm_mxqpack_chunks(
 
     for loop_idx in 0..sim_num_loops {
         for l in 0..n_layers {
-        let is_short_conv = pack_cfg.is_short_conv_layer(l);
-        let is_gdn = pack_cfg.is_linear_attn_layer(l);
-        if verbose {
-            eprintln!(
-                "  [eval-sim ] loop {loop_idx}/{sim_num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
-                if is_short_conv {
-                    "conv"
-                } else if is_gdn {
-                    "gdn"
-                } else if pack_cfg.is_sliding_attn_layer(l) {
-                    "swa"
-                } else {
-                    "attn"
-                }
-            );
-        }
-        let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
-        let post_op_norm = load_host_opt(&format!("layer_{l:02}_post_operator_norm"))?;
-        let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
-        let post_ffn_norm = load_host_opt(&format!("layer_{l:02}_post_ffn_norm"))?;
-        let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
-        let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
-
-        let xns_raw: Vec<Vec<f32>> = h_sim
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &in_ln, eps))
-            .collect();
-        let mut xns = xns_raw.clone();
-        if hadamard_blk > 1 {
-            for x in &mut xns {
-                fwht_blocks_inplace(x, hadamard_blk);
-            }
-        }
-
-        if is_short_conv {
-            let conv_k = pack_cfg.conv_l_cache.max(1);
-            let conv_w = load_host(&format!("layer_{l:02}_conv_kernel"))?;
-            let in_s = load_proj_shards(&format!("layer_{l:02}_conv_in_proj"))?;
-            let bcx = run_shards_batch(&in_s, &xns)?;
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let mut c_out =
-                    short_conv_chunk_f32(&bcx[cursor..cursor + clen], &conv_w, h, conv_k);
-                for attn in &mut c_out {
-                    if hadamard_blk > 1 {
-                        fwht_blocks_inplace(attn, hadamard_blk);
+            let is_short_conv = pack_cfg.is_short_conv_layer(l);
+            let is_gdn = pack_cfg.is_linear_attn_layer(l);
+            if verbose {
+                eprintln!(
+                    "  [eval-sim ] loop {loop_idx}/{sim_num_loops} layer {l:02}/{n_layers:02} ({}, {total_tok} tokens)...",
+                    if is_short_conv {
+                        "conv"
+                    } else if is_gdn {
+                        "gdn"
+                    } else if pack_cfg.is_sliding_attn_layer(l) {
+                        "swa"
+                    } else {
+                        "attn"
                     }
-                    if let Some(ref inv) = o_smooth_inv {
-                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                            *a *= s;
+                );
+            }
+            let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
+            let post_op_norm = load_host_opt(&format!("layer_{l:02}_post_operator_norm"))?;
+            let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
+            let post_ffn_norm = load_host_opt(&format!("layer_{l:02}_post_ffn_norm"))?;
+            let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
+            let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
+
+            let xns_raw: Vec<Vec<f32>> = h_sim
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &in_ln, eps))
+                .collect();
+            let mut xns = xns_raw.clone();
+            if hadamard_blk > 1 {
+                for x in &mut xns {
+                    fwht_blocks_inplace(x, hadamard_blk);
+                }
+            }
+
+            if is_short_conv {
+                let conv_k = pack_cfg.conv_l_cache.max(1);
+                let conv_w = load_host(&format!("layer_{l:02}_conv_kernel"))?;
+                let in_s = load_proj_shards(&format!("layer_{l:02}_conv_in_proj"))?;
+                let bcx = run_shards_batch(&in_s, &xns)?;
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let mut c_out =
+                        short_conv_chunk_f32(&bcx[cursor..cursor + clen], &conv_w, h, conv_k);
+                    for attn in &mut c_out {
+                        if hadamard_blk > 1 {
+                            fwht_blocks_inplace(attn, hadamard_blk);
+                        }
+                        if let Some(ref inv) = o_smooth_inv {
+                            for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                                *a *= s;
+                            }
                         }
                     }
+                    attns.extend(c_out);
+                    cursor += clen;
                 }
-                attns.extend(c_out);
-                cursor += clen;
-            }
-            let out_s = load_proj_shards(&format!("layer_{l:02}_conv_out_proj"))?;
-            let os = run_shards_batch(&out_s, &attns)?;
-            add_post_norm_residual_rows(
-                &mut h_sim,
-                &os,
-                post_op_norm.as_deref(),
-                eps,
-                pack_cfg.residual_multiplier,
-            );
-        } else if is_gdn {
-            let conv_dim = pack_cfg.gdn_qkv_dim();
-            let val_dim = pack_cfg.gdn_val_dim();
-            let hv = pack_cfg.linear_num_value_heads;
-            let a_w = load_host(&format!("layer_{l:02}_gdn_in_proj_a"))?;
-            let b_w = load_host(&format!("layer_{l:02}_gdn_in_proj_b"))?;
-            let conv_w = load_host(&format!("layer_{l:02}_gdn_conv1d"))?;
-            let a_log = load_host(&format!("layer_{l:02}_gdn_a_log"))?;
-            let dt_bias = load_host(&format!("layer_{l:02}_gdn_dt_bias"))?;
-            let gdn_norm = load_host(&format!("layer_{l:02}_gdn_norm"))?;
+                let out_s = load_proj_shards(&format!("layer_{l:02}_conv_out_proj"))?;
+                let os = run_shards_batch(&out_s, &attns)?;
+                add_post_norm_residual_rows(
+                    &mut h_sim,
+                    &os,
+                    post_op_norm.as_deref(),
+                    eps,
+                    pack_cfg.residual_multiplier,
+                );
+            } else if is_gdn {
+                let conv_dim = pack_cfg.gdn_qkv_dim();
+                let val_dim = pack_cfg.gdn_val_dim();
+                let hv = pack_cfg.linear_num_value_heads;
+                let a_w = load_host(&format!("layer_{l:02}_gdn_in_proj_a"))?;
+                let b_w = load_host(&format!("layer_{l:02}_gdn_in_proj_b"))?;
+                let conv_w = load_host(&format!("layer_{l:02}_gdn_conv1d"))?;
+                let a_log = load_host(&format!("layer_{l:02}_gdn_a_log"))?;
+                let dt_bias = load_host(&format!("layer_{l:02}_gdn_dt_bias"))?;
+                let gdn_norm = load_host(&format!("layer_{l:02}_gdn_norm"))?;
 
-            let as_ = matmul_batch_f32(&xns_raw, &a_w, hv, h);
-            let bs_ = matmul_batch_f32(&xns_raw, &b_w, hv, h);
-            let (qkv_raw, zs) =
-                if let Ok(in_s) = load_proj_shards(&format!("layer_{l:02}_gdn_in_proj")) {
-                    let all = run_shards_batch(&in_s, &xns)?;
-                    let mut qkvs = Vec::with_capacity(total_tok);
-                    let mut zs = Vec::with_capacity(total_tok);
-                    for row in all {
-                        qkvs.push(row[..conv_dim].to_vec());
-                        zs.push(row[conv_dim..conv_dim + val_dim].to_vec());
+                let as_ = matmul_batch_f32(&xns_raw, &a_w, hv, h);
+                let bs_ = matmul_batch_f32(&xns_raw, &b_w, hv, h);
+                let (qkv_raw, zs) =
+                    if let Ok(in_s) = load_proj_shards(&format!("layer_{l:02}_gdn_in_proj")) {
+                        let all = run_shards_batch(&in_s, &xns)?;
+                        let mut qkvs = Vec::with_capacity(total_tok);
+                        let mut zs = Vec::with_capacity(total_tok);
+                        for row in all {
+                            qkvs.push(row[..conv_dim].to_vec());
+                            zs.push(row[conv_dim..conv_dim + val_dim].to_vec());
+                        }
+                        (qkvs, zs)
+                    } else {
+                        let qkv_s = load_proj_shards(&format!("layer_{l:02}_gdn_qkv_proj"))?;
+                        let z_s = load_proj_shards(&format!("layer_{l:02}_gdn_z_proj"))?;
+                        (
+                            run_shards_batch(&qkv_s, &xns)?,
+                            run_shards_batch(&z_s, &xns)?,
+                        )
+                    };
+
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let mut c_out = gdn_chunk_f32(
+                        &qkv_raw[cursor..cursor + clen],
+                        &zs[cursor..cursor + clen],
+                        &as_[cursor..cursor + clen],
+                        &bs_[cursor..cursor + clen],
+                        &conv_w,
+                        &a_log,
+                        &dt_bias,
+                        &gdn_norm,
+                        pack_cfg.linear_num_key_heads,
+                        hv,
+                        pack_cfg.linear_key_head_dim,
+                        pack_cfg.linear_value_head_dim,
+                        pack_cfg.linear_conv_kernel_dim,
+                        eps,
+                    );
+                    for attn in &mut c_out {
+                        if hadamard_blk > 1 {
+                            fwht_blocks_inplace(attn, hadamard_blk);
+                        }
+                        if let Some(ref inv) = o_smooth_inv {
+                            for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                                *a *= s;
+                            }
+                        }
                     }
-                    (qkvs, zs)
+                    attns.extend(c_out);
+                    cursor += clen;
+                }
+                let o_s = load_proj_shards(&format!("layer_{l:02}_gdn_out_proj"))?;
+                let os = run_shards_batch(&o_s, &attns)?;
+                for (hv_state, ov) in h_sim.iter_mut().zip(os.iter()) {
+                    for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
+                        *a += b;
+                    }
+                }
+            } else {
+                let q_bias = load_host_opt(&format!("layer_{l:02}_q_bias"))?;
+                let k_bias = load_host_opt(&format!("layer_{l:02}_k_bias"))?;
+                let v_bias = load_host_opt(&format!("layer_{l:02}_v_bias"))?;
+                let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
+                let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
+                let head_gate = load_host_opt(&format!("layer_{l:02}_attn_head_gate"))?;
+                let sw = pack_cfg.sliding_window_for_layer(l);
+                let (qs, ks, vs) = if let Ok(qkv_s) =
+                    load_proj_shards(&format!("layer_{l:02}_qkv_proj"))
+                {
+                    let qkvs = run_shards_batch(&qkv_s, &xns)?;
+                    let mut qs = Vec::with_capacity(total_tok);
+                    let mut ks = Vec::with_capacity(total_tok);
+                    let mut vs = Vec::with_capacity(total_tok);
+                    for qkv in qkvs {
+                        qs.push(qkv[..pack_q_proj_dim].to_vec());
+                        ks.push(qkv[pack_q_proj_dim..pack_q_proj_dim + kv_dim].to_vec());
+                        vs.push(
+                            qkv[pack_q_proj_dim + kv_dim..pack_q_proj_dim + 2 * kv_dim].to_vec(),
+                        );
+                    }
+                    (qs, ks, vs)
                 } else {
-                    let qkv_s = load_proj_shards(&format!("layer_{l:02}_gdn_qkv_proj"))?;
-                    let z_s = load_proj_shards(&format!("layer_{l:02}_gdn_z_proj"))?;
+                    let q_s = load_proj_shards(&format!("layer_{l:02}_q_proj"))?;
+                    let k_s = load_proj_shards(&format!("layer_{l:02}_k_proj"))?;
+                    let v_s = load_proj_shards(&format!("layer_{l:02}_v_proj"))?;
                     (
-                        run_shards_batch(&qkv_s, &xns)?,
-                        run_shards_batch(&z_s, &xns)?,
+                        run_shards_batch(&q_s, &xns)?,
+                        run_shards_batch(&k_s, &xns)?,
+                        run_shards_batch(&v_s, &xns)?,
                     )
                 };
 
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let mut c_out = gdn_chunk_f32(
-                    &qkv_raw[cursor..cursor + clen],
-                    &zs[cursor..cursor + clen],
-                    &as_[cursor..cursor + clen],
-                    &bs_[cursor..cursor + clen],
-                    &conv_w,
-                    &a_log,
-                    &dt_bias,
-                    &gdn_norm,
-                    pack_cfg.linear_num_key_heads,
-                    hv,
-                    pack_cfg.linear_key_head_dim,
-                    pack_cfg.linear_value_head_dim,
-                    pack_cfg.linear_conv_kernel_dim,
-                    eps,
-                );
-                for attn in &mut c_out {
-                    if hadamard_blk > 1 {
-                        fwht_blocks_inplace(attn, hadamard_blk);
-                    }
-                    if let Some(ref inv) = o_smooth_inv {
-                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                            *a *= s;
+                let mut attns = Vec::with_capacity(total_tok);
+                let mut cursor = 0usize;
+                for &clen in &chunk_lens {
+                    let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                    let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
+                    for pos in 0..clen {
+                        let idx = cursor + pos;
+                        let mut q_raw = qs[idx].clone();
+                        let mut k = ks[idx].clone();
+                        let mut v = vs[idx].clone();
+                        add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                        add_bias_inplace(&mut k, k_bias.as_deref());
+                        add_bias_inplace(&mut v, v_bias.as_deref());
+                        let (mut q, gate_opt) = if pack_cfg.attn_output_gate {
+                            let (qq, gg) = split_q_gate_f32(&q_raw, n_heads, head_dim);
+                            (qq, Some(gg))
+                        } else {
+                            (q_raw, None)
+                        };
+                        if let Some(ref qn) = q_norm {
+                            rms_norm_heads_inplace(&mut q, qn, eps);
                         }
+                        if let Some(ref kn) = k_norm {
+                            rms_norm_heads_inplace(&mut k, kn, eps);
+                        }
+                        rope_inplace_for_layer(&mut q, &pack_cfg, l, pos);
+                        rope_inplace_for_layer(&mut k, &pack_cfg, l, pos);
+                        k_cache.push(k);
+                        v_cache.push(v);
+                        let mut attn = attention_step_f32_windowed(
+                            &q,
+                            &k_cache,
+                            &v_cache,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            pack_cfg.attn_scale(),
+                            sw,
+                        );
+                        if let Some(ref gate) = gate_opt {
+                            apply_sigmoid_gate_inplace(&mut attn, gate);
+                        }
+                        if let Some(ref hg) = head_gate {
+                            apply_head_gate_inplace(
+                                &mut attn,
+                                &xns_raw[idx],
+                                hg,
+                                n_heads,
+                                head_dim,
+                            );
+                        }
+                        if hadamard_blk > 1 {
+                            fwht_blocks_inplace(&mut attn, hadamard_blk);
+                        }
+                        if let Some(ref inv) = o_smooth_inv {
+                            for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                                *a *= s;
+                            }
+                        }
+                        attns.push(attn);
                     }
+                    cursor += clen;
                 }
-                attns.extend(c_out);
-                cursor += clen;
+                let o_s = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
+                let os = run_shards_batch(&o_s, &attns)?;
+                add_post_norm_residual_rows(
+                    &mut h_sim,
+                    &os,
+                    post_op_norm.as_deref(),
+                    eps,
+                    pack_cfg.residual_multiplier,
+                );
             }
-            let o_s = load_proj_shards(&format!("layer_{l:02}_gdn_out_proj"))?;
-            let os = run_shards_batch(&o_s, &attns)?;
-            for (hv_state, ov) in h_sim.iter_mut().zip(os.iter()) {
-                for (a, &b) in hv_state.iter_mut().zip(ov.iter()) {
-                    *a += b;
+
+            let mut xn2s: Vec<Vec<f32>> = h_sim
+                .iter()
+                .map(|hv| rms_norm_f32(hv, &post_ln, eps))
+                .collect();
+            if hadamard_blk > 1 {
+                for x in &mut xn2s {
+                    fwht_blocks_inplace(x, hadamard_blk);
                 }
             }
-        } else {
-            let q_bias = load_host_opt(&format!("layer_{l:02}_q_bias"))?;
-            let k_bias = load_host_opt(&format!("layer_{l:02}_k_bias"))?;
-            let v_bias = load_host_opt(&format!("layer_{l:02}_v_bias"))?;
-            let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
-            let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
-            let head_gate = load_host_opt(&format!("layer_{l:02}_attn_head_gate"))?;
-            let sw = pack_cfg.sliding_window_for_layer(l);
-            let (qs, ks, vs) = if let Ok(qkv_s) =
-                load_proj_shards(&format!("layer_{l:02}_qkv_proj"))
+            let (gs, us) = if let Ok(gu_s) = load_proj_shards(&format!("layer_{l:02}_gate_up_proj"))
             {
-                let qkvs = run_shards_batch(&qkv_s, &xns)?;
-                let mut qs = Vec::with_capacity(total_tok);
-                let mut ks = Vec::with_capacity(total_tok);
-                let mut vs = Vec::with_capacity(total_tok);
-                for qkv in qkvs {
-                    qs.push(qkv[..pack_q_proj_dim].to_vec());
-                    ks.push(qkv[pack_q_proj_dim..pack_q_proj_dim + kv_dim].to_vec());
-                    vs.push(qkv[pack_q_proj_dim + kv_dim..pack_q_proj_dim + 2 * kv_dim].to_vec());
+                let gus = run_shards_batch(&gu_s, &xn2s)?;
+                let mut gs = Vec::with_capacity(total_tok);
+                let mut us = Vec::with_capacity(total_tok);
+                for gu in gus {
+                    let half = gu.len() / 2;
+                    gs.push(gu[..half].to_vec());
+                    us.push(gu[half..].to_vec());
                 }
-                (qs, ks, vs)
+                (gs, us)
             } else {
-                let q_s = load_proj_shards(&format!("layer_{l:02}_q_proj"))?;
-                let k_s = load_proj_shards(&format!("layer_{l:02}_k_proj"))?;
-                let v_s = load_proj_shards(&format!("layer_{l:02}_v_proj"))?;
+                let g_s = load_proj_shards(&format!("layer_{l:02}_gate_proj"))?;
+                let u_s = load_proj_shards(&format!("layer_{l:02}_up_proj"))?;
                 (
-                    run_shards_batch(&q_s, &xns)?,
-                    run_shards_batch(&k_s, &xns)?,
-                    run_shards_batch(&v_s, &xns)?,
+                    run_shards_batch(&g_s, &xn2s)?,
+                    run_shards_batch(&u_s, &xn2s)?,
                 )
             };
-
-            let mut attns = Vec::with_capacity(total_tok);
-            let mut cursor = 0usize;
-            for &clen in &chunk_lens {
-                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(clen);
-                for pos in 0..clen {
-                    let idx = cursor + pos;
-                    let mut q_raw = qs[idx].clone();
-                    let mut k = ks[idx].clone();
-                    let mut v = vs[idx].clone();
-                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
-                    add_bias_inplace(&mut k, k_bias.as_deref());
-                    add_bias_inplace(&mut v, v_bias.as_deref());
-                    let (mut q, gate_opt) = if pack_cfg.attn_output_gate {
-                        let (qq, gg) = split_q_gate_f32(&q_raw, n_heads, head_dim);
-                        (qq, Some(gg))
-                    } else {
-                        (q_raw, None)
-                    };
-                    if let Some(ref qn) = q_norm {
-                        rms_norm_heads_inplace(&mut q, qn, eps);
-                    }
-                    if let Some(ref kn) = k_norm {
-                        rms_norm_heads_inplace(&mut k, kn, eps);
-                    }
-                    rope_inplace_for_layer(&mut q, &pack_cfg, l, pos);
-                    rope_inplace_for_layer(&mut k, &pack_cfg, l, pos);
-                    k_cache.push(k);
-                    v_cache.push(v);
-                    let mut attn = attention_step_f32_windowed(
-                        &q,
-                        &k_cache,
-                        &v_cache,
-                        n_heads,
-                        n_kv_heads,
-                        head_dim,
-                        pack_cfg.attn_scale(),
-                        sw,
-                    );
-                    if let Some(ref gate) = gate_opt {
-                        apply_sigmoid_gate_inplace(&mut attn, gate);
-                    }
-                    if let Some(ref hg) = head_gate {
-                        apply_head_gate_inplace(&mut attn, &xns_raw[idx], hg, n_heads, head_dim);
-                    }
-                    if hadamard_blk > 1 {
-                        fwht_blocks_inplace(&mut attn, hadamard_blk);
-                    }
-                    if let Some(ref inv) = o_smooth_inv {
-                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                            *a *= s;
-                        }
-                    }
-                    attns.push(attn);
+            let mut sws: Vec<Vec<f32>> = gs
+                .iter()
+                .zip(us.iter())
+                .map(|(g, u)| swiglu_f32(g, u))
+                .collect();
+            if hadamard_blk > 1 {
+                for sw in &mut sws {
+                    fwht_blocks_inplace(sw, hadamard_blk);
                 }
-                cursor += clen;
             }
-            let o_s = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
-            let os = run_shards_batch(&o_s, &attns)?;
+            if let Some(ref inv) = d_smooth_inv {
+                for sw in &mut sws {
+                    for (a, &s) in sw.iter_mut().zip(inv.iter()) {
+                        *a *= s;
+                    }
+                }
+            }
+            let d_s = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
+            let ds = run_shards_batch(&d_s, &sws)?;
             add_post_norm_residual_rows(
                 &mut h_sim,
-                &os,
-                post_op_norm.as_deref(),
+                &ds,
+                post_ffn_norm.as_deref(),
                 eps,
                 pack_cfg.residual_multiplier,
             );
-        }
-
-        let mut xn2s: Vec<Vec<f32>> = h_sim
-            .iter()
-            .map(|hv| rms_norm_f32(hv, &post_ln, eps))
-            .collect();
-        if hadamard_blk > 1 {
-            for x in &mut xn2s {
-                fwht_blocks_inplace(x, hadamard_blk);
-            }
-        }
-        let (gs, us) = if let Ok(gu_s) = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")) {
-            let gus = run_shards_batch(&gu_s, &xn2s)?;
-            let mut gs = Vec::with_capacity(total_tok);
-            let mut us = Vec::with_capacity(total_tok);
-            for gu in gus {
-                let half = gu.len() / 2;
-                gs.push(gu[..half].to_vec());
-                us.push(gu[half..].to_vec());
-            }
-            (gs, us)
-        } else {
-            let g_s = load_proj_shards(&format!("layer_{l:02}_gate_proj"))?;
-            let u_s = load_proj_shards(&format!("layer_{l:02}_up_proj"))?;
-            (
-                run_shards_batch(&g_s, &xn2s)?,
-                run_shards_batch(&u_s, &xn2s)?,
-            )
-        };
-        let mut sws: Vec<Vec<f32>> = gs
-            .iter()
-            .zip(us.iter())
-            .map(|(g, u)| swiglu_f32(g, u))
-            .collect();
-        if hadamard_blk > 1 {
-            for sw in &mut sws {
-                fwht_blocks_inplace(sw, hadamard_blk);
-            }
-        }
-        if let Some(ref inv) = d_smooth_inv {
-            for sw in &mut sws {
-                for (a, &s) in sw.iter_mut().zip(inv.iter()) {
-                    *a *= s;
-                }
-            }
-        }
-        let d_s = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
-        let ds = run_shards_batch(&d_s, &sws)?;
-        add_post_norm_residual_rows(
-            &mut h_sim,
-            &ds,
-            post_ffn_norm.as_deref(),
-            eps,
-            pack_cfg.residual_multiplier,
-        );
         }
         if loop_idx + 1 < sim_num_loops && !pack_cfg.skip_loop_final_norm {
             let lnorm = sim_loop_final_norm.as_deref().unwrap_or(&sim_final_norm);
@@ -6733,257 +6824,257 @@ pub fn verify_llama_mxqpack(
     let num_loops = pack_cfg.num_loops.max(1);
     for loop_idx in 0..num_loops {
         for l in 0..n_layers {
-        let is_short_conv = pack_cfg.is_short_conv_layer(l);
-        let is_gdn = pack_cfg.is_linear_attn_layer(l);
-        let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
-        let post_op_norm = load_host_opt(&format!("layer_{l:02}_post_operator_norm"))?;
-        let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
-        let post_ffn_norm = load_host_opt(&format!("layer_{l:02}_post_ffn_norm"))?;
-        let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
-        let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
+            let is_short_conv = pack_cfg.is_short_conv_layer(l);
+            let is_gdn = pack_cfg.is_linear_attn_layer(l);
+            let in_ln = load_host(&format!("layer_{l:02}_input_layernorm"))?;
+            let post_op_norm = load_host_opt(&format!("layer_{l:02}_post_operator_norm"))?;
+            let post_ln = load_host(&format!("layer_{l:02}_post_attention_layernorm"))?;
+            let post_ffn_norm = load_host_opt(&format!("layer_{l:02}_post_ffn_norm"))?;
+            let o_smooth_inv = load_host_opt(&format!("layer_{l:02}_o_in_smooth_inv"))?;
+            let d_smooth_inv = load_host_opt(&format!("layer_{l:02}_down_in_smooth_inv"))?;
 
-        if is_short_conv {
-            let conv_k = pack_cfg.conv_l_cache.max(1);
-            let conv_w = load_host(&format!("layer_{l:02}_conv_kernel"))?;
-            let in_mxq = load_proj_shards(&format!("layer_{l:02}_conv_in_proj"))?;
-            let out_mxq = load_proj_shards(&format!("layer_{l:02}_conv_out_proj"))?;
-            let mut bcx = Vec::with_capacity(h_states.len());
-            for h_vec in &h_states {
-                let mut xn = rms_norm_f32(h_vec, &in_ln, eps);
-                if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut xn, hadamard_blk);
+            if is_short_conv {
+                let conv_k = pack_cfg.conv_l_cache.max(1);
+                let conv_w = load_host(&format!("layer_{l:02}_conv_kernel"))?;
+                let in_mxq = load_proj_shards(&format!("layer_{l:02}_conv_in_proj"))?;
+                let out_mxq = load_proj_shards(&format!("layer_{l:02}_conv_out_proj"))?;
+                let mut bcx = Vec::with_capacity(h_states.len());
+                for h_vec in &h_states {
+                    let mut xn = rms_norm_f32(h_vec, &in_ln, eps);
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut xn, hadamard_blk);
+                    }
+                    bcx.push(run_proj_dynamic(&in_mxq, &xn)?);
                 }
-                bcx.push(run_proj_dynamic(&in_mxq, &xn)?);
-            }
-            let attns = short_conv_chunk_f32(&bcx, &conv_w, h, conv_k);
-            for (h_vec, mut attn) in h_states.iter_mut().zip(attns) {
-                if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut attn, hadamard_blk);
-                }
-                if let Some(ref inv) = o_smooth_inv {
-                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                        *a *= s;
+                let attns = short_conv_chunk_f32(&bcx, &conv_w, h, conv_k);
+                for (h_vec, mut attn) in h_states.iter_mut().zip(attns) {
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut attn, hadamard_blk);
+                    }
+                    if let Some(ref inv) = o_smooth_inv {
+                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                            *a *= s;
+                        }
+                    }
+                    let mut o_out = run_proj_dynamic(&out_mxq, &attn)?;
+                    if let Some(ref pn) = post_op_norm {
+                        o_out = rms_norm_f32(&o_out, pn, eps);
+                    }
+                    for i in 0..h {
+                        h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
                     }
                 }
-                let mut o_out = run_proj_dynamic(&out_mxq, &attn)?;
-                if let Some(ref pn) = post_op_norm {
-                    o_out = rms_norm_f32(&o_out, pn, eps);
+            } else if is_gdn {
+                let conv_dim = pack_cfg.gdn_qkv_dim();
+                let val_dim = pack_cfg.gdn_val_dim();
+                let hv = pack_cfg.linear_num_value_heads;
+                let a_w = load_host(&format!("layer_{l:02}_gdn_in_proj_a"))?;
+                let b_w = load_host(&format!("layer_{l:02}_gdn_in_proj_b"))?;
+                let conv_w = load_host(&format!("layer_{l:02}_gdn_conv1d"))?;
+                let a_log = load_host(&format!("layer_{l:02}_gdn_a_log"))?;
+                let dt_bias = load_host(&format!("layer_{l:02}_gdn_dt_bias"))?;
+                let gdn_norm = load_host(&format!("layer_{l:02}_gdn_norm"))?;
+                let gdn_in_mxq = load_proj_shards(&format!("layer_{l:02}_gdn_in_proj")).ok();
+                let (gdn_qkv_mxq, gdn_z_mxq) = if gdn_in_mxq.is_some() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    (
+                        load_proj_shards(&format!("layer_{l:02}_gdn_qkv_proj"))?,
+                        load_proj_shards(&format!("layer_{l:02}_gdn_z_proj"))?,
+                    )
+                };
+                let gdn_o_mxq = load_proj_shards(&format!("layer_{l:02}_gdn_out_proj"))?;
+
+                let mut qkv_raw = Vec::with_capacity(h_states.len());
+                let mut zs = Vec::with_capacity(h_states.len());
+                let mut as_ = Vec::with_capacity(h_states.len());
+                let mut bs_ = Vec::with_capacity(h_states.len());
+                for h_vec in &h_states {
+                    let xn_raw = rms_norm_f32(h_vec, &in_ln, eps);
+                    as_.push(matvec_f32(&xn_raw, &a_w, hv, h));
+                    bs_.push(matvec_f32(&xn_raw, &b_w, hv, h));
+                    let mut xn = xn_raw;
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut xn, hadamard_blk);
+                    }
+                    if let Some(ref in_s) = gdn_in_mxq {
+                        let row = run_proj_dynamic(in_s, &xn)?;
+                        qkv_raw.push(row[..conv_dim].to_vec());
+                        zs.push(row[conv_dim..conv_dim + val_dim].to_vec());
+                    } else {
+                        qkv_raw.push(run_proj_dynamic(&gdn_qkv_mxq, &xn)?);
+                        zs.push(run_proj_dynamic(&gdn_z_mxq, &xn)?);
+                    }
                 }
-                for i in 0..h {
-                    h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
+                let attns = gdn_chunk_f32(
+                    &qkv_raw,
+                    &zs,
+                    &as_,
+                    &bs_,
+                    &conv_w,
+                    &a_log,
+                    &dt_bias,
+                    &gdn_norm,
+                    pack_cfg.linear_num_key_heads,
+                    hv,
+                    pack_cfg.linear_key_head_dim,
+                    pack_cfg.linear_value_head_dim,
+                    pack_cfg.linear_conv_kernel_dim,
+                    eps,
+                );
+                for (h_vec, mut attn) in h_states.iter_mut().zip(attns) {
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut attn, hadamard_blk);
+                    }
+                    if let Some(ref inv) = o_smooth_inv {
+                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                            *a *= s;
+                        }
+                    }
+                    let o_out = run_proj_dynamic(&gdn_o_mxq, &attn)?;
+                    for i in 0..h {
+                        h_vec[i] += o_out[i];
+                    }
+                }
+            } else {
+                let q_bias = load_host_opt(&format!("layer_{l:02}_q_bias"))?;
+                let k_bias = load_host_opt(&format!("layer_{l:02}_k_bias"))?;
+                let v_bias = load_host_opt(&format!("layer_{l:02}_v_bias"))?;
+                let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
+                let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
+                let head_gate = load_host_opt(&format!("layer_{l:02}_attn_head_gate"))?;
+                let sw = pack_cfg.sliding_window_for_layer(l);
+                let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
+                let (q_mxq, k_mxq, v_mxq) = if qkv_mxq.is_some() {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    (
+                        load_proj_shards(&format!("layer_{l:02}_q_proj"))?,
+                        load_proj_shards(&format!("layer_{l:02}_k_proj"))?,
+                        load_proj_shards(&format!("layer_{l:02}_v_proj"))?,
+                    )
+                };
+                let o_mxq = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
+
+                let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+                let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
+
+                for (pos, h_vec) in h_states.iter_mut().enumerate() {
+                    let xn_raw = rms_norm_f32(h_vec, &in_ln, eps);
+                    let mut xn = xn_raw.clone();
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut xn, hadamard_blk);
+                    }
+                    let (mut q_raw, mut k, mut v) = if let Some(ref qkv_s) = qkv_mxq {
+                        let qkv = run_proj_dynamic(qkv_s, &xn)?;
+                        (
+                            qkv[..q_proj_dim].to_vec(),
+                            qkv[q_proj_dim..q_proj_dim + kv_dim].to_vec(),
+                            qkv[q_proj_dim + kv_dim..q_proj_dim + 2 * kv_dim].to_vec(),
+                        )
+                    } else {
+                        (
+                            run_proj_dynamic(&q_mxq, &xn)?,
+                            run_proj_dynamic(&k_mxq, &xn)?,
+                            run_proj_dynamic(&v_mxq, &xn)?,
+                        )
+                    };
+                    add_bias_inplace(&mut q_raw, q_bias.as_deref());
+                    add_bias_inplace(&mut k, k_bias.as_deref());
+                    add_bias_inplace(&mut v, v_bias.as_deref());
+                    let (mut q, gate_opt) = if pack_cfg.attn_output_gate {
+                        let (qq, gg) = split_q_gate_f32(&q_raw, n_heads, head_dim);
+                        (qq, Some(gg))
+                    } else {
+                        (q_raw, None)
+                    };
+                    if let Some(ref qn) = q_norm {
+                        rms_norm_heads_inplace(&mut q, qn, eps);
+                    }
+                    if let Some(ref kn) = k_norm {
+                        rms_norm_heads_inplace(&mut k, kn, eps);
+                    }
+                    rope_inplace_for_layer(&mut q, &pack_cfg, l, pos);
+                    rope_inplace_for_layer(&mut k, &pack_cfg, l, pos);
+                    k_cache.push(k);
+                    v_cache.push(v);
+
+                    let mut attn = attention_step_f32_windowed(
+                        &q,
+                        &k_cache,
+                        &v_cache,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        pack_cfg.attn_scale(),
+                        sw,
+                    );
+                    if let Some(ref gate) = gate_opt {
+                        apply_sigmoid_gate_inplace(&mut attn, gate);
+                    }
+                    if let Some(ref hg) = head_gate {
+                        apply_head_gate_inplace(&mut attn, &xn_raw, hg, n_heads, head_dim);
+                    }
+                    if hadamard_blk > 1 {
+                        fwht_blocks_inplace(&mut attn, hadamard_blk);
+                    }
+                    if let Some(ref inv) = o_smooth_inv {
+                        for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                            *a *= s;
+                        }
+                    }
+                    let mut o_out = run_proj_dynamic(&o_mxq, &attn)?;
+                    if let Some(ref pn) = post_op_norm {
+                        o_out = rms_norm_f32(&o_out, pn, eps);
+                    }
+                    for i in 0..h {
+                        h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
+                    }
                 }
             }
-        } else if is_gdn {
-            let conv_dim = pack_cfg.gdn_qkv_dim();
-            let val_dim = pack_cfg.gdn_val_dim();
-            let hv = pack_cfg.linear_num_value_heads;
-            let a_w = load_host(&format!("layer_{l:02}_gdn_in_proj_a"))?;
-            let b_w = load_host(&format!("layer_{l:02}_gdn_in_proj_b"))?;
-            let conv_w = load_host(&format!("layer_{l:02}_gdn_conv1d"))?;
-            let a_log = load_host(&format!("layer_{l:02}_gdn_a_log"))?;
-            let dt_bias = load_host(&format!("layer_{l:02}_gdn_dt_bias"))?;
-            let gdn_norm = load_host(&format!("layer_{l:02}_gdn_norm"))?;
-            let gdn_in_mxq = load_proj_shards(&format!("layer_{l:02}_gdn_in_proj")).ok();
-            let (gdn_qkv_mxq, gdn_z_mxq) = if gdn_in_mxq.is_some() {
+
+            let gu_mxq = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")).ok();
+            let (g_mxq, u_mxq) = if gu_mxq.is_some() {
                 (Vec::new(), Vec::new())
             } else {
                 (
-                    load_proj_shards(&format!("layer_{l:02}_gdn_qkv_proj"))?,
-                    load_proj_shards(&format!("layer_{l:02}_gdn_z_proj"))?,
+                    load_proj_shards(&format!("layer_{l:02}_gate_proj"))?,
+                    load_proj_shards(&format!("layer_{l:02}_up_proj"))?,
                 )
             };
-            let gdn_o_mxq = load_proj_shards(&format!("layer_{l:02}_gdn_out_proj"))?;
-
-            let mut qkv_raw = Vec::with_capacity(h_states.len());
-            let mut zs = Vec::with_capacity(h_states.len());
-            let mut as_ = Vec::with_capacity(h_states.len());
-            let mut bs_ = Vec::with_capacity(h_states.len());
-            for h_vec in &h_states {
-                let xn_raw = rms_norm_f32(h_vec, &in_ln, eps);
-                as_.push(matvec_f32(&xn_raw, &a_w, hv, h));
-                bs_.push(matvec_f32(&xn_raw, &b_w, hv, h));
-                let mut xn = xn_raw;
+            let d_mxq = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
+            for h_vec in &mut h_states {
+                let mut xn2 = rms_norm_f32(h_vec, &post_ln, eps);
                 if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut xn, hadamard_blk);
+                    fwht_blocks_inplace(&mut xn2, hadamard_blk);
                 }
-                if let Some(ref in_s) = gdn_in_mxq {
-                    let row = run_proj_dynamic(in_s, &xn)?;
-                    qkv_raw.push(row[..conv_dim].to_vec());
-                    zs.push(row[conv_dim..conv_dim + val_dim].to_vec());
+                let (gate, up) = if let Some(ref gu_s) = gu_mxq {
+                    let gu = run_proj_dynamic(gu_s, &xn2)?;
+                    let half = gu.len() / 2;
+                    (gu[..half].to_vec(), gu[half..].to_vec())
                 } else {
-                    qkv_raw.push(run_proj_dynamic(&gdn_qkv_mxq, &xn)?);
-                    zs.push(run_proj_dynamic(&gdn_z_mxq, &xn)?);
-                }
-            }
-            let attns = gdn_chunk_f32(
-                &qkv_raw,
-                &zs,
-                &as_,
-                &bs_,
-                &conv_w,
-                &a_log,
-                &dt_bias,
-                &gdn_norm,
-                pack_cfg.linear_num_key_heads,
-                hv,
-                pack_cfg.linear_key_head_dim,
-                pack_cfg.linear_value_head_dim,
-                pack_cfg.linear_conv_kernel_dim,
-                eps,
-            );
-            for (h_vec, mut attn) in h_states.iter_mut().zip(attns) {
+                    (
+                        run_proj_dynamic(&g_mxq, &xn2)?,
+                        run_proj_dynamic(&u_mxq, &xn2)?,
+                    )
+                };
+                let mut sw = swiglu_f32(&gate, &up);
                 if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut attn, hadamard_blk);
+                    fwht_blocks_inplace(&mut sw, hadamard_blk);
                 }
-                if let Some(ref inv) = o_smooth_inv {
-                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
+                if let Some(ref inv) = d_smooth_inv {
+                    for (a, &s) in sw.iter_mut().zip(inv.iter()) {
                         *a *= s;
                     }
                 }
-                let o_out = run_proj_dynamic(&gdn_o_mxq, &attn)?;
-                for i in 0..h {
-                    h_vec[i] += o_out[i];
-                }
-            }
-        } else {
-            let q_bias = load_host_opt(&format!("layer_{l:02}_q_bias"))?;
-            let k_bias = load_host_opt(&format!("layer_{l:02}_k_bias"))?;
-            let v_bias = load_host_opt(&format!("layer_{l:02}_v_bias"))?;
-            let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
-            let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
-            let head_gate = load_host_opt(&format!("layer_{l:02}_attn_head_gate"))?;
-            let sw = pack_cfg.sliding_window_for_layer(l);
-            let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
-            let (q_mxq, k_mxq, v_mxq) = if qkv_mxq.is_some() {
-                (Vec::new(), Vec::new(), Vec::new())
-            } else {
-                (
-                    load_proj_shards(&format!("layer_{l:02}_q_proj"))?,
-                    load_proj_shards(&format!("layer_{l:02}_k_proj"))?,
-                    load_proj_shards(&format!("layer_{l:02}_v_proj"))?,
-                )
-            };
-            let o_mxq = load_proj_shards(&format!("layer_{l:02}_o_proj"))?;
-
-            let mut k_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-            let mut v_cache: Vec<Vec<f32>> = Vec::with_capacity(token_ids.len());
-
-            for (pos, h_vec) in h_states.iter_mut().enumerate() {
-                let xn_raw = rms_norm_f32(h_vec, &in_ln, eps);
-                let mut xn = xn_raw.clone();
-                if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut xn, hadamard_blk);
-                }
-                let (mut q_raw, mut k, mut v) = if let Some(ref qkv_s) = qkv_mxq {
-                    let qkv = run_proj_dynamic(qkv_s, &xn)?;
-                    (
-                        qkv[..q_proj_dim].to_vec(),
-                        qkv[q_proj_dim..q_proj_dim + kv_dim].to_vec(),
-                        qkv[q_proj_dim + kv_dim..q_proj_dim + 2 * kv_dim].to_vec(),
-                    )
-                } else {
-                    (
-                        run_proj_dynamic(&q_mxq, &xn)?,
-                        run_proj_dynamic(&k_mxq, &xn)?,
-                        run_proj_dynamic(&v_mxq, &xn)?,
-                    )
-                };
-                add_bias_inplace(&mut q_raw, q_bias.as_deref());
-                add_bias_inplace(&mut k, k_bias.as_deref());
-                add_bias_inplace(&mut v, v_bias.as_deref());
-                let (mut q, gate_opt) = if pack_cfg.attn_output_gate {
-                    let (qq, gg) = split_q_gate_f32(&q_raw, n_heads, head_dim);
-                    (qq, Some(gg))
-                } else {
-                    (q_raw, None)
-                };
-                if let Some(ref qn) = q_norm {
-                    rms_norm_heads_inplace(&mut q, qn, eps);
-                }
-                if let Some(ref kn) = k_norm {
-                    rms_norm_heads_inplace(&mut k, kn, eps);
-                }
-                rope_inplace_for_layer(&mut q, &pack_cfg, l, pos);
-                rope_inplace_for_layer(&mut k, &pack_cfg, l, pos);
-                k_cache.push(k);
-                v_cache.push(v);
-
-                let mut attn = attention_step_f32_windowed(
-                    &q,
-                    &k_cache,
-                    &v_cache,
-                    n_heads,
-                    n_kv_heads,
-                    head_dim,
-                    pack_cfg.attn_scale(),
-                    sw,
-                );
-                if let Some(ref gate) = gate_opt {
-                    apply_sigmoid_gate_inplace(&mut attn, gate);
-                }
-                if let Some(ref hg) = head_gate {
-                    apply_head_gate_inplace(&mut attn, &xn_raw, hg, n_heads, head_dim);
-                }
-                if hadamard_blk > 1 {
-                    fwht_blocks_inplace(&mut attn, hadamard_blk);
-                }
-                if let Some(ref inv) = o_smooth_inv {
-                    for (a, &s) in attn.iter_mut().zip(inv.iter()) {
-                        *a *= s;
-                    }
-                }
-                let mut o_out = run_proj_dynamic(&o_mxq, &attn)?;
-                if let Some(ref pn) = post_op_norm {
-                    o_out = rms_norm_f32(&o_out, pn, eps);
+                let mut down = run_proj_dynamic(&d_mxq, &sw)?;
+                if let Some(ref pn) = post_ffn_norm {
+                    down = rms_norm_f32(&down, pn, eps);
                 }
                 for i in 0..h {
-                    h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
+                    h_vec[i] += down[i] * pack_cfg.residual_multiplier;
                 }
             }
-        }
-
-        let gu_mxq = load_proj_shards(&format!("layer_{l:02}_gate_up_proj")).ok();
-        let (g_mxq, u_mxq) = if gu_mxq.is_some() {
-            (Vec::new(), Vec::new())
-        } else {
-            (
-                load_proj_shards(&format!("layer_{l:02}_gate_proj"))?,
-                load_proj_shards(&format!("layer_{l:02}_up_proj"))?,
-            )
-        };
-        let d_mxq = load_proj_shards(&format!("layer_{l:02}_down_proj"))?;
-        for h_vec in &mut h_states {
-            let mut xn2 = rms_norm_f32(h_vec, &post_ln, eps);
-            if hadamard_blk > 1 {
-                fwht_blocks_inplace(&mut xn2, hadamard_blk);
-            }
-            let (gate, up) = if let Some(ref gu_s) = gu_mxq {
-                let gu = run_proj_dynamic(gu_s, &xn2)?;
-                let half = gu.len() / 2;
-                (gu[..half].to_vec(), gu[half..].to_vec())
-            } else {
-                (
-                    run_proj_dynamic(&g_mxq, &xn2)?,
-                    run_proj_dynamic(&u_mxq, &xn2)?,
-                )
-            };
-            let mut sw = swiglu_f32(&gate, &up);
-            if hadamard_blk > 1 {
-                fwht_blocks_inplace(&mut sw, hadamard_blk);
-            }
-            if let Some(ref inv) = d_smooth_inv {
-                for (a, &s) in sw.iter_mut().zip(inv.iter()) {
-                    *a *= s;
-                }
-            }
-            let mut down = run_proj_dynamic(&d_mxq, &sw)?;
-            if let Some(ref pn) = post_ffn_norm {
-                down = rms_norm_f32(&down, pn, eps);
-            }
-            for i in 0..h {
-                h_vec[i] += down[i] * pack_cfg.residual_multiplier;
-            }
-        }
         }
         if loop_idx + 1 < num_loops && !pack_cfg.skip_loop_final_norm {
             let lnorm = loop_final_norm.as_deref().unwrap_or(&final_norm);
@@ -8911,8 +9002,7 @@ mod tests {
 
         let model = SyntheticLlamaModel::generate(cfg, 0xCA02);
         let tokens = [1usize, 5, 19, 123, 518];
-        let (_logits, calib) =
-            calibrate_llama_smooth_fp32(&model, &tokens, None, 0.0, 8).unwrap();
+        let (_logits, calib) = calibrate_llama_smooth_fp32(&model, &tokens, None, 0.0, 8).unwrap();
         let opts = CompileLlmOptions {
             bits: 8,
             lm_head_bits: 8,
@@ -8993,7 +9083,11 @@ mod tests {
                 compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib)).unwrap();
             let reader = MxqPackReader::parse(&pack).unwrap();
             assert_eq!(
-                reader.manifest.entries.iter().any(|e| e.name == "loop_final_norm"),
+                reader
+                    .manifest
+                    .entries
+                    .iter()
+                    .any(|e| e.name == "loop_final_norm"),
                 !skip_norm
             );
             let rep = verify_llama_mxqpack(&model, &pack, &tokens).unwrap();

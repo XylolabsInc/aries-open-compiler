@@ -2445,7 +2445,10 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 } else {
                     opts.mxq_version
                 },
-                core_mode: if !emit_batched && opts.decode_global4 && opts.core_mode == CoreMode::Global8 {
+                core_mode: if !emit_batched
+                    && opts.decode_global4
+                    && opts.core_mode == CoreMode::Global8
+                {
                     CoreMode::Global4
                 } else {
                     opts.core_mode
