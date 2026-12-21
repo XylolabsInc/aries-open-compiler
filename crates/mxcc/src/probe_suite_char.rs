@@ -10,9 +10,9 @@ use mxcc_container::ARIES_DRAM_BASE_ADDR;
 use mxcc_sim::{AriesVm, VmConfig, VmMode};
 use mxcc_target::{
     CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase, CharFamily,
-    CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, generate_arch_dma_probe_suite,
-    generate_arch_mac_probe_suite, generate_arch_spm_probe_suite, generate_char_probe_suite,
-    generate_offload_cmax_probe_suite,
+    CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, OffloadVecOp,
+    generate_arch_dma_probe_suite, generate_arch_mac_probe_suite, generate_arch_spm_probe_suite,
+    generate_char_probe_suite, generate_offload_cmax_probe_suite, generate_offload_vec_probe_suite,
     generate_w4b_probe_suite, generate_w4c_probe_suite, validate_char_probe,
 };
 
@@ -241,6 +241,60 @@ fn write_suite(
     Ok(counts)
 }
 
+/// Static checks only. These programs exercise VEC flags that AriesVm does not
+/// model, so they carry no expected output and no latency estimate; the first
+/// silicon window measures them.
+fn characterize(cases: Vec<CharCase>) -> Result<Vec<Artifact>> {
+    let mut artifacts = Vec::new();
+    for case in cases {
+        for &count in case.loop_counts {
+            let probe = case.build(count).map_err(|e| anyhow!("{e}"))?;
+            let mxq = probe.mxq.to_bytes();
+            let parsed = mxcc_container::MxqFile::parse(&mxq)
+                .with_context(|| format!("decoding {}", probe.id))?;
+            validate_char_probe(&parsed, Some(case.family))
+                .map_err(|e| anyhow!("{}: {e}", probe.id))?;
+            ensure!(
+                !probe.check_output && probe.params.get("unproven_rule").is_some(),
+                "{}: a characterization carrier must be diagnostic without expected output",
+                probe.id
+            );
+            let id = probe.id;
+            let entry = CharManifestEntry {
+                mxq: format!("{id}.mxq"),
+                input: format!("{id}.in.bin"),
+                expected: None,
+                id,
+                suite: case.family,
+                mode: case.mode,
+                diagnostic: true,
+                warm_iters: 30,
+                timeout_ms: 500,
+                stream_bytes: probe.stream_bytes,
+                family: case.family,
+                params: probe.params,
+                est_device_us: 0.0,
+            };
+            artifacts.push(Artifact {
+                entry,
+                mxq,
+                input: probe.raw_input,
+                expected: None,
+                alternatives: Vec::new(),
+            });
+        }
+    }
+    Ok(artifacts)
+}
+
+pub(crate) fn run_offload_vec(out: &Path, op: OffloadVecOp) -> Result<()> {
+    let artifacts = characterize(generate_offload_vec_probe_suite(op))?;
+    let total = artifacts.len();
+    write_suite(out, artifacts, &[])?;
+    println!("{total} characterization programs in {}", out.display());
+    Ok(())
+}
+
 pub(crate) fn run(
     out: &Path,
     families: &[CharFamily],
@@ -356,6 +410,41 @@ mod tests {
                 }
             }
             assert_eq!(artifact.expected.as_deref(), Some(want.as_slice()), "{}", artifact.entry.id);
+        }
+    }
+
+    /// Each attention VEC suite is one instruction stream up to MOVI
+    /// immediates, holds exactly one VEC word with the operation's flag, and
+    /// passes the static checks without expected outputs.
+    #[test]
+    fn offload_vec_suites_are_one_stream_with_one_new_vec_word() {
+        for op in [OffloadVecOp::KtInsert, OffloadVecOp::KtNewTile, OffloadVecOp::RowMax] {
+            let artifacts = characterize(generate_offload_vec_probe_suite(op)).unwrap();
+            let expected_len = if op == OffloadVecOp::RowMax {
+                mxcc_target::ROW_MAX_VARIANTS.len()
+            } else {
+                op.variants().len()
+            };
+            assert_eq!(artifacts.len(), expected_len);
+            let shape = movi_shape(&artifacts[0].mxq);
+            for artifact in &artifacts {
+                assert_eq!(movi_shape(&artifact.mxq), shape, "{}", artifact.entry.id);
+                assert!(artifact.expected.is_none() && artifact.entry.diagnostic);
+                // The engine init primes VEC with flag 0x00; the carrier adds one word.
+                let vec_flags: Vec<u32> = shape
+                    .iter()
+                    .filter(|(hi, _)| (hi >> 24) & 0xfc == 0x14)
+                    .map(|&(_, lo)| lo & 0xff)
+                    .collect();
+                assert_eq!(
+                    vec_flags.iter().filter(|&&f| f != 0).copied().collect::<Vec<_>>(),
+                    vec![u32::from(op.flag())],
+                    "{}",
+                    artifact.entry.id
+                );
+            }
+            let ids: BTreeSet<_> = artifacts.iter().map(|a| &a.entry.id).collect();
+            assert_eq!(ids.len(), artifacts.len());
         }
     }
 

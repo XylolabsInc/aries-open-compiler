@@ -4,6 +4,7 @@
 //! MLA100 characterization carriers. The CLI qualifies these candidates with AriesVm before
 //! publishing them. Validation shares the VM's rule 5 checks for both entry paths.
 
+mod attn_vec;
 mod mac;
 mod numerics;
 mod timing;
@@ -58,6 +59,19 @@ pub fn generate_offload_cmax_probe_suite() -> Vec<CharCase> {
 }
 
 pub use vec_probe::{OFFLOAD_CMAX_GEOMETRIES, offload_cmax_input};
+
+pub use attn_vec::{
+    KT_TILE_BYTES, OffloadVecOp, ROW_MAX_VARIANTS, TilePattern, kt_key_rows, kt_program,
+    row_max_program, row_max_scores, split_rows,
+};
+
+/// Characterization carriers for one attention VEC operation (no expected
+/// outputs: AriesVm does not model these flags until silicon measures them).
+pub fn generate_offload_vec_probe_suite(op: OffloadVecOp) -> Vec<CharCase> {
+    let mut cases = Vec::new();
+    attn_vec::add_offload_vec_cases(op, &mut cases);
+    cases
+}
 
 /// See `generate_arch_spm_probe_suite`; DMA unit concurrency and SRAM placement twins.
 pub fn generate_arch_dma_probe_suite() -> Vec<CharCase> {

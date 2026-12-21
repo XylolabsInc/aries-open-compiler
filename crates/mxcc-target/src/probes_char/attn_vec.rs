@@ -1,0 +1,446 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Characterization carriers for VEC operations that on-NPU attention needs:
+//! a lanes-to-rows move that appends keys to a W8 Kᵀ tile (flags `0x10` and
+//! `0x12`) and a reduction across lanes for the softmax row maximum (flag
+//! `0x38`). None of these flags has a silicon capture yet, so the programs
+//! carry no expected output; the first window measures them and the VM model
+//! follows from the readbacks.
+//!
+//! Each program follows the u0 -> VEC -> u5 skeleton of the clean W3b2 N7
+//! MaxPool carrier with two u0 loads: the operand and a known fill of the
+//! destination, so the readback shows which bytes the VEC word writes.
+
+use mxcc_isa::{
+    DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_SRAM_REGION, DEP_VEC, Instruction, SRAM_ACT_1A,
+    SRAM_ACT_2A,
+};
+use serde_json::json;
+
+use super::timing::{Carrier, SingleProgram};
+use super::{CharCase, CharFamily, CharMode};
+
+/// Bytes in one 64 x 64 W8 tile.
+pub const KT_TILE_BYTES: usize = 64 * 64;
+
+/// The attention VEC operation a carrier exercises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffloadVecOp {
+    /// `VEC fl=0x10`: insert key rows into an existing tile at a byte column.
+    KtInsert,
+    /// `VEC fl=0x12`: write key rows into a tile from its first column.
+    KtNewTile,
+    /// `VEC fl=0x38`: reduce each 16-bit row across its first lanes.
+    RowMax,
+}
+
+impl OffloadVecOp {
+    pub fn flag(self) -> u8 {
+        match self {
+            Self::KtInsert => 0x10,
+            Self::KtNewTile => 0x12,
+            Self::RowMax => 0x38,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::KtInsert => "v10",
+            Self::KtNewTile => "v12",
+            Self::RowMax => "v38",
+        }
+    }
+
+    /// (column, key rows, tile pattern) per program. The first entry is the
+    /// window's canary: one key row at column 0.
+    pub fn variants(self) -> &'static [(usize, usize, TilePattern)] {
+        match self {
+            Self::KtInsert => &[
+                (0, 1, TilePattern::Counter),
+                (1, 1, TilePattern::Counter),
+                (31, 1, TilePattern::Counter),
+                (63, 1, TilePattern::Counter),
+                (17, 1, TilePattern::Rails),
+                (40, 2, TilePattern::Counter),
+            ],
+            Self::KtNewTile => &[
+                (0, 1, TilePattern::Counter),
+                (0, 1, TilePattern::Rails),
+                (0, 17, TilePattern::Counter),
+                (0, 64, TilePattern::Counter),
+            ],
+            Self::RowMax => &[],
+        }
+    }
+}
+
+/// Row-max carriers: (rows, lanes reduced, FF48 line 2 fill). The first entry
+/// is the canary: one row over all 64 lanes.
+pub const ROW_MAX_VARIANTS: [(usize, usize, u8); 7] = [
+    (1, 64, 0x00),
+    (1, 37, 0x00),
+    (1, 1, 0x00),
+    (7, 64, 0x00),
+    (7, 37, 0x00),
+    (7, 17, 0x00),
+    (7, 64, 0x80),
+];
+
+/// Bytes the destination tile holds before the VEC word, so that untouched,
+/// zeroed and written bytes can be told apart in the readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TilePattern {
+    /// Byte `i` of the tile is `(i * 7 + 3) & 0x7f`, never negative.
+    Counter,
+    /// Alternating -128 and 127 by line.
+    Rails,
+}
+
+impl TilePattern {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Rails => "rails",
+        }
+    }
+
+    pub fn tile(self) -> Vec<u8> {
+        (0..KT_TILE_BYTES)
+            .map(|i| match self {
+                Self::Counter => ((i * 7 + 3) & 0x7f) as u8,
+                Self::Rails => {
+                    if (i / 64) % 2 == 0 {
+                        0x80
+                    } else {
+                        0x7f
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// Key rows: row `h`, lane `d` holds `0x80 | ((5 * h + d) & 0x7f)`. Every key
+/// byte is negative, so it stands out against the counter tile, whose bytes
+/// are never negative.
+pub fn kt_key_rows(rows: usize) -> Vec<u8> {
+    (0..rows * 64)
+        .map(|i| {
+            let (h, d) = (i / 64, i % 64);
+            0x80 | (((h * 5 + d) as u8) & 0x7f)
+        })
+        .collect()
+}
+
+/// One carrier: host input = tile, then the key rows; output = the tile.
+pub fn kt_program(id: &str, op: OffloadVecOp, column: usize, rows: usize, tile: &[u8]) -> Carrier {
+    if column >= 64 || rows == 0 || rows > 64 || column + rows > 64 {
+        return Err(format!(
+            "{id}: column {column} with {rows} rows leaves the tile"
+        ));
+    }
+    if tile.len() != KT_TILE_BYTES {
+        return Err(format!("{id}: tile is {} bytes", tile.len()));
+    }
+    let rows_len = rows * 64;
+    let mut input = tile.to_vec();
+    input.extend(kt_key_rows(rows));
+    let mut p = SingleProgram::new(input, KT_TILE_BYTES, KT_TILE_BYTES, true, None);
+    let src_ddr = p.input_addr;
+    let out_ddr = p.output_addr;
+    let (insts, patches) = (&mut p.insts, &mut p.patches);
+    insts.extend([
+        Instruction::movi(45, SRAM_ACT_2A),
+        Instruction::movi(29, SRAM_ACT_1A),
+        Instruction::movi(41, KT_TILE_BYTES as u32),
+        Instruction::movi(42, rows_len as u32),
+        Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)),
+        Instruction::movi(37, u32::from(DEP_DMA_STORE)),
+        Instruction::movi(44, u32::from(DEP_VEC)),
+        Instruction::movi(12, KT_TILE_BYTES as u32),
+        Instruction::movi(13, 1),
+        Instruction::movi(14, 64),
+        Instruction::movi(15, rows as u32),
+        Instruction::movi(23, 64),
+        Instruction::movi(24, rows as u32),
+        Instruction::movi(25, 64),
+        Instruction::movi(28, SRAM_ACT_2A + column as u32),
+    ]);
+    patches.movi(src_ddr, insts.len());
+    insts.push(Instruction::movi(46, src_ddr as u32));
+    patches.movi(src_ddr, insts.len());
+    insts.push(Instruction::movi(
+        43,
+        (src_ddr + KT_TILE_BYTES as u64) as u32,
+    ));
+    patches.movi(out_ddr, insts.len());
+    insts.push(Instruction::movi(47, out_ddr as u32));
+
+    // u0: the tile into ACT2A. Its completion token goes only to the second
+    // load; the second load then signals both the VEC unit and the next load.
+    insts.extend([
+        Instruction::sram_region(0x9, 0, 35, 0, 45, 41),
+        Instruction::movi(54, SRAM_ACT_2A),
+        Instruction::movi(56, KT_TILE_BYTES as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(0, 0, DEP_DMA_ACT_LOAD, DEP_SRAM_REGION | DEP_DMA_ACT_LOAD),
+    ]);
+    patches.dma_load(src_ddr, insts.len());
+    insts.push(Instruction::dma_2d(0, 46, 12, 12, 13, 45, 12, 8, 0));
+
+    // u0: the key rows into ACT1A.
+    insts.extend([
+        Instruction::sram_region(0x9, 0, 35, 0, 29, 42),
+        Instruction::movi(54, SRAM_ACT_1A),
+        Instruction::movi(56, rows_len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_VEC | DEP_DMA_ACT_LOAD,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+        ),
+    ]);
+    patches.dma_load(src_ddr, insts.len());
+    insts.push(Instruction::dma_2d(0, 43, 14, 14, 15, 29, 14, 8, 0));
+
+    // VEC: source region on channel 1 (no unit mask), destination region on
+    // channel 3 for the VEC unit, then the move: W = 64 lanes, H = key rows,
+    // source and destination steps of one 64-byte line.
+    insts.extend([
+        Instruction::sram_region(0x1, 0, 0, 0, 29, 42),
+        Instruction::sram_region(0x3, 0, 44, 0, 45, 41),
+        Instruction::movi(54, SRAM_ACT_1A),
+        Instruction::movi(55, SRAM_ACT_2A),
+        Instruction::movi(56, rows_len as u32),
+        Instruction::movi(57, KT_TILE_BYTES as u32),
+        Instruction::movi_pair(62, 63, 0, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_DMA_STORE | DEP_VEC,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
+        ),
+        Instruction::vec_exec_10([1, 23, 24, 29, 28, 25, 25, 0, 0, 0], op.flag()),
+    ]);
+
+    // u5: the tile back to DDR.
+    insts.extend([
+        Instruction::sram_region(0xe, 0, 37, 0, 45, 41),
+        Instruction::movi(54, SRAM_ACT_2A),
+        Instruction::movi(56, KT_TILE_BYTES as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_DMA_STORE,
+            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_VEC,
+        ),
+    ]);
+    patches.dma_store(out_ddr, insts.len());
+    insts.push(Instruction::dma_2d(5, 45, 12, 12, 13, 47, 12, 0, 8));
+    Ok(p.finish(id))
+}
+
+/// Signed 16-bit scores for the row-max carriers, row-major, 64 lanes per row.
+/// Each row plants its largest value at a lane below `lanes`; every lane at or
+/// past `lanes` holds a larger value, so a reduction that ignores the lane
+/// count shows up. Row 1 repeats its maximum on three lanes, row 2 is all
+/// negative, row 3 has its maximum at lane 0 and row 4 at lane `lanes - 1`.
+pub fn row_max_scores(rows: usize, lanes: usize) -> Vec<i32> {
+    let mut state: u32 = 0x5eed_0038 ^ ((rows as u32) << 8) ^ lanes as u32;
+    let mut next = move |span: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) % span
+    };
+    let mut v = Vec::with_capacity(rows * 64);
+    for h in 0..rows {
+        let peak = 20_000 + 1_000 * h as i32;
+        let at = match h {
+            3 => 0,
+            4 => lanes - 1,
+            _ => (h * 13 + 5) % lanes,
+        };
+        for d in 0..64 {
+            let x = if d >= lanes {
+                32_000 - d as i32
+            } else if d == at
+                || (h == 1 && lanes > 2 && (d == (at + 1) % lanes || d == (at + 2) % lanes))
+            {
+                if h == 2 { -3 } else { peak }
+            } else if h == 2 {
+                -(next(30_000) as i32) - 10
+            } else {
+                next(38_000) as i32 - 19_000
+            };
+            v.push(x);
+        }
+    }
+    v
+}
+
+/// High plane rows, then low plane rows, as the 16-bit row ops lay them out
+/// (the low plane starts `rows` lines after the high plane).
+pub fn split_rows(values: &[i32]) -> Vec<u8> {
+    let rows = values.len() / 64;
+    let mut out = vec![0u8; values.len() * 2];
+    for (i, &v) in values.iter().enumerate() {
+        let hi = (v + 128) >> 8;
+        let lo = v - 256 * hi;
+        out[i] = hi as u8;
+        out[rows * 64 + i] = lo as u8;
+    }
+    out
+}
+
+/// One row-max carrier: host input = the split score rows, then a fill of
+/// the destination (bytes `0x5a ^ i`); output = the destination rows.
+pub fn row_max_program(id: &str, rows: usize, lanes: usize, line2: u8) -> Carrier {
+    if rows == 0 || rows > 64 || lanes == 0 || lanes > 64 {
+        return Err(format!("{id}: {rows} rows, {lanes} lanes"));
+    }
+    let len = rows * 128;
+    let fill: Vec<u8> = (0..len).map(|i| 0x5a ^ (i as u8)).collect();
+    let mut input = split_rows(&row_max_scores(rows, lanes));
+    input.extend(&fill);
+    let mut lut = vec![0u8; 3 * 64];
+    lut[64..128].fill(0x80);
+    lut[128..192].fill(line2);
+    let mut p = SingleProgram::new(input, len, len, true, Some(lut));
+    let src_ddr = p.input_addr;
+    let out_ddr = p.output_addr;
+    let (line, lines) = if len.is_multiple_of(4096) {
+        (4096, len / 4096)
+    } else {
+        (128, rows)
+    };
+    let (insts, patches) = (&mut p.insts, &mut p.patches);
+    insts.extend([
+        Instruction::movi(45, SRAM_ACT_2A),
+        Instruction::movi(29, SRAM_ACT_1A),
+        Instruction::movi(41, len as u32),
+        Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)),
+        Instruction::movi(37, u32::from(DEP_DMA_STORE)),
+        Instruction::movi(44, u32::from(DEP_VEC)),
+        Instruction::movi(12, line as u32),
+        Instruction::movi(13, lines as u32),
+        Instruction::movi(24, rows as u32),
+        Instruction::movi(26, 0x3000),
+        Instruction::movi(27, 0x2000),
+        Instruction::movi(28, ((lanes as u32) << 24) | 0x1_0000),
+    ]);
+    patches.movi(src_ddr, insts.len());
+    insts.push(Instruction::movi(46, src_ddr as u32));
+    patches.movi(src_ddr, insts.len());
+    insts.push(Instruction::movi(43, (src_ddr + len as u64) as u32));
+    patches.movi(out_ddr, insts.len());
+    insts.push(Instruction::movi(47, out_ddr as u32));
+
+    // u0: the score rows into ACT2A, then the destination fill into ACT1A.
+    insts.extend([
+        Instruction::sram_region(0x9, 0, 35, 0, 45, 41),
+        Instruction::movi(54, SRAM_ACT_2A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(0, 0, DEP_DMA_ACT_LOAD, DEP_SRAM_REGION | DEP_DMA_ACT_LOAD),
+    ]);
+    patches.dma_load(src_ddr, insts.len());
+    insts.push(Instruction::dma_2d(0, 46, 12, 12, 13, 45, 12, 8, 0));
+    insts.extend([
+        Instruction::sram_region(0x9, 0, 35, 0, 29, 41),
+        Instruction::movi(54, SRAM_ACT_1A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_VEC | DEP_DMA_ACT_LOAD,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+        ),
+    ]);
+    patches.dma_load(src_ddr, insts.len());
+    insts.push(Instruction::dma_2d(0, 43, 12, 12, 13, 29, 12, 8, 0));
+
+    // VEC: source region on channel 0, destination region on channel 3 for
+    // the VEC unit; header 0x3000 (mode 3, FF48 line 0), W = 1, H = rows,
+    // steps of one line, pad word 0x2000, lane count in bits 31:24 of the
+    // kernel word; planes `rows` lines apart (r63 = rows << 16 | rows).
+    insts.extend([
+        Instruction::sram_region(0x0, 0, 0, 0, 45, 41),
+        Instruction::sram_region(0x3, 0, 44, 0, 29, 41),
+        Instruction::movi(54, SRAM_ACT_2A),
+        Instruction::movi(55, SRAM_ACT_1A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(57, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::movi(63, ((rows as u32) << 16) | rows as u32),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_DMA_STORE | DEP_VEC,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
+        ),
+        Instruction::vec_exec_10(
+            [26, 1, 24, 45, 29, 1, 1, 27, 28, 0],
+            OffloadVecOp::RowMax.flag(),
+        ),
+    ]);
+
+    // u5: the destination rows back to DDR.
+    insts.extend([
+        Instruction::sram_region(0xe, 0, 37, 0, 29, 41),
+        Instruction::movi(54, SRAM_ACT_1A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_DMA_STORE,
+            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_VEC,
+        ),
+    ]);
+    patches.dma_store(out_ddr, insts.len());
+    insts.push(Instruction::dma_2d(5, 29, 12, 12, 13, 47, 12, 0, 8));
+    Ok(p.finish(id))
+}
+
+/// Cases for one operation, canary first.
+pub(super) fn add_offload_vec_cases(op: OffloadVecOp, cases: &mut Vec<CharCase>) {
+    if op == OffloadVecOp::RowMax {
+        for (rows, lanes, line2) in ROW_MAX_VARIANTS {
+            cases.push(
+                CharCase::new(
+                    CharFamily::N7,
+                    format!("v38_h{rows}_k{lanes}_l{line2:02x}"),
+                    CharMode::Single,
+                    &[1],
+                    json!({"operation": "v38", "vec_flag": "0x38", "rows": rows, "lanes": lanes,
+                           "ff48_line2": line2, "header": "0x3000", "pad": "0x2000",
+                           "kernel": format!("{:#010x}", ((lanes as u32) << 24) | 0x1_0000),
+                           "r63": format!("{:#x}", ((rows as u32) << 16) | rows as u32),
+                           "unproven_rule": "VEC flag without a silicon capture; diagnostic readback only"}),
+                    move |id, _| row_max_program(id, rows, lanes, line2),
+                )
+                .without_output(),
+            );
+        }
+        return;
+    }
+    for &(column, rows, pattern) in op.variants() {
+        cases.push(
+            CharCase::new(
+                CharFamily::N7,
+                format!("{}_c{column}_h{rows}_{}", op.label(), pattern.label()),
+                CharMode::Single,
+                &[1],
+                json!({"operation": op.label(), "vec_flag": format!("{:#04x}", op.flag()),
+                       "column": column, "rows": rows, "tile": pattern.label(),
+                       "width": 64, "step_bytes": 64,
+                       "unproven_rule": "VEC flag without a silicon capture; diagnostic readback only"}),
+                move |id, _| kt_program(id, op, column, rows, &pattern.tile()),
+            )
+            .without_output(),
+        );
+    }
+}

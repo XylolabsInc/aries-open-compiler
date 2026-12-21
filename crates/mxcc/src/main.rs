@@ -483,6 +483,10 @@ enum Command {
         /// Generate only the NPU-offload column-max (softmax row max) MaxPool probes.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm"])]
         offload_cmax: bool,
+        /// Generate only the NPU-offload attention VEC characterization carriers for one
+        /// operation (`v10` Kᵀ insert, `v12` Kᵀ new tile, `v38` row max). They carry no expected outputs.
+        #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm", "offload_cmax"])]
+        offload_vec: Option<String>,
         /// Stop after at most this many qualified programs.
         #[arg(long)]
         max_programs: Option<usize>,
@@ -2557,10 +2561,21 @@ fn main() -> Result<()> {
             arch_dma,
             arch_spm,
             offload_cmax,
+            offload_vec,
             max_programs,
         } => {
-            let arch = (arch_mac, arch_dma, arch_spm, offload_cmax);
-            probe_suite_char::run(&out, &family, w4b, w4c, arch, max_programs)?;
+            if let Some(op) = offload_vec {
+                let op = match op.as_str() {
+                    "v10" => mxcc_target::OffloadVecOp::KtInsert,
+                    "v12" => mxcc_target::OffloadVecOp::KtNewTile,
+                    "v38" => mxcc_target::OffloadVecOp::RowMax,
+                    other => bail!("unsupported --offload-vec {other}; expected v10, v12 or v38"),
+                };
+                probe_suite_char::run_offload_vec(&out, op)?;
+            } else {
+                let arch = (arch_mac, arch_dma, arch_spm, offload_cmax);
+                probe_suite_char::run(&out, &family, w4b, w4c, arch, max_programs)?;
+            }
         }
 
         Command::ProbeSuiteW5 { vendor, out } => probe_suite_w5::run(&vendor, &out)?,
