@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cycle replay of the arch-mac and arch-dma characterization programs against their MLA100
+//! Cycle replay of the arch-mac, arch-dma and arch-gap characterization programs against their MLA100
 //! timings (firmware 1.2.8, stock open driver). The programs come from the deterministic
 //! generators in `mxcc-target`, so no capture archive is needed.
 
@@ -40,6 +40,46 @@ const MAC_A16_WARM_US: [(&str, f64); 9] = [
     ("C3_arch_w8a16o16_m31_kt1", 40.0),
     ("C3_arch_w4a16o16_m31_kt1", 40.0),
     ("C3_arch_w2a16o16_m31_kt1", 40.0),
+];
+
+/// Median warm driver window in µs at 16 and 64 loop iterations for the arch-gap resident MAC loops
+/// (aries-arch-mac2 and -o8k, 60 warm calls per point) whose two points both lie above the driver's
+/// completion levels and whose replay is bound by the MAC passes.
+const GAP_MAC_WARM_US: [(&str, f64, f64); 15] = [
+    ("C3_archgap_w8a8o16_m32_kt24_r52z", 48.0, 131.0),
+    ("C3_archgap_w4a8o16_m32_kt24_r52z", 41.5, 111.0),
+    ("C3_archgap_w2a8o16_m32_kt24_r52z", 41.0, 111.0),
+    ("C3_archgap_w8a8o16_m32_kt32_r52z", 56.0, 163.0),
+    ("C3_archgap_w4a8o16_m32_kt32_r52z", 48.0, 136.0),
+    ("C3_archgap_w2a8o16_m32_kt32_r52z", 48.0, 135.0),
+    ("C3_archgap_w8a8o16_m64_kt24_r52z", 57.0, 163.0),
+    ("C3_archgap_w4a8o16_m64_kt24_r52z", 56.0, 162.0),
+    ("C3_archgap_w2a8o16_m64_kt24_r52z", 56.0, 162.0),
+    ("C3_archgap_w8a8o16_m64_kt32_r52z", 68.0, 202.0),
+    ("C3_archgap_w4a8o16_m64_kt32_r52z", 67.0, 200.0),
+    ("C3_archgap_w2a8o16_m64_kt32_r52z", 66.0, 200.0),
+    ("C3_archgap_w8a8o8_m64_kt32_r52z", 65.0, 190.0),
+    ("C3_archgap_w4a8o8_m64_kt32_r52z", 64.0, 188.0),
+    ("C3_archgap_w2a8o8_m64_kt32_r52z", 63.0, 188.0),
+];
+
+/// The same for two K tiles per pass at 32 and 64 rows. On the card each extra tile still adds
+/// time there, while the replay overlaps the MAC passes with the output store of the previous
+/// iteration and so stays at the store-bound slope; the error is pinned.
+const GAP_MAC_STORE_BOUND_US: [(&str, f64, f64); 4] = [
+    ("C3_archgap_w8a8o16_m32_kt4_r52z", 25.0, 52.0),
+    ("C3_archgap_w8a8o16_m64_kt4_r52z", 29.0, 67.0),
+    ("C3_archgap_w4a8o16_m64_kt4_r52z", 29.0, 67.0),
+    ("C3_archgap_w2a8o16_m64_kt4_r52z", 29.0, 67.0),
+];
+
+/// Median warm driver window in µs at 64 and 256 iterations of the u0 load plus u5 store loop
+/// (load into slot 2A) by line size (aries-arch-dma2, 60 warm calls per point).
+const DMA_PAIR_US: [(u32, f64, f64); 4] = [
+    (384, 38.0, 109.0),
+    (512, 40.0, 115.0),
+    (640, 39.0, 114.0),
+    (768, 40.5, 119.0),
 ];
 
 /// Driver window beyond the replayed HALT for these single-core loops, fitted with the arch
@@ -120,15 +160,12 @@ fn arch_calibration_matches_measured_mac_loop_slopes() {
             100.0 * (old - measured) / measured,
             100.0 * error
         );
-        // W2 at 16 rows runs as slowly as W4 on the card; the affine MAC cost cannot express
-        // that floor, so this one shape keeps a larger, pinned error.
-        if id == "C3_arch_w2a8o16_m16_kt16" {
-            assert!((-0.30..-0.20).contains(&error), "{id}: {error}");
-        } else {
-            worst = worst.max(error.abs());
-        }
+        // W2 at 16 rows runs as slowly as W4 on the card; the activation-side tile floor
+        // (`mac.L.floor*.A8`) carries that limit. W2 at 2 rows sits where the floor meets the
+        // weight cost and is the largest error (+7.7 %; +3.7 % against the 18:48 re-run).
+        worst = worst.max(error.abs());
     }
-    assert!(worst < 0.06, "largest arch-mac slope error {worst}");
+    assert!(worst < 0.08, "largest arch-mac slope error {worst}");
     for (id, n64) in MAC_A16_WARM_US {
         let c = case(&cases, id);
         let predicted = warm_halt(c, 64, &arch) as f64 / 1250.0 + COMPLETION_OFFSET_US;
@@ -139,6 +176,74 @@ fn arch_calibration_matches_measured_mac_loop_slopes() {
         );
         assert!(error.abs() < 0.08, "{id}: {error}");
     }
+}
+
+#[test]
+fn arch_calibration_matches_the_arch_gap_mac_loops() {
+    let mut cases = mxcc_target::generate_arch_gap_probe_suite(mxcc_target::ArchGap::Mac);
+    cases.extend(mxcc_target::generate_arch_gap_probe_suite(
+        mxcc_target::ArchGap::O8,
+    ));
+    let (fit, arch) = (calibration(FIT), calibration(ARCH));
+    let mut worst: f64 = 0.0;
+    for (id, n16, n64) in GAP_MAC_WARM_US {
+        let measured = (n64 - n16) / 48.0;
+        let c = case(&cases, id);
+        let (old, new) = (slope_us(c, &fit), slope_us(c, &arch));
+        let error = (new - measured) / measured;
+        println!(
+            "{id}: measured {measured:.4} us/iteration, fit {old:.4} ({:+.1} %), arch {new:.4} ({:+.1} %)",
+            100.0 * (old - measured) / measured,
+            100.0 * error
+        );
+        worst = worst.max(error.abs());
+    }
+    assert!(worst < 0.09, "largest arch-gap slope error {worst}");
+    for (id, n16, n64) in GAP_MAC_STORE_BOUND_US {
+        let measured = (n64 - n16) / 48.0;
+        let error = (slope_us(case(&cases, id), &arch) - measured) / measured;
+        println!(
+            "{id}: measured {measured:.4} us/iteration, arch {:+.1} %",
+            100.0 * error
+        );
+        assert!((-0.22..-0.10).contains(&error), "{id}: {error}");
+    }
+}
+
+#[test]
+fn wide_u0_u5_lines_serialize_with_the_arch_calibration() {
+    let mut cases = mxcc_target::generate_arch_gap_probe_suite(mxcc_target::ArchGap::Dma);
+    cases.extend(mxcc_target::generate_arch_dma_probe_suite());
+    let (fit, arch) = (calibration(FIT), calibration(ARCH));
+    for (line, n64, n256) in DMA_PAIR_US {
+        let c = case(&cases, &format!("C6_arch_u0_u5_b{line}_slot2a"));
+        let measured = (n256 - n64) / 192.0;
+        let slope = |cal: &Calibration| {
+            (warm_halt(c, 256, cal) - warm_halt(c, 64, cal)) as f64 / 192.0 / 1250.0
+        };
+        let (old, new) = (slope(&fit), slope(&arch));
+        let error = (new - measured) / measured;
+        println!(
+            "{line} B: measured {measured:.4} us/iteration, fit {old:.4} ({:+.1} %), arch {new:.4} ({:+.1} %)",
+            100.0 * (old - measured) / measured,
+            100.0 * error
+        );
+        // The default calibration overlaps the two transfers at every line size.
+        assert!(
+            (-0.47..-0.38).contains(&((old - measured) / measured)),
+            "{line} B fit"
+        );
+        assert!(error.abs() < 0.12, "{line} B: {error}");
+    }
+    // 256 B lines overlapped on the card and still overlap; 1 KiB lines did not.
+    let pair = |line: u32| case(&cases, &format!("C6_arch_u0_u5_b{line}_slot2a"));
+    assert_eq!(
+        warm_halt(pair(256), 64, &fit),
+        warm_halt(pair(256), 64, &arch)
+    );
+    let kib = warm_halt(pair(1024), 64, &arch) as f64 / 1250.0 + COMPLETION_OFFSET_US;
+    println!("1024 B: measured 40-41 us at 64 iterations, arch {kib:.1}");
+    assert!((38.0..44.0).contains(&kib), "1024 B: {kib}");
 }
 
 #[test]

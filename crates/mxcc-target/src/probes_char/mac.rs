@@ -831,6 +831,24 @@ pub(super) fn add_arch_gap_o8_cases(cases: &mut Vec<CharCase>) {
     }
 }
 
+/// Arch-gap MAC loops at M = 8 and 4 with 2 and 8 K tiles per pass, A8/O16, W8/W4/W2, r52 = 0 on
+/// the replayed passes. Their replay geometries are `ARCH_GAP_NEW_GEOMETRIES`, without clean
+/// silicon precedent; the arch-mac (16, 16) programs come first as byte-identical anchors.
+pub(super) fn add_arch_gap_mac_new_cases(cases: &mut Vec<CharCase>) {
+    for w in [8, 4, 2] {
+        add_arch_case(cases, Widths { w, a: 8, o: 16 }, 16, 16);
+    }
+    for rows in [8, 4] {
+        for k in [4, 16] {
+            for w in [8, 4, 2] {
+                add_arch_gap_case(cases, Widths { w, a: 8, o: 16 }, rows, k);
+                let case = cases.last_mut().expect("case");
+                case.params["rule5b_precedent"] = json!("none");
+            }
+        }
+    }
+}
+
 fn add_arch_gap_case(cases: &mut Vec<CharCase>, widths: Widths, rows: usize, k: usize) {
     let mode = CharMode::Single;
     cases.push(CharCase::new(

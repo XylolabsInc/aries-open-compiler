@@ -483,6 +483,12 @@ fn extra(name: &str) -> Option<Spec> {
     let parts: Vec<_> = name.split('.').collect();
     match parts.as_slice() {
         ["clock", "mhz"] => Some(CLOCK),
+        ["dma", "pair", "serial_line"] => Some(Spec {
+            unit: "B",
+            range: [0.0, 1_048_576.0],
+        }),
+        ["mac", "L", "floor", "A8" | "A16"] => Some(slope("cycle/tile")),
+        ["mac", "L", "floor_row", "A8" | "A16"] => Some(slope("cycle/row/tile")),
         ["Q" | "A", unit] if UNITS.iter().any(|u| u.to_string() == *unit) => Some(COUNT),
         ["fit", "scalar", "add" | "loop" | "stall"] => Some(DELAY),
         ["completion", "period_ns" | "phase_ns" | "threshold_ns"]

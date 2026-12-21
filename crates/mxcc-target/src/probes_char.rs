@@ -46,16 +46,32 @@ pub enum ArchGap {
     Mac,
     /// One O8 shape (M = 64, 16 K tiles per pass) at W8/W4/W2.
     O8,
+    /// Resident MAC loops at M = 4 and 8 with 2 and 8 K tiles per pass. Their four replay
+    /// geometries (`ARCH_GAP_NEW_GEOMETRIES`) ran clean on the card once (aries-arch-mac2n,
+    /// 2026-12-21) but are not in the rule 5b clean list yet, so the VM still refuses them.
+    MacNew,
 }
 
+/// Replay geometries of `ArchGap::MacNew`, in canary order: M = 8 differs from a clean geometry
+/// in K only, M = 4 in K and in r53/r56 (512 with r52 = 0). Until the census adds them, the
+/// suite is a library generator only; `mxcc probe-suite-char` does not offer it.
+pub const ARCH_GAP_NEW_GEOMETRIES: [[u32; 8]; 4] = [
+    [19, 8, 256, 0, 1024, 1024, 512, 512],
+    [19, 8, 1024, 0, 1024, 1024, 512, 512],
+    [19, 4, 256, 0, 512, 512, 256, 256],
+    [19, 4, 1024, 0, 512, 512, 256, 256],
+];
+
 /// Arch-gap suites. Every case is EXACT or a MOVI/ALU_IMM-immediate twin of programs that ran on
-/// silicon, and every replayed MAC geometry is in the rule 5b clean list.
+/// silicon. Every replayed MAC geometry is in the rule 5b clean list, except the four of
+/// `ArchGap::MacNew`.
 pub fn generate_arch_gap_probe_suite(gap: ArchGap) -> Vec<CharCase> {
     let mut cases = Vec::new();
     match gap {
         ArchGap::Dma => timing::add_arch_gap_dma_cases(&mut cases),
         ArchGap::Mac => mac::add_arch_gap_mac_cases(&mut cases),
         ArchGap::O8 => mac::add_arch_gap_o8_cases(&mut cases),
+        ArchGap::MacNew => mac::add_arch_gap_mac_new_cases(&mut cases),
     }
     cases
 }

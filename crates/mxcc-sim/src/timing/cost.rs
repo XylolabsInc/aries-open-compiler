@@ -251,7 +251,13 @@ pub(crate) fn cost(
                     &format!(".W{w}.A{a}.O{o}"),
                     &terms,
                 )?;
+                let floor = if x == "L" {
+                    tile_floor(cal, &format!(".W{w}.A{a}.O{o}"), a, rows, tiles)?
+                } else {
+                    0.0
+                };
                 Ok(base
+                    + floor
                     + if first {
                         cal.get(&format!("mac.{x}.reset"))?
                     } else {
@@ -329,6 +335,30 @@ pub(crate) fn cost(
         }
     }
     Ok(demand)
+}
+
+/// Extra latency when the activation side limits a MAC pass. Each K tile after the first costs
+/// at least `mac.L.floor.A{a}` + `mac.L.floor_row.A{a}` x rows cycles, whatever the weight width;
+/// the affine `kt` term already charges the weight side. The floor was measured on GEMM passes of
+/// 4 to 64 rows, so larger row counts (and convolution pixel counts) use the 64-row value.
+/// Calibrations without both terms keep the plain affine cost.
+/// Largest row count the activation-side floor was measured at.
+const FLOOR_MAX_ROWS: u64 = 64;
+
+fn tile_floor(
+    cal: &Calibration,
+    group: &str,
+    a: u32,
+    rows: u64,
+    tiles: u64,
+) -> Result<f64, TimingError> {
+    let (fixed, per_row) = (format!("mac.L.floor.A{a}"), format!("mac.L.floor_row.A{a}"));
+    if tiles < 2 || !cal.contains(&fixed) || !cal.contains(&per_row) {
+        return Ok(0.0);
+    }
+    let floor = cal.get(&fixed)? + cal.get(&per_row)? * rows.min(FLOOR_MAX_ROWS) as f64;
+    let weight = cal.get(&format!("mac.L.kt{group}"))?;
+    Ok((floor - weight).max(0.0) * (tiles - 1) as f64)
 }
 
 fn affine(
