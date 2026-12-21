@@ -17,14 +17,17 @@ use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     CompileGemma4MmOptions, CompileLlmOptions, CompileOnnxPackOptions, Gemma4AudioConfig,
     Gemma4SafetensorsDir, Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource,
-    LlamaConfig, LlamaWeightSource, O16Headroom, SafetensorsDir, SyntheticLlamaModel,
-    calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot, check_accuracy_multi,
+    LlamaConfig, LlamaWeightSource, O16Headroom, Raon1NanoSafetensorsDir, Raon1NanoWeightSource,
+    SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
+    calibrate_llama_smooth_fp32_chunks_rot, calibrate_raon_fp32_chunks_rot, check_accuracy_multi,
     compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
-    compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack, eval_gemma4_mxqpack_chunks,
-    eval_llm_mxqpack_chunks, eval_onnx_pack_bytes, export_gemma4_layer0_probes,
+    compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
+    compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
+    eval_onnx_pack_bytes, eval_raon_mxqpack_chunks, export_gemma4_layer0_probes,
     export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
     forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
-    forward_gemma4_vision_fp32, is_gemma4_config_json, load_calibration_samples_multi,
+    forward_gemma4_vision_fp32, is_gemma4_config_json, is_raon1_nano_config_json,
+    load_calibration_samples_multi,
     load_sim_plan, parse_a16_proj_spec, parse_bits_map, parse_layer_spec, parse_proj_spec,
     runtime_order, simulate_outputs_multi, verify_llama_mxqpack,
 };
@@ -2567,6 +2570,56 @@ fn main() -> Result<()> {
                         None
                     };
                     (bytes, sum, vrep, l0)
+                } else if is_raon1_nano_config_json(&dir.join("config.json")) {
+                    let src = Raon1NanoSafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.validate_bits_map(n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_raon_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) =
+                        compile_raon_to_mxqpack_calibrated(&src, &opts, calib_data.as_ref())?;
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 7, 19, 43]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        let er = eval_raon_mxqpack_chunks(&src, &bytes, &[check_slice])?;
+                        Some(mxcc_emit::LlmVerifyReport {
+                            tokens_checked: er.tokens_checked,
+                            mean_logit_cosine: er.mean_logit_cosine,
+                            min_logit_cosine: er.min_logit_cosine,
+                            mean_kl_div: er.mean_kl_div,
+                            top1_matches: er.top1_matches,
+                            rmse: er.rmse,
+                        })
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, None)
                 } else {
                     let src = SafetensorsDir::open(&dir)?;
                     let pack_uses_a16 = src.config().emits_any_a16(&opts);
@@ -2735,6 +2788,11 @@ fn main() -> Result<()> {
                 let src = Gemma4SafetensorsDir::open(&dir)?;
                 let mname = src.config().model_name.clone();
                 let r = eval_gemma4_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+                (mname, r)
+            } else if is_raon1_nano_config_json(&dir.join("config.json")) {
+                let src = Raon1NanoSafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_raon_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
                 (mname, r)
             } else {
                 let src = SafetensorsDir::open(&dir)?;

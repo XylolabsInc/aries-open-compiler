@@ -7,6 +7,7 @@ pub mod gemma4;
 pub mod gemma4_mm;
 pub mod llm;
 pub mod onnx_pack;
+pub mod raon;
 pub mod sim;
 pub mod yolo;
 
@@ -52,6 +53,11 @@ pub use onnx_pack::{
     CompileOnnxPackOptions, CompileOnnxPackSummary, ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION,
     OnnxPackOp, OnnxPackOpKind, OnnxPackPlan, compile_onnx_file_to_mxqpack,
     compile_onnx_to_mxqpack, eval_onnx_pack_bytes,
+};
+pub use raon::{
+    Raon1NanoConfig, Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SyntheticRaon1NanoModel,
+    calibrate_raon_fp32_chunks_rot, compile_raon_to_mxqpack_calibrated, eval_raon_mxqpack_chunks,
+    forward_raon_fp32_chunks, is_raon1_nano_config_json,
 };
 pub use sim::{
     load_sim_plan, runtime_order, simulate_mxq, simulate_outputs, simulate_outputs_multi,

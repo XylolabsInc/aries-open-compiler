@@ -194,6 +194,7 @@ pub enum ArchFamily {
     DinoV2,
     Classifier,
     OnnxGraph,
+    Raon1Nano,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

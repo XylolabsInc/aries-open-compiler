@@ -83,6 +83,8 @@ pub fn detect_arch_family(cfg: &Value) -> ArchFamily {
         ArchFamily::Llama3
     } else if combined.contains("gemma") {
         ArchFamily::Gemma4
+    } else if combined.contains("raon1_nano") || combined.contains("raon1nano") {
+        ArchFamily::Raon1Nano
     } else if combined.contains("mistral") {
         ArchFamily::Mistral
     } else if combined.contains("whisper") {
