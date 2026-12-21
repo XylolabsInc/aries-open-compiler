@@ -3885,9 +3885,9 @@ pub fn inspect_probe_scoreboard(
                 let cfg8 = r[r_k];
                 let kw = ((cfg8 >> 24) & 0xff) + 1;
                 let kh = ((cfg8 >> 16) & 0xff) + 1;
-                // Flag 0x38 reduces each row across lanes: its kernel word
-                // carries a lane count (1..=64) instead of a spatial window,
-                // so the window guard does not apply to it.
+                // Flag 0x38 reduces each row across lanes: the top byte of its
+                // kernel word is a lane count (1..=64), not a window width, so
+                // only the height half of the guard applies to it.
                 let lane_reduce = lo & 0xff == 0x38;
                 if lane_reduce && !(1..=64).contains(&(cfg8 >> 24)) {
                     return Err(format!(
@@ -3895,7 +3895,7 @@ pub fn inspect_probe_scoreboard(
                         cfg8 >> 24
                     ));
                 }
-                if !lane_reduce && (w_in < kw || h_in < kh) {
+                if (!lane_reduce && w_in < kw) || h_in < kh {
                     return Err(format!(
                         "VEC_EXEC at w{pc} kernel underflow: W_in={w_in} < KW={kw} or H_in={h_in} < KH={kh}"
                     ));

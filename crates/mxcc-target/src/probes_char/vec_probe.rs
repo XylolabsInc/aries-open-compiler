@@ -328,6 +328,22 @@ pub(super) fn add_offload_cmax_cases(cases: &mut Vec<CharCase>) {
     }
 }
 
+/// The N7 MaxPool negative-ties program (8 x 8, ran clean in W3b2).
+pub(super) fn n7_negative_ties_program(id: &str) -> Carrier {
+    let input = (0..8 * 8 * 64)
+        .map(|i| {
+            let lane = i % 64;
+            let row = i / (8 * 64);
+            if row % 3 == 1 {
+                0x80
+            } else {
+                (-(lane as i8) - 1) as u8
+            }
+        })
+        .collect();
+    vec_program(id, Kernel::Max, 8, 8, 1, input, None, false)
+}
+
 pub(super) fn add_numerics_cases(cases: &mut Vec<CharCase>) {
     let kernel = Kernel::Max;
     cases.push(CharCase::new(
@@ -337,20 +353,7 @@ pub(super) fn add_numerics_cases(cases: &mut Vec<CharCase>) {
         &[1],
         json!({"operation": kernel.label(), "width": 8, "height": 8, "kernel": [1, 3],
                "stride": [1, 2], "stimulus": "equal negative maxima and signed extremes"}),
-        move |id, _| {
-            let input = (0..8 * 8 * 64)
-                .map(|i| {
-                    let lane = i % 64;
-                    let row = i / (8 * 64);
-                    if row % 3 == 1 {
-                        0x80
-                    } else {
-                        (-(lane as i8) - 1) as u8
-                    }
-                })
-                .collect();
-            vec_program(id, kernel, 8, 8, 1, input, None, false)
-        },
+        move |id, _| n7_negative_ties_program(id),
     ));
     for (mult, shift) in [(1, 1), (1, 2), (3, 3), (32768, 17), (65535, 18)] {
         cases.push(CharCase::new(

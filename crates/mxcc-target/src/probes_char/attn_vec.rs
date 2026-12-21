@@ -71,11 +71,12 @@ impl OffloadVecOp {
     }
 
     /// (column, key rows, tile pattern) per program. The first entry is the
-    /// window's canary: one key row at column 0.
+    /// window's canary: one key row at column 36 for the insert, column 0 for
+    /// a new tile.
     pub fn variants(self) -> &'static [(usize, usize, TilePattern)] {
         match self {
             Self::KtInsert => &[
-                (0, 1, TilePattern::Counter),
+                (36, 1, TilePattern::Counter),
                 (1, 1, TilePattern::Counter),
                 (31, 1, TilePattern::Counter),
                 (63, 1, TilePattern::Counter),
@@ -93,15 +94,14 @@ impl OffloadVecOp {
     }
 }
 
-/// Row-max carriers: (rows, lanes reduced, FF48 line 2 fill). The first entry
-/// is the canary: one row over all 64 lanes.
-pub const ROW_MAX_VARIANTS: [(usize, usize, u8); 7] = [
-    (1, 64, 0x00),
-    (1, 37, 0x00),
-    (1, 1, 0x00),
-    (7, 64, 0x00),
+/// Row-max carriers: (rows, lanes reduced, FF48 line 2 fill), all at seven
+/// rows. The first entry is the canary: 37 lanes, kernel word 0x25010000,
+/// r63 = 0x70007.
+pub const ROW_MAX_VARIANTS: [(usize, usize, u8); 5] = [
     (7, 37, 0x00),
+    (7, 64, 0x00),
     (7, 17, 0x00),
+    (7, 1, 0x00),
     (7, 64, 0x80),
 ];
 
@@ -483,11 +483,11 @@ pub fn sfu_rows_operands(rows: usize) -> (Vec<i32>, Vec<i32>) {
     let mut y = Vec::with_capacity(rows * 64);
     for h in 0..rows {
         let row_max = 1_000 * (h as i32 + 1);
-        for d in 0..64 {
+        for d in 0..64i32 {
             x.push(match h % 3 {
-                0 => (d as i32 - 32) * 500,
+                0 => (d - 32) * 500,
                 1 => next(),
-                _ => row_max - (d as i32) * 37,
+                _ => row_max - d * 37,
             });
             y.push(if h % 3 == 1 { next() } else { row_max });
         }
@@ -595,8 +595,117 @@ pub fn sfu_rows_program(id: &str, op: OffloadVecOp, rows: usize, record: &str) -
     Ok(p.finish(id))
 }
 
+/// Static operand check for the carriers: every address operand of the
+/// operation's VEC or SFU word lies inside an SRAM_08 region registered
+/// before it, and is 64-byte aligned, except the byte-addressed destination
+/// of the Kᵀ moves (flags 0x10 and 0x12). Registers are tracked through MOVI
+/// and MOVI_PAIR in program order, which covers these straight-line programs.
+pub fn check_exec_operands(mxq: &mxcc_container::MxqFile, flag: u8) -> Result<(), String> {
+    let blob = mxq.bundles[0]
+        .blobs
+        .iter()
+        .find(|b| b.kind == mxcc_container::BlobKind::Instructions)
+        .ok_or("missing instruction stream")?;
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    let mut regions: Vec<(u32, u32)> = Vec::new();
+    let mut checked = 0;
+    // The operation's unit: SFU for the two-plane flags, VEC otherwise (the
+    // engine init also issues an SFU word with flag 0x10, which is not ours).
+    let unit = if matches!(flag, 0xe0 | 0xe8) {
+        0x18..=0x1b
+    } else {
+        0x14..=0x17
+    };
+    for w in blob.data.as_chunks::<8>().0 {
+        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+        match hi >> 24 {
+            0x20 => r[(hi & 0x3f) as usize] = lo,
+            0x24 => {
+                r[((hi >> 6) & 0x3f) as usize] = lo >> 16;
+                r[(hi & 0x3f) as usize] = lo & 0xffff;
+            }
+            0x08 => {
+                let addr = r[(((hi & 0xf) << 4) | (lo >> 28)) as usize];
+                let len = r[((lo >> 22) & 0x3f) as usize];
+                regions.push((addr, len));
+            }
+            op if unit.contains(&op) && lo & 0xff == u32::from(flag) => {
+                let word = (u64::from(hi) << 32) | u64::from(lo);
+                let reg = |i: u32| r[((word >> (53 - 5 * i)) & 0x1f) as usize];
+                let sfu = op >= 0x18;
+                let mut operands = vec![
+                    ("source", reg(3), true),
+                    ("destination", reg(4), !matches!(flag, 0x10 | 0x12)),
+                ];
+                if sfu {
+                    operands.push(("y", reg(7), true));
+                }
+                for (name, addr, aligned) in operands {
+                    if !regions
+                        .iter()
+                        .any(|&(base, len)| addr >= base && addr < base.wrapping_add(len))
+                    {
+                        return Err(format!(
+                            "flag {flag:#04x}: {name} {addr:#x} outside every SRAM_08 region"
+                        ));
+                    }
+                    if aligned && addr % 64 != 0 {
+                        return Err(format!(
+                            "flag {flag:#04x}: {name} {addr:#x} not 64-byte aligned"
+                        ));
+                    }
+                }
+                checked += 1;
+            }
+            _ => {}
+        }
+    }
+    if checked != 1 {
+        return Err(format!("flag {flag:#04x}: {checked} words with the flag"));
+    }
+    Ok(())
+}
+
+/// The clean W3b2 N7 MaxPool program with its VEC source region registered
+/// on channel 1 instead of channel 0, the channel the Kᵀ moves use. It runs
+/// before a Kᵀ canary so a fault on the new channel alone is told apart from
+/// a fault on the new flag; its expected output is the N7 one.
+pub fn n7_source_channel1(id: &str) -> Carrier {
+    let (mut mxq, input) = super::vec_probe::n7_negative_ties_program(id)?;
+    let from = Instruction::sram_region(0x0, 0, 0, 0, 45, 41);
+    let to = Instruction::sram_region(0x1, 0, 0, 0, 45, 41);
+    let blob = mxq.bundles[0]
+        .blobs
+        .iter_mut()
+        .find(|b| b.kind == mxcc_container::BlobKind::Instructions)
+        .ok_or("missing instruction stream")?;
+    let (from_bytes, to_bytes) = (from.to_le_bytes(), to.to_le_bytes());
+    let sites: Vec<usize> = (0..blob.data.len() / 8)
+        .filter(|&i| blob.data[8 * i..8 * i + 8] == from_bytes)
+        .collect();
+    if sites.len() != 1 {
+        return Err(format!("{id}: {} channel-0 source regions", sites.len()));
+    }
+    blob.data[8 * sites[0]..8 * sites[0] + 8].copy_from_slice(&to_bytes);
+    blob.recompute_checksum();
+    Ok((mxq, input))
+}
+
 /// Cases for one operation, canary first.
 pub(super) fn add_offload_vec_cases(op: OffloadVecOp, cases: &mut Vec<CharCase>) {
+    if matches!(op, OffloadVecOp::KtInsert | OffloadVecOp::KtNewTile) {
+        cases.push(CharCase::new(
+            CharFamily::N7,
+            format!("{}_ch1_maxpool", op.label()),
+            CharMode::Single,
+            &[1],
+            json!({"operation": "maxpool", "role": "channel canary",
+                   "change": "N7 maxpool with its VEC source region on SRAM_08 channel 1"}),
+            |id, _| n7_source_channel1(id),
+        ));
+    }
     if matches!(op, OffloadVecOp::E0Rows | OffloadVecOp::E8Rows) {
         for (rows, record) in SFU_ROWS_VARIANTS {
             cases.push(

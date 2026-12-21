@@ -241,10 +241,12 @@ fn write_suite(
     Ok(counts)
 }
 
-/// Static checks only. These programs exercise VEC flags that AriesVm does not
-/// model, so they carry no expected output and no latency estimate; the first
-/// silicon window measures them.
-fn characterize(cases: Vec<CharCase>) -> Result<Vec<Artifact>> {
+/// Characterization carriers. Diagnostic programs (an operation AriesVm does
+/// not model) get static checks and the operand check, and carry no expected
+/// output or latency estimate; the first silicon window measures them. A
+/// program inside the VM model (the channel canary) gets its VM output as the
+/// expected file.
+fn characterize(cases: Vec<CharCase>, op: OffloadVecOp) -> Result<Vec<Artifact>> {
     let mut artifacts = Vec::new();
     for case in cases {
         for &count in case.loop_counts {
@@ -254,20 +256,27 @@ fn characterize(cases: Vec<CharCase>) -> Result<Vec<Artifact>> {
                 .with_context(|| format!("decoding {}", probe.id))?;
             validate_char_probe(&parsed, Some(case.family))
                 .map_err(|e| anyhow!("{}: {e}", probe.id))?;
-            ensure!(
-                !probe.check_output && probe.params.get("unproven_rule").is_some(),
-                "{}: a characterization carrier must be diagnostic without expected output",
-                probe.id
-            );
+            let expected = if probe.check_output {
+                Some(simulate(&probe, case.mode)?.0)
+            } else {
+                ensure!(
+                    probe.params.get("unproven_rule").is_some(),
+                    "{}: a diagnostic carrier must name its unproven rule",
+                    probe.id
+                );
+                mxcc_target::check_exec_operands(&parsed, op.flag())
+                    .map_err(|e| anyhow!("{}: {e}", probe.id))?;
+                None
+            };
             let id = probe.id;
             let entry = CharManifestEntry {
                 mxq: format!("{id}.mxq"),
                 input: format!("{id}.in.bin"),
-                expected: None,
+                expected: expected.as_ref().map(|_| format!("{id}.exp.bin")),
                 id,
                 suite: case.family,
                 mode: case.mode,
-                diagnostic: true,
+                diagnostic: expected.is_none(),
                 warm_iters: 30,
                 timeout_ms: 500,
                 stream_bytes: probe.stream_bytes,
@@ -279,7 +288,7 @@ fn characterize(cases: Vec<CharCase>) -> Result<Vec<Artifact>> {
                 entry,
                 mxq,
                 input: probe.raw_input,
-                expected: None,
+                expected,
                 alternatives: Vec::new(),
             });
         }
@@ -288,7 +297,7 @@ fn characterize(cases: Vec<CharCase>) -> Result<Vec<Artifact>> {
 }
 
 pub(crate) fn run_offload_vec(out: &Path, op: OffloadVecOp) -> Result<()> {
-    let artifacts = characterize(generate_offload_vec_probe_suite(op))?;
+    let artifacts = characterize(generate_offload_vec_probe_suite(op), op)?;
     let total = artifacts.len();
     write_suite(out, artifacts, &[])?;
     println!("{total} characterization programs in {}", out.display());
@@ -441,7 +450,27 @@ mod tests {
             OffloadVecOp::E0Rows,
             OffloadVecOp::E8Rows,
         ] {
-            let artifacts = characterize(generate_offload_vec_probe_suite(op)).unwrap();
+            let all = characterize(generate_offload_vec_probe_suite(op), op).unwrap();
+            // The Kᵀ windows start with the channel canary: N7 with its source
+            // region on channel 1, expected output equal to N7's.
+            let artifacts: Vec<&Artifact> =
+                if matches!(op, OffloadVecOp::KtInsert | OffloadVecOp::KtNewTile) {
+                    let canary = &all[0];
+                    let n7 = generate_char_probe_suite(&[CharFamily::N7])
+                        .into_iter()
+                        .filter_map(|c| c.build(1).ok())
+                        .find(|p| p.id == "N7_maxpool_negative_ties_n1")
+                        .unwrap();
+                    let n7_out = simulate(&n7, CharMode::Single).unwrap().0;
+                    assert_eq!(canary.expected.as_deref(), Some(n7_out.as_slice()));
+                    let (a, b) = (movi_shape(&canary.mxq), movi_shape(&n7.mxq.to_bytes()));
+                    assert_eq!(a.len(), b.len());
+                    let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                    assert_eq!(differ, 1, "channel canary differs from N7 in one word");
+                    all[1..].iter().collect()
+                } else {
+                    all.iter().collect()
+                };
             let expected_len = match op {
                 OffloadVecOp::RowMax => mxcc_target::ROW_MAX_VARIANTS.len(),
                 OffloadVecOp::E0Rows | OffloadVecOp::E8Rows => mxcc_target::SFU_ROWS_VARIANTS.len(),
@@ -449,7 +478,7 @@ mod tests {
             };
             assert_eq!(artifacts.len(), expected_len);
             let shape = movi_shape(&artifacts[0].mxq);
-            for artifact in &artifacts {
+            for artifact in artifacts.iter().copied() {
                 assert_eq!(movi_shape(&artifact.mxq), shape, "{}", artifact.entry.id);
                 assert!(artifact.expected.is_none() && artifact.entry.diagnostic);
                 // The engine init primes VEC (flag 0x00) and SFU (flag 0x10);
@@ -464,8 +493,8 @@ mod tests {
                     .collect();
                 assert_eq!(flags, vec![u32::from(op.flag())], "{}", artifact.entry.id);
             }
-            let ids: BTreeSet<_> = artifacts.iter().map(|a| &a.entry.id).collect();
-            assert_eq!(ids.len(), artifacts.len());
+            let ids: BTreeSet<_> = all.iter().map(|a| &a.entry.id).collect();
+            assert_eq!(ids.len(), all.len());
         }
     }
 
