@@ -29,7 +29,8 @@ use mxcc_ext::{
 };
 use mxcc_quant::{
     ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, WeightQuantMethod,
-    quantize_gptq_from_activations, quantize_per_channel_minmax, quantize_per_channel_mse,
+    quantize_gptq_from_activations_with_w4_options, quantize_per_channel_minmax,
+    quantize_per_channel_mse,
 };
 use mxcc_sim::validate_container;
 use mxcc_target::{AriesGemmSpec, CoreMode, ProbeManifestEntry, compile_aries_gemm};
@@ -2360,33 +2361,30 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
                 actorder,
                 block_size,
             } => {
-                if let Some(raw_xs) = calib_acts
-                    && !raw_xs.is_empty()
-                    && raw_xs[0].len() == ic
+                let raw_xs = calib_acts
+                    .filter(|xs| xs.first().is_some_and(|row| row.len() == ic))
+                    .unwrap_or_default();
+                let eff_xs: Vec<Vec<f32>> = if let Some(sv) = smooth_vec
+                    && sv.len() == ic
                 {
-                    let eff_xs: Vec<Vec<f32>> = if let Some(sv) = smooth_vec
-                        && sv.len() == ic
-                    {
-                        raw_xs
-                            .iter()
-                            .map(|row| row.iter().zip(sv.iter()).map(|(&xv, &s)| xv / s).collect())
-                            .collect()
-                    } else {
-                        raw_xs.to_vec()
-                    };
-                    quantize_gptq_from_activations(
-                        &w_f32,
-                        oc,
-                        ic,
-                        &eff_xs,
-                        bits,
-                        damp_percent,
-                        actorder,
-                        block_size,
-                    )
+                    raw_xs
+                        .iter()
+                        .map(|row| row.iter().zip(sv.iter()).map(|(&xv, &s)| xv / s).collect())
+                        .collect()
                 } else {
-                    quantize_per_channel_mse(&w_f32, oc, ic, bits)
-                }
+                    raw_xs.to_vec()
+                };
+                quantize_gptq_from_activations_with_w4_options(
+                    &w_f32,
+                    oc,
+                    ic,
+                    &eff_xs,
+                    bits,
+                    damp_percent,
+                    actorder,
+                    block_size,
+                    opts.w4_gptq_options(ic, raw_xs.len()),
+                )
             }
             _ => quantize_per_channel_mse(&w_f32, oc, ic, bits),
         };

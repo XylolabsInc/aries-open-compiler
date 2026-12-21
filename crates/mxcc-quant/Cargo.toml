@@ -10,6 +10,7 @@ description = "Per-channel INT8/INT4 quantizers (MinMax, MSE, SmoothQuant, GPTQ)
 
 [dependencies]
 mxcc-ir.workspace = true
+faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "linalg"] }
 rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true

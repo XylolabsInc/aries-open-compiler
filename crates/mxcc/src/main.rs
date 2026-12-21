@@ -440,9 +440,12 @@ enum Command {
         /// Promote selected projections to 16-bit output activations (`none`, `all`, `sensitive`, or CSV roles).
         #[arg(long)]
         o16_projs: Option<String>,
-        /// Weight quantization method: mse, minmax, smoothquant, or gptq (chunked activation Hessian).
+        /// Weight quantization method: mse, minmax, smoothquant, or gptq (activation Hessian).
         #[arg(long, default_value = "mse")]
         weights: String,
+        /// Let W4 GPTQ emit code -8. Requires --weights gptq. Experimental on MLA100 silicon.
+        #[arg(long)]
+        w4_full_range: bool,
         /// Core dispatch mode: single, global4 (1-doorbell 4-core), or global8 (2-doorbell 8-core).
         #[arg(long, default_value = "single")]
         core_mode: String,
@@ -2307,6 +2310,7 @@ fn main() -> Result<()> {
             a16_projs,
             o16_projs,
             weights,
+            w4_full_range,
             core_mode,
             mixed_w8_layers,
             mixed_w8_projs,
@@ -2397,6 +2401,9 @@ fn main() -> Result<()> {
                 usize::MAX
             };
             let weight_method = parse_weight_method(&weights)?;
+            if w4_full_range && !matches!(weight_method, WeightQuantMethod::Gptq { .. }) {
+                bail!("--w4-full-range requires --weights gptq");
+            }
             let parsed_core_mode = parse_core_mode(&core_mode)?;
             let bits_map_json = match bits_map {
                 Some(ref path) => Some(
@@ -2427,6 +2434,7 @@ fn main() -> Result<()> {
                 bits,
                 lm_head_bits,
                 weight_method,
+                w4_full_range,
                 mxq_version,
                 core_mode: parsed_core_mode,
                 chunk_bytes: parse_chunk_mib(chunk_mib)?,

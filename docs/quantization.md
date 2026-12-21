@@ -7,14 +7,18 @@ Weight quantization, activation calibration, homogeneous dynamic A8 scaling, and
 
 ## Supported weight quantization (INT8 / INT4 per-channel)
 
-All weight quantizers emit symmetric per-output-channel scales (`zero_point = 0`) over `[OC, K]` (`qmax = 127` for INT8 `[-127, 127]`, `qmax = 7` for INT4 clamped to `[-7, 7]`; `-8` is representable in signed 4-bit two's complement `[-8, 7]` but never emitted by `mxcc-quant`):
+Weight quantizers use one scale per output channel over `[OC, K]` and a zero point of zero. INT8 uses `[-127, 127]`, and INT4 defaults to `[-7, 7]`.
 
 | CLI `--weights` | Method | Mechanism | Best fit |
 | --- | --- | --- | --- |
 | `minmax` | Per-channel MinMax | `scale = max(absmax / qmax, 1e-8)` per output row | Fast baseline and smoke builds |
 | `mse` (default) | Per-channel MSE clip | 19-step grid over `clip_ratio in [0.55 ..= 1.00]` minimizing squared weight error per OC | General INT8 CNNs and W4/W8 LLM projections |
 | `smoothquant` | SmoothQuant (`arXiv:2211.10438`, 2022) | Computes `s_j = max(\|X_j\|)^alpha / max(\|W_j\|)^(1 - alpha)`, scales `X' = X / s` and `W' = W * s` before quantization (`default alpha = 0.85` W8, `0.50` W4; `--smooth-alpha 0.0` disables) | Transformer projections with activation channel outliers |
-| `gptq` | Second-order GPTQ (`arXiv:2210.17323`, 2022) | Calibration Hessian `H = X^T X + damp * diag` with block Cholesky error compensation (`damp_percent`, `actorder`, `block_size`) | High-sensitivity 4-bit or 8-bit Linear layers |
+| `gptq` | Second-order GPTQ (`arXiv:2210.17323`, 2022) | Cholesky error compensation with activation order and damping of 1% of the mean calibration Hessian diagonal | High-sensitivity 4-bit or 8-bit Linear layers |
+
+LLM GPTQ uses the full calibration Hessian through input width 2,048. With Hadamard and at least one calibration row per input column, W4 uses the full Hessian through width 6,144. This captures correlations across the full input of Qwen3-1.7B `down_proj`. Other wide projections use block-diagonal Hessians.
+
+`mxcc compile-llm --weights gptq --w4-full-range` fits W4 weights on `[-8, 7]` using both signed extrema to set the scale search range. Code `-8` is experimental pending MLA100 validation. The option applies only to W4 projections, including those in mixed-precision packs.
 
 Analytical bias correction (`bias_correction = true` by default) shifts quantized biases using calibration channel means to cancel mean drift.
 
@@ -23,7 +27,7 @@ Analytical bias correction (`bias_correction = true` by default) shifts quantize
 | Scheme | Weights (`0xFF4C`) | Activations (`@IPT` / SRAM) | Post-MAC (`0xFF44`) | Silicon status |
 | --- | --- | --- | --- | --- |
 | `W8A8` | INT8 (`[-127, 127]`, `4,096 B` per `64 x 64` tile) | Signed INT8 (`0x0007`) | Per-channel `i24` bias + Q0.16 mult + 4-bit shift nibble + `byte[496]` base shift | Bit-exact on MLA100 (`mxcc` probes & `skt/A.X-3.1-Light` W8A8) |
-| `W4A8` (`W4xA8`) | INT4 (emitted `[-7, 7]` in signed 4-bit `[-8, 7]`, `2,048 B` per `64 x 64` tile, OC-pair `(2*c, 2*c+1)`, `MAC_EXEC` bit 14 `0x4000`) | Signed INT8 (`0x0007`) | Per-channel `i24` bias + Q0.16 mult + 4-bit shift nibble + `byte[496]` base shift | Bit-exact on MLA100 (`mxcc` probes & `skt/A.X-3.1-Light` W4A8) |
+| `W4A8` (`W4xA8`) | INT4 (default `[-7, 7]`, `2,048 B` per `64 x 64` tile, OC-pair `(2*c, 2*c+1)`, `MAC_EXEC` bit 14 `0x4000`) | Signed INT8 (`0x0007`) | Per-channel `i24` bias + Q0.16 mult + 4-bit shift nibble + `byte[496]` base shift | Bit-exact on MLA100 (`mxcc` probes & `skt/A.X-3.1-Light` W4A8) |
 | Mixed LLM (`W4A8 + W8 head`) | INT4 transformer layers (`--bits 4`) + INT8 `lm_head` (`--lm-head-bits 8`) | Signed INT8 with homogeneous dynamic A8 scaling | Per-channel output scales on hidden projections, uniform `out_scale` on `lm_head` | Bit-exact Layer-0 7/7 + full 32-layer `skt/A.X-3.1-Light` on MLA100 |
 
 ## Activation calibration and homogeneous dynamic A8 scaling

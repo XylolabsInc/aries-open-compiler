@@ -54,6 +54,14 @@ pub struct QuantizedWeight {
     pub bits: u8,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct W4GptqOptions {
+    /// Permit the experimental W4 code `-8`.
+    pub full_range: bool,
+    /// Use a dense Hessian up to input width 6,144 for W4.
+    pub wide_hessian: bool,
+}
+
 #[inline]
 pub fn qmax_for_bits(bits: u8) -> f32 {
     match bits {
@@ -64,7 +72,7 @@ pub fn qmax_for_bits(bits: u8) -> f32 {
     }
 }
 
-/// Hardware signed integer quantization bounds `(qmin, qmax)` for ARIES `bits` (`2`, `4`, `6`,
+/// Default signed integer quantization bounds `(qmin, qmax)` for ARIES `bits` (`2`, `4`, `6`,
 /// or `8`).
 ///
 /// Native `W2xA8` (`regs[6] = 0x8000`) unpacks 2-bit two's complement values `{-2, -1, 0, +1}`,
@@ -78,6 +86,14 @@ pub fn qbounds_for_bits(bits: u8) -> (f32, f32) {
         4 => (-7.0, 7.0),
         6 => (-34.0, 29.0),
         _ => (-127.0, 127.0),
+    }
+}
+
+fn qbounds_with_full_w4_range(bits: u8, w4_full_range: bool) -> (f32, f32) {
+    if bits == 4 && w4_full_range {
+        (-8.0, 7.0)
+    } else {
+        qbounds_for_bits(bits)
     }
 }
 
@@ -151,7 +167,19 @@ pub fn quantize_per_channel_weighted_mse(
     col_weights: Option<&[f64]>,
     bits: u8,
 ) -> QuantizedWeight {
-    let (qmin, qmax) = qbounds_for_bits(bits);
+    quantize_per_channel_weighted_mse_with_w4_range(weights, oc, k, col_weights, bits, false)
+}
+
+fn quantize_per_channel_weighted_mse_with_w4_range(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    col_weights: Option<&[f64]>,
+    bits: u8,
+    w4_full_range: bool,
+) -> QuantizedWeight {
+    let (qmin, qmax) = qbounds_with_full_w4_range(bits, w4_full_range);
+    let signed_extrema = bits <= 2 || (bits == 4 && w4_full_range);
     let cw = col_weights.filter(|w| w.len() == k);
     let (r_lo, r_span, steps) = if bits <= 2 {
         (0.30f32, 0.70f32, 28usize)
@@ -162,7 +190,7 @@ pub fn quantize_per_channel_weighted_mse(
         .into_par_iter()
         .map(|c| {
             let row = &weights[c * k..(c + 1) * k];
-            let (base_num, base_s) = if bits <= 2 {
+            let (base_num, base_s) = if signed_extrema {
                 let s = base_scale_for_row(row, qmin, qmax);
                 if s <= 1e-8 {
                     return (1e-8, vec![0i8; k]);
@@ -180,7 +208,7 @@ pub fn quantize_per_channel_weighted_mse(
             let mut best_err = f64::INFINITY;
             for step in 0..=steps {
                 let ratio = r_lo + r_span * (step as f32 / steps as f32);
-                let scale = if bits <= 2 {
+                let scale = if signed_extrema {
                     (base_num * ratio).max(1e-8)
                 } else {
                     (base_num * ratio / qmax).max(1e-8)
@@ -552,11 +580,10 @@ pub fn quantize_gptq(
 
 /// Scalable activation-aware Hessian GPTQ over arbitrary input dimension `K`.
 ///
-/// - For `K <= 2048` (e.g., `Qwen3-1.7B` attention/MLP/LM projections), computes the exact full
-///   `K x K` Hessian `H = (1/N) X^T X` with global activation ordering (`actorder`) so every
-///   column's quantization error propagates across all remaining columns.
-/// - For `K > 2048` (`K = 4096 / 6144 / 10880+`), partitions globally energy-ordered columns into
-///   Cholesky blocks of width `block_size.clamp(128, 512)` for `O(K * chunk^2)` time and RAM.
+/// - Uses the full Hessian for `K <= 2048`, so each
+///   column's quantization error can propagate across all remaining columns.
+/// - For wider inputs, partitions globally ordered columns into Cholesky blocks of width
+///   `block_size.clamp(128, 512)`.
 /// - For `bits <= 4`, applies an exact activation-space closed-form per-channel scale refit
 ///   `s* = (X w) . (X q) / ||X q||^2` (monotonic safeguard) to remove W4/W2 clipping shrinkage.
 #[allow(clippy::too_many_arguments)]
@@ -570,11 +597,44 @@ pub fn quantize_gptq_from_activations(
     actorder: bool,
     block_size: usize,
 ) -> QuantizedWeight {
+    quantize_gptq_from_activations_with_w4_options(
+        weights,
+        oc,
+        k,
+        activations,
+        bits,
+        damp_percent,
+        actorder,
+        block_size,
+        W4GptqOptions::default(),
+    )
+}
+
+/// Activation-aware GPTQ with overrides for W4 projections.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_gptq_from_activations_with_w4_options(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    activations: &[Vec<f32>],
+    bits: u8,
+    damp_percent: f32,
+    actorder: bool,
+    block_size: usize,
+    w4: W4GptqOptions,
+) -> QuantizedWeight {
     if k == 0 || oc == 0 || activations.is_empty() || activations.iter().any(|x| x.len() != k) {
-        return quantize_per_channel_mse(weights, oc, k, bits);
+        return quantize_per_channel_weighted_mse_with_w4_range(
+            weights,
+            oc,
+            k,
+            None,
+            bits,
+            w4.full_range,
+        );
     }
 
-    let (qmin_f, qmax_f) = qbounds_for_bits(bits);
+    let (qmin_f, qmax_f) = qbounds_with_full_w4_range(bits, w4.full_range);
     let (qmin, qmax) = (f64::from(qmin_f), f64::from(qmax_f));
     let n_act = activations.len();
     let inv_n = 1.0 / (n_act as f64);
@@ -592,7 +652,14 @@ pub fn quantize_gptq_from_activations(
     let col_w: Vec<f64> = diag.iter().map(|&d| d.max(floor)).collect();
 
     // 2. Activation-weighted per-channel MSE scale search (cuts outlier KL before OBS updates)
-    let init = quantize_per_channel_weighted_mse(weights, oc, k, Some(&col_w), bits);
+    let init = quantize_per_channel_weighted_mse_with_w4_range(
+        weights,
+        oc,
+        k,
+        Some(&col_w),
+        bits,
+        w4.full_range,
+    );
     let mut out_scales = init.scales;
     let scales: Vec<f64> = out_scales.iter().map(|&s| f64::from(s)).collect();
 
@@ -621,26 +688,34 @@ pub fn quantize_gptq_from_activations(
 
     let mut qdata = vec![0i8; oc * k];
 
-    if k <= 2048 {
-        // Exact Full-Hessian GPTQ (all K columns coupled in one H^-1 Cholesky)
-        let mut h_full = vec![0.0f64; k * k];
-        h_full.par_chunks_mut(k).enumerate().for_each(|(i, h_row)| {
-            let xi = &x_perm_t[i * n_act..(i + 1) * n_act];
-            for j in i..k {
-                let xj = &x_perm_t[j * n_act..(j + 1) * n_act];
-                let mut s = 0.0f64;
-                for t in 0..n_act {
-                    s += xi[t] * xj[t];
+    // Cover wide W4 down projections such as Qwen3-1.7B while bounding each dense matrix to 288 MiB.
+    let w4_factor = if bits == 4 && w4.wide_hessian && k <= 6144 {
+        crate::w4_hessian::inverse_cholesky(&x_perm_t, k, n_act, damp_percent)
+    } else {
+        None
+    };
+    if k <= 2048 || w4_factor.is_some() {
+        let factor = w4_factor.or_else(|| {
+            let mut h_full = vec![0.0f64; k * k];
+            h_full.par_chunks_mut(k).enumerate().for_each(|(i, h_row)| {
+                let xi = &x_perm_t[i * n_act..(i + 1) * n_act];
+                for j in i..k {
+                    let xj = &x_perm_t[j * n_act..(j + 1) * n_act];
+                    let mut s = 0.0f64;
+                    for t in 0..n_act {
+                        s += xi[t] * xj[t];
+                    }
+                    h_row[j] = s * inv_n;
                 }
-                h_row[j] = s * inv_n;
+            });
+            for i in 0..k {
+                for j in 0..i {
+                    h_full[i * k + j] = h_full[j * k + i];
+                }
             }
+            cholesky_inv_upper(k, &h_full, damp_percent)
         });
-        for i in 0..k {
-            for j in 0..i {
-                h_full[i * k + j] = h_full[j * k + i];
-            }
-        }
-        if let Some(hinv_u) = cholesky_inv_upper(k, &h_full, damp_percent) {
+        if let Some(hinv_u) = factor {
             qdata.par_chunks_mut(k).enumerate().for_each(|(c, q_row)| {
                 let w_row = &weights[c * k..(c + 1) * k];
                 let s = scales[c].max(1e-12);
@@ -667,7 +742,7 @@ pub fn quantize_gptq_from_activations(
             qdata.copy_from_slice(&init.qdata);
         }
     } else {
-        // Chunked block-diagonal Hessian GPTQ for wide K (4096 / 6144 / 10880+)
+        // Chunked block-diagonal Hessian for widths beyond the dense limit or a failed factorization.
         let chunk_cols = block_size.clamp(128, 512);
         let n_chunks = k.div_ceil(chunk_cols);
         let chunk_hinv: Vec<(usize, usize, Option<Vec<f64>>)> = (0..n_chunks)

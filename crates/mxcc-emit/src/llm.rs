@@ -27,8 +27,9 @@ use mxcc_ext::{
     XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints, XyloQuant,
 };
 use mxcc_quant::{
-    ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, WeightQuantMethod,
-    quantize_gptq_from_activations, quantize_per_channel_minmax, quantize_per_channel_mse,
+    ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, W4GptqOptions, WeightQuantMethod,
+    quantize_gptq_from_activations_with_w4_options, quantize_per_channel_minmax,
+    quantize_per_channel_mse,
 };
 use mxcc_sim::validate_container;
 use mxcc_target::{
@@ -1204,6 +1205,8 @@ pub struct CompileLlmOptions {
     pub lm_head_bits: u8,
     /// Per-channel weight quantization method (`MseClip`, `MinMax`, `SmoothQuant`, or `Gptq`).
     pub weight_method: WeightQuantMethod,
+    /// Allow GPTQ to emit `-8` in W4 projections. Experimental on MLA100 silicon.
+    pub w4_full_range: bool,
     /// MXQ container version for each projection subgraph (`7` or `8`).
     pub mxq_version: u16,
     /// Target core allocation mode (`Single`, `Global4` 1-doorbell 4-core, `Global8` 2-doorbell 8-core).
@@ -1262,6 +1265,7 @@ impl Default for CompileLlmOptions {
             bits: 4,
             lm_head_bits: 4,
             weight_method: WeightQuantMethod::MseClip,
+            w4_full_range: false,
             mxq_version: 7,
             core_mode: CoreMode::Single,
             chunk_bytes: MAX_STREAM_CHUNK_BYTES,
@@ -1310,6 +1314,15 @@ fn proj_role_matches(set: &BTreeSet<String>, role: &str) -> bool {
 }
 
 impl CompileLlmOptions {
+    pub(crate) fn w4_gptq_options(&self, width: usize, calib_rows: usize) -> W4GptqOptions {
+        W4GptqOptions {
+            full_range: self.w4_full_range,
+            wide_hessian: (width > 2048 || self.w4_full_range)
+                && calib_rows >= width
+                && hadamard_block_for_dim(width, self.hadamard_max_block) > 1,
+        }
+    }
+
     /// Resolve effective SmoothQuant migration exponent (defaults to `0.0` when Hadamard rotation
     /// or full A16 activations are enabled so weights are not distorted unnecessarily).
     pub fn effective_smooth_alpha(&self) -> f32 {
@@ -4197,35 +4210,31 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 actorder,
                 block_size,
             } => {
-                if let Some(raw_xs) = calib_acts
-                    && !raw_xs.is_empty()
-                    && raw_xs[0].len() == ic
+                let raw_xs = calib_acts
+                    .filter(|xs| xs.first().is_some_and(|row| row.len() == ic))
+                    .unwrap_or_default();
+                // Match the inverse SmoothQuant input transform to the folded weights.
+                let eff_xs: Vec<Vec<f32>> = if let Some(sv) = smooth_vec
+                    && sv.len() == ic
                 {
-                    // Apply matching inverse SmoothQuant transform X_eff[:, j] = X[:, j] / s[j]
-                    // so H = X_eff^T X_eff matches the folded weights W_eff.
-                    let eff_xs: Vec<Vec<f32>> = if let Some(sv) = smooth_vec
-                        && sv.len() == ic
-                    {
-                        raw_xs
-                            .iter()
-                            .map(|row| row.iter().zip(sv.iter()).map(|(&xv, &s)| xv / s).collect())
-                            .collect()
-                    } else {
-                        raw_xs.to_vec()
-                    };
-                    quantize_gptq_from_activations(
-                        &w_f32,
-                        oc,
-                        ic,
-                        &eff_xs,
-                        bits,
-                        damp_percent,
-                        actorder,
-                        block_size,
-                    )
+                    raw_xs
+                        .iter()
+                        .map(|row| row.iter().zip(sv.iter()).map(|(&xv, &s)| xv / s).collect())
+                        .collect()
                 } else {
-                    quantize_per_channel_mse(&w_f32, oc, ic, bits)
-                }
+                    raw_xs.to_vec()
+                };
+                quantize_gptq_from_activations_with_w4_options(
+                    &w_f32,
+                    oc,
+                    ic,
+                    &eff_xs,
+                    bits,
+                    damp_percent,
+                    actorder,
+                    block_size,
+                    opts.w4_gptq_options(ic, raw_xs.len()),
+                )
             }
             _ => quantize_per_channel_mse(&w_f32, oc, ic, bits),
         };
@@ -7117,6 +7126,25 @@ mod tests {
         let error = embed_token_rows(&[], usize::MAX, 2, std::iter::empty()).unwrap_err();
         assert!(matches!(error, EmitError::Other(message)
             if message.starts_with("embed_tokens size overflows")));
+    }
+
+    #[test]
+    fn wide_w4_hessian_requires_rotation_and_enough_calibration_rows() {
+        let unrotated = CompileLlmOptions::default();
+        let rotated = CompileLlmOptions {
+            hadamard_max_block: 2048,
+            ..Default::default()
+        };
+        assert!(!unrotated.w4_gptq_options(6144, 8192).wide_hessian);
+        assert!(!rotated.w4_gptq_options(6144, 1024).wide_hessian);
+        assert!(rotated.w4_gptq_options(6144, 8192).wide_hessian);
+        assert!(!rotated.w4_gptq_options(2048, 8192).wide_hessian);
+
+        let full_range = CompileLlmOptions {
+            w4_full_range: true,
+            ..rotated
+        };
+        assert!(full_range.w4_gptq_options(2048, 8192).wide_hessian);
     }
 
     #[test]

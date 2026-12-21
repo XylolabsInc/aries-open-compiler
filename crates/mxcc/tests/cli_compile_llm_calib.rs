@@ -514,3 +514,59 @@ fn cli_compile_llm_refuses_uncalibrated_a16_o16_unless_explicitly_allowed() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore = "requires the Qwen3-1.7B snapshot and the shipped 1,024-token calibration file"]
+fn qwen3_w8a16_gptq_pack_is_byte_identical() {
+    let model = std::env::var_os("MXCC_QWEN3_1P7B_MODEL_DIR").expect(
+        "set MXCC_QWEN3_1P7B_MODEL_DIR to snapshot 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    );
+    let calib = std::env::var_os("MXCC_QWEN3_1P7B_CALIB_1K")
+        .expect("set MXCC_QWEN3_1P7B_CALIB_1K to qwen3_1p7b_calib_1024.txt");
+    let pack =
+        std::env::temp_dir().join(format!("mxcc_qwen3_w8a16_{}.mxqpack", std::process::id()));
+    let status = Command::new(mxcc_bin())
+        .args(["compile-llm", "--model-dir"])
+        .arg(model)
+        .args([
+            "--core-mode",
+            "global8",
+            "--oc-shards",
+            "1",
+            "--fuse-qkv-mlp",
+            "--mxq-version",
+            "8",
+            "--bits",
+            "8",
+            "--lm-head-bits",
+            "8",
+            "--weights",
+            "gptq",
+            "--w4-full-range",
+            "--hadamard",
+            "--act-bits",
+            "16",
+            "--out-bits",
+            "16",
+            "--o16-out-headroom",
+            "4",
+            "--prefill-batch",
+            "64",
+            "--calib-seq-len",
+            "256",
+            "--calib-tokens-file",
+        ])
+        .arg(calib)
+        .arg("--output")
+        .arg(&pack)
+        .status()
+        .expect("run mxcc compile-llm");
+    assert!(status.success(), "compile W8A16 Qwen3-1.7B");
+
+    let bytes = std::fs::read(&pack).expect("read the W8A16 pack");
+    std::fs::remove_file(pack).expect("remove the generated W8A16 pack");
+    assert_eq!(
+        mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&bytes)),
+        "2bc96e86ae90c1350cf7716e156041491af19b5b694de09750d371bf86c7678d"
+    );
+}

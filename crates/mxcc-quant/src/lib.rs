@@ -5,6 +5,7 @@
 
 pub mod pack;
 pub mod quantize;
+mod w4_hessian;
 
 pub use pack::*;
 pub use quantize::*;
@@ -77,6 +78,36 @@ mod tests {
     }
 
     #[test]
+    fn w4_gptq_emits_minus_eight_only_with_full_range() {
+        let weights = [-8.0, 7.0];
+        let activations = [vec![1.0, 0.0], vec![0.0, 1.0]];
+        for inputs in [activations.as_slice(), &[]] {
+            let symmetric =
+                quantize_gptq_from_activations(&weights, 1, 2, inputs, 4, 0.01, true, 32);
+            assert!(symmetric.qdata.iter().all(|code| (-7..=7).contains(code)));
+
+            let full = quantize_gptq_from_activations_with_w4_options(
+                &weights,
+                1,
+                2,
+                inputs,
+                4,
+                0.01,
+                true,
+                32,
+                W4GptqOptions {
+                    full_range: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(full.qdata, [-8, 7]);
+            assert_eq!(full.scales, [1.0]);
+            let packed = pack_weights_aries_int4(&full.qdata, 1, 2, 1, 1);
+            assert_eq!(unpack_weights_aries_int4(&packed, 1, 2, 1, 1), full.qdata);
+        }
+    }
+
+    #[test]
     fn w6_quantizers_stay_inside_the_plane_code_range() {
         let (oc, k) = (8usize, 256usize);
         let w: Vec<f32> = (0..oc * k)
@@ -108,6 +139,67 @@ mod tests {
         let mm = quantize_per_channel_minmax(&w, oc, k, 6);
         let amax = w[..k].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         assert_eq!(mm.scales[0], (amax / 29.0).max(1e-8));
+    }
+
+    #[test]
+    fn full_w4_range_leaves_w2_and_w8_gptq_unchanged() {
+        let weights = [-8.1, 7.3, 4.5, -3.2];
+        let inputs = [vec![1.0, 2.0], vec![0.5, -1.0]];
+        for bits in [2, 8] {
+            let baseline =
+                quantize_gptq_from_activations(&weights, 2, 2, &inputs, bits, 0.01, true, 32);
+            let full_w4 = quantize_gptq_from_activations_with_w4_options(
+                &weights,
+                2,
+                2,
+                &inputs,
+                bits,
+                0.01,
+                true,
+                32,
+                W4GptqOptions {
+                    full_range: true,
+                    wide_hessian: true,
+                },
+            );
+            assert_eq!(full_w4.qdata, baseline.qdata);
+            assert_eq!(full_w4.scales, baseline.scales);
+        }
+    }
+
+    #[test]
+    fn wide_w4_gptq_propagates_error_across_the_input() {
+        let k = 2050;
+        let mut weights = vec![0.0; k];
+        weights[0] = 0.44;
+        weights[1] = 7.0;
+        weights[2] = -7.0;
+        weights[k - 1] = 0.39;
+
+        let mut inputs = vec![vec![0.0; k]; 4];
+        inputs[0][0] = 1.0;
+        inputs[0][k - 1] = 1.0;
+        inputs[1][0] = -1.0;
+        inputs[1][k - 1] = -1.0;
+        inputs[2][1] = 4.0;
+        inputs[3][2] = 4.0;
+
+        let q = quantize_gptq_from_activations_with_w4_options(
+            &weights,
+            1,
+            k,
+            &inputs,
+            4,
+            0.01,
+            false,
+            256,
+            W4GptqOptions {
+                wide_hessian: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(q.qdata[0], 0);
+        assert_eq!(q.qdata[k - 1], 1);
     }
 
     #[test]
