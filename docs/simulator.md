@@ -59,7 +59,9 @@ The gate requires every designated run and checks each recorded ID, round, mode,
 
 #### Rule 5 pack gate
 
-Set `MLA100_RULE5_PACKS` to the 12 silicon-run pack paths separated by the platform's search-path delimiter. Set `MLA100_RULE5_PACK_INVENTORY` to the reviewed private inventory with one SHA-256 fingerprint of the first MiB of each pack per line. The gate verifies the inventory and runs every subgraph variant cold and warm with production rule 5 enforcement. It fails unless 2,038 subgraphs and 3,391 variants each complete both runs.
+Set `MLA100_RULE5_PACKS` to the 17 silicon-run pack paths separated by the platform's search-path delimiter. Set `MLA100_RULE5_PACK_INVENTORY` to the reviewed private inventory with one SHA-256 fingerprint of the first MiB of each pack per line. The gate verifies the inventory and runs every subgraph variant cold and warm with production rule 5 enforcement. It fails unless 2,046 subgraphs and 3,405 variants each complete both runs.
+
+Twelve of the packs are model packs. The other five are single-layer probe packs, built only to give rule 5b silicon precedent for 26 replay geometries it refused before: decode GEMMs at K = 2,048 (W8A8), 2,560, 3,072, 8,192, 9,728 and 14,336, a W8A8 `M = 64` GEMM at K = 2,048, and the Gemma 4 vision gate and down projections (K = 768 and 3,072). Each of those geometries ran on the card in its production decode or prefill path, cold and warm, with exact CpuSim parity, before it entered the clean set. The probe packs' other prefill variants carry only geometries that were already clean.
 
 ```sh
 (

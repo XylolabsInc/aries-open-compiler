@@ -16,7 +16,7 @@ use mxcc_ext::{hex_encode, sha256_bytes};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-pub const REQUIRED_PACKS: usize = 12;
+pub const REQUIRED_PACKS: usize = 17;
 
 pub fn parse_pack_paths(value: &OsStr) -> Result<Vec<PathBuf>> {
     let paths: Vec<_> = std::env::split_paths(value).collect();
