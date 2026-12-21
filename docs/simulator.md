@@ -223,7 +223,7 @@ The card ran the 21 arch-mac programs (seven C3 shapes at W8, W4 and W2) at 1, 4
 
 - Each K tile after the first in a MAC pass costs its weight bytes at 64 B/cycle plus about 11 cycles, so about 75 cycles at W8, 43 at W4 and 27 at W2. A pass with one K tile costs the same at every width.
 - With 16 A8 rows, W2 runs as slowly as W4 (0.81 against 0.82 µs per iteration). The affine MAC cost cannot express that limit, so this shape was left out of the fit. The arch-gap floor below now covers it.
-- A program that runs past the second completion level (about 21 µs) finishes 13.06 µs (12.17 to 13.96) after its replayed HALT, not at the next level of the 10.4 µs lattice in `completion.*`. That lattice was fitted under an earlier open driver, and the default calibration keeps it.
+- A program that runs past the second completion level (about 21 µs) finishes 13.06 µs (12.17 to 13.96) after its replayed HALT, not at the next level of the 10.4 µs lattice in `completion.*`. That lattice was fitted under an earlier open driver, and the default calibration keeps it. The arch-gap section below gives this file completion terms for the stock driver.
 
 | Term | Value | 95 % interval |
 | --- | ---: | --- |
@@ -256,6 +256,15 @@ The card ran the four suites under firmware 1.2.8 and the stock open driver, 30 
 | `dma.pair.serial_line` | 256 B | 256 to 384 B |
 
 The floor line is a least-squares fit to the per-tile costs where the weight side no longer decides (W2 and W4 at 32 rows, all widths at 64, W2 at 4 and 8), with intervals from its standard errors. `arch_timing` checks the arch-gap programs too. The 15 MAC and O8 slopes that the MAC passes bound land within −7.7 to −0.1 %, against −65 to −46 % with the default calibration, and the 384 to 768 B load and store loop comes out 4.3 to 9.3 % slow, where the default is 42 to 45 % fast. Replayed offline with their geometries admitted, the 4 and 8 row loops land within −3.7 to +1.9 %. Over all 54 MAC programs the median error is 3.1 %, the p90 12.0 % and the largest 17.9 %.
+
+The file also carries completion terms for the stock open driver, fitted on the warm driver windows of all 348 arch-mac, arch-dma and arch-gap programs against their HALT replayed with this file. Up to 3.75 µs of HALT a program completes at 11 µs (116 programs), past that at 22 µs (55 programs), and once HALT plus 13.86 µs is later, at that time (175 programs with at least 8 µs of HALT; 95 % interval of the median 13.73 to 14.27 µs). The optional `completion.tail_ns` expresses this: with it, the lattice stops after its second level and `driver_completion_ns` becomes the later of that level and HALT plus the tail. Over the 348 programs the median error is 2.6 % and the p90 10.0 %, against 6.6 % and 78.3 % with the earlier lattice, whose 1.93 µs threshold puts programs of 2 to 3.75 µs on the 21.4 µs level. The largest errors are programs near the threshold that complete at 12 to 13 µs. `arch_timing` uses these terms for its windows.
+
+| Term | Value | Basis |
+| --- | ---: | --- |
+| `completion.phase_ns` | 11,000 ns | first-level windows, 1 µs timer |
+| `completion.period_ns` | 11,000 ns | second level at 22 µs |
+| `completion.threshold_ns` | 3,750 ns | 4 of 152 programs under 6 µs of HALT on the other side |
+| `completion.tail_ns` | 13,860 ns | 13,730 to 14,270 ns |
 
 Two misses remain. With two K tiles per pass at 32 and 64 rows the replay is 12 to 18 % fast: it overlaps those short MAC passes with the previous iteration's output store, while on the card each extra tile still adds time. Single u0 loads at 384 to 768 B come out 14 % fast. `arch_timing` pins the first; neither is modeled yet.
 

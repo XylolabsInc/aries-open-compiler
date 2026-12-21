@@ -28,8 +28,8 @@ const MAC_WARM_US: [(&str, f64, f64); 9] = [
 ];
 
 /// Median warm driver window in µs at 64 iterations for the A16 arch-mac programs, whose shorter
-/// runs end on the completion lattice. They are compared through the completion offset fitted
-/// with the arch calibration.
+/// runs end on the completion lattice. They are compared through the arch calibration's
+/// completion terms.
 const MAC_A16_WARM_US: [(&str, f64); 9] = [
     ("C3_arch_w8a16o16_m16_kt4", 46.0),
     ("C3_arch_w4a16o16_m16_kt4", 44.0),
@@ -82,9 +82,13 @@ const DMA_PAIR_US: [(u32, f64, f64); 4] = [
     (768, 40.5, 119.0),
 ];
 
-/// Driver window beyond the replayed HALT for these single-core loops, fitted with the arch
-/// calibration (95 % interval 12.17 to 13.96 µs).
-const COMPLETION_OFFSET_US: f64 = 13.06;
+/// Driver window in µs for a warm HALT, from the arch calibration's stock-driver completion terms.
+fn window_us(cycles: u64, cal: &Calibration) -> f64 {
+    let model = cal
+        .completion
+        .expect("the arch calibration quantizes completion");
+    model.predict_ns(cycles as f64 / 1.25) / 1000.0
+}
 
 /// Median warm driver window in µs at 64 iterations for the u0 load plus u5 store loop, by line
 /// size and by where the load lands: another bank, the paired half of the store's bank, or the
@@ -168,7 +172,7 @@ fn arch_calibration_matches_measured_mac_loop_slopes() {
     assert!(worst < 0.08, "largest arch-mac slope error {worst}");
     for (id, n64) in MAC_A16_WARM_US {
         let c = case(&cases, id);
-        let predicted = warm_halt(c, 64, &arch) as f64 / 1250.0 + COMPLETION_OFFSET_US;
+        let predicted = window_us(warm_halt(c, 64, &arch), &arch);
         let error = (predicted - n64) / n64;
         println!(
             "{id}: measured {n64:.1} us at 64 iterations, arch {predicted:.1} ({:+.1} %)",
@@ -241,7 +245,7 @@ fn wide_u0_u5_lines_serialize_with_the_arch_calibration() {
         warm_halt(pair(256), 64, &fit),
         warm_halt(pair(256), 64, &arch)
     );
-    let kib = warm_halt(pair(1024), 64, &arch) as f64 / 1250.0 + COMPLETION_OFFSET_US;
+    let kib = window_us(warm_halt(pair(1024), 64, &arch), &arch);
     println!("1024 B: measured 40-41 us at 64 iterations, arch {kib:.1}");
     assert!((38.0..44.0).contains(&kib), "1024 B: {kib}");
 }
@@ -262,5 +266,32 @@ fn load_placement_does_not_change_the_dma_loop() {
             )
         });
         assert!(halts.iter().all(|&h| h == halts[0]), "{line} B: {halts:?}");
+    }
+}
+
+/// Stock-driver windows of short arch programs: one at the first completion level, one at the
+/// second, one past it on the tail (aries-arch-dma2 and -mac2, medians of 60 warm calls).
+const LEVEL_US: [(&str, usize, f64); 3] = [
+    ("C6_arch_u0_u5_b384_slot2a", 1, 11.0),
+    ("C4_arch_act_load_b384_l1", 16, 22.0),
+    ("C6_arch_u0_u5_b384_slot2a", 256, 109.0),
+];
+
+#[test]
+fn arch_completion_terms_follow_the_stock_driver_levels() {
+    let mut cases = mxcc_target::generate_arch_gap_probe_suite(mxcc_target::ArchGap::Dma);
+    cases.extend(mxcc_target::generate_arch_dma_probe_suite());
+    let (fit, arch) = (calibration(FIT), calibration(ARCH));
+    for (id, count, measured) in LEVEL_US {
+        let halt = warm_halt(case(&cases, id), count, &arch);
+        let (old, new) = (window_us(halt, &fit), window_us(halt, &arch));
+        println!(
+            "{id} x{count}: HALT {:.2} us, measured {measured:.1}, fit lattice {old:.1}, arch {new:.1}",
+            halt as f64 / 1250.0
+        );
+        assert!(
+            (new - measured).abs() / measured < 0.1,
+            "{id} x{count}: {new}"
+        );
     }
 }
