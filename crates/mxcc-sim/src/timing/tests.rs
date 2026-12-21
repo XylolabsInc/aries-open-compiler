@@ -742,6 +742,142 @@ fn mac_tile_terms_and_final_output_are_independent_of_dep_flags() {
     assert!(final_cost.latency > partial.latency);
 }
 
+fn pack_trace(mode: LatencyExecMode, chunk_bytes: u64) -> NativeTrace {
+    use crate::dma::{DmaDecoded, decode_dma_op};
+
+    let load = |unit: u32| {
+        Op::Dma(
+            decode_dma_op(
+                "test",
+                0,
+                0x0c00_0000 | (unit << 21),
+                0x800,
+                &[0; 64],
+                false,
+            )
+            .unwrap(),
+        )
+    };
+    let kick = |core_idx| {
+        Op::Dma(DmaDecoded::LocalCoreKickMmio {
+            core_idx,
+            pulse_value: 1,
+        })
+    };
+    let mut t = bare(GLOBAL, [load(0), kick(0), kick(1), Op::Halt]);
+    t.mode = mode;
+    let read = (Access::Read, Space::Ddr, Owner::Bank(8));
+    t.cores[0].steps[0].traffic.insert(read, 128); // Controller code
+    let probe = mxcc_target::build_compile_gemm_probe("input", "", 64, 64, 8);
+    let mut desc = probe.mxq.bundles[0].inputs[0].clone();
+    desc.padded_shape = [1, 1, 128];
+    t.inputs.push((desc, 0));
+    for core in 0..2 {
+        let id = CoreId { cluster: 0, core };
+        let store = Op::Dma(decode_dma_op("test", 0, 0x0ca0_0000, 8, &[0; 64], false).unwrap());
+        let mut worker = bare(id, [load(0), load(0), load(1), Op::Mac(0), store, Op::Halt]);
+        let steps = &mut worker.cores[0].steps;
+        for step in &mut steps[..2] {
+            step.traffic.insert(read, chunk_bytes);
+            step.traffic
+                .insert((Access::Write, Space::Act(0), Owner::Core(id)), chunk_bytes);
+        }
+        steps[2].traffic.insert(read, 256);
+        steps[3].work = Work::Mac {
+            format: crate::MacWeightFormat::W8,
+            a16: true,
+            o16: true,
+            first: true,
+            final_pass: true,
+            tiles: 1,
+            rows: 1,
+            visits: 1,
+        };
+        steps[4]
+            .traffic
+            .insert((Access::Write, Space::Ddr, Owner::Bank(9)), 64);
+        t.cores.extend(worker.cores);
+    }
+    t
+}
+
+#[test]
+fn pack_ddr_floor_counts_both_directions_and_charges_rereads_once() {
+    let mut cal = Calibration::unit();
+    cal.set_clock_mhz(1250.0).unwrap();
+    let mut profile = PackDispatchProfile::mla100_fw128(25.0, 5.0);
+    profile.ddr_bytes_per_us = 128.0;
+    for (chunk, bytes, extra) in [(64, 1024, 0.0), (128, 1280, 5.0)] {
+        let mut t = pack_trace(LatencyExecMode::Global8, chunk);
+        t.cold = true;
+        let report = replay(&t, &cal).unwrap();
+        let before = serde_json::to_vec(&report).unwrap();
+        let e = profile.estimate(&t, &report).unwrap();
+        assert_eq!(e.ddr_bytes, bytes);
+        assert_eq!(e.ddr_us, bytes as f64 / 128.0);
+        assert!(e.halt_us < e.ddr_us);
+        assert_eq!(e.rereads_input, extra > 0.0);
+        assert_eq!(e.reread_us, extra);
+        assert_eq!(e.total_us, e.ddr_us + 25.0 + extra);
+        assert_eq!(before, serde_json::to_vec(&report).unwrap());
+    }
+}
+
+#[test]
+fn pack_warm_halt_uses_mode_term_and_ignores_completion_lattice() {
+    let mut cal = Calibration::unit();
+    cal.set_clock_mhz(1.0).unwrap();
+    cal.completion = Some(CompletionModel {
+        phase_ns: 100_000.0,
+        period_ns: 10_000.0,
+        threshold_ns: 4_000.0,
+    });
+    let profile = PackDispatchProfile::mla100_fw128(25.0, 0.0);
+    for (mode, host) in [
+        (LatencyExecMode::Global4, 23.0),
+        (LatencyExecMode::Global8, 25.0),
+    ] {
+        let t = pack_trace(mode, 64);
+        let report = replay(&t, &cal).unwrap();
+        let e = profile.estimate(&t, &report).unwrap();
+        assert_ne!(report.ns, report.driver_completion_ns);
+        assert!(e.halt_us > e.ddr_us);
+        assert_eq!(e.host_us, host);
+        assert_eq!(e.total_us, report.ns.unwrap() / 1000.0 + host);
+    }
+}
+
+#[test]
+fn pack_estimate_requires_compatible_trace_clock_and_finite_costs() {
+    let mut t = pack_trace(LatencyExecMode::Global8, 64);
+    let mut cal = Calibration::unit();
+    let profile = PackDispatchProfile::mla100_fw128(25.0, 5.0);
+    cal.clock_mhz = None;
+    assert!(profile.estimate(&t, &replay(&t, &cal).unwrap()).is_none());
+    cal.set_clock_mhz(1250.0).unwrap();
+    let report = replay(&t, &cal).unwrap();
+    for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let invalid = PackDispatchProfile {
+            ddr_bytes_per_us: rate,
+            ..profile
+        };
+        assert!(invalid.estimate(&t, &report).is_none());
+    }
+    t.dispatch.id += 1;
+    assert!(profile.estimate(&t, &report).is_none());
+    t.dispatch.id -= 1;
+    t.cores[0].steps[0]
+        .traffic
+        .insert((Access::Read, Space::Ddr, Owner::Bank(8)), u64::MAX);
+    assert!(profile.estimate(&t, &report).is_none());
+    t.cores[0].steps[0].traffic.clear();
+    let Work::Mac { format, .. } = &mut t.cores[1].steps[3].work else {
+        unreachable!()
+    };
+    *format = crate::MacWeightFormat::W4;
+    assert!(profile.estimate(&t, &report).is_none());
+}
+
 #[test]
 fn report_and_perfetto_order_are_repeatable() {
     let mut cal = Calibration::unit();

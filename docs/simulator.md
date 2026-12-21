@@ -187,7 +187,7 @@ jq -e '.platform' "$fit" > "$PLATFORM_JSON"
 mxcc sim "$MODEL_MXQ" --inputs "$INPUT" --cycle "$fit" --cycle-platform "$PLATFORM_JSON"
 ```
 
-Silicon dispatch traces of three LLM packs (Qwen3-1.7B, Gemma-4-E2B-it and Gemma-4-12B-it; 50 program and batch-size pairs, 3.45 M timed dispatches) give the time from submit to completion of each dispatch. They are scored against the replayed HALT plus a per-dispatch host term. Each pack is held out in turn and scored with the host term fitted on the other two; nothing else was fitted to these traces. The calibration has not changed since this page reported median errors of 16 to 20 % in five of the six pack and phase pairs. Those figures scored the HALT on the completion lattice plus the calibration's `host.*.submit_residual_ns` (3.59 µs for `Global8`). The lower medians below, 1.7 to 17.3 %, come from scoring with the fitted host term instead. Signed error is (predicted − measured) / measured, so a positive value means the model is slower than the silicon. In the table, the right-hand column uses the chip DDR read cap lowered to the W1 value discussed below.
+Silicon dispatch traces of three LLM packs (Qwen3-1.7B, Gemma-4-E2B-it and Gemma-4-12B-it) give the time from submit to completion for 50 program and batch-size pairs and 3.45 M timed dispatches. The table scores the replayed HALT plus a per-dispatch host term. Each pack is held out in turn. Only the host term is fitted on the other two packs for this table. The calibration has not changed since this page reported median errors of 16 to 20 % in five of the six pack and phase pairs. Those figures scored the HALT on the completion lattice plus the calibration's `host.*.submit_residual_ns` (3.59 µs for `Global8`). The lower medians below, 1.7 to 17.3 %, come from scoring with the fitted host term instead. Signed error is (predicted − measured) / measured, so a positive value means the model is slower than the silicon. In the table, the right-hand column uses the chip DDR read cap lowered to the W1 value discussed below.
 
 | Pack (held out) | Phase | HALT + host term: median / p90 abs error | Signed p10 to p90 | HALT + host term at 54.4 B/cycle: median / p90 abs error |
 | --- | --- | ---: | --- | ---: |
@@ -208,11 +208,52 @@ The replay reads DDR faster than the silicon. The chip DDR read cap (`ddr.chip.r
 
 The cap stays at 64 B/cycle. The W1 value is the cap at which `g2_18b` leaves the same time beyond its replayed HALT as the median of the other nine W1 `Global8` warm cases at that cap: 54.4 B/cycle, with 20.0 µs beyond HALT. A fixed 15 µs target gives 54.1 B/cycle, a fixed 20 µs target 54.4, and the median of the eight cases `g2_13` to `g2_16d` 54.5. At 54.4 B/cycle every decode and `M = 64` row above improves, but on the archive with the W3c4 ladders the median validation C-series slope score rises from 9.69 % at 64 B/cycle to 12.64 % at 54.4 and 14.15 % at 51, with the p90 at 37.26 % throughout. A cap change was accepted only if that score did not get worse, so it was not made. At 54.4 B/cycle the validation submit/wait p90 stays at 69.05 % warm and 53.89 % cold, and the W1 host path medians still pass.
 
-`M = 128` prefill would also leave coverage: it is predicted within 1.7 % median at 64 B/cycle but over-predicted by 11.4 % at 54.4 B/cycle and 17.2 % at 51. On two Gemma-4-12B-it `M = 128` programs that differ mainly in chunk count (16 and 60 per core), silicon takes 158.2 µs per chunk, against 159.1 µs in the replay at 64 B/cycle and 181.1 µs at 54.4. Silicon's fixed cost per dispatch also grows with the input activation size. Estimated from program pairs that share an input and differ in weight size, it is about 15 µs higher for a 196 KB `M = 64` input and about 111 µs higher for a 983 KB `M = 128` input than for a 3 to 4 KB decode input, roughly 0.1 µs per KB at the large end. In the replay the same estimate is 23 to 30 µs higher at `M = 64` and 22 to 29 µs lower at `M = 128` across the caps above, and no calibration value reproduces the silicon trend. It remains an open model-structure item.
+Lowering the cap would also hurt `M = 128` prefill. The median error is 1.7 % at 64 B/cycle but the replay over-predicts by 11.4 % at 54.4 B/cycle and 17.2 % at 51. On two Gemma-4-12B-it `M = 128` programs that differ mainly in chunk count (16 and 60 per core), silicon takes 158.2 µs per chunk, against 159.1 µs in the replay at 64 B/cycle and 181.1 µs at 54.4. The intercept inferred from pairs that share an input and differ in weight size is about 15 µs higher for a 196 KB `M = 64` input and about 111 µs higher for a 983 KB `M = 128` input than for a 3 to 4 KB decode input. In the replay the same estimate is 23 to 30 µs higher at `M = 64` and 22 to 29 µs lower at `M = 128` across the caps above. The 12B pair already reads the input once per output chunk. Other 12B programs with the same output size show little extra delay as input size grows after accounting for DDR traffic. The cause of the intercept remains open.
 
 These findings carry post-hoc choices. Changing only the cap was considered after a fit that also moved the activation and weight DMA latencies was seen to break the C-series slope scores, the list of candidate parameters was informed by all three LLM packs, and the W1 rule was set after 51 B/cycle was seen to overshoot `g2_18b`. Taking the cap from W1 rather than from the LLM traces reduces that dependence but does not remove it.
 
 `mxcc sim-fit --corpus DIR --split SPLIT.json` refuses an archive whose manifests differ from the frozen split. The calibration in the repository was fitted on `mla100_fw128_split.json`. An archive that also holds the W3c4 loop-count ladders needs `mla100_fw128_split_w3c4.json`, which adds their two manifest digests and leaves every shape's fold unchanged. W3c4 records join their shapes' folds. Every W3c4 program except the C5 8 × 8 copy has a training shape; that one is a validation shape and has no prediction yet, so the validation C-series slope score stays at 9.69 % median and 37.26 % p90. Like W3c and W3c3, W3c4 is scored per window and kept out of the pooled train and validation rows. Its training records still enter the host submit residual, which moves the `Single` residual from 3.39 to 3.47 µs and the validation submit/wait p90 from 68.51 to 69.05 % warm and from 53.39 to 53.89 % cold.
+
+### Opt-in LLM pack dispatch estimate
+
+After `timing::replay`, call `timing::PackDispatchProfile::mla100_fw128(h8_us, reread_us).estimate(&trace, &report)` on the same Global8 or Global4 W8A16O16 dispatch. It estimates the time from submit to completion in µs, excluding host input and output transfers. The example takes a model, row count, H8, R and an optional measured time in µs. This invocation scores the cold E2B gate with the fit from Qwen and 12B.
+
+```sh
+cargo run --release -p mxcc-sim --example pack_dispatch -- "$E2B_GATE_MXQ" 1 24.326428 27.349056 31.27
+```
+
+* Compute `D = max(report.ns / 1000, T_ddr / B)` and return `D + H(mode) + R × rereads_input`. Use raw cold or warm HALT. The maximum avoids charging DDR service twice. Sum all `Step.traffic` DDR reads and writes across cores, including code, repeated activations, weights, parameters and stores. W1 `g2_18b` gives `B = 67,108,864 B / 1,063 µs` (63.132 GB/s), using the median of 800 warm driver windows without subtracting host time.
+* Mark a reread when local u0 DDR reads exceed the total padded input bytes times the number of local cores reading them. For each training Global8 program, let `y` be its median submit-to-done time. Take weighted medians of `y − D` separately for one-pass programs (`H8`) and rereaders (`H8 + R`), with weight `1 / (programs in pack × y)`. All three fits give positive `R`.
+* Set `H4 = H8 − 2 µs`. Global4 starts one global core and Global8 starts two. The pack runtime submits without `ARIES_OPEN_OP_USE_CQ`, so the traces took the [open driver's non-CQ start path](https://github.com/XylolabsInc/aries-open-driver/blob/29694a90f23cb95c31590454078e708bd5bed8d1/aries_core.c#L640-L649), which has two explicit 1 µs delays per started core. The [CQ path](https://github.com/XylolabsInc/aries-open-driver/blob/29694a90f23cb95c31590454078e708bd5bed8d1/aries_core.c#L631-L639) has one. The 2 µs adjustment omits readback latency and uses no E2B measurements.
+
+Each fold uses the other two packs. The scores use the same 3,448,980 dispatches as above, including single-row jobs in prefill, and cold HALT at 1250 MHz. Errors are percentages. Absolute columns give median / p90 and signed columns give p10 to p90.
+
+| Held out | Phase | H8 / R (µs) | Replay + host abs | Replay + host signed | Estimate abs | Estimate signed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-1.7B | decode | 26.381495 / 28.408706 | 7.75 / 14.03 | −14.03 to +6.66 | 1.28 / 3.79 | −1.66 to +3.38 |
+| Qwen3-1.7B | prefill M64 | same | 10.78 / 14.49 | −14.49 to +0.44 | 2.02 / 6.43 | −6.42 to +1.98 |
+| Gemma-4-E2B-it | decode | 24.326428 / 27.349056 | 15.57 / 63.95 | −13.39 to +63.95 | 1.92 / 11.78 | −11.39 to +2.19 |
+| Gemma-4-E2B-it | prefill M64 | same | 11.94 / 36.46 | −13.05 to +36.46 | 4.03 / 16.06 | −16.06 to +1.64 |
+| Gemma-4-12B-it | decode | 26.381495 / 25.293990 | 17.34 / 18.50 | −18.50 to −10.71 | 0.49 / 1.23 | −0.42 to +1.09 |
+| Gemma-4-12B-it | prefill M128 | same | 1.72 / 5.52 | −5.52 to −0.18 | 1.30 / 4.57 | −4.57 to +0.17 |
+
+The p90 rises for nine of 71 program and phase pairs. Seven also have higher medians. The table omits the `layer_` prefix and `_proj.mxq` suffix.
+
+| Pack | Phase | M | Program | Replay + host (%) | Estimate (%) |
+| --- | --- | ---: | --- | ---: | ---: |
+| Qwen | prefill | 64 | `00_o` | 2.67 / 7.87 | 3.36 / 10.47 |
+| E2B | decode | 1 | `04_qkv` | 1.02 / 3.49 | 1.24 / 4.19 |
+| E2B | decode | 1 | `19_q` | 3.12 / 4.88 | 1.27 / 5.03 |
+| E2B | prefill | 1 | `04_qkv` | 1.20 / 4.96 | 1.22 / 5.68 |
+| E2B | prefill | 1 | `19_q` | 3.09 / 4.98 | 1.28 / 5.18 |
+| E2B | prefill | 64 | `00_qkv` | 3.76 / 7.51 | 7.25 / 13.14 |
+| E2B | prefill | 64 | `00_o` | 6.09 / 12.14 | 7.22 / 14.16 |
+| E2B | prefill | 64 | `04_qkv` | 2.10 / 6.57 | 2.65 / 7.26 |
+| E2B | prefill | 64 | `19_q` | 2.17 / 4.97 | 2.46 / 6.51 |
+
+All three packs informed the design. Keeping `R` was a post-hoc choice. It lowers all three prefill medians and improves 12B prefill from 1.95 / 5.80 % with `R = 0` and refitted hosts. The same comparison shows a cost on E2B. Decode rises from 1.89 / 11.55 % to 1.92 / 11.78 % and prefill p90 from 15.68 % to 16.06 %. Only four training programs determine `R` when 12B is held out. The estimate still underpredicts the median time for 12B M128 `00_qkv` by 87.48 µs.
+
+The estimator leaves `mla100_fw128_fit.json`, the 64 B/cycle cap and all replay outputs unchanged. On the archive including W3c4 the validation C-series slope errors remain 9.69 / 37.26 %.
 
 ## License
 

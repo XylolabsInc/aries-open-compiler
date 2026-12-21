@@ -17,6 +17,7 @@ mod error;
 mod fabric;
 pub mod fit;
 mod hazard;
+mod pack;
 mod report;
 mod scheduler;
 mod scoreboard;
@@ -25,6 +26,7 @@ pub type Tick = u64;
 pub use calibration::{Calibration, CompletionModel, HazardMode, Platform, load};
 pub use error::TimingError;
 pub use hazard::{Conflict, HazardKind};
+pub use pack::{PackDispatchEstimate, PackDispatchProfile};
 pub use report::{CoreReport, DeviceReport, EventReport, Stall, WaitGraph, write_perfetto};
 pub use scheduler::replay;
 pub use scoreboard::{
