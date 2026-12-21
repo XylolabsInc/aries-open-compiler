@@ -755,7 +755,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mxcc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-calib"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mxcc-ir",
  "mxcc-onnx",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-container"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-emit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mxcc-calib",
  "mxcc-container",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-ext"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crc32fast",
  "lz4_flex",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-ir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mxcc-onnx",
  "serde",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-isa"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mxcc-container",
  "serde",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-onnx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "prost",
  "thiserror 2.0.21",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-quant"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "faer",
  "mxcc-ir",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-sim"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mxcc-calib",
  "mxcc-container",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "mxcc-target"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mxcc-calib",
  "mxcc-container",
