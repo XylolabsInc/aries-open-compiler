@@ -3,7 +3,7 @@
 
 # LLM compilation (`skt/A.X-3.1-Light`) and silicon micro-probe validation
 
-LLM compilation (`mxcc compile-llm`), the 17-probe MLA100 silicon micro-suite (`mxcc probe-suite`), and vision lowering status on `main` (`d900098`) in `aries-open-compiler`.
+How `mxcc compile-llm` lowers an LLM, what runs on the NPU and the host, and the 17-probe MLA100 silicon micro-suite (`mxcc probe-suite`). Measurements below name the commits they ran on.
 
 ## `mxcc compile-llm` Path
 
@@ -80,7 +80,7 @@ All 17 micro-probes passed bit-exact against host simulation on MLA100 (`fw 1.2.
 
 ## Vision lowering status
 
-`mxcc` supports ONNX import, compact `0xFF48` depthwise packing, residual/SE/Split/Concat/Resize IR lowering, `--yolo-heads`, `decode-yolo` / `score-yolo`, and packed host sim for `ResNet-50`, `MobileNetV2`, `EfficientNet-B0`, and `YOLOv8n`. Because native `VEC_EXEC`, `SFU`, depthwise, and non-1x1 conv opcodes remain open, those vision exports carry `programStatus = host-reference-only` for host-emulated container/transport checks rather than direct NPU execution.
+`mxcc` supports ONNX import, compact `0xFF48` depthwise packing, residual/SE/Split/Concat/Resize IR lowering, `--yolo-heads`, `decode-yolo` / `score-yolo`, and packed host sim for `ResNet-50`, `MobileNetV2`, `EfficientNet-B0`, and `YOLOv8n`. Because native `VEC_EXEC`, `SFU`, depthwise, and non-1x1 conv opcodes remain open, `mxcc compile` marks its `.mxq` output `programStatus = host-reference-only`: it runs in `mxcc sim` and `mxcc check`, not on the card. To run an ONNX model on the card, use `mxcc compile-onnx-pack`, which puts dense `Conv2d`, `Linear` and `Gemm` layers on the NPU and the remaining ops on the host, and run the bundle with `aries-rt pack-onnx`.
 
 ## Trademarks
 
