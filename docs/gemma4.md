@@ -58,12 +58,12 @@ mxcc eval-llm-kl --model-dir /path/to/gemma-4-E2B-it \
 
 # Compile multimodal sidecar (vision | audio | unified)
 mxcc compile-gemma4-mm --model-dir /path/to/gemma-4-E2B-it \
-  --modality vision --oc-shards 4 --mode single -o gemma4_e2b_vision.mxqpack
+  --modality vision --oc-shards 4 --core-mode single -o gemma4_e2b_vision.mxqpack
 
 # Verify host FP32 reference against a PyTorch golden JSON
-mxcc check-gemma4-golden --model-dir /path/to/gemma-4-E2B-it --golden golden.json
+mxcc check-gemma4-golden --model-dir /path/to/gemma-4-E2B-it --golden-json golden.json
 mxcc check-gemma4-mm-golden --model-dir /path/to/gemma-4-E2B-it \
-  --modality vision --golden vision_golden.json
+  --modality vision --golden-json vision_golden.json
 ```
 
 ## O16 output headroom
@@ -83,7 +83,7 @@ KL divergence to FP32 over 8 chat sequences and 8 x 511 WikiText-2 rows, from lo
 | `E2B-it` W4A16 mixed, M128 | 1 | 0.289 | 0.141 |
 | `E2B-it` W4A16 mixed, M128 | 4 | 0.156 | 0.131 |
 
-Provenance: packs from `aries-open-compiler` `dfbc74a` with the two commands above, on `google/gemma-4-E2B-it` `4adf1574` and `google/gemma-4-E2B` `433813a6`. Calibration uses 1,024 `<bos>`-prefixed token IDs (`gemma4_calib_bos_1024.txt`) with `--calib-seq-len 256`. The three `H = 4` packs (`2c88f855`, `51865a37`, `e21694c3`) are byte-identical to the earlier builds of this option. Logits come from `aries-open-runtime` `e0dc73e`, teacher-forced with `aries-rt pack-llm PACK --cpu-sim --prompt-ids IDS --max-tokens 0 --eval-logits-out FILE`. The KL at each position is taken over the FP32 reference's top-K log-probabilities plus one tail bucket, averaged separately over the chat and the WikiText-2 positions.
+Build: packs from `aries-open-compiler` `dfbc74a` with the two commands above, on `google/gemma-4-E2B-it` `4adf1574` and `google/gemma-4-E2B` `433813a6`. Calibration uses 1,024 `<bos>`-prefixed token IDs (`gemma4_calib_bos_1024.txt`) with `--calib-seq-len 256`. The three `H = 4` packs (`2c88f855`, `51865a37`, `e21694c3`) are byte-identical to the earlier builds of this option. Logits come from `aries-open-runtime` `e0dc73e`, teacher-forced with `aries-rt pack-llm PACK --cpu-sim --prompt-ids IDS --max-tokens 0 --eval-logits-out FILE`. The KL at each position is taken over the FP32 reference's top-K log-probabilities plus one tail bucket, averaged separately over the chat and the WikiText-2 positions.
 
 On MLA100 silicon, both `H = 4` W8A16 M64 packs gave the CPU simulator's logits byte for byte on one chat and one WikiText-2 sequence. On a pinned 1,000-question zero-shot MMLU subset they scored 57.70 % (`E2B-it`, `2c88f855`; 57.50 % at `H = 1`) and 54.90 % (`E2B`, `51865a37`; 52.60 % at `H = 1`).
 
