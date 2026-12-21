@@ -92,6 +92,7 @@ Measured on real Qwen3-1.7B Global8 packs (GPTQ, `--hadamard`, A16/O16, `--o16-o
 | W8A16, 1,024 calibration tokens | 256 WikiText-2 + 256 chat tokens | 0.00140 | 0.00108 | -23 % (-38 % to -4 %) |
 | W6 on every projection, W8 `lm_head`, 8,192 calibration tokens | 1,024 WikiText-2 tokens | 0.00668 | 0.00536 | -20 % (-28 % to -11 %) |
 | same | 1,024 chat tokens | 0.01209 | 0.01163 | -4 % (-19 % to +16 %) |
+| W4 on every projection, W8 `lm_head`, 8,192 calibration tokens | 256 WikiText-2 + 256 chat tokens | 0.1766 | 0.1204 | -32 % (-43 % to -20 %) |
 
 Packs that were built and published before this default keep their bytes: the default only applies when a pack is compiled again. Rebuilding a published recipe with `--imatrix-lambda 0` reproduces its pack byte for byte (the Qwen3-1.7B W8A16 pin test does this). A rebuild with the default prior has the same programs and new weights, so it needs a fresh accuracy and parity check before it replaces a published pack.
 
