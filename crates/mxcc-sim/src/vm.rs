@@ -2177,7 +2177,9 @@ fn execute_mac_exec(
     }
 
     let reg6 = r[ridx[6]];
-    let resident = matches!(reg6, 0xc000 | 0xe000)
+    // Bits 16 and 19 leave the resident read unchanged on the card (W6W, all six groups
+    // fit the fixed line-96 read). Bit 22 never ran, so it stays refused.
+    let resident = matches!(reg6 & !0x0009_0000, 0xc000 | 0xe000)
         && flags == 0
         && r[63] == 0
         && r[50] == 1

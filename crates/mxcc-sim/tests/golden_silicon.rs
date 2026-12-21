@@ -2563,6 +2563,49 @@ fn captured_spatial_work_counts_valid_padded_taps() {
 }
 
 #[test]
+fn resident_weight_mode_ignores_measured_offset_bits() {
+    // A resident-qualified MAC_EXEC: regs[0..10] = [0, 1, 1, 0, 0, 64, reg6, 0, 0, 0],
+    // flags 0, r50 = 1 and r63 = 0. Only bits 16 and 19 may join the 0xC000/0xE000 code.
+    let run = |reg6: u32| {
+        let mut insts = Vec::new();
+        emit_prologue(&mut insts, None, None, false);
+        insts.push(Instruction::movi(1, 1));
+        insts.push(Instruction::movi(50, 1));
+        insts.push(Instruction::movi(63, 0));
+        insts.push(Instruction::movi(24, 64));
+        insts.push(Instruction::movi(26, reg6));
+        insts.push(Instruction::mac_exec_10(
+            [0, 1, 1, 0, 0, 24, 26, 0, 0, 0],
+            0x00,
+        ));
+        emit_epilogue(&mut insts);
+        run_raw_local_stream(&insts)
+    };
+    let bytes = |r: &mxcc_sim::VmRunResult| -> Vec<Vec<i8>> {
+        r.outputs.iter().map(|t| t.data_i8.clone()).collect()
+    };
+    for base in [0xC000, 0xE000] {
+        let reference = run(base).expect("resident mode runs");
+        for extra in [0x1_0000, 0x8_0000, 0x9_0000] {
+            let got = run(base | extra).expect("measured offset bits stay resident");
+            assert_eq!(
+                bytes(&got),
+                bytes(&reference),
+                "regs[6]=0x{:08x}",
+                base | extra
+            );
+        }
+        assert!(matches!(
+            run(base | 0x40_0000),
+            Err(SimError::UnsupportedSubOp {
+                unit: "MAC_EXEC",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
 fn strict_loud_failures_never_guess_or_noop() {
     {
         let mut insts = Vec::new();
