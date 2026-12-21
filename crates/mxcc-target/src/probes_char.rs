@@ -32,6 +32,36 @@ pub const CHAR_MAX_DEVICE_US: f64 = 2000.0;
 /// chained / fenced / fence-loop timing cases are not generated; `validate_char_probe` rejects the
 /// pattern as well.
 pub const ALLOW_LOOP_FENCE: bool = false;
+/// Loop counts for the arch-mac suite: one canary count and three slope points.
+pub const ARCH_LOOPS: &[usize] = &[1, 4, 16, 64];
+
+/// Cluster L2 window reads and writes by the Global4 GCU copy (MLA100 architecture study).
+///
+/// DMA unit concurrency and activation-SRAM placement (MLA100 architecture study): MOVI twins of
+/// the clean C6 u0/u5 carrier plus C4 single-unit baselines at the same line sizes.
+///
+/// Resident-weight MAC rate by weight width at large M (MLA100 architecture study). Every case is
+/// a C3 resident loop: weights stay in weight SRAM, each iteration replays the MAC chain and its
+/// output store, so the slope over the loop count is the per-chain device time.
+pub fn generate_arch_spm_probe_suite() -> Vec<CharCase> {
+    let mut cases = Vec::new();
+    timing::add_arch_spm_cases(&mut cases);
+    cases
+}
+
+/// See `generate_arch_spm_probe_suite`; DMA unit concurrency and SRAM placement twins.
+pub fn generate_arch_dma_probe_suite() -> Vec<CharCase> {
+    let mut cases = Vec::new();
+    timing::add_arch_dma_cases(&mut cases);
+    cases
+}
+
+/// See `generate_arch_dma_probe_suite`; MAC rate by width on clean C3 geometries.
+pub fn generate_arch_mac_probe_suite() -> Vec<CharCase> {
+    let mut cases = Vec::new();
+    mac::add_arch_mac_cases(&mut cases);
+    cases
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CharFamily {

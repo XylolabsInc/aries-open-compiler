@@ -732,6 +732,44 @@ fn add_timing_case(
     ));
 }
 
+/// Arch-mac grid: the seven C3 resident-loop shapes whose rule 5b replay
+/// geometry already ran clean on silicon, each at W8, W4 and W2 with the measured activation and
+/// output widths. The width is not part of the replay geometry, so every program keeps a clean
+/// key; only the weight bytes, the regs[6] width code and the weight-load length change.
+pub(super) fn add_arch_mac_cases(cases: &mut Vec<CharCase>) {
+    let shapes = [
+        (2, 16, 8, 16),
+        (16, 16, 8, 16),
+        (64, 2, 8, 16),
+        (16, 4, 16, 16),
+        (4, 2, 16, 16),
+        (31, 1, 16, 16),
+        (4, 1, 8, 8),
+    ];
+    for (rows, k, a, o) in shapes {
+        for w in [8, 4, 2] {
+            add_arch_case(cases, Widths { w, a, o }, rows, k);
+        }
+    }
+}
+
+fn add_arch_case(cases: &mut Vec<CharCase>, widths: Widths, rows: usize, k: usize) {
+    let mode = CharMode::Single;
+    cases.push(CharCase::new(
+        CharFamily::C3,
+        format!("arch_{}_m{rows}_kt{k}", widths.label()),
+        mode,
+        super::ARCH_LOOPS,
+        json!({"operation": "mac", "suite": "arch-mac", "weight_bits": widths.w,
+               "in_act_bits": widths.a, "out_act_bits": widths.o, "m": rows, "k": k * 64,
+               "k_tiles": k, "k_tiles_per_pass": k.div_ceil(2), "even_k_tiles": k.div_ceil(2),
+               "odd_k_tiles": k / 2, "output_channels": 64, "local_cores": 1,
+               "dependency": "independent", "mac_out_self_wait": true, "reference_passes": 1,
+               "output_store_per_iteration": true}),
+        move |id, count| timing_mac(id, mode, widths, (rows, k), count, false, None),
+    ));
+}
+
 pub(super) fn add_overlap_cases(cases: &mut Vec<CharCase>) {
     let mode = CharMode::Single;
     let widths = Widths { w: 8, a: 8, o: 8 };

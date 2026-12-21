@@ -10,7 +10,8 @@ use mxcc_container::ARIES_DRAM_BASE_ADDR;
 use mxcc_sim::{AriesVm, VmConfig, VmMode};
 use mxcc_target::{
     CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase, CharFamily,
-    CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, generate_char_probe_suite,
+    CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, generate_arch_dma_probe_suite,
+    generate_arch_mac_probe_suite, generate_arch_spm_probe_suite, generate_char_probe_suite,
     generate_w4b_probe_suite, generate_w4c_probe_suite, validate_char_probe,
 };
 
@@ -244,6 +245,7 @@ pub(crate) fn run(
     families: &[CharFamily],
     w4b: bool,
     w4c: bool,
+    (arch_mac, arch_dma, arch_spm): (bool, bool, bool),
     max_programs: Option<usize>,
 ) -> Result<()> {
     let max = max_programs.unwrap_or(CHAR_MAX_PROGRAMS);
@@ -255,6 +257,12 @@ pub(crate) fn run(
         generate_w4b_probe_suite()
     } else if w4c {
         generate_w4c_probe_suite()
+    } else if arch_mac {
+        generate_arch_mac_probe_suite()
+    } else if arch_dma {
+        generate_arch_dma_probe_suite()
+    } else if arch_spm {
+        generate_arch_spm_probe_suite()
     } else {
         generate_char_probe_suite(families)
     };
@@ -264,7 +272,12 @@ pub(crate) fn run(
     let count = write_suite(out, artifacts, &caps)?;
     for family in CharFamily::ALL {
         if count.contains_key(&family)
-            || (!w4b && !w4c && (families.is_empty() || families.contains(&family)))
+            || (!w4b
+                && !w4c
+                && !arch_mac
+                && !arch_dma
+                && !arch_spm
+                && (families.is_empty() || families.contains(&family)))
         {
             let (programs, bytes) = count.get(&family).copied().unwrap_or_default();
             println!("{family} {programs:>4} programs {bytes:>12} bytes");

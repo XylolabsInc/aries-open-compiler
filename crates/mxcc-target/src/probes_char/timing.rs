@@ -485,6 +485,8 @@ fn add_dma_cases(cases: &mut Vec<CharCase>) {
 }
 
 type LocalStream = (Vec<Instruction>, Vec<RlcPatch>);
+/// GCU broadcast copy loop count and an optional (source, destination, length) retarget.
+type ScratchLoop = (usize, Option<(u32, u32, u32)>);
 
 /// Mirrors the G2 Global8 DMA carrier's page-sized local IMEMs, controller placement and RLC slots.
 fn global_carrier(
@@ -494,7 +496,7 @@ fn global_carrier(
     arena: &mut ProbeArena,
     (in_addr, out_addr): (u64, u64),
     locals: Vec<LocalStream>,
-    scratch_copies: Option<usize>,
+    scratch: Option<ScratchLoop>,
 ) -> Carrier {
     let output_bytes = 64;
     let nib = if mode == CharMode::Global8 { 4 } else { 3 };
@@ -545,8 +547,8 @@ fn global_carrier(
             mode == CharMode::Global8,
             cluster,
         );
-        if let Some(count) = scratch_copies {
-            insert_broadcast_loop(&mut controller, count)?;
+        if let Some((count, regs)) = scratch {
+            insert_broadcast_loop(&mut controller, count, regs)?;
         }
         let bytes = encode_stream(&controller);
         let addr = arena.alloc(align_up(bytes.len(), IO_ALIGN), IO_ALIGN, 6);
@@ -597,7 +599,11 @@ fn global_carrier(
     Ok((mxq, input))
 }
 
-fn insert_broadcast_loop(insts: &mut Vec<Instruction>, count: usize) -> Result<(), String> {
+fn insert_broadcast_loop(
+    insts: &mut Vec<Instruction>,
+    count: usize,
+    regs: Option<(u32, u32, u32)>,
+) -> Result<(), String> {
     let copy = Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1);
     let dep = Instruction::dep_first(0, 0, 0x0001, 0x0001);
     let index = insts
@@ -605,6 +611,21 @@ fn insert_broadcast_loop(insts: &mut Vec<Instruction>, count: usize) -> Result<(
         .position(|pair| pair == [dep, copy])
         .ok_or("missing GCTRL broadcast scratch copy")?
         + 2;
+    // Arch-spm: retarget the warm-path copy (source r2, destination r3, length and stride r4) by
+    // changing only the three MOVI immediates in front of it.
+    if let Some((src, dst, len)) = regs {
+        let movis = [
+            Instruction::movi(2, SRAM_GLOBAL_SCRATCH),
+            Instruction::movi(3, SRAM_BCAST_SCRATCH),
+            Instruction::movi(4, 0x1000),
+        ];
+        if index < 5 || insts[index - 5..index - 2] != movis {
+            return Err("unexpected GCTRL broadcast scratch registers".into());
+        }
+        insts[index - 5] = Instruction::movi(2, src);
+        insts[index - 4] = Instruction::movi(3, dst);
+        insts[index - 3] = Instruction::movi(4, len);
+    }
     // The controller's relocations and cold/warm branch targets are all before this point.
     let suffix = insts.split_off(index);
     let skip = begin_loop(insts, count);
@@ -637,7 +658,7 @@ fn dispatch(id: &str, mode: CharMode, init: bool, scratch_copies: Option<usize>)
         &mut arena,
         (in_addr, out_addr),
         locals,
-        scratch_copies,
+        scratch_copies.map(|count| (count, None)),
     )
 }
 
@@ -689,6 +710,66 @@ fn global_read(id: &str, mode: CharMode, shape: DmaShape, count: usize) -> Carri
     )
 }
 
+/// Global4 GCU copy loop with the warm-path copy retargeted (see `insert_broadcast_loop`).
+fn spm_copy(id: &str, count: usize, regs: (u32, u32, u32)) -> Carrier {
+    let mode = CharMode::Global4;
+    let mut arena = ProbeArena::new();
+    let in_addr = arena.alloc(64, IO_ALIGN, 1);
+    let out_addr = arena.alloc(64, IO_ALIGN, 2);
+    let locals = (0..mode.cores())
+        .map(|_| {
+            let mut insts = Vec::new();
+            emit_global_local_prologue(&mut insts, false);
+            emit_global_local_epilogue(&mut insts, false);
+            (insts, vec![])
+        })
+        .collect();
+    global_carrier(
+        id,
+        mode,
+        pattern(64),
+        &mut arena,
+        (in_addr, out_addr),
+        locals,
+        Some((count, Some(regs))),
+    )
+}
+
+/// Arch-spm grid: the clean Global4 GCU scratch-to-broadcast copy, then the
+/// same copy reading or writing the cluster L2 window (0x0900_0000..0x0A00_0000) at four offsets,
+/// and an L2-to-L2 copy across 4 MiB, all 4 KiB (the cluster contract requires the 4 KiB sync). Only
+/// the source and destination MOVI immediates differ from the clean program. Timing only; the runner
+/// does not check outputs.
+pub(super) fn add_arch_spm_cases(cases: &mut Vec<CharCase>) {
+    const L2: u32 = 0x0900_0000;
+    let grid: [(&str, u32, u32, u32); 8] = [
+        ("gs_bc_4k", SRAM_GLOBAL_SCRATCH, SRAM_BCAST_SCRATCH, 0x1000),
+        ("l2o0_bc_4k", L2, SRAM_BCAST_SCRATCH, 0x1000),
+        ("gs_l2o0_4k", SRAM_GLOBAL_SCRATCH, L2, 0x1000),
+        ("l2o0_l2o4m_4k", L2, L2 + 0x40_0000, 0x1000),
+        ("l2o4m_bc_4k", L2 + 0x40_0000, SRAM_BCAST_SCRATCH, 0x1000),
+        ("l2o8m_bc_4k", L2 + 0x80_0000, SRAM_BCAST_SCRATCH, 0x1000),
+        ("l2o12m_bc_4k", L2 + 0xC0_0000, SRAM_BCAST_SCRATCH, 0x1000),
+        ("l2top_bc_4k", L2 + 0xFF_F000, SRAM_BCAST_SCRATCH, 0x1000),
+    ];
+    for (tag, src, dst, len) in grid {
+        cases.push(
+            CharCase::new(
+                CharFamily::C4,
+                format!("arch_spm_{tag}"),
+                CharMode::Global4,
+                super::ARCH_LOOPS,
+                json!({"operation": "scratch_copy", "suite": "arch-spm", "unit": 0,
+                   "line_bytes": len, "lines": 1, "src_sram": src, "dst_sram": dst,
+                   "src_bank": 1, "dst_bank": 1, "fixed_stream_bytes": len}),
+                move |id, count| spm_copy(id, count, (src, dst, len)),
+            )
+            .stream(len as usize, len as usize)
+            .without_output(),
+        );
+    }
+}
+
 fn scalar(id: &str, count: usize, adds: usize, op: Option<Instruction>) -> Carrier {
     let mut p = SingleProgram::new(pattern(64), 64, 64, false, None);
     p.insts.push(Instruction::movi(12, 0));
@@ -704,17 +785,23 @@ fn scalar(id: &str, count: usize, adds: usize, op: Option<Instruction>) -> Carri
 }
 
 fn overlap_dma(id: &str, count: usize, fence: bool) -> Carrier {
-    let mut p = SingleProgram::new(pattern(128), 64, 64, false, None);
+    overlap_dma_sized(id, count, fence, 64, SRAM_ACT_2A)
+}
+
+/// The C6 u0/u5 carrier with the line length and the loop load's SRAM destination as parameters.
+/// `(64, SRAM_ACT_2A)` is the W3a2 program byte for byte; other values change only MOVI immediates.
+fn overlap_dma_sized(id: &str, count: usize, fence: bool, line: usize, load_dst: u32) -> Carrier {
+    let mut p = SingleProgram::new(pattern(2 * line), line, line, false, None);
     let (insts, patches) = (&mut p.insts, &mut p.patches);
     insts.extend([
-        Instruction::movi(14, 64),
+        Instruction::movi(14, line as u32),
         Instruction::movi(18, SRAM_ACT_1A),
-        Instruction::movi(19, SRAM_ACT_2A),
+        Instruction::movi(19, load_dst),
     ]);
     patches.movi(p.input_addr, insts.len());
     insts.push(Instruction::movi(12, p.input_addr as u32));
     patches.movi(p.input_addr, insts.len());
-    insts.push(Instruction::movi(13, p.input_addr as u32 + 64));
+    insts.push(Instruction::movi(13, p.input_addr as u32 + line as u32));
     patches.movi(p.output_addr, insts.len());
     insts.push(Instruction::movi(17, p.output_addr as u32));
     insts.push(Instruction::dep_first(
@@ -776,6 +863,55 @@ fn add_overlap_cases(cases: &mut Vec<CharCase>) {
         );
     }
     mac::add_overlap_cases(cases);
+}
+
+/// Arch-dma grid: C6 u0 load + u5 store per iteration at 64..2048 B
+/// with the load landing in another slot (2A, the clean layout), in the paired bank-B slot (1B) or
+/// in the store's own slot (1A + line). C4 single-unit baselines (u0, u1, u5) at the same sizes.
+pub(super) fn add_arch_dma_cases(cases: &mut Vec<CharCase>) {
+    for line in [64, 256, 1024, 2048] {
+        for (tag, dst) in [
+            ("slot2a", SRAM_ACT_2A),
+            ("slot1b", SRAM_ACT_1B),
+            ("same1a", SRAM_ACT_1A + line as u32),
+        ] {
+            cases.push(
+                CharCase::new(
+                    CharFamily::C6,
+                    format!("arch_u0_u5_b{line}_{tag}"),
+                    CharMode::Single,
+                    super::ARCH_LOOPS,
+                    json!({"pair": ["u0_act_load", "u5_act_store"], "suite": "arch-dma",
+                       "dependency": "independent", "line_bytes": line, "lines": 1,
+                       "src_stride": line, "dst_stride": line, "store_src": SRAM_ACT_1A,
+                       "load_dst": dst, "placement": tag}),
+                    move |id, count| overlap_dma_sized(id, count, false, line, dst),
+                )
+                .stream(2 * line, 2 * line),
+            );
+        }
+    }
+    for kind in [DmaKind::Act, DmaKind::Weight, DmaKind::Store] {
+        for line in [256, 1024, 2048] {
+            let shape = DmaShape::contiguous(line, 1);
+            let case = CharCase::new(
+                CharFamily::C4,
+                format!("arch_{}_b{line}_l1", kind.label()),
+                CharMode::Single,
+                super::ARCH_LOOPS,
+                json!({"operation": kind.label(), "suite": "arch-dma", "unit": kind.unit(),
+                       "line_bytes": line, "lines": 1, "src_stride": line, "dst_stride": line,
+                       "ddr_alignment": IO_ALIGN, "ddr_source_offset": 0, "sram_addr": kind.sram()}),
+                move |id, count| dma_probe(id, kind, shape, 0, count),
+            )
+            .stream(line, line);
+            cases.push(if matches!(kind, DmaKind::Weight) {
+                case.without_output()
+            } else {
+                case
+            });
+        }
+    }
 }
 
 fn capacity_cross_slot(id: &str, offsets: &[u32]) -> Carrier {

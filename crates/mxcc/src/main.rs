@@ -27,9 +27,8 @@ use mxcc_emit::{
     export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
     forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
     forward_gemma4_vision_fp32, is_gemma4_config_json, is_raon1_nano_config_json,
-    load_calibration_samples_multi,
-    load_sim_plan, parse_a16_proj_spec, parse_bits_map, parse_layer_spec, parse_proj_spec,
-    runtime_order, simulate_outputs_multi, verify_llama_mxqpack,
+    load_calibration_samples_multi, load_sim_plan, parse_a16_proj_spec, parse_bits_map,
+    parse_layer_spec, parse_proj_spec, runtime_order, simulate_outputs_multi, verify_llama_mxqpack,
 };
 
 /// Parse `--o16-out-headroom` (1, 2 or 4).
@@ -394,6 +393,15 @@ enum Command {
         /// Generate only W4c probes distinguishing A16 tile positions.
         #[arg(long, conflicts_with_all = ["family", "w4b"])]
         w4c: bool,
+        /// Generate only the arch-mac resident MAC rate-by-width probes.
+        #[arg(long, conflicts_with_all = ["family", "w4b", "w4c"])]
+        arch_mac: bool,
+        /// Generate only the arch-dma unit concurrency and SRAM placement probes.
+        #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac"])]
+        arch_dma: bool,
+        /// Generate only the arch-spm cluster L2 window copy probes.
+        #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma"])]
+        arch_spm: bool,
         /// Stop after at most this many qualified programs.
         #[arg(long)]
         max_programs: Option<usize>,
@@ -2294,9 +2302,13 @@ fn main() -> Result<()> {
             family,
             w4b,
             w4c,
+            arch_mac,
+            arch_dma,
+            arch_spm,
             max_programs,
         } => {
-            probe_suite_char::run(&out, &family, w4b, w4c, max_programs)?;
+            let arch = (arch_mac, arch_dma, arch_spm);
+            probe_suite_char::run(&out, &family, w4b, w4c, arch, max_programs)?;
         }
 
         Command::ProbeSuiteW5 { vendor, out } => probe_suite_w5::run(&vendor, &out)?,
