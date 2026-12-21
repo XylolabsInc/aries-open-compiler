@@ -49,6 +49,16 @@ pub fn generate_arch_spm_probe_suite() -> Vec<CharCase> {
     cases
 }
 
+/// Column max over positions for the NPU-offload softmax: MOVI twins of the
+/// clean N7 MaxPool carrier (W3b2) at the geometries of a T -> 1 chain.
+pub fn generate_offload_cmax_probe_suite() -> Vec<CharCase> {
+    let mut cases = Vec::new();
+    vec_probe::add_offload_cmax_cases(&mut cases);
+    cases
+}
+
+pub use vec_probe::{OFFLOAD_CMAX_GEOMETRIES, offload_cmax_input};
+
 /// See `generate_arch_spm_probe_suite`; DMA unit concurrency and SRAM placement twins.
 pub fn generate_arch_dma_probe_suite() -> Vec<CharCase> {
     let mut cases = Vec::new();

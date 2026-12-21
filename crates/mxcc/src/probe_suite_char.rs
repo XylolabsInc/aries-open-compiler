@@ -12,6 +12,7 @@ use mxcc_target::{
     CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase, CharFamily,
     CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, generate_arch_dma_probe_suite,
     generate_arch_mac_probe_suite, generate_arch_spm_probe_suite, generate_char_probe_suite,
+    generate_offload_cmax_probe_suite,
     generate_w4b_probe_suite, generate_w4c_probe_suite, validate_char_probe,
 };
 
@@ -245,7 +246,7 @@ pub(crate) fn run(
     families: &[CharFamily],
     w4b: bool,
     w4c: bool,
-    (arch_mac, arch_dma, arch_spm): (bool, bool, bool),
+    (arch_mac, arch_dma, arch_spm, offload_cmax): (bool, bool, bool, bool),
     max_programs: Option<usize>,
 ) -> Result<()> {
     let max = max_programs.unwrap_or(CHAR_MAX_PROGRAMS);
@@ -263,6 +264,8 @@ pub(crate) fn run(
         generate_arch_dma_probe_suite()
     } else if arch_spm {
         generate_arch_spm_probe_suite()
+    } else if offload_cmax {
+        generate_offload_cmax_probe_suite()
     } else {
         generate_char_probe_suite(families)
     };
@@ -277,6 +280,7 @@ pub(crate) fn run(
                 && !arch_mac
                 && !arch_dma
                 && !arch_spm
+                && !offload_cmax
                 && (families.is_empty() || families.contains(&family)))
         {
             let (programs, bytes) = count.get(&family).copied().unwrap_or_default();
@@ -300,6 +304,59 @@ mod tests {
         static QUALIFIED: OnceLock<(Vec<Artifact>, Vec<LatencyCap>)> = OnceLock::new();
         QUALIFIED
             .get_or_init(|| qualify(generate_char_probe_suite(&[]), CHAR_MAX_PROGRAMS + 1).unwrap())
+    }
+
+    /// Words of the first ISA blob with MOVI / MOVI_PAIR immediates cleared.
+    fn movi_shape(mxq: &[u8]) -> Vec<(u32, u32)> {
+        let file = mxcc_container::MxqFile::parse(mxq).unwrap();
+        let blob = file.bundles[0]
+            .blobs
+            .iter()
+            .find(|b| b.kind == mxcc_container::BlobKind::Instructions)
+            .unwrap();
+        blob.data
+            .chunks(8)
+            .map(|w| {
+                let lo = u32::from_le_bytes(w[..4].try_into().unwrap());
+                let hi = u32::from_le_bytes(w[4..].try_into().unwrap());
+                (hi, if matches!(hi >> 24, 0x20 | 0x24) { 0 } else { lo })
+            })
+            .collect()
+    }
+
+    /// The column-max probes are MOVI twins of the N7 MaxPool carrier that ran
+    /// clean in W3b2, and AriesVm equals a plain vertical 3x1 stride-2 max over
+    /// row-major 64-byte pixels.
+    #[test]
+    fn offload_cmax_suite_is_movi_twins_and_matches_a_max_reference() {
+        let (artifacts, caps) = qualify(generate_offload_cmax_probe_suite(), CHAR_MAX_PROGRAMS).unwrap();
+        assert!(caps.is_empty());
+        assert_eq!(artifacts.len(), mxcc_target::OFFLOAD_CMAX_GEOMETRIES.len());
+        let n7 = generate_char_probe_suite(&[CharFamily::N7]);
+        let carrier = n7
+            .iter()
+            .find(|c| c.build(1).is_ok_and(|p| p.id == "N7_maxpool_negative_ties_n1"))
+            .unwrap()
+            .build(1)
+            .unwrap();
+        let shape = movi_shape(&carrier.mxq.to_bytes());
+        for (artifact, (w, h)) in artifacts.iter().zip(mxcc_target::OFFLOAD_CMAX_GEOMETRIES) {
+            assert_eq!(movi_shape(&artifact.mxq), shape, "{}", artifact.entry.id);
+            let input = mxcc_target::offload_cmax_input(w, h);
+            assert_eq!(artifact.input, input);
+            let oh = (h - 3) / 2 + 1;
+            let mut want = vec![0u8; w * oh * 64];
+            for r in 0..oh {
+                for c in 0..w {
+                    for lane in 0..64 {
+                        let px = |row: usize| input[(row * w + c) * 64 + lane] as i8;
+                        let m = px(2 * r).max(px(2 * r + 1)).max(px(2 * r + 2));
+                        want[(r * w + c) * 64 + lane] = m as u8;
+                    }
+                }
+            }
+            assert_eq!(artifact.expected.as_deref(), Some(want.as_slice()), "{}", artifact.entry.id);
+        }
     }
 
     #[test]

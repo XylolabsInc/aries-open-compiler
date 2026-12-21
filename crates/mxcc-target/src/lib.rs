@@ -33,8 +33,9 @@ pub use probes_a16::{
 pub use probes_char::{
     CHAR_LOOPS, CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase,
     CharFamily, CharManifestEntry, CharMode, CharProbe, CharSuiteManifest,
-    generate_arch_dma_probe_suite, generate_arch_mac_probe_suite, generate_arch_spm_probe_suite,
-    generate_char_probe_suite, generate_w4b_probe_suite, generate_w4c_probe_suite,
+    OFFLOAD_CMAX_GEOMETRIES, generate_arch_dma_probe_suite, generate_arch_mac_probe_suite,
+    generate_arch_spm_probe_suite, generate_char_probe_suite, generate_offload_cmax_probe_suite,
+    generate_w4b_probe_suite, generate_w4c_probe_suite, offload_cmax_input,
     validate_char_probe,
 };
 pub use probes_g2::{G2ManifestEntry, G2Probe, G2SuiteManifest, generate_g2_probe_suite};

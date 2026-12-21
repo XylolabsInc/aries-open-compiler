@@ -480,6 +480,9 @@ enum Command {
         /// Generate only the arch-spm cluster L2 window copy probes.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma"])]
         arch_spm: bool,
+        /// Generate only the NPU-offload column-max (softmax row max) MaxPool probes.
+        #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm"])]
+        offload_cmax: bool,
         /// Stop after at most this many qualified programs.
         #[arg(long)]
         max_programs: Option<usize>,
@@ -2553,9 +2556,10 @@ fn main() -> Result<()> {
             arch_mac,
             arch_dma,
             arch_spm,
+            offload_cmax,
             max_programs,
         } => {
-            let arch = (arch_mac, arch_dma, arch_spm);
+            let arch = (arch_mac, arch_dma, arch_spm, offload_cmax);
             probe_suite_char::run(&out, &family, w4b, w4c, arch, max_programs)?;
         }
 

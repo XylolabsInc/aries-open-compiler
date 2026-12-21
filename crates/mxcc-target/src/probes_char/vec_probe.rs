@@ -259,6 +259,67 @@ pub(super) fn add_timing_cases(cases: &mut Vec<CharCase>) {
     }
 }
 
+/// Geometries (width, height) of the column-max probes: a positions-to-one
+/// chain of the vertical 3x1 stride-2 MaxPool at W=1 (odd heights cover every
+/// row), plus two wider tiles.
+pub const OFFLOAD_CMAX_GEOMETRIES: [(usize, usize); 8] =
+    [(1, 65), (1, 33), (1, 17), (1, 9), (1, 5), (1, 3), (8, 65), (32, 33)];
+
+/// Signed 8-bit score planes for the column-max probes, laid out as rows of
+/// `w` 64-byte pixels. Background values come from an LCG in [-128, 96]. Each
+/// lane plants its maximum (97..=127) at a lane-dependent pixel, so the first
+/// row, the last row and the last column all hold a maximum somewhere; lanes
+/// 60-63 are constant -128, and lanes 56-59 repeat their maximum on three rows.
+pub fn offload_cmax_input(w: usize, h: usize) -> Vec<u8> {
+    let mut state: u32 = 0x2026_1221 ^ ((w as u32) << 16) ^ h as u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 16) % 225) as i32 - 128
+    };
+    let mut v: Vec<i8> = (0..w * h * 64).map(|_| next() as i8).collect();
+    for lane in 0..64 {
+        let at = |row: usize, col: usize| (row * w + col) * 64 + lane;
+        if lane >= 60 {
+            for p in 0..w * h {
+                v[p * 64 + lane] = -128;
+            }
+            continue;
+        }
+        let peak = 97 + (lane % 31) as i8;
+        let row = match lane % 4 {
+            0 => 0,
+            1 => h - 1,
+            _ => (lane * 7) % h,
+        };
+        let col = if lane % 3 == 0 { w - 1 } else { (lane * 5) % w };
+        v[at(row, col)] = peak;
+        if lane >= 56 {
+            v[at((row + 1) % h, col)] = peak;
+            v[at((row + 2) % h, col)] = peak;
+        }
+    }
+    v.into_iter().map(|x| x as u8).collect()
+}
+
+/// Column max over positions for on-NPU softmax (scores as rows, heads as
+/// lanes): MOVI twins of the clean N7 MaxPool carrier at the chain geometries.
+pub(super) fn add_offload_cmax_cases(cases: &mut Vec<CharCase>) {
+    let kernel = Kernel::Max;
+    for (w, h) in OFFLOAD_CMAX_GEOMETRIES {
+        let (ow, oh) = kernel.output(w, h);
+        cases.push(CharCase::new(
+            CharFamily::N7,
+            format!("cmax_w{w}_h{h}"),
+            CharMode::Single,
+            &[1],
+            json!({"operation": kernel.label(), "width": w, "height": h, "kernel": [1, 3],
+                   "stride": [1, 2], "output_width": ow, "output_height": oh,
+                   "stimulus": "score high planes: planted lane maxima, ties, -128 lanes"}),
+            move |id, _| vec_program(id, kernel, w, h, 1, offload_cmax_input(w, h), None, false),
+        ));
+    }
+}
+
 pub(super) fn add_numerics_cases(cases: &mut Vec<CharCase>) {
     let kernel = Kernel::Max;
     cases.push(CharCase::new(
