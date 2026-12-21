@@ -446,6 +446,18 @@ pub struct XyloQuant {
     /// Per-projection width map the build used (`compile-llm --bits-map`); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bits_map: Option<BitsMapMeta>,
+    /// GPTQ Hessian prior of the calibration alone (`compile-llm --imatrix-lambda` without
+    /// `--imatrix`); absent otherwise. With `--imatrix` the strength is in [`ImatrixMeta`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gptq_prior: Option<GptqPriorMeta>,
+}
+
+/// GPTQ Hessian prior built from the calibration's own mean square input
+/// (`xylo_quant.gptq_prior`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GptqPriorMeta {
+    /// Strength of the prior (`--imatrix-lambda`).
+    pub lambda: f64,
 }
 
 /// Importance matrix of a build (`xylo_quant.imatrix`).

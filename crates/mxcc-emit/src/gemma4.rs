@@ -3254,6 +3254,7 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             layers: quant_layers,
             imatrix: None,
             bits_map: opts.bits_map_meta.clone(),
+            gptq_prior: None,
         }),
         xylo_mesh: None,
         xylo_hybrid: Some(XyloHybridGraph {

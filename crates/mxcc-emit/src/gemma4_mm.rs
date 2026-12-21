@@ -3325,6 +3325,7 @@ fn finish_mm_bundle(
             layers: quant_layers,
             imatrix: None,
             bits_map: None,
+            gptq_prior: None,
         }),
         xylo_mesh: None,
         xylo_hybrid: Some(XyloHybridGraph {

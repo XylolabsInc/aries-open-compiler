@@ -2635,6 +2635,7 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
             layers: quant_layers,
             imatrix: None,
             bits_map: None,
+            gptq_prior: None,
         }),
         ..XyloExt::default()
     };

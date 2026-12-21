@@ -32,11 +32,11 @@ pub use mxqpack::{
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
     ArchComponentRef, ArchFamily, AudioMelHint, BitsMapMeta, BitsMapRuleMeta, CardMemoryBudget,
-    ClassificationHint, CollectiveOp, DynParamBinding, DynParamCluster, DynParamSlot, HostOpKind,
-    HybridNode, HybridNodeKind, ImatrixMeta, LayerQuantMeta, MeshCollectiveSpec, QuantMethodTag,
-    QuantScheme, RgbNormalizeHint, TensorLayout, W6PlanesMeta, XYLO_EXT_MMA_KEY,
-    XYLO_EXT_SCHEMA_VERSION, XyloArch, XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints,
-    XyloMesh, XyloQuant, YoloDecodeHint,
+    ClassificationHint, CollectiveOp, DynParamBinding, DynParamCluster, DynParamSlot,
+    GptqPriorMeta, HostOpKind, HybridNode, HybridNodeKind, ImatrixMeta, LayerQuantMeta,
+    MeshCollectiveSpec, QuantMethodTag, QuantScheme, RgbNormalizeHint, TensorLayout, W6PlanesMeta,
+    XYLO_EXT_MMA_KEY, XYLO_EXT_SCHEMA_VERSION, XyloArch, XyloDynParams, XyloExt, XyloHybridGraph,
+    XyloIoHints, XyloMesh, XyloQuant, YoloDecodeHint,
 };
 
 #[cfg(test)]
@@ -412,6 +412,7 @@ mod tests {
                 }],
                 imatrix: None,
                 bits_map: None,
+                gptq_prior: None,
             }),
             xylo_mesh: Some(XyloMesh {
                 cards: 2,

@@ -198,6 +198,34 @@ fn pinned_imatrix_build_keeps_its_bytes() {
 }
 
 #[test]
+fn imatrix_lambda_alone_adds_the_calibration_prior() {
+    let dir = scratch();
+    let build_plain = |name: &str, extra: &[&str]| {
+        let out_path = dir.join(name);
+        let mut args = PACK_ARGS.to_vec();
+        args.extend(extra);
+        assert_ok(&mxcc(&args, &[Path::new("-o"), &out_path]), name);
+        std::fs::read(&out_path).unwrap()
+    };
+    let plain = build_plain("plain.mxqpack", &[]);
+    let prior = build_plain("prior.mxqpack", &["--imatrix-lambda", "1"]);
+    assert_ne!(subgraphs(&prior), subgraphs(&plain));
+    let quant = |pack: &[u8]| {
+        MxqPackReader::parse(pack)
+            .unwrap()
+            .manifest
+            .xylo_ext
+            .xylo_quant
+            .unwrap()
+    };
+    assert!(quant(&plain).gptq_prior.is_none());
+    let q = quant(&prior);
+    assert!(q.imatrix.is_none());
+    assert_eq!(q.gptq_prior.map(|g| g.lambda), Some(1.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn imatrix_flags_are_checked() {
     let dir = scratch();
     let out_path = dir.join("x.mxqpack");
@@ -211,7 +239,17 @@ fn imatrix_flags_are_checked() {
     };
     assert_fails(
         &run(&["--imatrix-weight", "0.5"], &[]),
-        "--imatrix-weight and --imatrix-lambda need --imatrix",
+        "--imatrix-weight needs --imatrix",
+    );
+    assert_fails(&run(&["--imatrix-lambda=-1"], &[]), "--imatrix-lambda");
+    let mse: Vec<&str> = PACK_ARGS
+        .iter()
+        .map(|&a| if a == "gptq" { "mse" } else { a })
+        .chain(["--imatrix-lambda", "1"])
+        .collect();
+    assert_fails(
+        &mxcc(&mse, &[Path::new("-o"), &out_path]),
+        "--imatrix-lambda without --imatrix needs --weights gptq",
     );
     let imx = write_imatrix(&dir);
     assert_fails(

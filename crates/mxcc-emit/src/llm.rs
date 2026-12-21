@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use mxcc_calib::TensorF32;
 use mxcc_container::MxqFile;
 use mxcc_ext::{
-    ArchComponentRef, ArchFamily, BitsMapMeta, BitsMapRuleMeta, CompressionKind, HostOpKind,
-    HostTensorDtype, HybridNode, HybridNodeKind, ImatrixMeta, LayerQuantMeta,
+    ArchComponentRef, ArchFamily, BitsMapMeta, BitsMapRuleMeta, CompressionKind, GptqPriorMeta,
+    HostOpKind, HostTensorDtype, HybridNode, HybridNodeKind, ImatrixMeta, LayerQuantMeta,
     MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader, MxqPackValidator, QuantMethodTag,
     QuantScheme, TensorLayout, W6PlanesMeta, XyloArch, XyloDynParams, XyloExt, XyloHybridGraph,
     XyloIoHints, XyloQuant,
@@ -1303,6 +1303,10 @@ pub struct CompileLlmOptions {
     pub knobs: AriesGemmIsaKnobs,
     /// `--imatrix`: a llama.cpp importance matrix for the clip search and GPTQ. `None` = unused.
     pub imatrix: Option<ImatrixOptions>,
+    /// `--imatrix-lambda` without `--imatrix`: strength of a GPTQ Hessian prior built from the
+    /// calibration's own mean square input alone ([`ProjImatrix::hessian_prior`]). Ignored with
+    /// [`Self::imatrix`], which carries its own strength. `None` = no prior.
+    pub calib_prior_lambda: Option<f64>,
     /// Record of the `--bits-map` file for `xylo_quant.bits_map` ([`bits_map_meta`]).
     pub bits_map_meta: Option<BitsMapMeta>,
 }
@@ -1348,6 +1352,7 @@ impl Default for CompileLlmOptions {
             allow_uncalibrated_a16: false,
             knobs: AriesGemmIsaKnobs::default(),
             imatrix: None,
+            calib_prior_lambda: None,
             bits_map_meta: None,
         }
     }
@@ -4373,8 +4378,9 @@ pub(crate) struct ProjImatrix<'a> {
 }
 
 impl<'a> ProjImatrix<'a> {
-    /// The `--imatrix` inputs of the projection reading calibration group `group`, or `None`
-    /// without `--imatrix`.
+    /// The `--imatrix` inputs of the projection reading calibration group `group`: the imatrix
+    /// columns with `--imatrix`, the calibration alone with [`CompileLlmOptions::calib_prior_lambda`]
+    /// (weight `0`, no columns), or `None` with neither.
     pub(crate) fn for_group(
         opts: &CompileLlmOptions,
         imx_cols: Option<&'a BTreeMap<String, ImatrixColumns>>,
@@ -4382,15 +4388,19 @@ impl<'a> ProjImatrix<'a> {
         group: &str,
         ic: usize,
     ) -> Option<Self> {
-        let o = opts.imatrix.as_ref()?;
+        let (cols, weight, lambda) = match (&opts.imatrix, opts.calib_prior_lambda) {
+            (Some(o), _) => (imx_cols.and_then(|c| c.get(group)), o.weight, o.lambda),
+            (None, Some(lambda)) => (None, 0.0, lambda),
+            (None, None) => return None,
+        };
         let stats = calib.and_then(|c| c.input_stats.get(group));
         Some(Self {
-            cols: imx_cols.and_then(|c| c.get(group)),
+            cols,
             calib: stats.and_then(CalibInputStats::quantizer_mean_sq),
             calib_raw: stats.and_then(CalibInputStats::mean_sq),
             block: hadamard_block_for_dim(ic, opts.hadamard_max_block),
-            weight: o.weight,
-            lambda: o.lambda,
+            weight,
+            lambda,
         })
     }
 
@@ -5860,6 +5870,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
             default_act_bits: 8,
             default_group_size: 0,
             layers: quant_layers,
+            gptq_prior: opts
+                .calib_prior_lambda
+                .filter(|_| imatrix_meta.is_none())
+                .map(|lambda| GptqPriorMeta { lambda }),
             imatrix: imatrix_meta,
             bits_map: opts.bits_map_meta.clone(),
         }),
@@ -7956,6 +7970,101 @@ mod tests {
             vs_calib.iter().all(|n| n.ends_with("_down_proj.mxq")),
             "{vs_calib:?}"
         );
+    }
+
+    #[test]
+    fn imatrix_lambda_without_imatrix_uses_the_calibration_prior() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 13);
+        let cfg = model.config.clone();
+        let toks: Vec<usize> = (0..32).map(|i| (i * 53 + 1) % cfg.vocab_size).collect();
+        let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
+            &model,
+            &[toks.as_slice()],
+            None,
+            0.0,
+            4,
+            true,
+            64,
+        )
+        .unwrap();
+        let base = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 4,
+            core_mode: CoreMode::Global8,
+            mxq_version: 8,
+            hadamard_max_block: 64,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 128,
+            },
+            ..CompileLlmOptions::default()
+        };
+        let build = |opts: &CompileLlmOptions| {
+            compile_llama_to_mxqpack_calibrated(&model, opts, Some(&calib))
+                .unwrap()
+                .0
+        };
+        let quant_of = |pack: &[u8]| {
+            MxqPackReader::parse(pack)
+                .unwrap()
+                .manifest
+                .xylo_ext
+                .xylo_quant
+                .unwrap()
+        };
+        let with_lambda = |lambda: f64| CompileLlmOptions {
+            calib_prior_lambda: Some(lambda),
+            ..base.clone()
+        };
+
+        // d is the calibration's own unrotated mean square input, rotated like the weights.
+        let group = imatrix_group_key(ImatrixInput::Qkv(0));
+        let ic = cfg.hidden_size;
+        let m = ProjImatrix::for_group(&with_lambda(1.0), None, Some(&calib), &group, ic).unwrap();
+        assert!(m.cols.is_none() && m.weight == 0.0 && m.lambda == 1.0);
+        let raw = calib.input_stats[&group].mean_sq().unwrap();
+        let diag = m.hessian_prior(ic, None).unwrap().diag();
+        for (a, b) in diag.iter().zip(rotate_importance(&raw, m.block)) {
+            assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0));
+        }
+        assert!(ProjImatrix::for_group(&base, None, Some(&calib), &group, ic).is_none());
+
+        let plain = build(&base);
+        assert!(quant_of(&plain).gptq_prior.is_none());
+        // The prior changes the GPTQ codes and the pack records its strength.
+        let prior = build(&with_lambda(1.0));
+        let changed: Vec<String> = pack_subgraphs(&prior)
+            .into_iter()
+            .zip(pack_subgraphs(&plain))
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.0)
+            .collect();
+        assert!(
+            changed.contains(&"layer_00_q_proj.mxq".to_string())
+                && changed.contains(&"layer_00_down_proj.mxq".to_string()),
+            "{changed:?}"
+        );
+        let q = quant_of(&prior);
+        assert!(q.imatrix.is_none());
+        assert_eq!(q.gptq_prior.map(|g| g.lambda), Some(1.0));
+        // Strength 0 keeps the plain codes.
+        assert_eq!(
+            pack_subgraphs(&build(&with_lambda(0.0))),
+            pack_subgraphs(&plain)
+        );
+        // --imatrix stays the optional blend: with it, its own weight and strength apply and the
+        // pack records the imatrix, not the calibration prior.
+        let imx = CompileLlmOptions {
+            imatrix: Some(imatrix_opts(
+                uniform_imatrix(&cfg, cfg.num_hidden_layers),
+                0.5,
+            )),
+            ..with_lambda(0.0)
+        };
+        let q = quant_of(&build(&imx));
+        assert!(q.gptq_prior.is_none());
+        assert_eq!(q.imatrix.map(|i| (i.weight, i.lambda)), Some((0.5, 1.0)));
     }
 
     #[test]

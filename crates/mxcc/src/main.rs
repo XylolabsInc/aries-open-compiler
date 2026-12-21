@@ -85,14 +85,15 @@ struct LlmQuantArgs {
     imatrix: Option<PathBuf>,
     /// Weight W in [0, 1] of the --imatrix importance against the calibration's own mean square
     /// input (each normalized to mean 1, then (1 - W) * calib + W * imatrix), in the clip search
-    /// and in the GPTQ prior's d. W = 0 gives the prior of the calibration alone. Default 1.
+    /// and in the GPTQ prior's d. Needs --imatrix. Default 1.
     #[arg(long)]
     imatrix_weight: Option<f64>,
-    /// Strength lambda of the GPTQ Hessian prior with --imatrix: H + c * R^T diag(d) R before
-    /// damping, where d is the blended importance in the unrotated basis, R the --hadamard
-    /// rotation (one Walsh-Hadamard transform per projection) and c sets the prior's mean
-    /// diagonal to lambda * mean(diag(H)). Inputs without an imatrix entry use the calibration's
-    /// own mean square input as d. 0 disables the prior. Default 1.
+    /// Strength lambda of the GPTQ Hessian prior: H + c * R^T diag(d) R before damping, where d
+    /// is a per-column importance in the unrotated basis, R the --hadamard rotation (one
+    /// Walsh-Hadamard transform per projection) and c sets the prior's mean diagonal to
+    /// lambda * mean(diag(H)). With --imatrix, d is the --imatrix-weight blend (inputs without
+    /// an entry use the calibration alone) and the default is 1. Without --imatrix (--weights
+    /// gptq only), d is the calibration's own mean square input. 0 disables the prior.
     #[arg(long)]
     imatrix_lambda: Option<f64>,
     /// Write the calibration input statistics as a llama.cpp GGUF importance matrix
@@ -739,10 +740,7 @@ fn load_imatrix_options(
     if !(0.0..=1.0).contains(&weight) {
         bail!("--imatrix-weight {weight} is outside [0, 1]");
     }
-    let lambda = lambda.unwrap_or(IMATRIX_GPTQ_LAMBDA);
-    if !lambda.is_finite() || lambda < 0.0 {
-        bail!("--imatrix-lambda {lambda} must be finite and >= 0");
-    }
+    let lambda = check_imatrix_lambda(lambda.unwrap_or(IMATRIX_GPTQ_LAMBDA))?;
     let raw =
         std::fs::read(path).with_context(|| format!("reading --imatrix {}", path.display()))?;
     let imatrix =
@@ -753,6 +751,14 @@ fn load_imatrix_options(
         weight,
         lambda,
     })
+}
+
+/// Check an `--imatrix-lambda` value: finite and `>= 0`.
+fn check_imatrix_lambda(lambda: f64) -> Result<f64> {
+    if !lambda.is_finite() || lambda < 0.0 {
+        bail!("--imatrix-lambda {lambda} must be finite and >= 0");
+    }
+    Ok(lambda)
 }
 
 /// Parse `--bits-search-widths` (`8,6,4`): widths from 2, 4, 6 and 8.
@@ -2639,9 +2645,19 @@ fn main() -> Result<()> {
                 bits_search_out,
                 bits_search_sensitivity,
             } = *quant;
-            if imatrix.is_none() && (imatrix_weight.is_some() || imatrix_lambda.is_some()) {
-                bail!("--imatrix-weight and --imatrix-lambda need --imatrix");
+            if imatrix.is_none() && imatrix_weight.is_some() {
+                bail!("--imatrix-weight needs --imatrix");
             }
+            // --imatrix-lambda alone: the GPTQ prior of the calibration's own mean square input.
+            let calib_prior_lambda = match (&imatrix, imatrix_lambda) {
+                (None, Some(lambda)) => {
+                    if !matches!(weight_method, WeightQuantMethod::Gptq { .. }) {
+                        bail!("--imatrix-lambda without --imatrix needs --weights gptq");
+                    }
+                    Some(check_imatrix_lambda(lambda)?)
+                }
+                _ => None,
+            };
             if imatrix.is_some() && matches!(weight_method, WeightQuantMethod::MinMax) {
                 bail!(
                     "--imatrix has no effect with --weights minmax (use mse, smoothquant or gptq)"
@@ -2680,6 +2696,7 @@ fn main() -> Result<()> {
                 hadamard_max_block,
                 knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(act_bits, out_bits),
                 imatrix: imatrix_opts,
+                calib_prior_lambda,
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
@@ -2902,9 +2919,12 @@ fn main() -> Result<()> {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
                 if is_gemma4_config_json(&dir.join("config.json")) {
-                    if opts.imatrix.is_some() || imatrix_out.is_some() {
+                    if opts.imatrix.is_some()
+                        || opts.calib_prior_lambda.is_some()
+                        || imatrix_out.is_some()
+                    {
                         bail!(
-                            "--imatrix and --imatrix-out support Llama and Qwen models, not Gemma 4"
+                            "--imatrix, --imatrix-lambda and --imatrix-out support Llama and Qwen models, not Gemma 4"
                         );
                     }
                     let src = Gemma4SafetensorsDir::open(&dir)?;
@@ -3146,6 +3166,10 @@ fn main() -> Result<()> {
                     o.weight,
                     o.lambda,
                     o.sha256
+                );
+            } else if let Some(lambda) = opts.calib_prior_lambda {
+                println!(
+                    "  --imatrix-lambda {lambda}: GPTQ prior of the calibration's own mean square input"
                 );
             }
             if o16_out_headroom != O16Headroom::X1 {
