@@ -17,10 +17,11 @@ use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     CompileGemma4MmOptions, CompileLlmOptions, CompileOnnxPackOptions, Gemma4AudioConfig,
     Gemma4SafetensorsDir, Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource,
-    LlamaConfig, LlamaWeightSource, O16Headroom, Raon1NanoSafetensorsDir, Raon1NanoWeightSource,
-    SafetensorsDir, SyntheticLlamaModel, calibrate_gemma4_fp32_chunks_rot,
-    calibrate_llama_smooth_fp32_chunks_rot, calibrate_raon_fp32_chunks_rot, check_accuracy_multi,
-    compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    ImatrixOptions, LlamaCalibData, LlamaConfig, LlamaWeightSource, O16Headroom,
+    Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SafetensorsDir, SyntheticLlamaModel,
+    calib_to_imatrix, calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot,
+    calibrate_raon_fp32_chunks_rot, check_accuracy_multi, compile_file_multi,
+    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
     compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
     compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
     eval_onnx_pack_bytes, eval_raon_mxqpack_chunks, export_gemma4_layer0_probes,
@@ -38,11 +39,14 @@ fn parse_o16_headroom(s: &str) -> Result<O16Headroom, String> {
 use mxcc_ext::{
     CompressionKind, HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
-    extract_xylo_ext_from_mxq, pack_hf_bundle_dir,
+    extract_xylo_ext_from_mxq, hex_encode, pack_hf_bundle_dir, sha256_bytes,
 };
 use mxcc_isa::{Severity, decode_stream, diff_containers};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
-use mxcc_quant::{ActQuantMethod, QuantConfig, WeightQuantMethod, decode_a16_s8s8_vec};
+use mxcc_quant::imatrix::Imatrix;
+use mxcc_quant::{
+    ActQuantMethod, IMATRIX_GPTQ_LAMBDA, QuantConfig, WeightQuantMethod, decode_a16_s8s8_vec,
+};
 use mxcc_sim::timing;
 use mxcc_sim::validate_container;
 use mxcc_sim::{
@@ -473,6 +477,25 @@ enum Command {
         /// the map takes precedence over --bits, --lm-head-bits and the --mixed-w8-* options.
         #[arg(long)]
         bits_map: Option<PathBuf>,
+        /// llama.cpp importance matrix (`llama-imatrix` output, GGUF or legacy .dat). Its
+        /// per-column mean square inputs weight the MSE clip search, and GPTQ also adds them to
+        /// its Hessian as a diagonal prior. Entries map by llama.cpp tensor name (attn_q/k/v,
+        /// attn_output, ffn_gate/up, ffn_down, output); with --hadamard the importance is
+        /// averaged over each rotation block. Llama and Qwen models only.
+        #[arg(long)]
+        imatrix: Option<PathBuf>,
+        /// Weight W in [0, 1] of the --imatrix importance against the calibration diagonal
+        /// (each normalized to mean 1, then (1 - W) * calib + W * imatrix). Default 1.
+        #[arg(long)]
+        imatrix_weight: Option<f64>,
+        /// Strength of the --imatrix prior that GPTQ adds to its Hessian before damping:
+        /// W * lambda * diag(imatrix), scaled to the mean of diag(H). Default 0.1.
+        #[arg(long)]
+        imatrix_lambda: Option<f64>,
+        /// Write the calibration input statistics as a llama.cpp GGUF importance matrix
+        /// (unrotated, llama.cpp tensor names; needs calibration tokens).
+        #[arg(long)]
+        imatrix_out: Option<PathBuf>,
         /// MXQ container version for each projection subgraph: 7 or 8.
         #[arg(long, default_value_t = 7)]
         mxq_version: u16,
@@ -670,6 +693,78 @@ enum Command {
         #[arg(long)]
         golden_json: PathBuf,
     },
+}
+
+/// Read `--imatrix` and check `--imatrix-weight` (`[0, 1]`, default 1) and `--imatrix-lambda`
+/// (`>= 0`, default [`IMATRIX_GPTQ_LAMBDA`]).
+fn load_imatrix_options(
+    path: &Path,
+    weight: Option<f64>,
+    lambda: Option<f64>,
+) -> Result<ImatrixOptions> {
+    let weight = weight.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&weight) {
+        bail!("--imatrix-weight {weight} is outside [0, 1]");
+    }
+    let lambda = lambda.unwrap_or(IMATRIX_GPTQ_LAMBDA);
+    if !lambda.is_finite() || lambda < 0.0 {
+        bail!("--imatrix-lambda {lambda} must be finite and >= 0");
+    }
+    let raw =
+        std::fs::read(path).with_context(|| format!("reading --imatrix {}", path.display()))?;
+    let imatrix =
+        Imatrix::parse(&raw).with_context(|| format!("parsing --imatrix {}", path.display()))?;
+    Ok(ImatrixOptions {
+        imatrix,
+        sha256: hex_encode(&sha256_bytes(&raw)),
+        weight,
+        lambda,
+    })
+}
+
+/// `imatrix.datasets` entry for the calibration tokens: the file name of `--calib-tokens-file`,
+/// or `calib-tokens` for an inline `--calib-tokens` list.
+fn calib_dataset_name(file: Option<&Path>) -> String {
+    file.and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "calib-tokens".to_string())
+}
+
+/// Write `--imatrix-out`: the calibration statistics as a GGUF importance matrix with
+/// `chunks = (chunk_count, chunk_size)`.
+fn write_calib_imatrix(
+    path: &Path,
+    cfg: &LlamaConfig,
+    calib: &LlamaCalibData,
+    n_layers: usize,
+    dataset: String,
+    chunks: (usize, usize),
+) -> Result<()> {
+    let to_u32 = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+    let imx = calib_to_imatrix(
+        cfg,
+        calib,
+        n_layers,
+        vec![dataset],
+        to_u32(chunks.0),
+        to_u32(chunks.1),
+    )?;
+    let bytes = imx.to_gguf_bytes()?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    println!(
+        "  --imatrix-out: {} ({} entries, {} chunks of {} tokens, {} bytes)",
+        path.display(),
+        imx.entries.len(),
+        chunks.0,
+        chunks.1,
+        bytes.len()
+    );
+    Ok(())
 }
 
 fn parse_weight_method(s: &str) -> Result<WeightQuantMethod> {
@@ -2330,6 +2425,10 @@ fn main() -> Result<()> {
             mixed_w8_layers,
             mixed_w8_projs,
             bits_map,
+            imatrix,
+            imatrix_weight,
+            imatrix_lambda,
+            imatrix_out,
             mxq_version,
             chunk_mib,
             compress,
@@ -2439,6 +2538,18 @@ fn main() -> Result<()> {
                 Some(ref s) => parse_a16_proj_spec(s)?,
                 None => Default::default(),
             };
+            if imatrix.is_none() && (imatrix_weight.is_some() || imatrix_lambda.is_some()) {
+                bail!("--imatrix-weight and --imatrix-lambda need --imatrix");
+            }
+            if imatrix.is_some() && matches!(weight_method, WeightQuantMethod::MinMax) {
+                bail!(
+                    "--imatrix has no effect with --weights minmax (use mse, smoothquant or gptq)"
+                );
+            }
+            let imatrix_opts = match imatrix {
+                Some(ref path) => Some(load_imatrix_options(path, imatrix_weight, imatrix_lambda)?),
+                None => None,
+            };
             let collect_gptq_inputs = matches!(weight_method, WeightQuantMethod::Gptq { .. });
             let hadamard_max_block = match hadamard_block {
                 Some(b) => b,
@@ -2467,6 +2578,7 @@ fn main() -> Result<()> {
                 o16_projs: parsed_o16_projs,
                 hadamard_max_block,
                 knobs: mxcc_target::AriesGemmIsaKnobs::default().with_act_bits(act_bits, out_bits),
+                imatrix: imatrix_opts,
                 ..Default::default()
             };
             let eff_alpha = opts.effective_smooth_alpha();
@@ -2483,6 +2595,11 @@ fn main() -> Result<()> {
                     opts.bits_map = parse_bits_map(json, n_layers_eff)?;
                     opts.validate_bits_map(n_layers_eff)?;
                 }
+                let calib_name = if parsed_calib_tokens.is_some() {
+                    calib_dataset_name(calib_tokens_file.as_deref())
+                } else {
+                    "synthetic".to_string()
+                };
                 let calib_toks = parsed_calib_tokens.unwrap_or_else(|| vec![3, 17, 42, 101]);
                 let (_, calib_data) = calibrate_llama_smooth_fp32_chunks_rot(
                     &model,
@@ -2493,6 +2610,16 @@ fn main() -> Result<()> {
                     collect_gptq_inputs,
                     opts.hadamard_max_block,
                 )?;
+                if let Some(ref path) = imatrix_out {
+                    write_calib_imatrix(
+                        path,
+                        &model.config,
+                        &calib_data,
+                        n_layers_eff,
+                        calib_name,
+                        (1, calib_toks.len()),
+                    )?;
+                }
                 let (bytes, sum) =
                     compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib_data))?;
                 let l0 = if let Some(ref pdir) = export_layer0_probes {
@@ -2520,6 +2647,11 @@ fn main() -> Result<()> {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
                 if is_gemma4_config_json(&dir.join("config.json")) {
+                    if opts.imatrix.is_some() || imatrix_out.is_some() {
+                        bail!(
+                            "--imatrix and --imatrix-out support Llama and Qwen models, not Gemma 4"
+                        );
+                    }
                     let src = Gemma4SafetensorsDir::open(&dir)?;
                     let pack_uses_a16 = src.config().emits_any_a16(&opts);
                     if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
@@ -2667,8 +2799,23 @@ fn main() -> Result<()> {
                             collect_gptq_inputs,
                             opts.hadamard_max_block,
                         )?;
+                        if let Some(ref path) = imatrix_out {
+                            write_calib_imatrix(
+                                path,
+                                src.config(),
+                                &cd,
+                                n_layers_eff,
+                                calib_dataset_name(calib_tokens_file.as_deref()),
+                                (chunk_slices.len(), calib_chunk_len.min(toks.len())),
+                            )?;
+                        }
                         Some(cd)
                     } else {
+                        if imatrix_out.is_some() {
+                            bail!(
+                                "--imatrix-out needs calibration tokens (--calib-tokens-file or --calib-tokens)"
+                            );
+                        }
                         None
                     };
                     let (bytes, sum) =
@@ -2724,6 +2871,16 @@ fn main() -> Result<()> {
                 println!(
                     "  --bits-map: {} rules; per-projection widths are in xylo_quant.layers",
                     opts.bits_map.len()
+                );
+            }
+            if let Some(ref o) = opts.imatrix {
+                println!(
+                    "  --imatrix: {} entries ({}), W={}, lambda={}, sha256 {}",
+                    o.imatrix.entries.len(),
+                    o.imatrix.format.as_str(),
+                    o.weight,
+                    o.lambda,
+                    o.sha256
                 );
             }
             if o16_out_headroom != O16Headroom::X1 {

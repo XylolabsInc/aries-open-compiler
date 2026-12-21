@@ -1783,6 +1783,7 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
             smooth_scales: BTreeMap::new(),
             out_scales,
             calib_inputs,
+            input_stats: BTreeMap::new(),
         },
     ))
 }

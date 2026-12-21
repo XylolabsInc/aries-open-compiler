@@ -62,6 +62,22 @@ pub struct W4GptqOptions {
     pub wide_hessian: bool,
 }
 
+/// Default strength `lambda` of the imatrix prior that GPTQ adds to its Hessian
+/// ([`GptqImportance::lambda`]).
+pub const IMATRIX_GPTQ_LAMBDA: f64 = 0.1;
+
+/// Importance-matrix input (`--imatrix`) for [`quantize_gptq_from_activations`].
+#[derive(Debug, Clone, Copy)]
+pub struct GptqImportance<'a> {
+    /// Per-column importance (mean square input) in the basis of the weights, rotated and
+    /// SmoothQuant-folded as they are.
+    pub importance: &'a [f64],
+    /// Blend weight `W` in `[0, 1]` of the importance against the calibration diagonal.
+    pub weight: f64,
+    /// Strength `lambda` of the diagonal prior added to the Hessian.
+    pub lambda: f64,
+}
+
 #[inline]
 pub fn qmax_for_bits(bits: u8) -> f32 {
     match bits {
@@ -597,7 +613,7 @@ pub fn quantize_gptq_from_activations(
     actorder: bool,
     block_size: usize,
 ) -> QuantizedWeight {
-    quantize_gptq_from_activations_with_w4_options(
+    quantize_gptq_from_activations_with_options(
         weights,
         oc,
         k,
@@ -607,6 +623,7 @@ pub fn quantize_gptq_from_activations(
         actorder,
         block_size,
         W4GptqOptions::default(),
+        None,
     )
 }
 
@@ -622,6 +639,67 @@ pub fn quantize_gptq_from_activations_with_w4_options(
     actorder: bool,
     block_size: usize,
     w4: W4GptqOptions,
+) -> QuantizedWeight {
+    quantize_gptq_from_activations_with_options(
+        weights,
+        oc,
+        k,
+        activations,
+        bits,
+        damp_percent,
+        actorder,
+        block_size,
+        w4,
+        None,
+    )
+}
+
+/// [`quantize_gptq_from_activations`] with an optional importance matrix (`--imatrix`). With
+/// `importance`, the clip search uses the blend [`crate::imatrix::blend_importance`] of
+/// `diag(H)` and the importance, and the Hessian gets `W * lambda * diag(importance)`, scaled to
+/// the mean of `diag(H)`, before damping; activation order follows the diagonal of that Hessian.
+/// Without it the float operations are those of [`quantize_gptq_from_activations`].
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_gptq_from_activations_with_importance(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    activations: &[Vec<f32>],
+    bits: u8,
+    damp_percent: f32,
+    actorder: bool,
+    block_size: usize,
+    importance: Option<GptqImportance<'_>>,
+) -> QuantizedWeight {
+    quantize_gptq_from_activations_with_options(
+        weights,
+        oc,
+        k,
+        activations,
+        bits,
+        damp_percent,
+        actorder,
+        block_size,
+        W4GptqOptions::default(),
+        importance,
+    )
+}
+
+/// GPTQ with the W4 overrides and an optional importance matrix; the other entry points call it.
+/// With an importance prior the wide W4 path builds its dense Hessian here, so the prior is added
+/// before the factorization.
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_gptq_from_activations_with_options(
+    weights: &[f32],
+    oc: usize,
+    k: usize,
+    activations: &[Vec<f32>],
+    bits: u8,
+    damp_percent: f32,
+    actorder: bool,
+    block_size: usize,
+    w4: W4GptqOptions,
+    importance: Option<GptqImportance<'_>>,
 ) -> QuantizedWeight {
     if k == 0 || oc == 0 || activations.is_empty() || activations.iter().any(|x| x.len() != k) {
         return quantize_per_channel_weighted_mse_with_w4_range(
@@ -649,7 +727,17 @@ pub fn quantize_gptq_from_activations_with_w4_options(
     }
     let diag_mean = (diag.iter().sum::<f64>() / (k as f64)).max(1e-12);
     let floor = diag_mean * 1e-4;
-    let col_w: Vec<f64> = diag.iter().map(|&d| d.max(floor)).collect();
+    let mut col_w: Vec<f64> = diag.iter().map(|&d| d.max(floor)).collect();
+    let mut h_prior: Option<Vec<f64>> = None;
+    if let Some(imx) = importance
+        && let Some(blended) =
+            crate::imatrix::blend_importance(Some(&col_w), imx.importance, imx.weight)
+    {
+        let imx_mean = imx.importance.iter().sum::<f64>() / (k as f64);
+        let scale = imx.weight * imx.lambda * diag_mean / imx_mean;
+        h_prior = Some(imx.importance.iter().map(|&d| d * scale).collect());
+        col_w = blended;
+    }
 
     // 2. Activation-weighted per-channel MSE scale search (cuts outlier KL before OBS updates)
     let init = quantize_per_channel_weighted_mse_with_w4_range(
@@ -666,9 +754,13 @@ pub fn quantize_gptq_from_activations_with_w4_options(
     // 3. Global activation ordering so top-energy channels share OBS Cholesky blocks
     let mut perm: Vec<usize> = (0..k).collect();
     if actorder {
+        let order: std::borrow::Cow<'_, [f64]> = match &h_prior {
+            Some(p) => diag.iter().zip(p).map(|(&d, &q)| d + q).collect(),
+            None => std::borrow::Cow::Borrowed(&diag),
+        };
         perm.sort_by(|&a, &b| {
-            diag[b]
-                .partial_cmp(&diag[a])
+            order[b]
+                .partial_cmp(&order[a])
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
@@ -689,12 +781,13 @@ pub fn quantize_gptq_from_activations_with_w4_options(
     let mut qdata = vec![0i8; oc * k];
 
     // Cover wide W4 down projections such as Qwen3-1.7B while bounding each dense matrix to 288 MiB.
-    let w4_factor = if bits == 4 && w4.wide_hessian && k <= 6144 {
+    let w4_wide = bits == 4 && w4.wide_hessian && k <= 6144;
+    let w4_factor = if w4_wide && h_prior.is_none() {
         crate::w4_hessian::inverse_cholesky(&x_perm_t, k, n_act, damp_percent)
     } else {
         None
     };
-    if k <= 2048 || w4_factor.is_some() {
+    if k <= 2048 || w4_factor.is_some() || (w4_wide && h_prior.is_some()) {
         let factor = w4_factor.or_else(|| {
             let mut h_full = vec![0.0f64; k * k];
             h_full.par_chunks_mut(k).enumerate().for_each(|(i, h_row)| {
@@ -711,6 +804,11 @@ pub fn quantize_gptq_from_activations_with_w4_options(
             for i in 0..k {
                 for j in 0..i {
                     h_full[i * k + j] = h_full[j * k + i];
+                }
+            }
+            if let Some(p) = &h_prior {
+                for (i, &col) in perm.iter().enumerate() {
+                    h_full[i * k + i] += p[col];
                 }
             }
             cholesky_inv_upper(k, &h_full, damp_percent)
@@ -763,6 +861,11 @@ pub fn quantize_gptq_from_activations_with_w4_options(
                         let v = s * inv_n;
                         h_blk[i * m + j] = v;
                         h_blk[j * m + i] = v;
+                    }
+                }
+                if let Some(p) = &h_prior {
+                    for (i, &col) in perm[c0..c1].iter().enumerate() {
+                        h_blk[i * m + i] += p[col];
                     }
                 }
                 let u = cholesky_inv_upper(m, &h_blk, damp_percent);

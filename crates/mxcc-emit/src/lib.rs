@@ -40,14 +40,15 @@ pub use gemma4_mm::{
     forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32,
 };
 pub use llm::{
-    BitsRule, CompileLlmOptions, CompileLlmSummary, LlamaCalibData, LlamaCalibResult, LlamaConfig,
-    LlamaWeightSource, LlmEvalReport, LlmVerifyReport, O16Headroom, SafetensorsDir,
-    SyntheticLlamaModel, calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_chunks,
+    BitsRule, CalibInputStats, CompileLlmOptions, CompileLlmSummary, ImatrixOptions,
+    LlamaCalibData, LlamaCalibResult, LlamaConfig, LlamaWeightSource, LlmEvalReport,
+    LlmVerifyReport, O16Headroom, SafetensorsDir, SyntheticLlamaModel, calib_to_imatrix,
+    calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_chunks,
     calibrate_llama_smooth_fp32_chunks_rot, calibrate_llama_smooth_fp32_with_opts,
     compile_llama_to_mxqpack, compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks,
     export_layer0_silicon_probes, forward_llama_fp32_with_calib, fwht_blocks_inplace,
-    hadamard_block_for_dim, parse_a16_proj_spec, parse_bits_map, parse_layer_spec, parse_proj_spec,
-    verify_llama_mxqpack,
+    hadamard_block_for_dim, imatrix_group_key, imatrix_inputs, parse_a16_proj_spec, parse_bits_map,
+    parse_layer_spec, parse_proj_spec, resolve_imatrix_columns, verify_llama_mxqpack,
 };
 pub use onnx_pack::{
     CompileOnnxPackOptions, CompileOnnxPackSummary, ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION,

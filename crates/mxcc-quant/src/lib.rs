@@ -804,4 +804,84 @@ mod tests {
             assert_eq!(qw.scales[0].to_bits(), best_s.to_bits());
         }
     }
+
+    #[test]
+    fn gptq_imatrix_prior_lowers_the_error_it_weights() {
+        // Calibration inputs are uniform, so they prefer no column; the imatrix marks 8 of 64
+        // columns 50x as important. GPTQ with the prior must beat plain GPTQ on the objective
+        // tr(dW H' dW^T) of the Hessian with the prior, and on the important columns.
+        let (oc, k, n_tok) = (24usize, 64usize, 96usize);
+        let mut st = 0x1ea7_beefu64;
+        let mut next_f = || -> f32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((st >> 40) as i32 - 8_388_608) as f32) / 8_388_608.0
+        };
+        let acts: Vec<Vec<f32>> = (0..n_tok)
+            .map(|_| (0..k).map(|_| next_f()).collect())
+            .collect();
+        let w: Vec<f32> = (0..oc * k).map(|_| 0.3 * next_f()).collect();
+        let imp: Vec<f64> = (0..k).map(|j| if j < 8 { 50.0 } else { 1.0 }).collect();
+
+        let plain = quantize_gptq_from_activations(&w, oc, k, &acts, 4, 0.01, true, 128);
+        let none = quantize_gptq_from_activations_with_importance(
+            &w, oc, k, &acts, 4, 0.01, true, 128, None,
+        );
+        assert_eq!(plain.qdata, none.qdata);
+        assert_eq!(plain.scales, none.scales);
+        let with = quantize_gptq_from_activations_with_importance(
+            &w,
+            oc,
+            k,
+            &acts,
+            4,
+            0.01,
+            true,
+            128,
+            Some(GptqImportance {
+                importance: &imp,
+                weight: 1.0,
+                lambda: 1.0,
+            }),
+        );
+
+        // H' = (1/N) X^T X + W * lambda * diag(imp) * mean(diag H) / mean(imp).
+        let mut h = vec![0.0f64; k * k];
+        for x in &acts {
+            for i in 0..k {
+                for j in 0..k {
+                    h[i * k + j] += f64::from(x[i]) * f64::from(x[j]) / n_tok as f64;
+                }
+            }
+        }
+        let diag_mean = (0..k).map(|i| h[i * k + i]).sum::<f64>() / k as f64;
+        let imp_mean = imp.iter().sum::<f64>() / k as f64;
+        for (i, d) in imp.iter().enumerate() {
+            h[i * k + i] += d * diag_mean / imp_mean;
+        }
+        let dw = |q: &QuantizedWeight, c: usize, j: usize| {
+            f64::from(w[c * k + j]) - f64::from(q.qdata[c * k + j]) * f64::from(q.scales[c])
+        };
+        let objective = |q: &QuantizedWeight| {
+            let mut total = 0.0f64;
+            for c in 0..oc {
+                for i in 0..k {
+                    for j in 0..k {
+                        total += dw(q, c, i) * h[i * k + j] * dw(q, c, j);
+                    }
+                }
+            }
+            total
+        };
+        let important = |q: &QuantizedWeight| {
+            (0..oc)
+                .map(|c| (0..8).map(|j| dw(q, c, j).powi(2)).sum::<f64>())
+                .sum::<f64>()
+        };
+        let (o_plain, o_with) = (objective(&plain), objective(&with));
+        assert!(o_with < o_plain, "objective {o_with} !< {o_plain}");
+        let (i_plain, i_with) = (important(&plain), important(&with));
+        assert!(i_with < i_plain, "important columns {i_with} !< {i_plain}");
+    }
 }

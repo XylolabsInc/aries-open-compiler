@@ -1,0 +1,223 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! `compile-llm --imatrix`, `--imatrix-weight`, `--imatrix-lambda` and `--imatrix-out` on the
+//! synthetic Llama, with a pinned hash for one `--imatrix` build. Regenerate the pin with
+//! `MXCC_BYTE_IDENTITY_PRINT=1`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use mxcc_ext::{MxqPackReader, hex_encode, sha256_bytes};
+use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
+
+/// SHA-256 of the pack [`pinned_imatrix_build_keeps_its_bytes`] builds.
+const IMATRIX_PACK_SHA256: &str =
+    "6abae57c1ee3a6c765730c968a757a49930df3bdd2f7372f572f74b9f1a72ff6";
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mxcc_cli_imatrix_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn printing() -> bool {
+    std::env::var_os("MXCC_BYTE_IDENTITY_PRINT").is_some()
+}
+
+/// Synthetic Llama W4 (W8 head) GPTQ build on Global8 with 64-column rotation blocks.
+const PACK_ARGS: &[&str] = &[
+    "compile-llm",
+    "--synthetic-llama",
+    "--bits",
+    "4",
+    "--lm-head-bits",
+    "8",
+    "--core-mode",
+    "global8",
+    "--mxq-version",
+    "8",
+    "--weights",
+    "gptq",
+    "--hadamard-block",
+    "64",
+];
+
+fn mxcc(args: &[&str], extra: &[&Path]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mxcc"));
+    cmd.args(args);
+    for p in extra {
+        cmd.arg(p);
+    }
+    cmd.output().expect("run mxcc")
+}
+
+fn assert_ok(out: &Output, what: &str) {
+    assert!(
+        out.status.success(),
+        "{what} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn assert_fails(out: &Output, want: &str) {
+    assert!(
+        !out.status.success(),
+        "expected failure mentioning {want:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(want), "stderr lacks {want:?}: {err}");
+}
+
+/// Write `--imatrix-out` from a calibration on tokens other than the default ones.
+fn write_imatrix(dir: &Path) -> PathBuf {
+    let path = dir.join("calib.imatrix.gguf");
+    let mut args = PACK_ARGS.to_vec();
+    args.extend([
+        "--calib-tokens",
+        "5,9,14,23,31,47,58,66,71,80,95,103,110,127,140,151",
+        "--imatrix-out",
+    ]);
+    let out = mxcc(&args, &[&path, Path::new("-o"), &dir.join("calib.mxqpack")]);
+    assert_ok(&out, "--imatrix-out");
+    path
+}
+
+fn subgraphs(pack: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let reader = MxqPackReader::parse(pack).unwrap();
+    reader
+        .manifest
+        .entries
+        .iter()
+        .filter(|e| e.name.ends_with(".mxq"))
+        .map(|e| (e.name.clone(), reader.read_entry(&e.name).unwrap()))
+        .collect()
+}
+
+fn build(dir: &Path, name: &str, extra: &[&str], imatrix: &Path) -> Vec<u8> {
+    let out_path = dir.join(name);
+    let mut args = PACK_ARGS.to_vec();
+    args.extend(extra);
+    args.push("--imatrix");
+    let out = mxcc(&args, &[imatrix, Path::new("-o"), &out_path]);
+    assert_ok(&out, name);
+    std::fs::read(&out_path).unwrap()
+}
+
+#[test]
+fn imatrix_out_writes_a_gguf_imatrix_of_the_calibration() {
+    let dir = scratch();
+    let path = write_imatrix(&dir);
+    let m = Imatrix::parse(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(m.format, ImatrixFormat::Gguf);
+    assert_eq!(m.datasets, vec!["calib-tokens".to_string()]);
+    assert_eq!((m.chunk_count, m.chunk_size), (1, 16));
+    // Two layers of q, k, v, o, gate, up and down, plus the head.
+    assert_eq!(m.entries.len(), 15);
+    for name in [
+        "blk.0.attn_q.weight",
+        "blk.1.attn_output.weight",
+        "blk.1.ffn_down.weight",
+    ] {
+        let e = &m.entries[name];
+        assert_eq!(e.counts, vec![16], "{name}");
+        assert!(e.sums.iter().all(|v| v.is_finite() && *v >= 0.0), "{name}");
+    }
+    assert!(m.entries.contains_key("output.weight") || m.entries.contains_key("token_embd.weight"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pinned_imatrix_build_keeps_its_bytes() {
+    let dir = scratch();
+    let imx = write_imatrix(&dir);
+    let pack = build(&dir, "imx.mxqpack", &[], &imx);
+    let hash = hex_encode(&sha256_bytes(&pack));
+    if printing() {
+        println!("IMATRIX_PACK_SHA256 = {hash}");
+    } else {
+        assert_eq!(
+            hash, IMATRIX_PACK_SHA256,
+            "the pinned --imatrix build changed bytes"
+        );
+    }
+
+    // Weight and lambda reach the quantizers.
+    let other = build(
+        &dir,
+        "imx_w.mxqpack",
+        &["--imatrix-weight", "0.5", "--imatrix-lambda", "0"],
+        &imx,
+    );
+    assert_ne!(subgraphs(&other), subgraphs(&pack));
+
+    // The legacy .dat with the same statistics (values = sums, ncall = count) gives the same
+    // codes: both formats yield importance sums / count.
+    let m = Imatrix::parse(&std::fs::read(&imx).unwrap()).unwrap();
+    let mut dat = (m.entries.len() as i32).to_le_bytes().to_vec();
+    for (name, e) in &m.entries {
+        dat.extend_from_slice(&(name.len() as i32).to_le_bytes());
+        dat.extend_from_slice(name.as_bytes());
+        dat.extend_from_slice(&(e.counts[0] as i32).to_le_bytes());
+        dat.extend_from_slice(&(e.sums.len() as i32).to_le_bytes());
+        for v in &e.sums {
+            dat.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let dat_path = dir.join("calib.imatrix.dat");
+    std::fs::write(&dat_path, &dat).unwrap();
+    let from_dat = build(&dir, "imx_dat.mxqpack", &[], &dat_path);
+    assert_eq!(subgraphs(&from_dat), subgraphs(&pack));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn imatrix_flags_are_checked() {
+    let dir = scratch();
+    let out_path = dir.join("x.mxqpack");
+    let run = |extra: &[&str], paths: &[&Path]| {
+        let mut args = PACK_ARGS.to_vec();
+        args.extend(extra);
+        let mut all: Vec<&Path> = paths.to_vec();
+        all.push(Path::new("-o"));
+        all.push(&out_path);
+        mxcc(&args, &all)
+    };
+    assert_fails(
+        &run(&["--imatrix-weight", "0.5"], &[]),
+        "--imatrix-weight and --imatrix-lambda need --imatrix",
+    );
+    let imx = write_imatrix(&dir);
+    assert_fails(
+        &run(&["--imatrix-weight", "1.5", "--imatrix"], &[&imx]),
+        "outside [0, 1]",
+    );
+    assert_fails(
+        &run(&["--imatrix-lambda=-1", "--imatrix"], &[&imx]),
+        "--imatrix-lambda",
+    );
+    let minmax: Vec<&str> = PACK_ARGS
+        .iter()
+        .map(|&a| if a == "gptq" { "minmax" } else { a })
+        .chain(["--imatrix"])
+        .collect();
+    assert_fails(
+        &mxcc(&minmax, &[&imx, Path::new("-o"), &out_path]),
+        "no effect with --weights minmax",
+    );
+    let junk = dir.join("junk.dat");
+    std::fs::write(&junk, b"\x02\x00\x00\x00\x05\x00").unwrap();
+    assert_fails(&run(&["--imatrix"], &[&junk]), "parsing --imatrix");
+    assert_fails(
+        &run(&["--imatrix"], &[&dir.join("missing.gguf")]),
+        "reading --imatrix",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
