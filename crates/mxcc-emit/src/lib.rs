@@ -6,6 +6,7 @@
 pub mod bits_search;
 pub mod gemma4;
 pub mod gemma4_mm;
+pub mod linears;
 pub mod llm;
 pub mod onnx_pack;
 pub mod raon;
@@ -44,6 +45,10 @@ pub use gemma4_mm::{
     compile_gemma4_mm_dir, compile_gemma4_unified_mm_to_mxqpack, compile_gemma4_vision_to_mxqpack,
     forward_gemma4_audio_fp32, forward_gemma4_unified_audio_fp32,
     forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32,
+};
+pub use linears::{
+    CompileLinearsOptions, CompileLinearsSummary, LinearEntry, LinearsManifest,
+    compile_linears_manifest, compile_linears_to_mxqpack, out_scales_from_gains, padded_k,
 };
 pub use llm::{
     BitsRule, CalibInputStats, CompileLlmOptions, CompileLlmSummary, ImatrixColumns,
