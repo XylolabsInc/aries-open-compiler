@@ -440,6 +440,51 @@ pub struct XyloQuant {
     pub default_group_size: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<LayerQuantMeta>,
+    /// Importance matrix the build used (`compile-llm --imatrix`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imatrix: Option<ImatrixMeta>,
+    /// Per-projection width map the build used (`compile-llm --bits-map`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits_map: Option<BitsMapMeta>,
+}
+
+/// Importance matrix of a build (`xylo_quant.imatrix`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImatrixMeta {
+    /// SHA-256 of the imatrix file (lowercase hex).
+    pub sha256: String,
+    /// File format: `"gguf"` or `"dat"`.
+    pub format: String,
+    /// Calibration data sets the file names.
+    pub datasets: Vec<String>,
+    /// Chunks the file was collected over.
+    pub chunk_count: u32,
+    /// Tokens per chunk (`0` in legacy files).
+    pub chunk_size: u32,
+    /// Blend weight `W` of the imatrix against the calibration diagonal.
+    pub weight: f64,
+    /// Strength of the GPTQ Hessian prior.
+    pub lambda: f64,
+    /// Entries of the file that describe an input of the build.
+    pub entries_used: u32,
+}
+
+/// Per-projection width map of a build (`xylo_quant.bits_map`). `{"rules": rules}` is itself a
+/// valid `--bits-map` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitsMapMeta {
+    /// SHA-256 of the `--bits-map` file (lowercase hex).
+    pub sha256: String,
+    /// The rules in file order.
+    pub rules: Vec<BitsMapRuleMeta>,
+}
+
+/// One `--bits-map` rule: `layers` as written in the file, the canonical `role` name, `bits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitsMapRuleMeta {
+    pub layers: String,
+    pub role: String,
+    pub bits: u8,
 }
 
 // ---------------------------------------------------------------------------

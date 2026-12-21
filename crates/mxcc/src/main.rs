@@ -19,9 +19,9 @@ use mxcc_emit::{
     Gemma4SafetensorsDir, Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource,
     ImatrixOptions, LlamaCalibData, LlamaConfig, LlamaWeightSource, O16Headroom,
     Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SafetensorsDir, SyntheticLlamaModel,
-    calib_to_imatrix, calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot,
-    calibrate_raon_fp32_chunks_rot, check_accuracy_multi, compile_file_multi,
-    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    bits_map_meta, calib_to_imatrix, calibrate_gemma4_fp32_chunks_rot,
+    calibrate_llama_smooth_fp32_chunks_rot, calibrate_raon_fp32_chunks_rot, check_accuracy_multi,
+    compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
     compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
     compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
     eval_onnx_pack_bytes, eval_raon_mxqpack_chunks, export_gemma4_layer0_probes,
@@ -2593,6 +2593,11 @@ fn main() -> Result<()> {
                 }
                 if let Some(ref json) = bits_map_json {
                     opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                    opts.bits_map_meta = Some(bits_map_meta(
+                        json,
+                        n_layers_eff,
+                        hex_encode(&sha256_bytes(json.as_bytes())),
+                    )?);
                     opts.validate_bits_map(n_layers_eff)?;
                 }
                 let calib_name = if parsed_calib_tokens.is_some() {
@@ -2672,6 +2677,11 @@ fn main() -> Result<()> {
                     }
                     if let Some(ref json) = bits_map_json {
                         opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.bits_map_meta = Some(bits_map_meta(
+                            json,
+                            n_layers_eff,
+                            hex_encode(&sha256_bytes(json.as_bytes())),
+                        )?);
                         opts.validate_bits_map(n_layers_eff)?;
                     }
                     let calib_toks_ref = parsed_calib_tokens.clone();
@@ -2785,6 +2795,11 @@ fn main() -> Result<()> {
                     }
                     if let Some(ref json) = bits_map_json {
                         opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.bits_map_meta = Some(bits_map_meta(
+                            json,
+                            n_layers_eff,
+                            hex_encode(&sha256_bytes(json.as_bytes())),
+                        )?);
                         opts.validate_bits_map(n_layers_eff)?;
                     }
                     let calib_toks_ref = parsed_calib_tokens.clone();

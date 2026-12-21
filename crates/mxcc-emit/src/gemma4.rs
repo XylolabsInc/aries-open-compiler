@@ -3249,6 +3249,8 @@ pub fn compile_gemma4_to_mxqpack_calibrated(
             default_act_bits: 8,
             default_group_size: 0,
             layers: quant_layers,
+            imatrix: None,
+            bits_map: opts.bits_map_meta.clone(),
         }),
         xylo_mesh: None,
         xylo_hybrid: Some(XyloHybridGraph {

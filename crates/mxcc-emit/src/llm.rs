@@ -21,10 +21,11 @@ use std::path::{Path, PathBuf};
 use mxcc_calib::TensorF32;
 use mxcc_container::MxqFile;
 use mxcc_ext::{
-    ArchComponentRef, ArchFamily, CompressionKind, HostOpKind, HostTensorDtype, HybridNode,
-    HybridNodeKind, LayerQuantMeta, MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader,
-    MxqPackValidator, QuantMethodTag, QuantScheme, TensorLayout, W6PlanesMeta, XyloArch,
-    XyloDynParams, XyloExt, XyloHybridGraph, XyloIoHints, XyloQuant,
+    ArchComponentRef, ArchFamily, BitsMapMeta, BitsMapRuleMeta, CompressionKind, HostOpKind,
+    HostTensorDtype, HybridNode, HybridNodeKind, ImatrixMeta, LayerQuantMeta,
+    MAX_STREAM_CHUNK_BYTES, MxqPackBuilder, MxqPackReader, MxqPackValidator, QuantMethodTag,
+    QuantScheme, TensorLayout, W6PlanesMeta, XyloArch, XyloDynParams, XyloExt, XyloHybridGraph,
+    XyloIoHints, XyloQuant,
 };
 use mxcc_quant::imatrix::{
     Imatrix, ImatrixEntry, ImatrixInput, ResolvedImportance, blend_importance, rotate_importance,
@@ -1199,6 +1200,41 @@ pub fn parse_bits_map(json: &str, n_layers: usize) -> Result<Vec<BitsRule>> {
     Ok(rules)
 }
 
+/// The `xylo_quant.bits_map` record of a `--bits-map` document with SHA-256 `sha256`: its rules
+/// in file order with `layers` as written and the canonical role name, so `{"rules": ...}` of the
+/// record is itself a valid map. Fails where [`parse_bits_map`] fails.
+pub fn bits_map_meta(json: &str, n_layers: usize, sha256: String) -> Result<BitsMapMeta> {
+    let rules = parse_bits_map(json, n_layers)?;
+    let raw: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| EmitError::Other(format!("invalid --bits-map JSON: {e}")))?;
+    let layers = raw["rules"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|rule| {
+                    rule["layers"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(BitsMapMeta {
+        sha256,
+        rules: rules
+            .into_iter()
+            .zip(layers)
+            .map(|(rule, layers)| BitsMapRuleMeta {
+                layers,
+                role: rule.role,
+                bits: rule.bits,
+            })
+            .collect(),
+    })
+}
+
 /// Options controlling `compile_llama_to_mxqpack`.
 #[derive(Debug, Clone)]
 pub struct CompileLlmOptions {
@@ -1262,6 +1298,8 @@ pub struct CompileLlmOptions {
     pub knobs: AriesGemmIsaKnobs,
     /// `--imatrix`: a llama.cpp importance matrix for the clip search and GPTQ. `None` = unused.
     pub imatrix: Option<ImatrixOptions>,
+    /// Record of the `--bits-map` file for `xylo_quant.bits_map` ([`bits_map_meta`]).
+    pub bits_map_meta: Option<BitsMapMeta>,
 }
 
 /// A llama.cpp importance matrix (`--imatrix`) and how far the quantizers follow it.
@@ -1305,6 +1343,7 @@ impl Default for CompileLlmOptions {
             allow_uncalibrated_a16: false,
             knobs: AriesGemmIsaKnobs::default(),
             imatrix: None,
+            bits_map_meta: None,
         }
     }
 }
@@ -4455,11 +4494,22 @@ pub fn compile_llama_to_mxqpack_calibrated(
         CoreMode::Single => "single",
     };
     let mut observed_bits: BTreeSet<u8> = BTreeSet::new();
+    let mut imatrix_meta: Option<ImatrixMeta> = None;
     let imx_cols = match &opts.imatrix {
         Some(o) => {
             let (cols, resolved) =
                 resolve_imatrix_columns(cfg, n_layers, opts.hadamard_max_block, &o.imatrix)?;
             report_imatrix(&o.imatrix, &resolved);
+            imatrix_meta = Some(ImatrixMeta {
+                sha256: o.sha256.clone(),
+                format: o.imatrix.format.as_str().to_string(),
+                datasets: o.imatrix.datasets.clone(),
+                chunk_count: o.imatrix.chunk_count,
+                chunk_size: o.imatrix.chunk_size,
+                weight: o.weight,
+                lambda: o.lambda,
+                entries_used: u32::try_from(resolved.used.len()).unwrap_or(u32::MAX),
+            });
             Some(cols)
         }
         None => None,
@@ -5669,6 +5719,8 @@ pub fn compile_llama_to_mxqpack_calibrated(
             default_act_bits: 8,
             default_group_size: 0,
             layers: quant_layers,
+            imatrix: imatrix_meta,
+            bits_map: opts.bits_map_meta.clone(),
         }),
         xylo_mesh: None,
         xylo_hybrid: Some(XyloHybridGraph {
@@ -7585,6 +7637,86 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("columns"), "{err}");
+    }
+
+    #[test]
+    fn pack_records_imatrix_and_bits_map_only_with_the_flags() {
+        let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 17);
+        let cfg = model.config.clone();
+        let base = CompileLlmOptions {
+            bits: 4,
+            lm_head_bits: 4,
+            core_mode: CoreMode::Global8,
+            mxq_version: 8,
+            weight_method: WeightQuantMethod::MseClip,
+            ..CompileLlmOptions::default()
+        };
+        let quant_of = |pack: &[u8]| {
+            let reader = MxqPackReader::parse(pack).unwrap();
+            let json = serde_json::to_string(&reader.manifest.xylo_ext).unwrap();
+            (reader.manifest.xylo_ext.xylo_quant.unwrap(), json)
+        };
+        let (plain, _) = compile_llama_to_mxqpack_calibrated(&model, &base, None).unwrap();
+        let (q, json) = quant_of(&plain);
+        assert!(q.imatrix.is_none() && q.bits_map.is_none());
+        assert!(!json.contains("\"imatrix\"") && !json.contains("\"bits_map\""));
+
+        let map = r#"{"rules": [{"layers": " * ", "role": "gate_up", "bits": 4},
+                                {"layers": "0", "role": "down_proj", "bits": 8},
+                                {"layers": "*", "role": "lm_head", "bits": 4}]}"#;
+        let meta = bits_map_meta(map, cfg.num_hidden_layers, "ab".repeat(32)).unwrap();
+        let roles: Vec<(&str, &str, u8)> = meta
+            .rules
+            .iter()
+            .map(|r| (r.layers.as_str(), r.role.as_str(), r.bits))
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                ("*", "gate_up_proj", 4),
+                ("0", "down_proj", 8),
+                ("*", "lm_head", 4)
+            ]
+        );
+        // The record is itself a valid map with the same rules.
+        let again = serde_json::json!({ "rules": meta.rules }).to_string();
+        assert_eq!(
+            parse_bits_map(&again, cfg.num_hidden_layers).unwrap(),
+            parse_bits_map(map, cfg.num_hidden_layers).unwrap()
+        );
+        assert!(
+            bits_map_meta(
+                r#"{"rules": [{"layers": "*", "role": "x", "bits": 4}]}"#,
+                2,
+                String::new()
+            )
+            .is_err()
+        );
+
+        let mut imx = uniform_imatrix(&cfg, cfg.num_hidden_layers);
+        imx.entries
+            .insert("blk.9.ffn_down.weight".into(), ImatrixEntry::default());
+        let with = CompileLlmOptions {
+            bits_map: parse_bits_map(map, cfg.num_hidden_layers).unwrap(),
+            bits_map_meta: Some(meta.clone()),
+            imatrix: Some(ImatrixOptions {
+                weight: 0.75,
+                lambda: 0.2,
+                ..imatrix_opts(imx, 1.0)
+            }),
+            ..base
+        };
+        let (pack, _) = compile_llama_to_mxqpack_calibrated(&model, &with, None).unwrap();
+        let (q, _) = quant_of(&pack);
+        assert_eq!(q.bits_map, Some(meta));
+        let im = q.imatrix.unwrap();
+        assert_eq!(im.sha256, "0".repeat(64));
+        assert_eq!(im.format, "gguf");
+        assert_eq!(im.datasets, vec!["uniform".to_string()]);
+        assert_eq!((im.chunk_count, im.chunk_size), (1, 2));
+        assert_eq!((im.weight, im.lambda), (0.75, 0.2));
+        // Seven entries per layer and the head; the layer-9 entry is outside the model.
+        assert_eq!(im.entries_used as usize, 7 * cfg.num_hidden_layers + 1);
     }
 
     #[test]

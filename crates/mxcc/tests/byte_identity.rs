@@ -4,13 +4,14 @@
 //! Byte identity of every build without W6 planes. The synthetic Llama packs and real-shaped
 //! W8/W4/W2 projections must hash exactly as the compiler before per-projection widths and W6
 //! planes built them (`f60f173`, the same bytes as `1538462`, `ce5b43b` and `deb5722`), and a
-//! `--bits-map` that restates the default widths must not change a byte. Regenerate the table with
+//! `--bits-map` that restates the default widths must change nothing but the
+//! `xylo_quant.bits_map` record of that map. Regenerate the table with
 //! `MXCC_BYTE_IDENTITY_PRINT=1` on the reference commit (the `--bits-map` cases are skipped there).
 
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mxcc_ext::{hex_encode, sha256_bytes};
+use mxcc_ext::{MxqPackReader, hex_encode, sha256_bytes};
 use mxcc_target::{
     AriesGemmIsaKnobs, AriesGemmSpec, BatchedGemmKnobs, CoreMode, compile_aries_gemm,
     compile_aries_gemm_batched, compile_aries_gemm_variants,
@@ -352,15 +353,59 @@ fn restating_bits_map(bits: u8) -> String {
     format!(r#"{{"rules": [{}]}}"#, rules.join(", "))
 }
 
+/// The pack built with the restating `map` differs from `plain` only by the
+/// `xylo_quant.bits_map` record of `map`: every entry keeps its bytes and the rest of the
+/// manifest is equal.
+fn assert_only_bits_map_added(name: &str, plain: &[u8], with_map: &[u8], map: &str, bits: u8) {
+    let a = MxqPackReader::parse(plain).unwrap();
+    let b = MxqPackReader::parse(with_map).unwrap();
+    let names = |r: &MxqPackReader<'_>| -> Vec<String> {
+        r.manifest.entries.iter().map(|e| e.name.clone()).collect()
+    };
+    assert_eq!(names(&a), names(&b), "{name}: entries");
+    for e in &a.manifest.entries {
+        assert_eq!(
+            a.read_entry(&e.name).unwrap(),
+            b.read_entry(&e.name).unwrap(),
+            "{name}: entry {} changed bytes",
+            e.name
+        );
+    }
+    let mut ext = b.manifest.xylo_ext.clone();
+    let meta = ext
+        .xylo_quant
+        .as_mut()
+        .and_then(|q| q.bits_map.take())
+        .unwrap_or_else(|| panic!("{name}: no xylo_quant.bits_map"));
+    assert_eq!(
+        meta.sha256,
+        hex_encode(&sha256_bytes(map.as_bytes())),
+        "{name}"
+    );
+    assert_eq!(meta.rules.len(), 8, "{name}");
+    assert!(
+        meta.rules.iter().all(|r| r.layers == "*" && r.bits == bits),
+        "{name}: {:?}",
+        meta.rules
+    );
+    assert_eq!(ext, a.manifest.xylo_ext, "{name}: xylo_ext");
+    assert_eq!(
+        a.manifest.required_features, b.manifest.required_features,
+        "{name}: required_features"
+    );
+}
+
 #[test]
 fn synthetic_llama_packs_keep_their_bytes() {
     for &(tag, args) in PACK_CONFIGS {
         for bits in [8u8, 4, 2] {
             let name = format!("pack/{tag}/w{bits}");
-            check(&name, &compile_pack(bits, args, None));
+            let plain = compile_pack(bits, args, None);
+            check(&name, &plain);
             if !printing() {
                 let map = restating_bits_map(bits);
-                check(&name, &compile_pack(bits, args, Some(&map)));
+                let with_map = compile_pack(bits, args, Some(&map));
+                assert_only_bits_map_added(&name, &plain, &with_map, &map, bits);
             }
         }
     }

@@ -3323,6 +3323,8 @@ fn finish_mm_bundle(
             default_act_bits: 8,
             default_group_size: 0,
             layers: quant_layers,
+            imatrix: None,
+            bits_map: None,
         }),
         xylo_mesh: None,
         xylo_hybrid: Some(XyloHybridGraph {

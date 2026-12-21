@@ -2550,6 +2550,8 @@ pub fn compile_raon_to_mxqpack_calibrated<S: Raon1NanoWeightSource>(
             default_act_bits: 8,
             default_group_size: 0,
             layers: quant_layers,
+            imatrix: None,
+            bits_map: None,
         }),
         ..XyloExt::default()
     };

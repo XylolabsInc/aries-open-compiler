@@ -42,8 +42,8 @@ pub use gemma4_mm::{
 pub use llm::{
     BitsRule, CalibInputStats, CompileLlmOptions, CompileLlmSummary, ImatrixOptions,
     LlamaCalibData, LlamaCalibResult, LlamaConfig, LlamaWeightSource, LlmEvalReport,
-    LlmVerifyReport, O16Headroom, SafetensorsDir, SyntheticLlamaModel, calib_to_imatrix,
-    calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_chunks,
+    LlmVerifyReport, O16Headroom, SafetensorsDir, SyntheticLlamaModel, bits_map_meta,
+    calib_to_imatrix, calibrate_llama_smooth_fp32, calibrate_llama_smooth_fp32_chunks,
     calibrate_llama_smooth_fp32_chunks_rot, calibrate_llama_smooth_fp32_with_opts,
     compile_llama_to_mxqpack, compile_llama_to_mxqpack_calibrated, eval_llm_mxqpack_chunks,
     export_layer0_silicon_probes, forward_llama_fp32_with_calib, fwht_blocks_inplace,

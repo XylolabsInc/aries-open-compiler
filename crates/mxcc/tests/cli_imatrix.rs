@@ -14,7 +14,7 @@ use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
 
 /// SHA-256 of the pack [`pinned_imatrix_build_keeps_its_bytes`] builds.
 const IMATRIX_PACK_SHA256: &str =
-    "6abae57c1ee3a6c765730c968a757a49930df3bdd2f7372f572f74b9f1a72ff6";
+    "bb4942983d4c71a796c2226998194be6726925d555c6c0fb931a9fe03ab0bb5c";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -175,6 +175,20 @@ fn pinned_imatrix_build_keeps_its_bytes() {
     std::fs::write(&dat_path, &dat).unwrap();
     let from_dat = build(&dir, "imx_dat.mxqpack", &[], &dat_path);
     assert_eq!(subgraphs(&from_dat), subgraphs(&pack));
+
+    // xylo_quant.imatrix names the file and its format.
+    for (bytes, file, format) in [(&pack, &imx, "gguf"), (&from_dat, &dat_path, "dat")] {
+        let reader = MxqPackReader::parse(bytes).unwrap();
+        let quant = reader.manifest.xylo_ext.xylo_quant.unwrap();
+        let meta = quant.imatrix.expect("xylo_quant.imatrix");
+        assert_eq!(meta.format, format);
+        assert_eq!(
+            meta.sha256,
+            hex_encode(&sha256_bytes(&std::fs::read(file).unwrap()))
+        );
+        assert_eq!(meta.entries_used, 15);
+        assert!(quant.bits_map.is_none());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
