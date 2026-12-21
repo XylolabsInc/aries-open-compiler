@@ -51,6 +51,9 @@ pub enum OffloadVecOp {
     /// one 64-position block of keys as weights (positions as output
     /// channels). Fully modeled by AriesVm, so it carries expected outputs.
     QkT,
+    /// Loop ladder of the row-max carrier (7 rows, 37 lanes): the pass
+    /// repeated 1, 16 or 64 more times, for the per-op device cost.
+    RowMaxLadder,
 }
 
 impl OffloadVecOp {
@@ -62,6 +65,7 @@ impl OffloadVecOp {
             Self::E0Rows => crate::offload::SFU_E0,
             Self::E8Rows => crate::offload::SFU_E8,
             Self::QkT => 0,
+            Self::RowMaxLadder => 0x38,
         }
     }
 
@@ -73,6 +77,7 @@ impl OffloadVecOp {
             Self::E0Rows => "e0r",
             Self::E8Rows => "e8r",
             Self::QkT => "qkt",
+            Self::RowMaxLadder => "l38",
         }
     }
 
@@ -95,7 +100,7 @@ impl OffloadVecOp {
                 (0, 17, TilePattern::Counter),
                 (0, 64, TilePattern::Counter),
             ],
-            Self::RowMax | Self::E0Rows | Self::E8Rows | Self::QkT => &[],
+            Self::RowMax | Self::E0Rows | Self::E8Rows | Self::QkT | Self::RowMaxLadder => &[],
         }
     }
 }
@@ -321,6 +326,12 @@ pub fn split_rows(values: &[i32]) -> Vec<u8> {
 /// One row-max carrier: host input = the split score rows, then a fill of
 /// the destination (bytes `0x5a ^ i`); output = the destination rows.
 pub fn row_max_program(id: &str, rows: usize, lanes: usize, line2: u8) -> Carrier {
+    row_max_program_n(id, rows, lanes, line2, 0)
+}
+
+/// [`row_max_program`] with the whole pass repeated `count` more times in a
+/// counted loop (0 = no loop, the characterization carrier itself).
+pub fn row_max_program_n(id: &str, rows: usize, lanes: usize, line2: u8, count: usize) -> Carrier {
     if rows == 0 || rows > 64 || lanes == 0 || lanes > 64 {
         return Err(format!("{id}: {rows} rows, {lanes} lanes"));
     }
@@ -362,71 +373,82 @@ pub fn row_max_program(id: &str, rows: usize, lanes: usize, line2: u8) -> Carrie
     patches.movi(out_ddr, insts.len());
     insts.push(Instruction::movi(47, out_ddr as u32));
 
-    // u0: the score rows into ACT2A, then the destination fill into ACT1A.
-    insts.extend([
-        Instruction::sram_region(0x9, 0, 35, 0, 45, 41),
-        Instruction::movi(54, SRAM_ACT_2A),
-        Instruction::movi(56, len as u32),
-        Instruction::movi(62, 0),
-        Instruction::dep_first(0, 0, DEP_DMA_ACT_LOAD, DEP_SRAM_REGION | DEP_DMA_ACT_LOAD),
-    ]);
-    patches.dma_load(src_ddr, insts.len());
-    insts.push(Instruction::dma_2d(0, 46, 12, 12, 13, 45, 12, 8, 0));
-    insts.extend([
-        Instruction::sram_region(0x9, 0, 35, 0, 29, 41),
-        Instruction::movi(54, SRAM_ACT_1A),
-        Instruction::movi(56, len as u32),
-        Instruction::movi(62, 0),
-        Instruction::dep_first(
-            0,
-            0,
-            DEP_VEC | DEP_DMA_ACT_LOAD,
-            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
-        ),
-    ]);
-    patches.dma_load(src_ddr, insts.len());
-    insts.push(Instruction::dma_2d(0, 43, 12, 12, 13, 29, 12, 8, 0));
+    // One pass: both loads, the VEC word, the store. A loop-ladder carrier
+    // (`count` > 0) repeats the whole pass `count` more times inside the
+    // char-suite counted loop, as the C-series timing carriers do.
+    let pass = |insts: &mut Vec<Instruction>, patches: &mut crate::probes::PatchBuilder| {
+        // u0: the score rows into ACT2A, then the destination fill into ACT1A.
+        insts.extend([
+            Instruction::sram_region(0x9, 0, 35, 0, 45, 41),
+            Instruction::movi(54, SRAM_ACT_2A),
+            Instruction::movi(56, len as u32),
+            Instruction::movi(62, 0),
+            Instruction::dep_first(0, 0, DEP_DMA_ACT_LOAD, DEP_SRAM_REGION | DEP_DMA_ACT_LOAD),
+        ]);
+        patches.dma_load(src_ddr, insts.len());
+        insts.push(Instruction::dma_2d(0, 46, 12, 12, 13, 45, 12, 8, 0));
+        insts.extend([
+            Instruction::sram_region(0x9, 0, 35, 0, 29, 41),
+            Instruction::movi(54, SRAM_ACT_1A),
+            Instruction::movi(56, len as u32),
+            Instruction::movi(62, 0),
+            Instruction::dep_first(
+                0,
+                0,
+                DEP_VEC | DEP_DMA_ACT_LOAD,
+                DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+            ),
+        ]);
+        patches.dma_load(src_ddr, insts.len());
+        insts.push(Instruction::dma_2d(0, 43, 12, 12, 13, 29, 12, 8, 0));
 
-    // VEC: source region on channel 0, destination region on channel 3 for
-    // the VEC unit; header 0x3000 (mode 3, FF48 line 0), W = 1, H = rows,
-    // steps of one line, pad word 0x2000, lane count in bits 31:24 of the
-    // kernel word; planes `rows` lines apart (r63 = rows << 16 | rows).
-    insts.extend([
-        Instruction::sram_region(0x0, 0, 0, 0, 45, 41),
-        Instruction::sram_region(0x3, 0, 44, 0, 29, 41),
-        Instruction::movi(54, SRAM_ACT_2A),
-        Instruction::movi(55, SRAM_ACT_1A),
-        Instruction::movi(56, len as u32),
-        Instruction::movi(57, len as u32),
-        Instruction::movi(62, 0),
-        Instruction::movi(63, ((rows as u32) << 16) | rows as u32),
-        Instruction::dep_first(
-            0,
-            0,
-            DEP_DMA_STORE | DEP_VEC,
-            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
-        ),
-        Instruction::vec_exec_10(
-            exec_regs([26, 1, 24, 30, 29, 1, 1, 27, 28, 0]),
-            OffloadVecOp::RowMax.flag(),
-        ),
-    ]);
+        // VEC: source region on channel 0, destination region on channel 3 for
+        // the VEC unit; header 0x3000 (mode 3, FF48 line 0), W = 1, H = rows,
+        // steps of one line, pad word 0x2000, lane count in bits 31:24 of the
+        // kernel word; planes `rows` lines apart (r63 = rows << 16 | rows).
+        insts.extend([
+            Instruction::sram_region(0x0, 0, 0, 0, 45, 41),
+            Instruction::sram_region(0x3, 0, 44, 0, 29, 41),
+            Instruction::movi(54, SRAM_ACT_2A),
+            Instruction::movi(55, SRAM_ACT_1A),
+            Instruction::movi(56, len as u32),
+            Instruction::movi(57, len as u32),
+            Instruction::movi(62, 0),
+            Instruction::movi(63, ((rows as u32) << 16) | rows as u32),
+            Instruction::dep_first(
+                0,
+                0,
+                DEP_DMA_STORE | DEP_VEC,
+                DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
+            ),
+            Instruction::vec_exec_10(
+                exec_regs([26, 1, 24, 30, 29, 1, 1, 27, 28, 0]),
+                OffloadVecOp::RowMax.flag(),
+            ),
+        ]);
 
-    // u5: the destination rows back to DDR.
-    insts.extend([
-        Instruction::sram_region(0xe, 0, 37, 0, 29, 41),
-        Instruction::movi(54, SRAM_ACT_1A),
-        Instruction::movi(56, len as u32),
-        Instruction::movi(62, 0),
-        Instruction::dep_first(
-            0,
-            0,
-            DEP_DMA_STORE,
-            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_VEC,
-        ),
-    ]);
-    patches.dma_store(out_ddr, insts.len());
-    insts.push(Instruction::dma_2d(5, 29, 12, 12, 13, 47, 12, 0, 8));
+        // u5: the destination rows back to DDR.
+        insts.extend([
+            Instruction::sram_region(0xe, 0, 37, 0, 29, 41),
+            Instruction::movi(54, SRAM_ACT_1A),
+            Instruction::movi(56, len as u32),
+            Instruction::movi(62, 0),
+            Instruction::dep_first(
+                0,
+                0,
+                DEP_DMA_STORE,
+                DEP_SRAM_REGION | DEP_DMA_STORE | DEP_VEC,
+            ),
+        ]);
+        patches.dma_store(out_ddr, insts.len());
+        insts.push(Instruction::dma_2d(5, 29, 12, 12, 13, 47, 12, 0, 8));
+    };
+    pass(insts, patches);
+    if count > 0 {
+        let entry = super::begin_loop(insts, count);
+        pass(insts, patches);
+        super::end_loop(insts, entry);
+    }
     Ok(p.finish(id))
 }
 
@@ -674,8 +696,8 @@ pub fn check_exec_operands(mxq: &mxcc_container::MxqFile, flag: u8) -> Result<()
             _ => {}
         }
     }
-    if checked != 1 {
-        return Err(format!("flag {flag:#04x}: {checked} words with the flag"));
+    if checked == 0 {
+        return Err(format!("flag {flag:#04x}: no word with the flag"));
     }
     Ok(())
 }
@@ -747,8 +769,27 @@ pub fn qkt_program(id: &str, rows: usize, dims: usize, q_amp: i32, k_amp: i32) -
     .compile(id)
 }
 
+/// Loop counts of the row-max ladder.
+pub const ROW_MAX_LADDER: &[usize] = &[1, 16, 64];
+
 /// Cases for one operation, canary first.
 pub(super) fn add_offload_vec_cases(op: OffloadVecOp, cases: &mut Vec<CharCase>) {
+    if op == OffloadVecOp::RowMaxLadder {
+        cases.push(
+            CharCase::new(
+                CharFamily::N7,
+                "l38_h7_k37",
+                CharMode::Single,
+                ROW_MAX_LADDER,
+                json!({"operation": "l38", "vec_flag": "0x38", "rows": 7, "lanes": 37,
+                       "ff48_line2": 0, "load_store_per_iteration": true,
+                       "unproven_rule": "VEC 0x38 in a counted loop; timing ladder, readback compared with the v38 capture"}),
+                |id, count| row_max_program_n(id, 7, 37, 0, count),
+            )
+            .without_output(),
+        );
+        return;
+    }
     if op == OffloadVecOp::QkT {
         for (rows, dims, q_amp, k_amp) in QKT_VARIANTS {
             cases.push(CharCase::new(

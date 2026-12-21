@@ -2574,8 +2574,9 @@ fn main() -> Result<()> {
                     "e0r" => mxcc_target::OffloadVecOp::E0Rows,
                     "e8r" => mxcc_target::OffloadVecOp::E8Rows,
                     "qkt" => mxcc_target::OffloadVecOp::QkT,
+                    "l38" => mxcc_target::OffloadVecOp::RowMaxLadder,
                     other => bail!(
-                        "unsupported --offload-vec {other}; expected v10, v12, v38, e0r, e8r or qkt"
+                        "unsupported --offload-vec {other}; expected v10, v12, v38, e0r, e8r, qkt or l38"
                     ),
                 };
                 probe_suite_char::run_offload_vec(&out, op)?;
