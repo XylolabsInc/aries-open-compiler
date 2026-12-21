@@ -64,8 +64,9 @@ first. These are the effective fields of the model.
   Combine the two operands by addition or multiplication as above.
 * Shift the combined integer right by s, rounding to nearest with ties
   toward positive infinity. For positive s this is
-  `(p + 2^(s-1)) >> s` with arithmetic shift. Add B as a signed low
-  byte and, for split output, 256 times a signed high byte. Clamp to
+  `(p + 2^(s-1)) >> s` with arithmetic shift. Add B: a one-plane B is a
+  signed byte, a split B is its unsigned low byte plus 256 times its signed
+  high byte (aries-offload E0 and E8 windows). Clamp to
   [−128, 127] or [−32768, 32639]. Encode split values with
   `high=(v+128)>>8` and `low=v-256*high`.
 

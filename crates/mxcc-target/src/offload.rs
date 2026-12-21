@@ -293,8 +293,10 @@ pub struct BinaryLane {
 
 /// Build the H=0 record of `SFU fl=0xE8/0xE0` with two planes everywhere:
 /// line 0 header, 1-2 X offsets (zero), 3-4 Y offsets (zero), 5-6 bias
-/// (low then high byte), 7-8 Mx, 9-10 My (low then high byte). All lanes
-/// share header byte 48; per-lane shifts use the nibbles.
+/// (unsigned low byte, then signed high byte: the card adds low + 256 x high,
+/// as the aries-offload E0 and E8 windows measured), 7-8 Mx, 9-10 My (low
+/// then high byte). All lanes share header byte 48; per-lane shifts use the
+/// nibbles.
 pub fn binary_record(lanes: &[BinaryLane; 64]) -> Result<[[u8; 64]; BINARY_RECORD_LINES], String> {
     let min_shift = lanes.iter().map(|l| l.shift).min().unwrap_or(0);
     let base = min_shift + 16;
@@ -312,8 +314,8 @@ pub fn binary_record(lanes: &[BinaryLane; 64]) -> Result<[[u8; 64]; BINARY_RECOR
             return Err(format!("lane {j}: bias {} outside A16", l.bias));
         }
         rec[0][j / 2] |= nibble << (4 * (j % 2));
-        let hi = (l.bias + 128) >> 8;
-        let lo = l.bias - 256 * hi;
+        let hi = l.bias >> 8;
+        let lo = l.bias & 0xff;
         rec[5][j] = lo as u8;
         rec[6][j] = hi as u8;
         [rec[7][j], rec[8][j]] = l.mx.to_le_bytes();
@@ -637,10 +639,15 @@ mod tests {
         let rec = binary_record(&lanes).unwrap();
         assert_eq!(rec[0][48], 31);
         assert_eq!(rec[0][1], 5 << 4);
+        // Unsigned low byte plus 256 x signed high byte, as measured on the card.
+        assert_eq!((rec[5][0], rec[6][0] as i8), (212, -2));
         assert_eq!(
-            rec[5][0] as i8 as i32 + 256 * (rec[6][0] as i8 as i32),
+            i32::from(rec[5][0]) + 256 * i32::from(rec[6][0] as i8),
             -300
         );
+        lanes[1].bias = 767;
+        let rec = binary_record(&lanes).unwrap();
+        assert_eq!((rec[5][1], rec[6][1]), (0xff, 2));
         assert_eq!(i16::from_le_bytes([rec[9][0], rec[10][0]]), -2);
         lanes[0].shift = 40;
         assert!(binary_record(&lanes).is_err());
