@@ -13,8 +13,13 @@ use mxcc_ext::{MxqPackReader, hex_encode, sha256_bytes};
 use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
 
 /// SHA-256 of the pack [`pinned_imatrix_build_keeps_its_bytes`] builds.
+/// Calibration uses `expf` and `powf`, whose rounding differs on Apple silicon.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const IMATRIX_PACK_SHA256: &str =
     "bb4942983d4c71a796c2226998194be6726925d555c6c0fb931a9fe03ab0bb5c";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const IMATRIX_PACK_SHA256: &str =
+    "a7fadc74bd22b2457efdf5893dd89a95deb6396f0868a692ddbe8ab6a8746127";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
