@@ -383,6 +383,10 @@ pub enum RouteStatus {
     NeedsProbe { window: &'static str },
     /// No route is known with the proven primitives.
     Blocked,
+    /// Stays on the host by design: light per-token work next to the
+    /// projections. Only attention (q·Kᵀ, softmax, P·V, the KV cache) is a
+    /// target for the NPU.
+    HostByDesign,
 }
 
 /// One per-token op of the decoder.
@@ -421,121 +425,109 @@ pub const INVENTORY: [OffloadOp; 15] = [
     OffloadOp {
         op: "embedding",
         today: Placement::Host,
-        route: "u0 DMA of a pre-quantized A16 row; the per-token source address is a MOVI value",
-        status: RouteStatus::NeedsProbe {
-            window: "offload-embed",
-        },
-        evidence: "CTRL_77 RMEM loads drive no address in any clean stream and the VM treats \
-                   CTRL_77 as a no-op; MOVI-only twins of the input DMA are the proven route",
+        route: "host table lookup",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
     OffloadOp {
         op: "rmsnorm",
         today: Placement::Host,
-        route: "F3 square, ones-weight MAC row sum, F3 rsqrt, E8 scale; gamma folded into the \
-                next projection",
-        status: RouteStatus::NeedsProbe {
-            window: "offload-sfu2",
-        },
-        evidence: "F3 tables are data-only twins (probe-suite-offload-f3); E8 is captured only at \
-                   r63=0 with five (shift, Mx, My) tuples; SFU runs one 64-lane line per op",
+        route: "host",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work; the next projection's A16 quantization follows on the host",
     },
     OffloadOp {
         op: "qk_norm",
         today: Placement::Host,
-        route: "as rmsnorm over 128 or 256 lanes",
-        status: RouteStatus::NeedsProbe {
-            window: "offload-sfu2",
-        },
-        evidence: "as rmsnorm",
+        route: "host, before RoPE",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
     OffloadOp {
         op: "rope",
         today: Placement::Host,
-        route: "E8 products with per-position cos/sin rows, E0 add; or a 128x128 rotation GEMM",
-        status: RouteStatus::NeedsProbe {
-            window: "offload-sfu2",
-        },
-        evidence: "E8 and E0 two-plane arithmetic has no capture",
+        route: "host; the rotated q, k and v rows then go to the NPU attention",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
     OffloadOp {
         op: "kv_append",
         today: Placement::Host,
-        route: "u5 64 B line stores into a resident cache region",
+        route: "v: one 64 B line per position into a resident W8 V tile (positions as input \
+                channels); k: a VEC lanes-to-rows move (flag 0x10, or 0x12 for a new tile) into \
+                a resident W8 Kᵀ tile (dimensions as input channels, positions as outputs)",
         status: RouteStatus::NeedsProbe {
-            window: "offload-kvt",
+            window: "offload-v10, offload-v12",
         },
-        evidence: "V rows: NPU-write probes C1 6/6 and C2 4/4; K^T columns need 1-byte strided \
-                   stores, which hung (C3, silicon rule 2)",
+        evidence: "64 B line stores ran clean (C1, C2); VEC flags 0x10 and 0x12 have no capture",
     },
     OffloadOp {
         op: "attention_qk",
         today: Placement::Host,
-        route: "MAC with K^T as weights, or K rows as activations with a q^T broadcast tile",
-        status: RouteStatus::Blocked,
-        evidence: "both routes need one vector moved from lanes to rows per token; no MAC mode \
-                   reads a tile transposed (W5/W6W) and sub-line strided DMA hangs",
+        route: "MAC with q rows as activations and a resident Kᵀ tile as W8 weights",
+        status: RouteStatus::NeedsProbe {
+            window: "offload-v10, offload-v12",
+        },
+        evidence: "an ordinary MAC on the proven weight layout once the Kᵀ tile exists; no \
+                   transposed read is needed",
     },
     OffloadOp {
         op: "softmax",
         today: Placement::Host,
-        route: "F3 exp after a row bound, ones-weight MAC sum, F3 reciprocal, E8 scale",
+        route: "row max across lanes (VEC flag 0x38), broadcast through a MAC, E0 s - max, exp \
+                table, masked ones-weight MAC row sum, reciprocal, E8 scale, on multi-row \
+                geometry",
         status: RouteStatus::NeedsProbe {
-            window: "offload-sfu2",
+            window: "offload-v38, offload-e0r, offload-e8r, offload-f3sm",
         },
-        evidence: "no proven lane max (VEC 30 and E0 reductions unproven); the bound needs a \
-                   row max or a calibrated static bound",
+        evidence: "VEC flag 0x38 and multi-row E0/E8 have no capture; the F3 exp and reciprocal \
+                   tables are data-only twins of a clean stream",
     },
     OffloadOp {
         op: "attention_pv",
         today: Placement::Host,
-        route: "MAC with p as activation row and resident V rows as W8 weights",
+        route: "MAC with p rows as A16 activations and resident V tiles as W8 weights",
         status: RouteStatus::NeedsProbe {
-            window: "offload-kvt",
+            window: "offload-attn-parity",
         },
-        evidence: "V-as-weight layout proven by C1/C2; p must arrive as a row, which needs \
-                   attention_qk",
+        evidence: "the V tile is the proven weight layout; needs softmax on the NPU first",
     },
     OffloadOp {
         op: "residual_add",
         today: Placement::Host,
-        route: "SFU E0 weighted add with per-lane gains",
-        status: RouteStatus::NeedsProbe {
-            window: "offload-sfu2",
-        },
-        evidence: "E0 fits 534 W5c readbacks, all at zero plane distance (257*byte); 16-bit \
-                   operands with r63 != 0 have no capture",
+        route: "host",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
     OffloadOp {
         op: "silu_mul",
         today: Placement::Host,
-        route: "F3 SiLU, then E8 product with the up projection",
-        status: RouteStatus::NeedsProbe {
-            window: "offload-sfu2",
-        },
-        evidence: "F3 SiLU is a data-only twin; static scales for the down input cost KL 0.055 \
-                   (CpuSim emulation of the fused FFN), so the product needs a dynamic row scale",
+        route: "host",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
     OffloadOp {
         op: "a16_quant",
         today: Placement::Host,
-        route: "on-NPU per-row amax scale, or a static scale where the L2 norm is fixed",
-        status: RouteStatus::Blocked,
-        evidence: "no proven lane max; static scales fit only after an RMSNorm",
+        route: "host, around each dispatch; the attention output is divided by the softmax \
+                sum here unless the E8 scale runs on the NPU",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
     OffloadOp {
         op: "o16_dequant",
         today: Placement::Host,
-        route: "fold the output scale into the next op's gains",
-        status: RouteStatus::Blocked,
-        evidence: "only meaningful once the consumer op runs on the NPU",
+        route: "host",
+        status: RouteStatus::HostByDesign,
+        evidence: "light per-token work",
     },
 ];
 
-/// Ops whose NPU route has no clean silicon run yet.
+/// NPU-target ops whose route has no clean silicon run yet.
 pub fn unproven_ops() -> Vec<&'static OffloadOp> {
     INVENTORY
         .iter()
-        .filter(|o| !matches!(o.status, RouteStatus::OnNpu))
+        .filter(|o| !matches!(o.status, RouteStatus::OnNpu | RouteStatus::HostByDesign))
         .collect()
 }
 
@@ -547,7 +539,7 @@ pub fn npu_offload_refusal() -> Option<String> {
     }
     let mut msg = String::from(
         "--npu-offload refused: rule 5 forbids emitting an instruction layout without a clean \
-         silicon run, and these per-token ops have none yet:\n",
+         silicon run, and these attention ops have none yet:\n",
     );
     for o in pending {
         let status = match o.status {
@@ -556,7 +548,7 @@ pub fn npu_offload_refusal() -> Option<String> {
             }
             RouteStatus::NeedsProbe { window } => format!("needs probe set {window}"),
             RouteStatus::Blocked => "blocked".to_owned(),
-            RouteStatus::OnNpu => unreachable!(),
+            RouteStatus::OnNpu | RouteStatus::HostByDesign => unreachable!(),
         };
         msg.push_str(&format!("  {:<13} {} ({})\n", o.op, status, o.evidence));
     }
@@ -676,20 +668,26 @@ mod tests {
     }
 
     #[test]
-    fn refusal_lists_every_host_op() {
+    fn refusal_lists_the_attention_ops_only() {
         let msg = npu_offload_refusal().unwrap();
+        for op in ["kv_append", "attention_qk", "softmax", "attention_pv"] {
+            assert!(msg.contains(op), "{op}");
+        }
         for op in [
             "embedding",
             "rmsnorm",
             "rope",
-            "attention_qk",
-            "softmax",
             "residual_add",
             "silu_mul",
+            "projections",
         ] {
-            assert!(msg.contains(op), "{op}");
+            assert!(!msg.contains(op), "{op}");
         }
         assert!(msg.contains("rule 5"));
-        assert!(!msg.contains("projections"));
+        let by_design = INVENTORY
+            .iter()
+            .filter(|o| o.status == RouteStatus::HostByDesign)
+            .count();
+        assert_eq!(by_design, 8);
     }
 }

@@ -615,9 +615,16 @@ fn npu_offload_is_refused_until_its_layouts_have_silicon_runs() {
         .expect("run mxcc compile-llm");
     assert!(!res.status.success(), "--npu-offload build passed");
     let stderr = String::from_utf8_lossy(&res.stderr);
-    for needle in ["rule 5", "embedding", "rmsnorm", "attention_qk", "silu_mul"] {
+    for needle in [
+        "rule 5",
+        "kv_append",
+        "attention_qk",
+        "softmax",
+        "attention_pv",
+    ] {
         assert!(stderr.contains(needle), "{needle}: {stderr}");
     }
+    assert!(!stderr.contains("rmsnorm"), "{stderr}");
     assert!(!out.exists(), "refused build wrote a pack");
     let _ = std::fs::remove_dir_all(&dir);
 }

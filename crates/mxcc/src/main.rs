@@ -622,9 +622,10 @@ enum Command {
         /// Verify compiled .mxqpack logits against exact FP32 reference on CPU (best for synthetic/small models).
         #[arg(long)]
         verify: bool,
-        /// Move the per-token host ops (embedding, norms, RoPE, attention, residual adds, SiLU)
-        /// onto the NPU. Refused while any of their instruction layouts lacks a clean silicon
-        /// run (rule 5); the error lists them. Without the flag the build is unchanged.
+        /// Move attention (KV append, q·Kᵀ, softmax, P·V over a card-resident KV cache) onto the
+        /// NPU; the other per-token ops stay on the host. Refused while any attention layout
+        /// lacks a clean silicon run (rule 5); the error lists them. Without the flag the build
+        /// is unchanged.
         #[arg(long)]
         npu_offload: bool,
     },
