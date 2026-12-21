@@ -215,6 +215,30 @@ These findings carry post-hoc choices. Changing only the cap was considered afte
 
 `mxcc sim-fit --corpus DIR --split SPLIT.json` refuses an archive whose manifests differ from the frozen split. The calibration in the repository was fitted on `mla100_fw128_split.json`. An archive that also holds the W3c4 loop-count ladders needs `mla100_fw128_split_w3c4.json`, which adds their two manifest digests and leaves every shape's fold unchanged. W3c4 records join their shapes' folds. Every W3c4 program except the C5 8 × 8 copy has a training shape; that one is a validation shape and has no prediction yet, so the validation C-series slope score stays at 9.69 % median and 37.26 % p90. Like W3c and W3c3, W3c4 is scored per window and kept out of the pooled train and validation rows. Its training records still enter the host submit residual, which moves the `Single` residual from 3.39 to 3.47 µs and the validation submit/wait p90 from 68.51 to 69.05 % warm and from 53.39 to 53.89 % cold.
 
+### Arch-probe MAC terms (opt-in)
+
+`crates/mxcc-sim/src/timing/calibration/mla100_fw128_arch.json` is `mla100_fw128_fit.json` with 19 MAC and MAC output terms refitted to the arch-mac programs (`mxcc probe-suite-char --arch-mac`). Only those terms and `fit_rev` differ, so pass the file's own `platform` to `--cycle-platform`. `mla100_fw128_fit.json` stays the default.
+
+The card ran the 21 arch-mac programs (seven C3 shapes at W8, W4 and W2) at 1, 4, 16 and 64 iterations under firmware 1.2.8 and the stock open driver, 30 warm calls per program and round, with every output exact. The warm driver windows show three things:
+
+- Each K tile after the first in a MAC pass costs its weight bytes at 64 B/cycle plus about 11 cycles, so about 75 cycles at W8, 43 at W4 and 27 at W2. A pass with one K tile costs the same at every width.
+- With 16 A8 rows, W2 runs as slowly as W4 (0.81 against 0.82 µs per iteration). The affine MAC cost cannot express that limit, so this shape is left out of the fit and keeps a −26 % slope error.
+- A program that runs past the second completion level (about 21 µs) finishes 13.06 µs (12.17 to 13.96) after its replayed HALT, not at the next level of the 10.4 µs lattice in `completion.*`. That lattice was fitted under an earlier open driver, and the default calibration keeps it.
+
+| Term | Value | 95 % interval |
+| --- | ---: | --- |
+| `mac.L.kt.W*.A*.O16` | weight bytes per tile / 64 + 10.82 cycles | 8.18 to 13.46 for the constant |
+| Pass with one K tile (`mac.L.m0` + `mac.L.kt`) | 155.92 cycles | 139.36 to 172.48 |
+| `mac.L.row.W*.A16.O16` | 2.21 cycles/row | 1.00 to 3.41 |
+| `out.L.out_row.O16` | 3.96 cycles/row | 3.60 to 4.33 |
+| `mac.L.row.W*.A8.O16` | 0, held | none |
+
+The fit replays each program in the exploratory hazard mode and minimizes the squared relative error of eight A8 per-iteration slopes, the same shapes' 16-iteration windows at half weight, and the nine A16 64-iteration windows, whose shorter runs end on the lattice. Its five free values are the four in the table and the completion offset. The intervals come from the Gauss-Newton covariance. O8 terms keep their default values, since the only O8 shape has one K tile per pass. `cargo test -p mxcc-sim --test arch_timing` replays the programs from the generator: the eight A8 slope errors go from −60 to +78 % with the default calibration to −5.0 to +2.9 % with this file, and the A16 windows land within −6.6 to +2.3 %.
+
+On the held-out LLM table above the file moves each median by at most 0.1 points and each p90 by at most 1.0 point (Gemma-4-E2B-it decode, 64.0 to 65.0 %), because those dispatches wait on DDR. That is not the improvement on held-out decode and `M = 64` required to replace the default, and the C-series validation score has not been rerun with it.
+
+The arch-dma programs ran in the same session. Where a u0 load lands relative to the u5 store of the same iteration (another bank, the paired half of the store's bank, or the store's own slot) moved the 64-iteration window by at most 1 µs at 64 to 2,048 B lines. The replay shows no difference either, and `arch_timing` checks it. The replay misses one effect: from 256 B to 1 KiB lines the load and store loop grows from 28 to 40.5 µs at 64 iterations, while a load alone grows by 1.75 µs and a store alone by 2 µs, so lines of 1 KiB and more no longer overlap. The replay overlaps them at every size and is unchanged, since no line size between 256 B and 1 KiB was measured.
+
 ### Opt-in LLM pack dispatch estimate
 
 After `timing::replay`, call `timing::PackDispatchProfile::mla100_fw128(h8_us, reread_us).estimate(&trace, &report)` on the same Global8 or Global4 W8A16O16 dispatch. It estimates the time from submit to completion in µs, excluding host input and output transfers. The example takes a model, row count, H8, R and an optional measured time in µs. This invocation scores the cold E2B gate with the fit from Qwen and 12B.
