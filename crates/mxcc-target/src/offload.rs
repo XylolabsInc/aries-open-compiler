@@ -256,6 +256,92 @@ pub fn f3_record(table: &[u8; F3_TABLE_BYTES]) -> Vec<u8> {
     rec
 }
 
+/// The table that returns its input code: segment `i` has intercept
+/// `base(i) / 4` and slope 32, so `4 * base / 4 + ((32 t + 16) >> 5) = base + t`.
+/// The P2-14 twin with this table writes any 16-bit vector into both ACT1
+/// planes, which is how a binary SFU op gets its Y operand.
+pub fn f3_identity_table() -> [u8; F3_TABLE_BYTES] {
+    let mut table = [0u8; F3_TABLE_BYTES];
+    for i in 0..128 {
+        table[3 * i..3 * i + 3].copy_from_slice(&encode_entry(segment_base(i) / 4, 32));
+    }
+    table
+}
+
+/// SFU flag of a two-plane binary product (`nx = ny = no = 2`).
+pub const SFU_E8: u8 = 0xe8;
+/// SFU flag of a two-plane binary weighted add.
+pub const SFU_E0: u8 = 0xe0;
+/// Lines in the H=0 record of a two-plane binary op.
+pub const BINARY_RECORD_LINES: usize = 11;
+
+/// One lane's fields of a two-plane binary SFU record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BinaryLane {
+    /// `base + nibble - 16`, 0..=63 (header byte 48 holds the base; the
+    /// nibble stays 0 unless `shift` needs more than the 7-bit base allows).
+    pub shift: u8,
+    pub mx: i16,
+    pub my: i16,
+    pub bias: i32,
+}
+
+/// Build the H=0 record of `SFU fl=0xE8/0xE0` with two planes everywhere:
+/// line 0 header, 1-2 X offsets (zero), 3-4 Y offsets (zero), 5-6 bias
+/// (low then high byte), 7-8 Mx, 9-10 My (low then high byte). All lanes
+/// share header byte 48; per-lane shifts use the nibbles.
+pub fn binary_record(lanes: &[BinaryLane; 64]) -> Result<[[u8; 64]; BINARY_RECORD_LINES], String> {
+    let min_shift = lanes.iter().map(|l| l.shift).min().unwrap_or(0);
+    let base = min_shift + 16;
+    if base > 0x7f {
+        return Err(format!("shift {min_shift} needs a base above 127"));
+    }
+    let mut rec = [[0u8; 64]; BINARY_RECORD_LINES];
+    rec[0][48] = base;
+    for (j, l) in lanes.iter().enumerate() {
+        let nibble = l.shift - min_shift;
+        if nibble > 15 {
+            return Err(format!("lane {j}: shift spread {nibble} exceeds a nibble"));
+        }
+        if !(-32768..=32639).contains(&l.bias) {
+            return Err(format!("lane {j}: bias {} outside A16", l.bias));
+        }
+        rec[0][j / 2] |= nibble << (4 * (j % 2));
+        let hi = (l.bias + 128) >> 8;
+        let lo = l.bias - 256 * hi;
+        rec[5][j] = lo as u8;
+        rec[6][j] = hi as u8;
+        [rec[7][j], rec[8][j]] = l.mx.to_le_bytes();
+        [rec[9][j], rec[10][j]] = l.my.to_le_bytes();
+    }
+    Ok(rec)
+}
+
+/// Integer model of one lane of a two-plane binary SFU op with zero
+/// offsets, written from `docs/char-suite/w5-format.md` independently of
+/// the VM: each plane is scaled by its gain (and clipped to 17 bits on a
+/// product) before the planes recombine with weights 256 and 1.
+pub fn binary_lane_ref(flag: u8, x: i32, y: i32, lane: BinaryLane) -> i32 {
+    let product = flag & 8 != 0;
+    let split = |v: i32, m: i16| -> i64 {
+        let (h, l) = mxcc_quant::encode_a16_s8s8_lane(v);
+        let part = |b: i8| {
+            let p = i64::from(b) * i64::from(m);
+            if product { p.clamp(-65536, 65535) } else { p }
+        };
+        256 * part(h) + part(l)
+    };
+    let (a, b) = (split(x, lane.mx), split(y, lane.my));
+    let v = if product { a * b } else { a + b };
+    let s = lane.shift;
+    let r = match s {
+        0 => v,
+        1..=49 => (v + (1i64 << (s - 1))) >> s,
+        _ => 0,
+    };
+    (r + i64::from(lane.bias)).clamp(i64::from(ARIES_A16_MIN), i64::from(ARIES_A16_MAX)) as i32
+}
+
 /// Split A16 codes into the carrier's input bytes: high plane, then low.
 pub fn a16_planes(codes: &[i32; 64]) -> Vec<u8> {
     let mut out = vec![0u8; 128];
@@ -460,7 +546,9 @@ pub fn npu_offload_refusal() -> Option<String> {
     );
     for o in pending {
         let status = match o.status {
-            RouteStatus::TwinReady { window } => format!("twin of a clean stream, probe set {window}"),
+            RouteStatus::TwinReady { window } => {
+                format!("twin of a clean stream, probe set {window}")
+            }
             RouteStatus::NeedsProbe { window } => format!("needs probe set {window}"),
             RouteStatus::Blocked => "blocked".to_owned(),
             RouteStatus::OnNpu => unreachable!(),
@@ -530,6 +618,50 @@ mod tests {
         assert!(rec[7 * 64..8 * 64].iter().all(|&b| b == 1));
         assert!(rec[8 * 64..11 * 64].iter().all(|&b| b == 0));
         assert_eq!(&rec[11 * 64..11 * 64 + F3_TABLE_BYTES], &t.table);
+    }
+
+    #[test]
+    fn identity_table_returns_every_code() {
+        let t = f3_identity_table();
+        for x in ARIES_A16_MIN..=ARIES_A16_MAX {
+            assert_eq!(f3_output(&t, x), x);
+        }
+    }
+
+    #[test]
+    fn binary_record_places_fields_and_per_lane_shifts() {
+        let mut lanes = [BinaryLane {
+            shift: 15,
+            mx: 1,
+            my: -2,
+            bias: -300,
+        }; 64];
+        lanes[3].shift = 20;
+        let rec = binary_record(&lanes).unwrap();
+        assert_eq!(rec[0][48], 31);
+        assert_eq!(rec[0][1], 5 << 4);
+        assert_eq!(
+            rec[5][0] as i8 as i32 + 256 * (rec[6][0] as i8 as i32),
+            -300
+        );
+        assert_eq!(i16::from_le_bytes([rec[9][0], rec[10][0]]), -2);
+        lanes[0].shift = 40;
+        assert!(binary_record(&lanes).is_err());
+    }
+
+    #[test]
+    fn binary_lane_reference_is_a_rounded_product_or_sum() {
+        let unit = BinaryLane {
+            shift: 15,
+            mx: 1,
+            my: 1,
+            bias: 0,
+        };
+        assert_eq!(binary_lane_ref(SFU_E8, 16384, 16384, unit), 8192);
+        assert_eq!(binary_lane_ref(SFU_E8, -300, 1000, unit), -9);
+        let add = BinaryLane { shift: 0, ..unit };
+        assert_eq!(binary_lane_ref(SFU_E0, 30000, 10000, add), ARIES_A16_MAX);
+        assert_eq!(binary_lane_ref(SFU_E0, -1234, 1000, add), -234);
     }
 
     #[test]

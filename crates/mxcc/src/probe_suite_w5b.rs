@@ -338,6 +338,10 @@ pub(crate) fn run_offload_f3(out: &Path) -> Result<()> {
     write(out, offload::build()?)
 }
 
+pub(crate) fn run_offload_sfu2(out: &Path, flag: u8) -> Result<()> {
+    write(out, offload::build_binary(flag)?)
+}
+
 fn write(out: &Path, suite: Suite) -> Result<()> {
     let Suite {
         family,

@@ -11,9 +11,11 @@
 
 use super::*;
 use mxcc_ext::{hex_encode, sha256_bytes};
+use mxcc_isa::{decode_stream, encode_stream};
 use mxcc_sim::{AriesVm, VmConfig};
 use mxcc_target::offload::{
-    F3_RECORD_LINES, F3Function, F3Table, a16_codes, a16_planes, f3_output,
+    BINARY_RECORD_LINES, BinaryLane, F3_RECORD_LINES, F3Function, F3Table, SFU_E0, SFU_E8,
+    a16_codes, a16_planes, binary_lane_ref, binary_record, f3_identity_table, f3_output, f3_record,
 };
 
 /// SHA-256 of `p2_14_sfu_lut_flf3.mxq` in the W1 and W5b2 stages
@@ -35,7 +37,10 @@ fn carrier() -> Result<Phase2Probe> {
 
 /// Replace the FF48 record and prove nothing else changed.
 fn twin(base: &Phase2Probe, table: &F3Table) -> Result<Vec<u8>> {
-    let record = table.record();
+    twin_record(base, &table.record())
+}
+
+fn twin_record(base: &Phase2Probe, record: &[u8]) -> Result<Vec<u8>> {
     let mut mxq = base.probe.mxq.clone();
     let lut = mxq.bundles[0]
         .blobs
@@ -46,7 +51,7 @@ fn twin(base: &Phase2Probe, table: &F3Table) -> Result<Vec<u8>> {
         lut.data.len() == F3_RECORD_LINES * 64,
         "changed FF48 length"
     );
-    lut.data.copy_from_slice(&record);
+    lut.data.copy_from_slice(record);
     lut.recompute_checksum();
     let bytes = mxq.to_bytes();
 
@@ -62,7 +67,7 @@ fn twin(base: &Phase2Probe, table: &F3Table) -> Result<Vec<u8>> {
     let mut allowed = base.probe.mxq.clone();
     for blob in &mut allowed.bundles[0].blobs {
         if blob.kind == BlobKind::Lut {
-            blob.data.copy_from_slice(&record);
+            blob.data.copy_from_slice(record);
             blob.recompute_checksum();
         }
     }
@@ -172,6 +177,285 @@ pub(super) fn build() -> Result<Suite> {
     Ok(s)
 }
 
+/// SHA-256 of `p2_16c_sfu_llm_fl68.mxq` in the W1 and W5b2 stages, clean on
+/// silicon. It loads 128 B into ACT2A (X, two planes), runs one SFU op with
+/// Y = destination = ACT1A and r63 = 0x10001, and stores 128 B of ACT1A.
+const P2_16C_SILICON_SHA256: &str =
+    "d2a3beec4a34b56544fc22fbf513c367cf1ecef656bf981871cfab29fea41760";
+/// The P2-16c SFU word and record pointer this suite changes.
+const P2_16C_SFU_REGS: [u8; 10] = [31, 1, 1, 25, 30, 1, 1, 30, 1, 0];
+const P2_16C_RECORD_LINE: u32 = 7;
+
+fn carrier_16c() -> Result<Phase2Probe> {
+    let bases = generate_phase2_wave1_probes();
+    let p = w1(&bases, "16c")?.clone();
+    ensure!(
+        hex_encode(&sha256_bytes(&p.probe.mxq.to_bytes())) == P2_16C_SILICON_SHA256,
+        "in-tree P2-16c differs from the silicon-run carrier"
+    );
+    Ok(p)
+}
+
+/// P2-16c with its SFU flag changed from 0x68 to `flag` (a new instruction
+/// word, so a new stream for rule purposes), the record pointer r31 moved
+/// from line 7 to line 0 (a MOVI value; W5b2 ran r31 = 5) and the 11-line
+/// two-plane record at lines 0-10 of its FF48 load.
+fn binary_program(
+    base: &Phase2Probe,
+    flag: u8,
+    rec: &[[u8; 64]; BINARY_RECORD_LINES],
+) -> Result<Vec<u8>> {
+    let mut mxq = base.probe.mxq.clone();
+    let swaps = [
+        (
+            Instruction::sfu_exec_10(P2_16C_SFU_REGS, 0x68),
+            Instruction::sfu_exec_10(P2_16C_SFU_REGS, flag),
+        ),
+        (
+            Instruction::movi(31, P2_16C_RECORD_LINE),
+            Instruction::movi(31, 0),
+        ),
+    ];
+    {
+        let blob = mxq.bundles[0]
+            .blobs
+            .iter_mut()
+            .find(|b| b.kind == BlobKind::Instructions)
+            .context("missing P2-16c instructions")?;
+        let mut words = decode_stream(&blob.data).map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (from, to) in swaps {
+            let sites: Vec<usize> = (0..words.len()).filter(|&i| words[i] == from).collect();
+            ensure!(
+                sites.len() == 1,
+                "expected one {from:?}, found {}",
+                sites.len()
+            );
+            words[sites[0]] = to;
+        }
+        blob.data = encode_stream(&words);
+        blob.recompute_checksum();
+    }
+    {
+        let lut = mxq.bundles[0]
+            .blobs
+            .iter_mut()
+            .find(|b| b.kind == BlobKind::Lut)
+            .context("missing P2-16c FF48")?;
+        ensure!(lut.data.len() == 16 * 64, "changed P2-16c FF48 length");
+        lut.data.fill(0);
+        lut.data[..BINARY_RECORD_LINES * 64].copy_from_slice(rec.as_flattened());
+        lut.recompute_checksum();
+    }
+    let bytes = mxq.to_bytes();
+    let parsed = MxqFile::parse(&bytes)?;
+    let (a, b) = (&base.probe.mxq.bundles[0], &parsed.bundles[0]);
+    ensure!(a.tail == b.tail && a.blobs.len() == b.blobs.len());
+    for (old, new) in a.blobs.iter().zip(&b.blobs) {
+        ensure!(old.kind == new.kind && old.data.len() == new.data.len());
+        match old.kind {
+            BlobKind::Lut => {}
+            BlobKind::Instructions => {
+                let changed = old
+                    .data
+                    .chunks(8)
+                    .zip(new.data.chunks(8))
+                    .filter(|(x, y)| x != y)
+                    .count();
+                ensure!(changed == 2, "{changed} instruction words changed");
+            }
+            _ => ensure!(old == new, "{} changed", old.kind.label()),
+        }
+    }
+    Ok(bytes)
+}
+
+fn lanes(f: impl Fn(usize) -> BinaryLane) -> [BinaryLane; 64] {
+    std::array::from_fn(f)
+}
+
+/// Records for one flag: label and lane fields.
+fn binary_records(flag: u8) -> Vec<(&'static str, [BinaryLane; 64])> {
+    let unit = |shift: u8| BinaryLane {
+        shift,
+        mx: 1,
+        my: 1,
+        bias: 0,
+    };
+    if flag == SFU_E8 {
+        vec![
+            ("s15_unit", lanes(|_| unit(15))),
+            ("s8_unit", lanes(|_| unit(8))),
+            ("s12_unit", lanes(|_| unit(12))),
+            ("s16_unit", lanes(|_| unit(16))),
+            ("s20_unit", lanes(|_| unit(20))),
+            (
+                "s15_signs",
+                lanes(|j| BinaryLane {
+                    mx: if j % 2 == 0 { -1 } else { 1 },
+                    my: if j % 4 < 2 { 1 } else { -1 },
+                    ..unit(15)
+                }),
+            ),
+            (
+                "gains_nibbles",
+                lanes(|j| BinaryLane {
+                    shift: 15 + (j % 8) as u8,
+                    mx: 1 << (j % 8),
+                    my: 1 + (j / 8) as i16,
+                    bias: (j as i32 - 32) * 7,
+                }),
+            ),
+        ]
+    } else {
+        vec![
+            ("s0_add", lanes(|_| unit(0))),
+            ("s1_mean", lanes(|_| unit(1))),
+            ("s0_sub", lanes(|_| BinaryLane { my: -1, ..unit(0) })),
+            (
+                "s8_rescale",
+                lanes(|j| BinaryLane {
+                    mx: 64 + 3 * j as i16,
+                    my: 256,
+                    ..unit(8)
+                }),
+            ),
+            (
+                "s0_bias",
+                lanes(|j| BinaryLane {
+                    bias: (j as i32 - 32) * 511,
+                    ..unit(0)
+                }),
+            ),
+            (
+                "gains_nibbles",
+                lanes(|j| BinaryLane {
+                    shift: 4 + (j % 8) as u8,
+                    mx: 1 + j as i16,
+                    my: -(1 << (j % 8)),
+                    bias: 0,
+                }),
+            ),
+        ]
+    }
+}
+
+/// (X, Y) code pairs: a ramp, full-range pseudo-random codes, small codes
+/// and values next to the rails.
+fn binary_pairs() -> Vec<(&'static str, [i32; 64], [i32; 64])> {
+    let mut state: u32 = 0x2026_1221;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as i32 - 32768
+    };
+    let rand_x: [i32; 64] = std::array::from_fn(|_| next().min(32639));
+    let rand_y: [i32; 64] = std::array::from_fn(|_| next().min(32639));
+    let rails = [
+        -32768, -32767, -256, -129, -128, -1, 0, 1, 127, 128, 255, 256, 32511, 32639,
+    ];
+    vec![
+        (
+            "ramp",
+            std::array::from_fn(|j| (j as i32 - 32) * 1000),
+            std::array::from_fn(|j| (31 - j as i32) * 997),
+        ),
+        ("random", rand_x, rand_y),
+        (
+            "small",
+            std::array::from_fn(|j| j as i32 - 32),
+            std::array::from_fn(|j| 3 * (j as i32 - 32)),
+        ),
+        (
+            "rails",
+            std::array::from_fn(|j| rails[j % rails.len()]),
+            std::array::from_fn(|j| rails[(j * 5 + 3) % rails.len()]),
+        ),
+    ]
+}
+
+/// Cold-call prediction: the seed writes Y into both ACT1A planes, then the
+/// binary op reads X from its input and Y from ACT1A.
+pub(crate) fn predict_binary(seed: &MxqFile, op: &MxqFile, x: &[u8], y: &[u8]) -> Result<Vec<u8>> {
+    let mut vm = AriesVm::new(VmConfig {
+        allow_experimental_e8: true,
+        ..VmConfig::default()
+    })?;
+    let mut seed = vm.load_mxq(seed)?;
+    let y: Vec<i8> = y.iter().map(|&b| b as i8).collect();
+    let seeded = vm.execute_loaded(&mut seed, &[&y])?;
+    ensure!(
+        seeded.outputs[0].data_i8 == y,
+        "identity seed did not return its input"
+    );
+    let mut op = vm.load_mxq(op)?;
+    let x: Vec<i8> = x.iter().map(|&b| b as i8).collect();
+    let out = vm.execute_loaded(&mut op, &[&x])?;
+    Ok(out.outputs[0].data_i8.iter().map(|&v| v as u8).collect())
+}
+
+/// aries-offload-sfu2 E8 or E0: canaries (unchanged P2-16c, the identity
+/// seed, then each new program), then seed -> op pairs. The op's Y is its
+/// destination, so warm calls form a recurrence on the previous output; the
+/// cold-call prediction is in each entry's params.
+pub(super) fn build_binary(flag: u8) -> Result<Suite> {
+    ensure!(
+        matches!(flag, SFU_E8 | SFU_E0),
+        "unsupported flag {flag:#x}"
+    );
+    let (b14, b16) = (carrier()?, carrier_16c()?);
+    let bases = generate_phase2_wave1_probes();
+    let family = if flag == SFU_E8 { "Offe8" } else { "Offe0" };
+    let lower = family.to_ascii_lowercase();
+    let mut s = Suite::new(family);
+    s.program(&bases, "16c", Edit::Base)?;
+    let seed_bytes = twin_record(&b14, &f3_record(&f3_identity_table()))?;
+    let seed_mxq = MxqFile::parse(&seed_bytes)?;
+    let seed = s.register(
+        &b14,
+        format!("{lower}_14_identity"),
+        json!({"blob":"lut","table":"identity"}),
+        seed_bytes,
+    )?;
+    let pairs = binary_pairs();
+    s.sample(
+        &seed,
+        "canary",
+        &format!("y_{}", pairs[0].0),
+        &a16_planes(&pairs[0].2),
+    );
+    for (label, lane_fields) in binary_records(flag) {
+        let rec = binary_record(&lane_fields).map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+        let bytes = binary_program(&b16, flag, &rec)?;
+        let op_mxq = MxqFile::parse(&bytes)?;
+        let change = json!({
+            "sfu_flag": format!("{:#04x}", flag),
+            "r31": [P2_16C_RECORD_LINE, 0],
+            "record": label,
+        });
+        let p = s.register(&b16, format!("{lower}_16c_{label}"), change, bytes)?;
+        s.sample(
+            &p,
+            "canary",
+            &format!("x_{}", pairs[0].0),
+            &a16_planes(&pairs[0].1),
+        );
+        for (name, x, y) in &pairs {
+            let (xb, yb) = (a16_planes(x), a16_planes(y));
+            let predicted = predict_binary(&seed_mxq, &op_mxq, &xb, &yb)?;
+            let model: [i32; 64] =
+                std::array::from_fn(|j| binary_lane_ref(flag, x[j], y[j], lane_fields[j]));
+            ensure!(
+                a16_codes(&predicted) == model,
+                "{label}/{name}: AriesVm differs from the lane model"
+            );
+            s.sample(&seed, "seed", &format!("y_{name}"), &yb);
+            s.sample(&p, "op", &format!("x_{name}"), &xb);
+            let last = s.measurements.last_mut().context("missing op entry")?;
+            last.params["predicted_cold_hex"] = json!(hex_encode(&predicted));
+        }
+    }
+    Ok(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +494,53 @@ mod tests {
             assert_eq!(&out, &s.files[e.expected.as_ref().unwrap()]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn offload_binary_suites_change_one_sfu_word_and_one_movi() -> Result<()> {
+        for (flag, records) in [(SFU_E8, 7usize), (SFU_E0, 6)] {
+            let s = build_binary(flag)?;
+            let pairs = binary_pairs().len();
+            assert_eq!(s.canaries.len(), 2 + records);
+            assert_eq!(s.measurements.len(), 2 * records * pairs);
+            let ops = s
+                .measurements
+                .iter()
+                .filter(|e| e.params["role"] == "op")
+                .count();
+            assert_eq!(ops, records * pairs);
+            assert!(
+                s.measurements
+                    .iter()
+                    .filter(|e| e.params["role"] == "op")
+                    .all(|e| e.params["predicted_cold_hex"].as_str().map(str::len) == Some(256))
+            );
+        }
+        Ok(())
+    }
+
+    /// The E8 and E0 lane model against exact arithmetic where no rail or
+    /// 17-bit plane clip is hit: a product rounds `x * y * mx * my / 2^s`,
+    /// a sum rounds `(mx * x + my * y) / 2^s`, half up.
+    #[test]
+    fn binary_lane_model_matches_exact_arithmetic() {
+        let unit = BinaryLane {
+            shift: 15,
+            mx: 1,
+            my: 1,
+            bias: 0,
+        };
+        for (_, x, y) in binary_pairs() {
+            for j in 0..64 {
+                let exact = (f64::from(x[j]) * f64::from(y[j]) / 32768.0 + 0.5).floor();
+                if exact.abs() < 32000.0 {
+                    assert_eq!(f64::from(binary_lane_ref(SFU_E8, x[j], y[j], unit)), exact);
+                }
+                let add = BinaryLane { shift: 1, ..unit };
+                let exact = ((f64::from(x[j]) + f64::from(y[j])) / 2.0 + 0.5).floor();
+                assert_eq!(f64::from(binary_lane_ref(SFU_E0, x[j], y[j], add)), exact);
+            }
+        }
     }
 
     /// Reference values from `scripts/offload_f3_ref.py` (PyTorch FP32).
