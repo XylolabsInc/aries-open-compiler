@@ -73,6 +73,14 @@ struct Cli {
     cmd: Command,
 }
 
+/// `probe-suite-char --arch-gap` suite names.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ArchGapArg {
+    Dma,
+    Mac,
+    O8,
+}
+
 /// `compile-llm` importance-matrix and mixed-precision search options.
 #[derive(clap::Args)]
 struct LlmQuantArgs {
@@ -457,6 +465,11 @@ enum Command {
         /// Generate only the arch-spm cluster L2 window copy probes.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma"])]
         arch_spm: bool,
+        /// Generate only one arch-gap follow-up suite: dma (u0/u5 overlap at 384-768 B), mac
+        /// (resident MAC loops at M = 32 and 64 with several K tiles per pass) or o8 (one O8
+        /// shape with 16 K tiles per pass).
+        #[arg(long, value_enum, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm"])]
+        arch_gap: Option<ArchGapArg>,
         /// Stop after at most this many qualified programs.
         #[arg(long)]
         max_programs: Option<usize>,
@@ -2502,10 +2515,16 @@ fn main() -> Result<()> {
             arch_mac,
             arch_dma,
             arch_spm,
+            arch_gap,
             max_programs,
         } => {
             let arch = (arch_mac, arch_dma, arch_spm);
-            probe_suite_char::run(&out, &family, w4b, w4c, arch, max_programs)?;
+            let gap = arch_gap.map(|g| match g {
+                ArchGapArg::Dma => mxcc_target::ArchGap::Dma,
+                ArchGapArg::Mac => mxcc_target::ArchGap::Mac,
+                ArchGapArg::O8 => mxcc_target::ArchGap::O8,
+            });
+            probe_suite_char::run(&out, &family, w4b, w4c, arch, gap, max_programs)?;
         }
 
         Command::ProbeSuiteW5 { vendor, out } => probe_suite_w5::run(&vendor, &out)?,

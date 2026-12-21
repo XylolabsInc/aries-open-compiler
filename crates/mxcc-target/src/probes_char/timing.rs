@@ -914,6 +914,62 @@ pub(super) fn add_arch_dma_cases(cases: &mut Vec<CharCase>) {
     }
 }
 
+/// Arch-gap DMA grid: the C6 u0 load + u5 store loop (load into slot 2A, the clean layout) at
+/// 384, 512, 640 and 768 B, between the 256 B lines that overlapped on the card and the 1 KiB
+/// lines that did not, with C4 u0 and u5 single-unit baselines at the same sizes. Loop counts
+/// reach 256 for finer slopes. The arch-dma 256 B and 1 KiB slot 2A programs come first as
+/// byte-identical anchors.
+pub(super) fn add_arch_gap_dma_cases(cases: &mut Vec<CharCase>) {
+    for line in [256, 1024] {
+        cases.push(arch_pair_case(line, super::ARCH_LOOPS));
+    }
+    for line in [384, 512, 640, 768] {
+        cases.push(arch_pair_case(line, super::ARCH_GAP_LOOPS));
+    }
+    for kind in [DmaKind::Act, DmaKind::Store] {
+        for line in [384, 512, 640, 768] {
+            let shape = DmaShape::contiguous(line, 1);
+            cases.push(
+                CharCase::new(
+                    CharFamily::C4,
+                    format!("arch_{}_b{line}_l1", kind.label()),
+                    CharMode::Single,
+                    super::ARCH_GAP_LOOPS,
+                    json!({"operation": kind.label(), "suite": "arch-gap", "unit": kind.unit(),
+                           "line_bytes": line, "lines": 1, "src_stride": line, "dst_stride": line,
+                           "ddr_alignment": IO_ALIGN, "ddr_source_offset": 0,
+                           "sram_addr": kind.sram()}),
+                    move |id, count| dma_probe(id, kind, shape, 0, count),
+                )
+                .stream(line, line),
+            );
+        }
+    }
+}
+
+/// The arch-dma C6 pair loop with the load in slot 2A. At `ARCH_LOOPS` the bytes equal the
+/// arch-dma program of the same line size.
+fn arch_pair_case(line: usize, loops: &'static [usize]) -> CharCase {
+    let dst = SRAM_ACT_2A;
+    let suite = if loops == super::ARCH_LOOPS {
+        "arch-dma"
+    } else {
+        "arch-gap"
+    };
+    CharCase::new(
+        CharFamily::C6,
+        format!("arch_u0_u5_b{line}_slot2a"),
+        CharMode::Single,
+        loops,
+        json!({"pair": ["u0_act_load", "u5_act_store"], "suite": suite,
+           "dependency": "independent", "line_bytes": line, "lines": 1,
+           "src_stride": line, "dst_stride": line, "store_src": SRAM_ACT_1A,
+           "load_dst": dst, "placement": "slot2a"}),
+        move |id, count| overlap_dma_sized(id, count, false, line, dst),
+    )
+    .stream(2 * line, 2 * line)
+}
+
 fn capacity_cross_slot(id: &str, offsets: &[u32]) -> Carrier {
     let slots = [
         SRAM_ACT_0A,

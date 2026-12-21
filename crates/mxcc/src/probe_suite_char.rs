@@ -9,10 +9,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use mxcc_container::ARIES_DRAM_BASE_ADDR;
 use mxcc_sim::{AriesVm, VmConfig, VmMode};
 use mxcc_target::{
-    CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase, CharFamily,
-    CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, generate_arch_dma_probe_suite,
-    generate_arch_mac_probe_suite, generate_arch_spm_probe_suite, generate_char_probe_suite,
-    generate_w4b_probe_suite, generate_w4c_probe_suite, validate_char_probe,
+    ArchGap, CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase,
+    CharFamily, CharManifestEntry, CharMode, CharProbe, CharSuiteManifest,
+    generate_arch_dma_probe_suite, generate_arch_gap_probe_suite, generate_arch_mac_probe_suite,
+    generate_arch_spm_probe_suite, generate_char_probe_suite, generate_w4b_probe_suite,
+    generate_w4c_probe_suite, validate_char_probe,
 };
 
 struct Artifact {
@@ -70,7 +71,22 @@ fn simulate(probe: &CharProbe, mode: CharMode) -> Result<(Vec<u8>, f64, f64)> {
     ))
 }
 
+/// VM latency cap for the arch-gap MAC suites. On the arch-mac loops the VM estimate was 10 to 12
+/// times the card's driver window (C3 (16, 16) at 64 iterations: 925 µs estimated, 93 µs measured),
+/// so 8 ms of estimate keeps every call far below the runner's 500 ms timeout while keeping the
+/// 64-iteration point of the M = 64 shapes.
+const ARCH_GAP_MAX_DEVICE_US: f64 = 8000.0;
+
+#[cfg(test)]
 fn qualify(cases: Vec<CharCase>, max_programs: usize) -> Result<(Vec<Artifact>, Vec<LatencyCap>)> {
+    qualify_capped(cases, max_programs, CHAR_MAX_DEVICE_US)
+}
+
+fn qualify_capped(
+    cases: Vec<CharCase>,
+    max_programs: usize,
+    max_device_us: f64,
+) -> Result<(Vec<Artifact>, Vec<LatencyCap>)> {
     let mut artifacts = Vec::new();
     let mut bytes = 0;
     let mut capped = Vec::new();
@@ -90,10 +106,10 @@ fn qualify(cases: Vec<CharCase>, max_programs: usize) -> Result<(Vec<Artifact>, 
                 .map_err(|e| anyhow!("{}: {e}", probe.id))?;
             let (output, est_device_us, total_us) = simulate(&probe, case.mode)
                 .with_context(|| format!("{}: VM qualification", probe.id))?;
-            if total_us > CHAR_MAX_DEVICE_US {
+            if total_us > max_device_us {
                 ensure!(
                     index > 0,
-                    "{}: minimum loop count exceeds {CHAR_MAX_DEVICE_US} us",
+                    "{}: minimum loop count exceeds {max_device_us} us",
                     probe.id
                 );
                 capped.push(LatencyCap {
@@ -246,6 +262,7 @@ pub(crate) fn run(
     w4b: bool,
     w4c: bool,
     (arch_mac, arch_dma, arch_spm): (bool, bool, bool),
+    arch_gap: Option<ArchGap>,
     max_programs: Option<usize>,
 ) -> Result<()> {
     let max = max_programs.unwrap_or(CHAR_MAX_PROGRAMS);
@@ -263,10 +280,16 @@ pub(crate) fn run(
         generate_arch_dma_probe_suite()
     } else if arch_spm {
         generate_arch_spm_probe_suite()
+    } else if let Some(gap) = arch_gap {
+        generate_arch_gap_probe_suite(gap)
     } else {
         generate_char_probe_suite(families)
     };
-    let (artifacts, caps) = qualify(cases, max)?;
+    let cap = match arch_gap {
+        Some(ArchGap::Mac | ArchGap::O8) => ARCH_GAP_MAX_DEVICE_US,
+        _ => CHAR_MAX_DEVICE_US,
+    };
+    let (artifacts, caps) = qualify_capped(cases, max, cap)?;
     let total = artifacts.len();
     let capped: usize = caps.iter().map(|cap| cap.omitted_counts.len()).sum();
     let count = write_suite(out, artifacts, &caps)?;
@@ -277,6 +300,7 @@ pub(crate) fn run(
                 && !arch_mac
                 && !arch_dma
                 && !arch_spm
+                && arch_gap.is_none()
                 && (families.is_empty() || families.contains(&family)))
         {
             let (programs, bytes) = count.get(&family).copied().unwrap_or_default();
@@ -539,6 +563,62 @@ mod tests {
         }
         assert!(out.join("SKIPPED.md").is_file());
         std::fs::remove_dir_all(out).unwrap();
+    }
+
+    /// The arch-gap suites qualify (static checks, rule 5, cold and warm VM; the canonical rule 5b
+    /// escape hatch must be off), their anchors are byte-identical to arch-mac and arch-dma
+    /// programs, and every new MAC case's replay geometry is in the clean data.
+    #[test]
+    fn arch_gap_suites_qualify_with_anchors_and_clean_geometries() {
+        assert!(std::env::var_os("MXCC_ALLOW_NEW_RULE5B").is_none());
+        let mut earlier = HashMap::new();
+        for case in generate_arch_mac_probe_suite()
+            .into_iter()
+            .chain(generate_arch_dma_probe_suite())
+        {
+            for &count in case.loop_counts {
+                let probe = case.build(count).unwrap();
+                earlier.insert(probe.id, probe.mxq.to_bytes());
+            }
+        }
+        let clean = include_str!("../../mxcc-sim/src/rule5_clean.txt");
+        for (gap, programs, anchors) in [
+            (ArchGap::Dma, 56, 8),
+            (ArchGap::Mac, 96, 24),
+            (ArchGap::O8, 16, 4),
+        ] {
+            let cap = if gap == ArchGap::Dma {
+                CHAR_MAX_DEVICE_US
+            } else {
+                ARCH_GAP_MAX_DEVICE_US
+            };
+            let (artifacts, caps) =
+                qualify_capped(generate_arch_gap_probe_suite(gap), CHAR_MAX_PROGRAMS, cap).unwrap();
+            assert!(caps.is_empty(), "{gap:?}");
+            assert_eq!(artifacts.len(), programs, "{gap:?}");
+            let mut same = 0;
+            for artifact in &artifacts {
+                let entry = &artifact.entry;
+                if let Some(bytes) = earlier.get(&entry.id) {
+                    assert_eq!(*bytes, artifact.mxq, "{}", entry.id);
+                    same += 1;
+                    continue;
+                }
+                assert_eq!(entry.params["suite"], "arch-gap", "{}", entry.id);
+                assert!(entry.expected.is_some(), "{}", entry.id);
+                if entry.params["operation"] == "mac" {
+                    let value = |key: &str| entry.params[key].as_u64().unwrap();
+                    let (m, k, out) = (value("m"), value("k"), value("out_act_bits") / 8);
+                    let geometry = format!(
+                        "[19,{m},{k},0,{o},{o},{r},{r}]",
+                        o = 64 * m * out,
+                        r = 64 * m
+                    );
+                    assert!(clean.contains(&geometry), "{}: {geometry}", entry.id);
+                }
+            }
+            assert_eq!(same, anchors, "{gap:?}");
+        }
     }
 
     #[test]
