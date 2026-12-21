@@ -384,7 +384,9 @@ mod tests {
             for interleave in [false, true] {
                 let tiled = pack_weights_aries_int8(&q, oc, ic, 1, 1, interleave);
                 let expected: Vec<_> = tiled
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| {
                         let lo = (pair[0] as i8).clamp(-8, 7) as u8;
                         let hi = (pair[1] as i8).clamp(-8, 7) as u8;
