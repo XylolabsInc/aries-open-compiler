@@ -555,9 +555,16 @@ enum Command {
         /// Weight quantization method: mse, minmax, smoothquant, or gptq (activation Hessian).
         #[arg(long, default_value = "mse")]
         weights: String,
-        /// Let W4 GPTQ emit code -8. Requires --weights gptq. Experimental on MLA100 silicon.
-        #[arg(long)]
+        /// Fit W4 GPTQ weights on [-8, 7]: code -8 and both signed extrema in the scale search
+        /// (bit-exact on MLA100 silicon in Global8 W4 programs). Default for --weights gptq on
+        /// Llama-family and Qwen models; Gemma 4 builds use it only with this flag, and Raon-1-nano
+        /// builds stay on [-7, 7].
+        #[arg(long, conflicts_with = "no_w4_full_range")]
         w4_full_range: bool,
+        /// Keep W4 GPTQ weights on [-7, 7]: the codes and pack bytes of GPTQ builds made before
+        /// [-8, 7] became the default. Other --weights methods always use [-7, 7].
+        #[arg(long)]
+        no_w4_full_range: bool,
         /// Core dispatch mode: single, global4 (1-doorbell 4-core), or global8 (2-doorbell 8-core).
         /// Default single, or global8 with --synthetic-llama: its single-core layout has an
         /// instruction geometry with no clean silicon run, which validation refuses.
@@ -2622,6 +2629,7 @@ fn main() -> Result<()> {
             o16_projs,
             weights,
             w4_full_range,
+            no_w4_full_range,
             core_mode,
             mixed_w8_layers,
             mixed_w8_projs,
@@ -2720,6 +2728,11 @@ fn main() -> Result<()> {
             if w4_full_range && !matches!(weight_method, WeightQuantMethod::Gptq { .. }) {
                 bail!("--w4-full-range requires --weights gptq");
             }
+            // W4 GPTQ uses code -8 unless --no-w4-full-range; the other methods stay on [-7, 7].
+            // Gemma 4 builds take it only when asked for (below).
+            let w4_full_range_flag = w4_full_range;
+            let w4_full_range =
+                matches!(weight_method, WeightQuantMethod::Gptq { .. }) && !no_w4_full_range;
             let core_mode = core_mode
                 .unwrap_or_else(|| if synthetic_llama { "global8" } else { "single" }.to_string());
             let parsed_core_mode = parse_core_mode(&core_mode)?;
@@ -3039,6 +3052,9 @@ fn main() -> Result<()> {
                         );
                     }
                     opts.calib_prior_lambda = None;
+                    // No Gemma 4 measurement backs the [-8, 7] default, so its builds keep their
+                    // bytes unless --w4-full-range is given.
+                    opts.w4_full_range &= w4_full_range_flag;
                     let src = Gemma4SafetensorsDir::open(&dir)?;
                     let pack_uses_a16 = src.config().emits_any_a16(&opts);
                     if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {

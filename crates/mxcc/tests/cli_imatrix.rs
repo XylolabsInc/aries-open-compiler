@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `compile-llm --imatrix`, `--imatrix-weight`, `--imatrix-lambda` and `--imatrix-out` on the
-//! synthetic Llama, with a pinned hash for one `--imatrix` build. Regenerate the pin with
-//! `MXCC_BYTE_IDENTITY_PRINT=1`.
+//! `compile-llm --imatrix`, `--imatrix-weight`, `--imatrix-lambda`, `--imatrix-out` and the W4
+//! GPTQ range on the synthetic Llama, with pinned hashes for one `--imatrix` build and the default
+//! W4 GPTQ build. Regenerate the pins with `MXCC_BYTE_IDENTITY_PRINT=1`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -37,7 +37,16 @@ fn printing() -> bool {
     std::env::var_os("MXCC_BYTE_IDENTITY_PRINT").is_some()
 }
 
-/// Synthetic Llama W4 (W8 head) GPTQ build on Global8 with 64-column rotation blocks.
+/// SHA-256 of the default W4 GPTQ build [`gptq_w4_uses_the_full_range_by_default`] makes: the
+/// [`PACK_ARGS`] build without `--no-w4-full-range`. Not yet taken on Apple silicon.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+const FULL_RANGE_PACK_SHA256: Option<&str> =
+    Some("a0b65c6c3f0264c409d9003c5ef766d210be305cad11a92933239a5fecc924da");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const FULL_RANGE_PACK_SHA256: Option<&str> = None;
+
+/// Synthetic Llama W4 (W8 head) GPTQ build on Global8 with 64-column rotation blocks, with W4
+/// on `[-7, 7]` (`--no-w4-full-range`), the range [`IMATRIX_PACK_SHA256`] was taken with.
 const PACK_ARGS: &[&str] = &[
     "compile-llm",
     "--synthetic-llama",
@@ -53,6 +62,7 @@ const PACK_ARGS: &[&str] = &[
     "gptq",
     "--hadamard-block",
     "64",
+    "--no-w4-full-range",
 ];
 
 fn mxcc(args: &[&str], extra: &[&Path]) -> Output {
@@ -209,6 +219,7 @@ fn gptq_adds_the_calibration_prior_by_default() {
     };
     let plain = build_plain("plain.mxqpack", &["--imatrix-lambda", "0"]);
     let prior = build_plain("prior.mxqpack", &["--imatrix-lambda", "1"]);
+    // The prior's default; PACK_ARGS keeps W4 on [-7, 7].
     let default = build_plain("default.mxqpack", &[]);
     assert_ne!(subgraphs(&prior), subgraphs(&plain));
     let half = build_plain("half.mxqpack", &["--imatrix-lambda", "0.5"]);
@@ -228,6 +239,58 @@ fn gptq_adds_the_calibration_prior_by_default() {
     // GPTQ without --imatrix adds the prior at strength 1 unless told otherwise.
     assert_eq!(subgraphs(&default), subgraphs(&prior));
     assert_eq!(quant(&default).gptq_prior.map(|g| g.lambda), Some(1.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gptq_w4_uses_the_full_range_by_default() {
+    let dir = scratch();
+    let build_with = |name: &str, base: &[&str], extra: &[&str]| {
+        let out_path = dir.join(name);
+        let mut args = base.to_vec();
+        args.extend(extra);
+        let out = mxcc(&args, &[Path::new("-o"), &out_path]);
+        assert_ok(&out, name);
+        std::fs::read(&out_path).unwrap()
+    };
+    let gptq: Vec<&str> = PACK_ARGS
+        .iter()
+        .copied()
+        .filter(|&a| a != "--no-w4-full-range")
+        .collect();
+    let default = build_with("default.mxqpack", &gptq, &[]);
+    let hash = hex_encode(&sha256_bytes(&default));
+    if printing() {
+        println!("FULL_RANGE_PACK_SHA256 = {hash}");
+    } else if let Some(want) = FULL_RANGE_PACK_SHA256 {
+        assert_eq!(hash, want, "the default W4 GPTQ build changed bytes");
+    }
+    // --w4-full-range restates the default; --no-w4-full-range gives the [-7, 7] codes.
+    let explicit = build_with("explicit.mxqpack", &gptq, &["--w4-full-range"]);
+    assert_eq!(explicit, default);
+    let narrow = build_with("narrow.mxqpack", &gptq, &["--no-w4-full-range"]);
+    assert_ne!(subgraphs(&narrow), subgraphs(&default));
+    let out_path = dir.join("both.mxqpack");
+    let mut both = gptq.clone();
+    both.extend(["--w4-full-range", "--no-w4-full-range"]);
+    let out = mxcc(&both, &[Path::new("-o"), &out_path]);
+    assert_fails(&out, "cannot be used with");
+    assert_fails(&out, "--no-w4-full-range");
+    // The other methods stay on [-7, 7]: --no-w4-full-range changes nothing there, and
+    // --w4-full-range is refused.
+    let mse: Vec<&str> = gptq
+        .iter()
+        .map(|&a| if a == "gptq" { "mse" } else { a })
+        .collect();
+    let mse_default = build_with("mse.mxqpack", &mse, &[]);
+    let mse_narrow = build_with("mse_narrow.mxqpack", &mse, &["--no-w4-full-range"]);
+    assert_eq!(mse_narrow, mse_default);
+    let mut mse_full = mse.clone();
+    mse_full.push("--w4-full-range");
+    assert_fails(
+        &mxcc(&mse_full, &[Path::new("-o"), &out_path]),
+        "--w4-full-range requires --weights gptq",
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

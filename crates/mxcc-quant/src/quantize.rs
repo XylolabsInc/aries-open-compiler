@@ -56,7 +56,7 @@ pub struct QuantizedWeight {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct W4GptqOptions {
-    /// Permit the experimental W4 code `-8`.
+    /// Permit the W4 code `-8` (codes on `[-8, 7]`).
     pub full_range: bool,
     /// Use a dense Hessian up to input width 6,144 for W4.
     pub wide_hessian: bool,

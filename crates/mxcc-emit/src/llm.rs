@@ -1249,7 +1249,9 @@ pub struct CompileLlmOptions {
     pub lm_head_bits: u8,
     /// Per-channel weight quantization method (`MseClip`, `MinMax`, `SmoothQuant`, or `Gptq`).
     pub weight_method: WeightQuantMethod,
-    /// Allow GPTQ to emit `-8` in W4 projections. Experimental on MLA100 silicon.
+    /// Let GPTQ emit `-8` in W4 projections. Off here; `mxcc compile-llm` turns it on for
+    /// Llama-family and Qwen `--weights gptq` builds unless `--no-w4-full-range`, and for Gemma 4
+    /// only with `--w4-full-range`. Raon-1-nano builds do not read it.
     pub w4_full_range: bool,
     /// MXQ container version for each projection subgraph (`7` or `8`).
     pub mxq_version: u16,

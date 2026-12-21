@@ -629,6 +629,42 @@ fn gptq_calibration_prior_default_needs_calibration_and_skips_gemma4() {
 }
 
 #[test]
+fn gemma4_w4_gptq_keeps_its_range_unless_asked() {
+    let base = std::env::temp_dir().join(format!("mxcc_cli_gemma4_w4fr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir base");
+    let calib = base.join("calib.txt");
+    std::fs::write(&calib, "2 7 13 29 41 53 61 3 11 17 23 31\n").expect("write calib");
+    let gemma4_dir = base.join("tiny_gemma4_e2b");
+    write_tiny_gemma4_dir(&gemma4_dir);
+    let build = |name: &str, extra: &[&str]| {
+        let out_pack = base.join(name);
+        let out = Command::new(mxcc_bin())
+            .args(["compile-llm", "--model-dir"])
+            .arg(&gemma4_dir)
+            .args(["--oc-shards", "16", "--bits", "4", "--lm-head-bits", "8"])
+            .args(["--weights", "gptq", "--calib-tokens-file"])
+            .arg(&calib)
+            .arg("-o")
+            .arg(&out_pack)
+            .args(extra)
+            .output()
+            .expect("run mxcc");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read(&out_pack).expect("read pack")
+    };
+    // Gemma 4 W4 GPTQ stays on [-7, 7] unless --w4-full-range is given.
+    let default = build("default.mxqpack", &[]);
+    assert_eq!(default, build("narrow.mxqpack", &["--no-w4-full-range"]));
+    assert_ne!(default, build("full.mxqpack", &["--w4-full-range"]));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn synthetic_llama_defaults_to_global8_and_single_core_still_refuses() {
     let dir = std::env::temp_dir().join(format!("mxcc_synthetic_default_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
