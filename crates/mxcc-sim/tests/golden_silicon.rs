@@ -2606,6 +2606,36 @@ fn resident_weight_mode_ignores_measured_offset_bits() {
 }
 
 #[test]
+fn cluster_l2_accesses_fail_like_the_card() {
+    // The Global4 controller copy ran clean from scratch to broadcast, then timed out on the
+    // card when its source moved to L2 offset 0. Only the MOVI immediates differ between them.
+    let mut clean = 0;
+    let mut refused = 0;
+    for case in mxcc_target::generate_arch_spm_probe_suite() {
+        let probe = case.build(1).unwrap();
+        let mut vm = AriesVm::new(VmConfig {
+            mode: VmMode::Global4,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let input: Vec<_> = probe.raw_input.iter().map(|&b| b as i8).collect();
+        let result = vm.run_mxq_i8(&probe.mxq, &[&input]);
+        if probe.id.contains("_gs_bc_") {
+            result.unwrap_or_else(|err| panic!("{}: {err}", probe.id));
+            clean += 1;
+        } else {
+            assert!(
+                matches!(result, Err(SimError::ClusterL2Unresponsive { .. })),
+                "{}",
+                probe.id
+            );
+            refused += 1;
+        }
+    }
+    assert_eq!((clean, refused), (1, 7));
+}
+
+#[test]
 fn strict_loud_failures_never_guess_or_noop() {
     {
         let mut insts = Vec::new();

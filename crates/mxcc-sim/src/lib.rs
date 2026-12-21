@@ -104,6 +104,13 @@ pub enum SimError {
     DdrOutOfBounds { addr: u64, len: usize, banks: usize },
     #[error("invalid SRAM access on {core} at 0x{addr:08x} (len={len})")]
     InvalidSramAddress { core: String, addr: u32, len: usize },
+    /// The MLA100 did not complete the one cluster L2 access it was given: a 4 KiB Global4
+    /// controller copy from L2 offset 0 timed out after 500 ms. No L2 access has completed on
+    /// the card, so the VM refuses every one instead of modeling the window as memory.
+    #[error(
+        "cluster L2 access on {core} at 0x{addr:08x} (len={len}): the MLA100 never completed an L2 access (its first read timed out)"
+    )]
+    ClusterL2Unresponsive { core: String, addr: u32, len: usize },
     #[error("read of unresolved VEC 0x30 result on {core} at 0x{addr:08x}")]
     UnresolvedVecResult { core: String, addr: u32 },
     #[error("unaligned or out-of-range PC 0x{pc:08x} on {core}")]

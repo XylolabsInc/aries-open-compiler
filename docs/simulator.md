@@ -11,7 +11,7 @@
 | --- | --- |
 | `crates/mxcc-sim/src/numerics.rs` | Wide `i64` MAC accumulation, `i24` bias addition, Q0.16 multiplier and paired-shift requantization, `W8`/`W4` (`[-8, 7]` wire format)/`W2` `0xFF4C` tile unpacking, 512 B / 640 B `0xFF44` parameter decoding, and inline 4x16 PWL activation LUT evaluation (`fl=0x03`, round-half-up) |
 | `crates/mxcc-sim/src/ddr.rs` | Sparse 4 KiB-paged multi-bank DDR model (`4` banks / `16 GiB` default, configurable up to `8` banks / `32 GiB` in the 36-bit physical space `0x8_0000_0000..0xF_FFFF_FFFF`), bank read/write counters, and MXQv7 `@RLC` (`kind=1/2/5/6`) / MXQv8 `@INB` relocation patching |
-| `crates/mxcc-sim/src/sram.rs` | Per-core local SRAM (`Act 0A..2B`, `Dummy`, `IMEM`, `Param` 64 KiB, `LUT`, `Weight B0/B1`) and cluster global SRAM (`Global IMEM`, `Scratch`, `Cluster L2`, `Broadcast`, and per-core IMEM write apertures) |
+| `crates/mxcc-sim/src/sram.rs` | Per-core local SRAM (`Act 0A..2B`, `Dummy`, `IMEM`, `Param` 64 KiB, `LUT`, `Weight B0/B1`) and cluster global SRAM (`Global IMEM`, `Scratch`, `Broadcast`, and per-core IMEM write apertures; accesses to the `Cluster L2` window fail) |
 | `crates/mxcc-sim/src/dma.rs` | Strict 64-bit DMA decoder and transfer engine for 1D/2D strided DDR <-> SRAM copies (including 4 KiB Single Param SRAM page loads), local-core IMEM loads, `DMA_SYNC`, local/global completion doorbells, and cluster kickoff MMIO |
 | `crates/mxcc-sim/src/vm.rs` | `AriesVm` 64-bit instruction-stream executor supporting cold `0xFF14` boot, warm `0xFF40` re-entry, `Single` / `Global4` / `Global8` cooperative scheduling, `0x70` intra-cluster and `0x0410` inter-cluster barriers, and deadlock detection |
 | `crates/mxcc-sim/src/latency.rs` | Approximate calibrated latency estimator (`approximate = true`) and Chrome Trace / Perfetto JSON exporter (`--trace`) |
@@ -28,6 +28,7 @@
 - `SimError::MalformedDescriptor { core, pc, message }`
 - `SimError::HostReferenceOnly` (raised when `--engine vm` or `AriesVm::load_mxq` receives a `programStatus=host-reference-only` container)
 - `SimError::DdrOutOfBounds`, `SimError::InvalidSramAddress`, `SimError::InvalidPc`, `SimError::ZeroPadExecuted`, `SimError::Deadlock`, `SimError::StepLimitExceeded`
+- `SimError::ClusterL2Unresponsive` for any access to the cluster L2 window (`0x0900_0000..0x0A00_0000`). The card was given one such access, a 4 KiB `Global4` controller copy from L2 offset 0 to the broadcast scratch, and the dispatch timed out after 500 ms. The same copy from the global scratch had just run clean, and only the source immediate differed. No L2 read or write has completed on the card, so the VM does not model the window as memory.
 
 ## Silicon rules and archived replay
 
@@ -98,7 +99,7 @@ Silicon parity comparisons below are against recorded MLA100 (`fw 1.2.8`) hardwa
 | --- | --- | --- | --- |
 | `DYN_DEP_00` / `DYN_DEP_02` | `0x00`, `0x02` | Supported (dynamic scoreboard decode) | `max_err = 0` (`p2_06`, 128/128 exact) |
 | `DEP_FIRST` / `DEP_MID` / `DEP_LAST` / `SRAM_08` | `0x04`, `0x05`, `0x06`, `0x08` | Supported (including `9, a, d, e` region ordering) | `max_err = 0` (all probes) |
-| `DMA_2D` / `DMA_SYNC` / doorbells | `0x0C` | Supported (DDR, local SRAM, 4 KiB Param pages, L2, bcast, IMEM load, cluster kickoff) | `max_err = 0` (`01a..01d`, `p2_18`, `p2_19`) |
+| `DMA_2D` / `DMA_SYNC` / doorbells | `0x0C` | Supported (DDR, local SRAM, 4 KiB Param pages, bcast, IMEM load, cluster kickoff); cluster L2 refused | `max_err = 0` (`01a..01d`, `p2_18`, `p2_19`) |
 | `MAC_EXEC` Linear / GEMM `W8xA8` | `0x10..0x13`, `regs[6] bits[15:14]=00` | Supported (`i64` accum, `i24` bias, Q0.16 + shift) | `max_err = 0` (`02a..03`, `05`, `08`, 7/7 Layer-0 W8) |
 | `MAC_EXEC` Linear / GEMM `W4xA8` | `0x10..0x13`, `regs[6] bits[15:14]=01` (`0x4000`) | Supported (`OC_pair_B32` `(2c, 2c+1)`, `[-8, 7]` wire format) | `max_err = 0` (`04`, `06`, `07`, `09..11`, 7/7 Layer-0 W4, `p2_19`) |
 | `MAC_EXEC` Linear / GEMM `W2xA8` | `0x10..0x13`, `regs[6] bits[15:14]=10` (`0x8000`) | Supported (`{-2,-1,0,+1}` LSB->MSB, `<< 12` byte offset) | `max_err = 0` (`p2_03b`, `p2_03f`, `p2_03g`, 128/128 exact) |
