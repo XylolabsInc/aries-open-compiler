@@ -61,9 +61,10 @@ pub fn generate_offload_cmax_probe_suite() -> Vec<CharCase> {
 pub use vec_probe::{OFFLOAD_CMAX_GEOMETRIES, offload_cmax_input};
 
 pub use attn_vec::{
-    KT_TILE_BYTES, OffloadVecOp, ROW_MAX_VARIANTS, SFU_ROWS_VARIANTS, TilePattern,
-    check_exec_operands, kt_key_rows, kt_program, n7_source_channel1, row_max_program,
-    row_max_scores, sfu_rows_lanes, sfu_rows_operands, sfu_rows_program, split_rows,
+    KT_TILE_BYTES, OffloadVecOp, QKT_VARIANTS, ROW_MAX_VARIANTS, SFU_ROWS_VARIANTS, TilePattern,
+    check_exec_operands, kt_key_rows, kt_program, n7_source_channel1, qkt_operands, qkt_program,
+    row_max_program, row_max_scores, sfu_rows_lanes, sfu_rows_operands, sfu_rows_program,
+    split_rows,
 };
 
 /// Characterization carriers for one attention VEC operation (no expected

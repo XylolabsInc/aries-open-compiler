@@ -531,6 +531,29 @@ mod tests {
         }
     }
 
+    /// The q·Kᵀ carriers are ordinary GEMMs inside the VM model: they carry
+    /// expected outputs, and the scores are not degenerate.
+    #[test]
+    fn offload_qkt_carriers_have_vm_expected_scores() {
+        let all = characterize(
+            generate_offload_vec_probe_suite(OffloadVecOp::QkT),
+            OffloadVecOp::QkT,
+        )
+        .unwrap();
+        assert_eq!(all.len(), mxcc_target::QKT_VARIANTS.len());
+        for a in &all {
+            let out = a.expected.as_ref().unwrap();
+            assert!(!a.entry.diagnostic);
+            let distinct: BTreeSet<_> = out.iter().collect();
+            assert!(
+                distinct.len() > 32,
+                "{}: {} distinct bytes",
+                a.entry.id,
+                distinct.len()
+            );
+        }
+    }
+
     #[test]
     fn every_artifact_passes_static_scoreboard_and_cold_warm_vm() {
         // Qualification takes place on the serialized and reparsed MXQ at a relocated DDR base.

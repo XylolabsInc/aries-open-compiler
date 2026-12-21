@@ -47,6 +47,10 @@ pub enum OffloadVecOp {
     E0Rows,
     /// `SFU fl=0xE8` on `rows` 16-bit rows (planes `rows` lines apart).
     E8Rows,
+    /// q·Kᵀ as an ordinary W8 x A16 -> O16 MAC: q rows as activations and
+    /// one 64-position block of keys as weights (positions as output
+    /// channels). Fully modeled by AriesVm, so it carries expected outputs.
+    QkT,
 }
 
 impl OffloadVecOp {
@@ -57,6 +61,7 @@ impl OffloadVecOp {
             Self::RowMax => 0x38,
             Self::E0Rows => crate::offload::SFU_E0,
             Self::E8Rows => crate::offload::SFU_E8,
+            Self::QkT => 0,
         }
     }
 
@@ -67,6 +72,7 @@ impl OffloadVecOp {
             Self::RowMax => "v38",
             Self::E0Rows => "e0r",
             Self::E8Rows => "e8r",
+            Self::QkT => "qkt",
         }
     }
 
@@ -89,7 +95,7 @@ impl OffloadVecOp {
                 (0, 17, TilePattern::Counter),
                 (0, 64, TilePattern::Counter),
             ],
-            Self::RowMax | Self::E0Rows | Self::E8Rows => &[],
+            Self::RowMax | Self::E0Rows | Self::E8Rows | Self::QkT => &[],
         }
     }
 }
@@ -596,9 +602,10 @@ pub fn sfu_rows_program(id: &str, op: OffloadVecOp, rows: usize, record: &str) -
 }
 
 /// Static operand check for the carriers: every address operand of the
-/// operation's VEC or SFU word lies inside an SRAM_08 region registered
-/// before it, and is 64-byte aligned, except the byte-addressed destination
-/// of the Kᵀ moves (flags 0x10 and 0x12). Registers are tracked through MOVI
+/// operation's VEC or SFU word, over its whole byte span (r56 for the source,
+/// r57 for the destination), lies inside one SRAM_08 region registered before
+/// it, and is 64-byte aligned, except the byte-addressed destination of the
+/// Kᵀ moves (flags 0x10 and 0x12). Registers are tracked through MOVI
 /// and MOVI_PAIR in program order, which covers these straight-line programs.
 pub fn check_exec_operands(mxq: &mxcc_container::MxqFile, flag: u8) -> Result<(), String> {
     let blob = mxq.bundles[0]
@@ -627,7 +634,7 @@ pub fn check_exec_operands(mxq: &mxcc_container::MxqFile, flag: u8) -> Result<()
                 r[(hi & 0x3f) as usize] = lo & 0xffff;
             }
             0x08 => {
-                let addr = r[(((hi & 0xf) << 4) | (lo >> 28)) as usize];
+                let addr = r[Instruction::new(hi, lo).sram_region_address_register()];
                 let len = r[((lo >> 22) & 0x3f) as usize];
                 regions.push((addr, len));
             }
@@ -643,12 +650,17 @@ pub fn check_exec_operands(mxq: &mxcc_container::MxqFile, flag: u8) -> Result<()
                     operands.push(("y", reg(7), true));
                 }
                 for (name, addr, aligned) in operands {
-                    if !regions
-                        .iter()
-                        .any(|&(base, len)| addr >= base && addr < base.wrapping_add(len))
-                    {
+                    // The whole operand span must sit in one region: r56 is the
+                    // source byte count and r57 the destination byte count (Y
+                    // aliases the destination); a byte-addressed destination
+                    // spans from its 64-byte line.
+                    let start = if aligned { addr } else { addr & !63 };
+                    let bytes = if name == "source" { r[56] } else { r[57] }.max(1);
+                    if !regions.iter().any(|&(base, len)| {
+                        start >= base && start.wrapping_add(bytes) <= base.wrapping_add(len)
+                    }) {
                         return Err(format!(
-                            "flag {flag:#04x}: {name} {addr:#x} outside every SRAM_08 region"
+                            "flag {flag:#04x}: {name} {addr:#x} (+{bytes:#x} bytes) not inside one SRAM_08 region"
                         ));
                     }
                     if aligned && addr % 64 != 0 {
@@ -693,8 +705,65 @@ pub fn n7_source_channel1(id: &str) -> Carrier {
     Ok((mxq, input))
 }
 
+/// q·Kᵀ carriers: (q rows, key dimension, q code amplitude, key amplitude).
+/// Four rows hold two q heads of one KV head plus two padding rows. A key
+/// dimension of 64 is one weight tile, a MOVI twin of a clean GEMM; 128 (two
+/// tiles, Qwen3 heads) is a new stream and waits for its own window.
+pub const QKT_VARIANTS: [(usize, usize, i32, i32); 2] = [(4, 64, 3_000, 60), (4, 64, 32_000, 127)];
+
+/// q rows and a 64-position key block for a q·Kᵀ carrier: q is
+/// `rows x dims` A16 codes, keys are `64 x dims` W8 values (position-major,
+/// which is the GEMM weight order: one output channel per position).
+pub fn qkt_operands(rows: usize, dims: usize, q_amp: i32, k_amp: i32) -> (Vec<i32>, Vec<i8>) {
+    let mut state: u32 = 0x0a77_e000 ^ ((dims as u32) << 8) ^ q_amp as u32;
+    let mut next = move |amp: i32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) % (2 * amp as u32 + 1)) as i32 - amp
+    };
+    let q: Vec<i32> = (0..rows * dims)
+        .map(|i| if i / dims >= 2 { 0 } else { next(q_amp) })
+        .collect();
+    let keys: Vec<i8> = (0..64 * dims).map(|_| next(k_amp) as i8).collect();
+    (q, keys)
+}
+
+/// One q·Kᵀ carrier on the clean W8 x A16 -> O16 GEMM generator.
+pub fn qkt_program(id: &str, rows: usize, dims: usize, q_amp: i32, k_amp: i32) -> Carrier {
+    use crate::probes_a16::TileParamSpec;
+    let (q, keys) = qkt_operands(rows, dims, q_amp, k_amp);
+    let mut params = TileParamSpec::uniform(30);
+    params.pm.fill(1);
+    params.nm.fill(1);
+    super::mac::GemmData {
+        rows,
+        k: dims,
+        cols: 64,
+        widths: super::mac::Widths { w: 8, a: 16, o: 16 },
+        mode: CharMode::Single,
+        input: super::mac::encode_input(rows, dims, 16, |r, c| q[r * dims + c]),
+        weights: keys,
+        params: params.encode(0),
+    }
+    .compile(id)
+}
+
 /// Cases for one operation, canary first.
 pub(super) fn add_offload_vec_cases(op: OffloadVecOp, cases: &mut Vec<CharCase>) {
+    if op == OffloadVecOp::QkT {
+        for (rows, dims, q_amp, k_amp) in QKT_VARIANTS {
+            cases.push(CharCase::new(
+                CharFamily::N11,
+                format!("qkt_m{rows}_k{dims}_q{q_amp}_k{k_amp}"),
+                CharMode::Single,
+                &[1],
+                json!({"operation": "qkt", "rows": rows, "dims": dims, "positions": 64,
+                       "q_amplitude": q_amp, "key_amplitude": k_amp,
+                       "widths": "W8 x A16 -> O16", "params": "uniform b496 30, gain 1"}),
+                move |id, _| qkt_program(id, rows, dims, q_amp, k_amp),
+            ));
+        }
+        return;
+    }
     if matches!(op, OffloadVecOp::KtInsert | OffloadVecOp::KtNewTile) {
         cases.push(CharCase::new(
             CharFamily::N7,
