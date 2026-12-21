@@ -542,6 +542,8 @@ fn qwen3_w8a16_gptq_pack_is_byte_identical() {
             "8",
             "--weights",
             "gptq",
+            "--imatrix-lambda",
+            "0",
             "--w4-full-range",
             "--hadamard",
             "--act-bits",
@@ -569,6 +571,61 @@ fn qwen3_w8a16_gptq_pack_is_byte_identical() {
         mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&bytes)),
         "2bc96e86ae90c1350cf7716e156041491af19b5b694de09750d371bf86c7678d"
     );
+}
+
+#[test]
+fn gptq_calibration_prior_default_needs_calibration_and_skips_gemma4() {
+    let base = std::env::temp_dir().join(format!("mxcc_cli_gptq_prior_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir base");
+    let calib = base.join("calib.txt");
+    std::fs::write(&calib, "2 7 13 29 41 53 61 3 11 17 23 31\n").expect("write calib");
+    let llama_dir = base.join("tiny_qwen3");
+    write_tiny_llama_dir(&llama_dir);
+    let gemma4_dir = base.join("tiny_gemma4_e2b");
+    write_tiny_gemma4_dir(&gemma4_dir);
+    // The shard counts of the plain A8 builds above, whose geometries pass validation.
+    let build = |dir: &Path, name: &str, extra: &[&str]| {
+        let out_pack = base.join(name);
+        let shards = if dir == gemma4_dir.as_path() {
+            "16"
+        } else {
+            "4"
+        };
+        let out = Command::new(mxcc_bin())
+            .args(["compile-llm", "--model-dir"])
+            .arg(dir)
+            .args(["--oc-shards", shards, "--bits", "8", "--lm-head-bits", "8"])
+            .args(["--weights", "gptq", "-o"])
+            .arg(&out_pack)
+            .args(extra)
+            .output()
+            .expect("run mxcc");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(&out_pack).expect("read pack");
+        MxqPackReader::parse(&bytes)
+            .expect("parse pack")
+            .manifest
+            .xylo_ext
+            .xylo_quant
+            .and_then(|q| q.gptq_prior)
+            .map(|g| g.lambda)
+    };
+    let calib_args = ["--calib-tokens-file", calib.to_str().unwrap()];
+    // Calibrated GPTQ builds get the prior at strength 1 unless --imatrix-lambda says otherwise.
+    assert_eq!(build(&llama_dir, "default.mxqpack", &calib_args), Some(1.0));
+    let mut off = calib_args.to_vec();
+    off.extend(["--imatrix-lambda", "0"]);
+    assert_eq!(build(&llama_dir, "off.mxqpack", &off), None);
+    // Without calibration tokens there is nothing to build it from, and nothing is recorded.
+    assert_eq!(build(&llama_dir, "uncalibrated.mxqpack", &[]), None);
+    // Gemma 4 builds go without the default prior.
+    assert_eq!(build(&gemma4_dir, "gemma4.mxqpack", &calib_args), None);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

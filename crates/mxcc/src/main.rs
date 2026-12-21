@@ -100,8 +100,10 @@ struct LlmQuantArgs {
     /// is a per-column importance in the unrotated basis, R the --hadamard rotation (one
     /// Walsh-Hadamard transform per projection) and c sets the prior's mean diagonal to
     /// lambda * mean(diag(H)). With --imatrix, d is the --imatrix-weight blend (inputs without
-    /// an entry use the calibration alone) and the default is 1. Without --imatrix (--weights
-    /// gptq only), d is the calibration's own mean square input. 0 disables the prior.
+    /// an entry use the calibration alone). Without --imatrix (--weights gptq only), d is the
+    /// calibration's own mean square input. Default 1 for calibrated --weights gptq builds, with
+    /// or without --imatrix (Gemma 4 and Raon-1-nano go without the prior); 0 disables the prior
+    /// and gives the codes and pack bytes of builds without it.
     #[arg(long)]
     imatrix_lambda: Option<f64>,
     /// Write the calibration input statistics as a llama.cpp GGUF importance matrix
@@ -2753,14 +2755,21 @@ fn main() -> Result<()> {
             if imatrix.is_none() && imatrix_weight.is_some() {
                 bail!("--imatrix-weight needs --imatrix");
             }
-            // --imatrix-lambda alone: the GPTQ prior of the calibration's own mean square input.
+            // Without --imatrix, GPTQ adds the prior of the calibration's own mean square input:
+            // strength --imatrix-lambda, default IMATRIX_GPTQ_LAMBDA, and 0 leaves it out (the
+            // codes and pack bytes of builds without the prior). The default needs calibration
+            // tokens (the synthetic Llama always has some); Gemma 4 and Raon builds drop it.
+            let gptq = matches!(weight_method, WeightQuantMethod::Gptq { .. });
+            let has_calib = parsed_calib_tokens.is_some() || synthetic_llama;
+            let explicit_calib_prior = imatrix.is_none() && imatrix_lambda.is_some();
             let calib_prior_lambda = match (&imatrix, imatrix_lambda) {
                 (None, Some(lambda)) => {
-                    if !matches!(weight_method, WeightQuantMethod::Gptq { .. }) {
+                    if !gptq {
                         bail!("--imatrix-lambda without --imatrix needs --weights gptq");
                     }
-                    Some(check_imatrix_lambda(lambda)?)
+                    Some(check_imatrix_lambda(lambda)?).filter(|&l| l > 0.0)
                 }
+                (None, None) if gptq && has_calib => Some(IMATRIX_GPTQ_LAMBDA),
                 _ => None,
             };
             if imatrix.is_some() && matches!(weight_method, WeightQuantMethod::MinMax) {
@@ -3024,14 +3033,12 @@ fn main() -> Result<()> {
                     bail!("specify one of --model-dir <dir>, --hf <repo>, or --synthetic-llama");
                 };
                 if is_gemma4_config_json(&dir.join("config.json")) {
-                    if opts.imatrix.is_some()
-                        || opts.calib_prior_lambda.is_some()
-                        || imatrix_out.is_some()
-                    {
+                    if opts.imatrix.is_some() || explicit_calib_prior || imatrix_out.is_some() {
                         bail!(
                             "--imatrix, --imatrix-lambda and --imatrix-out support Llama and Qwen models, not Gemma 4"
                         );
                     }
+                    opts.calib_prior_lambda = None;
                     let src = Gemma4SafetensorsDir::open(&dir)?;
                     let pack_uses_a16 = src.config().emits_any_a16(&opts);
                     if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
@@ -3100,6 +3107,8 @@ fn main() -> Result<()> {
                     };
                     (bytes, sum, vrep, l0)
                 } else if is_raon1_nano_config_json(&dir.join("config.json")) {
+                    // Raon quantizes without the calibration prior and records none.
+                    opts.calib_prior_lambda = None;
                     let src = Raon1NanoSafetensorsDir::open(&dir)?;
                     let pack_uses_a16 = src.config().emits_any_a16(&opts);
                     if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
@@ -3274,7 +3283,7 @@ fn main() -> Result<()> {
                 );
             } else if let Some(lambda) = opts.calib_prior_lambda {
                 println!(
-                    "  --imatrix-lambda {lambda}: GPTQ prior of the calibration's own mean square input"
+                    "  GPTQ prior of the calibration's own mean square input, lambda {lambda} (--imatrix-lambda 0 drops it)"
                 );
             }
             if o16_out_headroom != O16Headroom::X1 {

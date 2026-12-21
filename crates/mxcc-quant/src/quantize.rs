@@ -711,8 +711,8 @@ fn add_prior_permuted(
 }
 
 /// GPTQ with the W4 overrides and an optional importance matrix; the other entry points call it.
-/// With an importance prior the wide W4 path builds its dense Hessian here, so the prior is added
-/// before the factorization.
+/// With an importance prior, the wide W4 path adds it to the Hessian before the factorization, on
+/// the faer path as on the dense fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn quantize_gptq_from_activations_with_options(
     weights: &[f32],
@@ -819,8 +819,9 @@ pub fn quantize_gptq_from_activations_with_options(
 
     // Cover wide W4 down projections such as Qwen3-1.7B while bounding each dense matrix to 288 MiB.
     let w4_wide = bits == 4 && w4.wide_hessian && k <= 6144;
-    let w4_factor = if w4_wide && h_prior.is_none() {
-        crate::w4_hessian::inverse_cholesky(&x_perm_t, k, n_act, damp_percent)
+    let w4_factor = if w4_wide {
+        let prior = h_prior.map(|(p, scale)| (p, scale, perm.as_slice()));
+        crate::w4_hessian::inverse_cholesky(&x_perm_t, k, n_act, damp_percent, prior)
     } else {
         None
     };
