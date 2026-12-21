@@ -135,6 +135,37 @@ pub fn pack_weights_aries_int4_with_interleave(
     kw: usize,
     bank_interleave_fc: bool,
 ) -> Vec<u8> {
+    if kh == 1 && kw == 1 {
+        if oc == 0 || ic == 0 {
+            return Vec::new();
+        }
+        let blocks = ic.div_ceil(ARIES_TILE_IC);
+        let stride = ARIES_TILE_OC / 2;
+        let tile_bytes = ARIES_TILE_IC * stride;
+        let mut out = vec![0; oc.div_ceil(ARIES_TILE_OC) * blocks * tile_bytes];
+        // Each adjacent pair of output rows supplies one byte per input channel.
+        // Leave the missing lanes of the last tile zero.
+        for (src, dst) in q[..oc * ic]
+            .chunks(ARIES_TILE_OC * ic)
+            .zip(out.chunks_exact_mut(blocks * tile_bytes))
+        {
+            for ib in 0..blocks {
+                let tile = packed_ic_block(ib, blocks, bank_interleave_fc);
+                let bytes = &mut dst[tile * tile_bytes..][..tile_bytes];
+                let start = ib * ARIES_TILE_IC;
+                let width = (ic - start).min(ARIES_TILE_IC);
+                for (pair, rows) in src.chunks(2 * ic).enumerate() {
+                    let (lo, hi) = rows.split_at(ic);
+                    for j in 0..width {
+                        let a = lo[start + j].clamp(-8, 7) as u8;
+                        let b = hi.get(start + j).copied().unwrap_or(0).clamp(-8, 7) as u8;
+                        bytes[j * stride + pair] = (a & 15) | (b << 4);
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let i8_tiled = pack_weights_aries_int8(q, oc, ic, kh, kw, bank_interleave_fc);
     let mut out = Vec::with_capacity(i8_tiled.len() / 2);
     for row64 in i8_tiled.as_chunks::<64>().0 {

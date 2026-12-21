@@ -376,6 +376,28 @@ mod tests {
     }
 
     #[test]
+    fn w4_fc_matches_tiled_i8_for_partial_and_interleaved_blocks() {
+        for (oc, ic) in [(0, 64), (3, 0), (1, 1), (64, 64), (65, 131), (127, 2241)] {
+            let q: Vec<i8> = (0..oc * ic).map(|i| (i * 17 + i / 13) as i8).collect();
+            for interleave in [false, true] {
+                let tiled = pack_weights_aries_int8(&q, oc, ic, 1, 1, interleave);
+                let expected: Vec<_> = tiled
+                    .chunks_exact(2)
+                    .map(|pair| {
+                        let lo = (pair[0] as i8).clamp(-8, 7) as u8;
+                        let hi = (pair[1] as i8).clamp(-8, 7) as u8;
+                        (lo & 15) | (hi << 4)
+                    })
+                    .collect();
+                assert_eq!(
+                    pack_weights_aries_int4_with_interleave(&q, oc, ic, 1, 1, interleave),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn pack_unpack_int4_exact() {
         let (oc, ic) = (64, 64);
         let q: Vec<i8> = (0..oc * ic).map(|i| ((i % 15) as i8) - 7).collect();
