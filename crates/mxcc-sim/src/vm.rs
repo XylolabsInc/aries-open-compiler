@@ -4837,4 +4837,100 @@ mod tests {
             assert_eq!(p_pre.mode, LatencyExecMode::Global8);
         }
     }
+
+    #[test]
+    fn vec_attention_moves_follow_the_measured_rules() {
+        use mxcc_isa::{SRAM_ACT_1A, SRAM_ACT_2A};
+        let mut local = LocalSram::default();
+        let mut mem = ComputeMemory {
+            sram: &mut local,
+            trace: None,
+        };
+        let mut core = CoreExecState::new("t".into(), 0);
+        let line = |mem: &mut ComputeMemory<'_>, addr: u32| {
+            let mut buf = [0u8; 64];
+            mem.read("t", addr, &mut buf).unwrap();
+            buf
+        };
+        let keys: Vec<u8> = (0..128).map(|i| i as u8).collect();
+        mem.write("t", SRAM_ACT_1A, &keys).unwrap();
+        // 0x10 at column 40 with two rows: byte d of row h lands at tile line d, byte 40 + h.
+        for d in 0..64 {
+            mem.write("t", SRAM_ACT_2A + 64 * d, &[0xaa; 64]).unwrap();
+        }
+        let operands = (1, 64, 2, 64, 64, 0, 0);
+        assert!(matches!(
+            vec_key_transpose(
+                &core,
+                &mut mem,
+                0x10,
+                operands,
+                SRAM_ACT_1A,
+                SRAM_ACT_2A + 40
+            ),
+            Ok(2)
+        ));
+        for d in 0..64u32 {
+            let row = line(&mut mem, SRAM_ACT_2A + 64 * d);
+            assert_eq!(
+                (row[39], row[40], row[41], row[42]),
+                (0xaa, d as u8, 64 + d as u8, 0xaa)
+            );
+        }
+        // 0x12 from an aligned tile zeroes the rest of the tile.
+        assert!(matches!(
+            vec_key_transpose(&core, &mut mem, 0x12, operands, SRAM_ACT_1A, SRAM_ACT_2A),
+            Ok(2)
+        ));
+        let row = line(&mut mem, SRAM_ACT_2A + 64 * 5);
+        assert_eq!((row[0], row[1], row[2], row[40]), (5, 69, 0, 0));
+        // Rows that leave their tile line, and 0x12 off a tile boundary, stay refused.
+        assert!(matches!(
+            vec_key_transpose(
+                &core,
+                &mut mem,
+                0x10,
+                operands,
+                SRAM_ACT_1A,
+                SRAM_ACT_2A + 63
+            ),
+            Err(VecMove::Outside(_))
+        ));
+        assert!(matches!(
+            vec_key_transpose(
+                &core,
+                &mut mem,
+                0x12,
+                operands,
+                SRAM_ACT_1A,
+                SRAM_ACT_2A + 1
+            ),
+            Err(VecMove::Outside(_))
+        ));
+        // 0x38 with K = 4 on one row: values 256 * hi + lo of lanes 0..3 are 513, -2, 1000, -300
+        // (lane 4 = 30000 lies past K); the output holds them sorted down, then zeros.
+        core.regs[63] = 0x0007_0007;
+        let values = [513i32, -2, 1000, -300, 30000];
+        let (mut high, mut low) = ([0u8; 64], [0u8; 64]);
+        for (d, v) in values.iter().enumerate() {
+            let h = (v + 128) >> 8;
+            high[d] = h as i8 as u8;
+            low[d] = (v - 256 * h) as i8 as u8;
+        }
+        mem.write("t", SRAM_ACT_1A, &high).unwrap();
+        mem.write("t", SRAM_ACT_1A + 7 * 64, &low).unwrap();
+        let sort = (0x3000, 1, 1, 1, 1, 0x2000, (4 << 24) | 0x1_0000);
+        assert!(matches!(
+            vec_row_sort(&core, &mut mem, sort, SRAM_ACT_1A, SRAM_ACT_2A),
+            Ok(1)
+        ));
+        let (out_high, out_low) = (
+            line(&mut mem, SRAM_ACT_2A),
+            line(&mut mem, SRAM_ACT_2A + 7 * 64),
+        );
+        let out: Vec<i32> = (0..6)
+            .map(|d| 256 * i32::from(out_high[d] as i8) + i32::from(out_low[d] as i8))
+            .collect();
+        assert_eq!(out, [1000, 513, -2, -300, 0, 0]);
+    }
 }
