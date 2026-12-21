@@ -13,6 +13,17 @@ pub fn align_up(v: usize, align: usize) -> usize {
     v.div_ceil(align) * align
 }
 
+/// Even K blocks precede odd ones within each (possibly partial) 32-block super-tile.
+#[inline]
+fn packed_ic_block(ib: usize, blocks: usize, interleave: bool) -> usize {
+    if !interleave {
+        return ib;
+    }
+    let base = ib / 32 * 32;
+    let half = (blocks - base).min(32).div_ceil(2);
+    base + (ib - base) / 2 + (ib % 2) * half
+}
+
 /// Pack INT8 weights `[OC, IC, KH, KW]` into ARIES native `0xFF4C` 64x64 tiled layout:
 /// `[OC/64, IC/64, KH, KW, 64_ic, 64_oc]`.
 ///
@@ -39,22 +50,7 @@ pub fn pack_weights_aries_int8(
 
     for ob in 0..oc_blocks {
         for ib in 0..ic_blocks {
-            let dst_ib = if use_interleave {
-                // Within each up-to-32-block (2048-IC) super-tile: even blocks first, then odd blocks
-                let super_tile = ib / 32;
-                let base_blk = super_tile * 32;
-                let tile_len = (ic_blocks - base_blk).min(32);
-                let half = tile_len.div_ceil(2);
-                let within = ib - base_blk;
-                let mapped = if within % 2 == 0 {
-                    within / 2
-                } else {
-                    half + (within / 2)
-                };
-                base_blk + mapped
-            } else {
-                ib
-            };
+            let dst_ib = packed_ic_block(ib, ic_blocks, use_interleave);
 
             for h in 0..kh {
                 for w in 0..kw {
@@ -98,21 +94,7 @@ pub fn unpack_weights_aries_int8(
 
     for ob in 0..oc_blocks {
         for ib in 0..ic_blocks {
-            let dst_ib = if use_interleave {
-                let super_tile = ib / 32;
-                let base_blk = super_tile * 32;
-                let tile_len = (ic_blocks - base_blk).min(32);
-                let half = tile_len.div_ceil(2);
-                let within = ib - base_blk;
-                let mapped = if within % 2 == 0 {
-                    within / 2
-                } else {
-                    half + (within / 2)
-                };
-                base_blk + mapped
-            } else {
-                ib
-            };
+            let dst_ib = packed_ic_block(ib, ic_blocks, use_interleave);
             for h in 0..kh {
                 for w in 0..kw {
                     let tile_base = (((ob * ic_blocks + dst_ib) * kh + h) * kw + w)
@@ -939,15 +921,40 @@ pub fn pack_weights_aries_w6_with_interleave(
     ic: usize,
     bank_interleave_fc: bool,
 ) -> Vec<u8> {
-    let (h, l) = split_w6_planes(q);
-    let hp = pack_weights_aries_int4_with_interleave(&h, oc, ic, 1, 1, bank_interleave_fc);
-    let lp = pack_weights_aries_int2_with_interleave(&l, oc, ic, 1, 1, bank_interleave_fc);
+    if ic == 0 || oc == 0 {
+        return Vec::new();
+    }
     let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
     let (hb, lb) = (ic_blocks * 2048, ic_blocks * 1024);
-    let mut out = Vec::with_capacity(hp.len() + lp.len());
-    for (hblk, lblk) in hp.chunks_exact(hb).zip(lp.chunks_exact(lb)) {
-        out.extend_from_slice(hblk);
-        out.extend_from_slice(lblk);
+    let mut out = vec![0; oc.div_ceil(ARIES_TILE_OC) * (hb + lb)];
+    // Four adjacent outputs fill two W4 bytes and one W2 byte. Write both planes
+    // directly, with zero codes for the missing lanes of the last group.
+    for (src, dst) in q[..oc * ic]
+        .chunks(ARIES_TILE_OC * ic)
+        .zip(out.chunks_exact_mut(hb + lb))
+    {
+        let (high, low) = dst.split_at_mut(hb);
+        for ib in 0..ic_blocks {
+            let tile = packed_ic_block(ib, ic_blocks, bank_interleave_fc);
+            let k = ib * ARIES_TILE_IC;
+            let width = (ic - k).min(ARIES_TILE_IC);
+            let hi = &mut high[tile * 2048..][..2048];
+            let lo = &mut low[tile * 1024..][..1024];
+            for (group, rows) in src.chunks(4 * ic).enumerate() {
+                for j in 0..width {
+                    let [(a, u), (b, v), (c, w), (d, x)] = std::array::from_fn(|lane| {
+                        split_w6_code(rows.get(lane * ic + k + j).copied().unwrap_or(0))
+                    });
+                    let off = j * 16 + group;
+                    hi[2 * off] = (a as u8 & 15) | ((b as u8) << 4);
+                    hi[2 * off + 1] = (c as u8 & 15) | ((d as u8) << 4);
+                    lo[off] = (u as u8 & 3)
+                        | ((v as u8 & 3) << 2)
+                        | ((w as u8 & 3) << 4)
+                        | ((x as u8) << 6);
+                }
+            }
+        }
     }
     out
 }
@@ -965,6 +972,9 @@ pub fn unpack_weights_aries_w6_planes(
     let (hb, lb) = (ic_blocks * 2048, ic_blocks * 1024);
     if packed.len() != oc_blocks * (hb + lb) {
         return None;
+    }
+    if ic == 0 || oc == 0 {
+        return Some((Vec::new(), Vec::new()));
     }
     let mut hp = Vec::with_capacity(oc_blocks * hb);
     let mut lp = Vec::with_capacity(oc_blocks * lb);

@@ -108,6 +108,30 @@ mod tests {
     }
 
     #[test]
+    fn w6_packing_clamps_codes_and_pads_partial_tiles_in_both_bank_orders() {
+        for (oc, ic) in [(0, 64), (7, 0), (1, 1), (67, 129), (70, 34 * 64 + 5)] {
+            let q: Vec<_> = (0..oc * ic).map(|i| (i * 89 + i / 11) as i8).collect();
+            for interleave in [false, true] {
+                let bytes = pack_weights_aries_w6_with_interleave(&q, oc, ic, interleave);
+                let mut expected = Vec::new();
+                for block in q.chunks((64 * ic).max(1)) {
+                    let (h, l) = split_w6_planes(block);
+                    let n = block.len() / ic;
+                    expected.extend(pack_weights_aries_int4_with_interleave(
+                        &h, n, ic, 1, 1, interleave,
+                    ));
+                    expected.extend(pack_weights_aries_int2_with_interleave(
+                        &l, n, ic, 1, 1, interleave,
+                    ));
+                }
+                assert_eq!(bytes, expected);
+                let unpacked = unpack_weights_aries_w6_planes(&bytes, oc, ic, interleave);
+                assert_eq!(unpacked.unwrap(), split_w6_planes(&q));
+            }
+        }
+    }
+
+    #[test]
     fn w6_quantizers_stay_inside_the_plane_code_range() {
         let (oc, k) = (8usize, 256usize);
         let w: Vec<f32> = (0..oc * k)
