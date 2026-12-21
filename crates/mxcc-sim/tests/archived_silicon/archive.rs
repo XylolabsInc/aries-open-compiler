@@ -302,6 +302,11 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
             run("_c3", 8, 1),
         ],
     ),
+    // aries-offload ISA windows (2026-12-21): SFU F3 tables, VEC column max, two-plane E0 and E8.
+    ("off-f3sm", &[run("_c", 3, 1), run("_a", 32, 1)]),
+    ("off-cmax", &[run("_c", 9, 1)]),
+    ("off-e0", &[run("_c", 8, 1), run("_a", 48, 1)]),
+    ("off-e8", &[run("_c", 9, 1), run("_a", 56, 1)]),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

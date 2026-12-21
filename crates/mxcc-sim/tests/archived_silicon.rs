@@ -325,6 +325,66 @@ fn replay_arch(
     Ok(())
 }
 
+/// aries-offload ISA windows (2026-12-21, firmware 1.2.8, stock open driver): the SFU F3 exp and
+/// reciprocal tables, the VEC column-max chain, and two-plane E0 and E8 operations whose seeds
+/// set the state the next operation reads. Each window replays in capture order on one VM and
+/// compares every call, except the cold call of its first program: that call can read state an
+/// earlier program left on the card, which a fresh VM does not hold. The flag allows the
+/// extrapolated E8 products these windows measured.
+const OFFLOAD: [(&str, bool, usize); 4] = [
+    ("off-f3sm", false, 35),
+    ("off-cmax", false, 9),
+    ("off-e0", false, 56),
+    ("off-e8", true, 65),
+];
+
+fn replay_offload(windows: &[(&str, bool, Vec<Replay>)]) -> Result<()> {
+    let (mut records, mut exact) = (0, 0);
+    for ((window, e8, jobs), (_, _, expected)) in windows.iter().zip(OFFLOAD) {
+        let mut vm = AriesVm::new(VmConfig {
+            allow_experimental_e8: *e8,
+            ..VmConfig::default()
+        })?;
+        let (mut matched, mut stale) = (0, 0);
+        for (k, job) in jobs.iter().enumerate() {
+            vm.config.mode = mode(&job.entry);
+            let input: Vec<_> = job.input()?.into_iter().map(|b| b as i8).collect();
+            let mut prog = vm.load_mxq(&job.mxq()?).map_err(|err| job.error(err))?;
+            let dumps = job.dumps()?;
+            let calls = &job.record.calls;
+            let mut diff = None;
+            for (i, &id) in calls.out_ids.iter().enumerate() {
+                let run = execute(&mut vm, &mut prog, &input, job, i)?;
+                let out = output(&run, job)?;
+                let differs = match dumps.get(id) {
+                    Some(card) => out != card.as_slice(),
+                    None => archive::hash(out) != calls.out_hashes[id],
+                };
+                if k == 0 && i == 0 {
+                    stale += usize::from(differs);
+                } else if differs && diff.is_none() {
+                    diff = Some(i);
+                }
+            }
+            match diff {
+                Some(i) => println!("DIFF {} call={i}", job.context),
+                None => matched += 1,
+            }
+        }
+        println!(
+            "{window} TOTAL {} EXACT={matched} skipped_cold=1 stale_cold={stale}",
+            jobs.len()
+        );
+        if (jobs.len(), matched) != (expected, expected) {
+            return Err(format!("{window}: expected {expected} records, all exact").into());
+        }
+        records += jobs.len();
+        exact += matched;
+    }
+    println!("OFFLOAD TOTAL {records} EXACT={exact}");
+    Ok(())
+}
+
 /// Raw FF44 base bytes above 63 and post-MAC lane shifts above 48 in a
 /// record's parameter tiles. The compiler refuses both in O8 and O16 tiles,
 /// and the cached evaluator refuses O16 tiles outside them. The VM must
@@ -458,6 +518,10 @@ fn archived_silicon() -> Result<()> {
         .iter()
         .map(|&w| collect(&root, &[w]).map(|jobs| (w, jobs)))
         .collect::<Result<_>>()?;
+    let offload: Vec<_> = OFFLOAD
+        .iter()
+        .map(|&(w, e8, _)| collect(&root, &[w]).map(|jobs| (w, e8, jobs)))
+        .collect::<Result<_>>()?;
 
     let mut repeatability = BTreeMap::<(String, String), Repeatability>::new();
     for job in &w5 {
@@ -515,6 +579,7 @@ fn archived_silicon() -> Result<()> {
     if (defined_exact, defined_diff, fitted) != (16_263, 0, 35) {
         return Err("archived replay did not match the required exact coverage".into());
     }
+    replay_offload(&offload)?;
     Ok(())
 }
 
