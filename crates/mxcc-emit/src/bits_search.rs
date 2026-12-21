@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 use crate::llm::{
-    CalibInputStats, CompileLlmOptions, LlamaCalibData, LlamaWeightSource, ProjImatrix,
+    CompileLlmOptions, ImatrixColumns, LlamaCalibData, LlamaWeightSource, ProjImatrix,
     fwht_blocks_inplace, parse_proj_spec, proj_input_group, quantize_projection,
     resolve_imatrix_columns,
 };
@@ -704,7 +704,7 @@ fn proxy_candidates(
     src: &dyn LlamaWeightSource,
     opts: &CompileLlmOptions,
     calib: Option<&LlamaCalibData>,
-    imx_cols: Option<&BTreeMap<String, Vec<f64>>>,
+    imx_cols: Option<&BTreeMap<String, ImatrixColumns>>,
     spec: &ProjSpec,
     widths: &[u8],
 ) -> Result<Vec<(u8, f64)>> {
@@ -749,17 +749,8 @@ fn proxy_candidates(
         .and_then(|c| c.calib_inputs.get(&spec.group))
         .map(Vec::as_slice)
         .filter(|r| r.first().is_some_and(|x| x.len() == ic));
-    let imx = proj_input_group(&spec.proj_name, spec.role).and_then(|group| {
-        let (cols, o) = imx_cols.zip(opts.imatrix.as_ref())?;
-        Some(ProjImatrix {
-            cols: cols.get(&group)?,
-            calib: calib
-                .and_then(|c| c.input_stats.get(&group))
-                .and_then(CalibInputStats::quantizer_mean_sq),
-            weight: o.weight,
-            lambda: o.lambda,
-        })
-    });
+    let imx = proj_input_group(&spec.proj_name, spec.role)
+        .and_then(|group| ProjImatrix::for_group(opts, imx_cols, calib, &group, ic));
 
     // H = (1/N) X^T X over an even stride of the folded calibration rows, plus the GPTQ prior.
     let rows: Vec<Vec<f32>> = calib_acts
@@ -785,10 +776,17 @@ fn proxy_candidates(
             None => d.to_vec(),
         }
     };
-    let imx_folded = imx.as_ref().map(|m| fold(m.cols));
-    let diag: Option<Vec<f64>> = match (&imx_folded, rows.is_empty()) {
-        (Some(d), true) => Some(d.clone()),
-        (Some(d), false) => imx.as_ref().and_then(|m| {
+    let imx_folded = imx
+        .as_ref()
+        .and_then(ProjImatrix::rotated)
+        .filter(|c| c.len() == ic)
+        .map(fold);
+    // The diagonal of the GPTQ prior, scaled as GPTQ scales it.
+    let diag: Option<Vec<f64>> = if rows.is_empty() {
+        imx_folded
+    } else {
+        imx.as_ref().and_then(|m| {
+            let d = m.hessian_prior(ic, smooth)?.diag();
             let n = rows.len() as f64;
             let mut hd = vec![0.0f64; ic];
             for x in &rows {
@@ -799,11 +797,10 @@ fn proxy_candidates(
             let h_mean = hd.iter().sum::<f64>() / ic as f64;
             let d_mean = d.iter().sum::<f64>() / ic as f64;
             (d_mean > 0.0 && d_mean.is_finite()).then(|| {
-                let scale = m.weight * m.lambda * h_mean / d_mean;
+                let scale = m.lambda * h_mean / d_mean;
                 d.iter().map(|&v| v * scale).collect()
             })
-        }),
-        (None, _) => None,
+        })
     };
 
     let qws: Vec<QuantizedWeight> = widths

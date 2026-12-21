@@ -28,7 +28,8 @@ use mxcc_ext::{
     XyloIoHints, XyloQuant,
 };
 use mxcc_quant::imatrix::{
-    Imatrix, ImatrixEntry, ImatrixInput, ResolvedImportance, blend_importance, rotate_importance,
+    HessianPrior, Imatrix, ImatrixEntry, ImatrixInput, ResolvedImportance, blend_importance,
+    rotate_importance,
 };
 use mxcc_quant::{
     ARIES_W6_A16_CODE_MAX, ARIES_W6_PLANE_FACTOR, GptqImportance, QuantizedWeight, W4GptqOptions,
@@ -1316,7 +1317,7 @@ pub struct ImatrixOptions {
     /// Blend weight `W` in `[0, 1]` against the calibration diagonal (`--imatrix-weight`).
     pub weight: f64,
     /// Strength of the GPTQ Hessian prior (`--imatrix-lambda`,
-    /// [`mxcc_quant::IMATRIX_GPTQ_LAMBDA`] by default).
+    /// [`mxcc_quant::IMATRIX_GPTQ_LAMBDA`] by default); see [`ProjImatrix::hessian_prior`].
     pub lambda: f64,
 }
 
@@ -2899,6 +2900,15 @@ impl CalibInputStats {
         let inv = 1.0 / self.rows as f64;
         Some(sums.iter().map(|&v| v * inv).collect())
     }
+
+    /// Mean square input per column in the unrotated basis (llama.cpp's imatrix basis).
+    pub fn mean_sq(&self) -> Option<Vec<f64>> {
+        if self.rows == 0 || self.sum_sq.is_empty() {
+            return None;
+        }
+        let inv = 1.0 / self.rows as f64;
+        Some(self.sum_sq.iter().map(|&v| v * inv).collect())
+    }
 }
 
 /// Add the squared inputs of `rows` to the statistics of `key` (`rotated` = the block
@@ -4282,15 +4292,23 @@ pub fn imatrix_inputs(cfg: &LlamaConfig, n_layers: usize) -> Vec<(ImatrixInput, 
     out
 }
 
-/// Importance columns of `imx` per calibration input group, in the basis the quantizer sees
-/// (the block mean over each rotation block when `hadamard_max_block > 1`, see
-/// [`rotate_importance`]) and before the SmoothQuant fold.
+/// Importance columns of one calibration input group ([`resolve_imatrix_columns`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImatrixColumns {
+    /// In the basis the quantizer sees (the block mean over each rotation block when
+    /// `hadamard_max_block > 1`, see [`rotate_importance`]), before the SmoothQuant fold.
+    pub rotated: Vec<f64>,
+    /// In the unrotated basis of the imatrix file.
+    pub raw: Vec<f64>,
+}
+
+/// Importance columns of `imx` per calibration input group.
 pub fn resolve_imatrix_columns(
     cfg: &LlamaConfig,
     n_layers: usize,
     hadamard_max_block: usize,
     imx: &Imatrix,
-) -> Result<(BTreeMap<String, Vec<f64>>, ResolvedImportance)> {
+) -> Result<(BTreeMap<String, ImatrixColumns>, ResolvedImportance)> {
     let resolved = imx
         .resolve(&imatrix_inputs(cfg, n_layers))
         .map_err(|e| EmitError::Other(format!("--imatrix: {e}")))?;
@@ -4299,7 +4317,13 @@ pub fn resolve_imatrix_columns(
         .iter()
         .map(|(&input, d)| {
             let block = hadamard_block_for_dim(d.len(), hadamard_max_block);
-            (imatrix_group_key(input), rotate_importance(d, block))
+            (
+                imatrix_group_key(input),
+                ImatrixColumns {
+                    rotated: rotate_importance(d, block),
+                    raw: d.clone(),
+                },
+            )
         })
         .collect();
     Ok((cols, resolved))
@@ -4334,20 +4358,75 @@ fn report_imatrix(imx: &Imatrix, resolved: &ResolvedImportance) {
 
 /// `--imatrix` columns of one projection for [`quantize_projection`].
 pub(crate) struct ProjImatrix<'a> {
-    /// Importance per column in the rotated basis, before the SmoothQuant fold.
-    pub(crate) cols: &'a [f64],
-    /// Calibration mean squares in the same basis (`None` without calibration).
+    /// Importance columns of the projection's input (`None` when the imatrix has no entry).
+    pub(crate) cols: Option<&'a ImatrixColumns>,
+    /// Calibration mean squares in the rotated basis (`None` without calibration).
     pub(crate) calib: Option<Vec<f64>>,
+    /// Calibration mean squares in the unrotated basis (`None` without calibration).
+    pub(crate) calib_raw: Option<Vec<f64>>,
+    /// Walsh-Hadamard block of the input rotation (`1` without rotation).
+    pub(crate) block: usize,
     /// Blend weight `W`.
     pub(crate) weight: f64,
     /// GPTQ prior strength.
     pub(crate) lambda: f64,
 }
 
+impl<'a> ProjImatrix<'a> {
+    /// The `--imatrix` inputs of the projection reading calibration group `group`, or `None`
+    /// without `--imatrix`.
+    pub(crate) fn for_group(
+        opts: &CompileLlmOptions,
+        imx_cols: Option<&'a BTreeMap<String, ImatrixColumns>>,
+        calib: Option<&LlamaCalibData>,
+        group: &str,
+        ic: usize,
+    ) -> Option<Self> {
+        let o = opts.imatrix.as_ref()?;
+        let stats = calib.and_then(|c| c.input_stats.get(group));
+        Some(Self {
+            cols: imx_cols.and_then(|c| c.get(group)),
+            calib: stats.and_then(CalibInputStats::quantizer_mean_sq),
+            calib_raw: stats.and_then(CalibInputStats::mean_sq),
+            block: hadamard_block_for_dim(ic, opts.hadamard_max_block),
+            weight: o.weight,
+            lambda: o.lambda,
+        })
+    }
+
+    /// Importance per column in the rotated basis, before the SmoothQuant fold.
+    pub(crate) fn rotated(&self) -> Option<&'a [f64]> {
+        self.cols.map(|c| c.rotated.as_slice())
+    }
+
+    /// The GPTQ Hessian prior `S^-1 R diag(d) R^T S^-1` for `ic` input columns, in the basis of
+    /// the rotated, SmoothQuant-folded (`smooth`) weights. `d`, in the unrotated input basis, is
+    /// the blend `W * imatrix / mean(imatrix) + (1 - W) * calib / mean(calib)` of the imatrix
+    /// and the calibration's own mean square input; the imatrix alone without calibration
+    /// statistics, the calibration alone when the imatrix has no entry for this input. GPTQ
+    /// scales the prior to `lambda` times the mean of `diag(H)`.
+    pub(crate) fn hessian_prior(&self, ic: usize, smooth: Option<&[f32]>) -> Option<HessianPrior> {
+        let calib_raw = self.calib_raw.as_deref().filter(|c| c.len() == ic);
+        let d = match self
+            .cols
+            .map(|c| c.raw.as_slice())
+            .filter(|r| r.len() == ic)
+        {
+            Some(raw) => blend_importance(calib_raw, raw, self.weight)?,
+            None => calib_raw?.to_vec(),
+        };
+        let col_scale = smooth
+            .filter(|sv| sv.len() == ic)
+            .map(|sv| sv.iter().map(|&s| 1.0 / f64::from(s)).collect());
+        Some(HessianPrior::new(&d, self.block, col_scale))
+    }
+}
+
 /// Quantize the prepared (rotated and SmoothQuant-folded) weights `w_f32` (`[oc, ic]`) of one
 /// projection with `method`. GPTQ uses `calib_acts` (rotated, before the fold) when present and
 /// falls back to the clip search. With `imx`, the clip search weighs columns by the blend of the
-/// imatrix and calibration diagonals, and GPTQ also adds the imatrix prior to its Hessian.
+/// imatrix and calibration diagonals, and GPTQ also adds [`ProjImatrix::hessian_prior`] to its
+/// Hessian.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_projection(
     method: WeightQuantMethod,
@@ -4372,8 +4451,10 @@ pub(crate) fn quantize_projection(
             _ => d.to_vec(),
         }
     };
-    let imx = imx.filter(|m| m.cols.len() == ic);
-    let imx_cols = imx.map(|m| fold(m.cols));
+    let imx_cols = imx
+        .and_then(ProjImatrix::rotated)
+        .filter(|c| c.len() == ic)
+        .map(fold);
     let clip_search = || {
         if let (Some(cols), Some(m)) = (&imx_cols, imx) {
             let calib = m.calib.as_deref().filter(|c| c.len() == ic).map(fold);
@@ -4407,14 +4488,13 @@ pub(crate) fn quantize_projection(
             } else {
                 raw_xs.to_vec()
             };
-            let importance = imx_cols
-                .as_deref()
-                .zip(imx)
-                .map(|(cols, m)| GptqImportance {
-                    importance: cols,
-                    weight: m.weight,
-                    lambda: m.lambda,
-                });
+            let prior = imx.and_then(|m| m.hessian_prior(ic, smooth_vec));
+            let importance = imx.map(|m| GptqImportance {
+                importance: imx_cols.as_deref(),
+                weight: m.weight,
+                lambda: m.lambda,
+                prior: prior.as_ref(),
+            });
             quantize_gptq_from_activations_with_options(
                 w_f32,
                 oc,
@@ -4683,17 +4763,8 @@ pub fn compile_llama_to_mxqpack_calibrated(
                 .unwrap_or_else(|| (w_row_rms * 3.0 / 127.0).max(1e-6))
         };
 
-        let imx = proj_input_group(proj_name, role).and_then(|group| {
-            let (cols, o) = imx_cols.as_ref().zip(opts.imatrix.as_ref())?;
-            Some(ProjImatrix {
-                cols: cols.get(&group)?,
-                calib: calib
-                    .and_then(|c| c.input_stats.get(&group))
-                    .and_then(CalibInputStats::quantizer_mean_sq),
-                weight: o.weight,
-                lambda: o.lambda,
-            })
-        });
+        let imx = proj_input_group(proj_name, role)
+            .and_then(|group| ProjImatrix::for_group(opts, imx_cols.as_ref(), calib, &group, ic));
         let w4_rows = calib_acts
             .filter(|xs| xs.first().is_some_and(|row| row.len() == ic))
             .map_or(0, <[Vec<f32>]>::len);
@@ -7530,12 +7601,20 @@ mod tests {
                 })
                 .sum()
         };
-        let m = ProjImatrix {
-            cols: &imp,
+        let columns = |v: &[f64]| ImatrixColumns {
+            rotated: v.to_vec(),
+            raw: v.to_vec(),
+        };
+        let proj = |c| ProjImatrix {
+            cols: Some(c),
             calib: None,
+            calib_raw: None,
+            block: 1,
             weight: 1.0,
             lambda: 0.1,
         };
+        let imp_cols = columns(&imp);
+        let m = proj(&imp_cols);
         let with = quantize_projection(
             WeightQuantMethod::MseClip,
             W4GptqOptions::default(),
@@ -7551,13 +7630,8 @@ mod tests {
         assert!(weighted_err(&with) < weighted_err(&plain));
 
         // Unit importance reproduces the unweighted search bit for bit.
-        let ones = vec![1.0f64; ic];
-        let unit = ProjImatrix {
-            cols: &ones,
-            calib: None,
-            weight: 1.0,
-            lambda: 0.1,
-        };
+        let ones = columns(&vec![1.0f64; ic]);
+        let unit = proj(&ones);
         let same = quantize_projection(
             WeightQuantMethod::MseClip,
             W4GptqOptions::default(),
@@ -7574,12 +7648,8 @@ mod tests {
         // The fold divides importance by s^2: importance s^2 under SmoothQuant scales s is unit.
         let sv: Vec<f32> = (0..ic).map(|j| 0.5 + (j % 5) as f32 * 0.25).collect();
         let s2: Vec<f64> = sv.iter().map(|&s| f64::from(s) * f64::from(s)).collect();
-        let folded = ProjImatrix {
-            cols: &s2,
-            calib: None,
-            weight: 1.0,
-            lambda: 0.1,
-        };
+        let s2 = columns(&s2);
+        let folded = proj(&s2);
         let same = quantize_projection(
             WeightQuantMethod::MseClip,
             W4GptqOptions::default(),
@@ -7841,7 +7911,7 @@ mod tests {
         let (plain, _) = compile_llama_to_mxqpack_calibrated(&model, &base, Some(&calib)).unwrap();
         let (again, _) = compile_llama_to_mxqpack_calibrated(&model, &base, Some(&calib)).unwrap();
         assert_eq!(plain, again);
-        // Only the down_proj inputs have entries; the other projections keep plain GPTQ.
+        // Only the down_proj inputs have entries.
         let mut skewed = uniform_imatrix(&cfg, cfg.num_hidden_layers);
         skewed
             .entries
@@ -7851,25 +7921,40 @@ mod tests {
                 *v = if j < 64 { 2000.0 } else { 0.02 };
             }
         }
-        let with = CompileLlmOptions {
-            imatrix: Some(imatrix_opts(skewed, 0.5)),
-            ..base
+        let build = |weight: f64| {
+            let opts = CompileLlmOptions {
+                imatrix: Some(imatrix_opts(skewed.clone(), weight)),
+                ..base.clone()
+            };
+            compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib))
+                .unwrap()
+                .0
         };
-        let (imx_pack, _) =
-            compile_llama_to_mxqpack_calibrated(&model, &with, Some(&calib)).unwrap();
-        let changed: Vec<String> = pack_subgraphs(&imx_pack)
-            .into_iter()
-            .zip(pack_subgraphs(&plain))
-            .filter(|(a, b)| a != b)
-            .map(|(a, _)| a.0)
-            .collect();
+        let changed = |a: &[u8], b: &[u8]| -> Vec<String> {
+            pack_subgraphs(a)
+                .into_iter()
+                .zip(pack_subgraphs(b))
+                .filter(|(x, y)| x != y)
+                .map(|(x, _)| x.0)
+                .collect()
+        };
+        let (half, calib_only) = (build(0.5), build(0.0));
+        // Inputs without an entry get the prior of the calibration's own mean square input.
+        let vs_plain = changed(&half, &plain);
         assert!(
-            changed.contains(&"layer_00_down_proj.mxq".to_string()),
-            "{changed:?}"
+            vs_plain.contains(&"layer_00_q_proj.mxq".to_string()),
+            "{vs_plain:?}"
+        );
+        // W = 0 makes d the calibration diagonal everywhere: only the projections whose input
+        // has an imatrix entry differ from the W = 0.5 build.
+        let vs_calib = changed(&half, &calib_only);
+        assert!(
+            vs_calib.contains(&"layer_00_down_proj.mxq".to_string()),
+            "{vs_calib:?}"
         );
         assert!(
-            changed.iter().all(|n| n.ends_with("_down_proj.mxq")),
-            "{changed:?}"
+            vs_calib.iter().all(|n| n.ends_with("_down_proj.mxq")),
+            "{vs_calib:?}"
         );
     }
 
@@ -8053,6 +8138,43 @@ mod tests {
             ..rotated
         };
         assert!(full_range.w4_gptq_options(2048, 8192).wide_hessian);
+    }
+
+    #[test]
+    fn hessian_prior_matches_the_weight_rotation() {
+        // The GPTQ prior R diag(d) R^T must use the rotation the weights get: build R column by
+        // column with fwht_blocks_inplace (R symmetric) and compare, for a single block and for
+        // several blocks with a SmoothQuant fold.
+        for (k, max_block) in [(64usize, 64usize), (96, 32)] {
+            let block = hadamard_block_for_dim(k, max_block);
+            let mut r = vec![0.0f64; k * k];
+            for j in 0..k {
+                let mut e = vec![0.0f32; k];
+                e[j] = 1.0;
+                fwht_blocks_inplace(&mut e, max_block);
+                for (i, &v) in e.iter().enumerate() {
+                    r[i * k + j] = f64::from(v);
+                }
+            }
+            let d: Vec<f64> = (0..k).map(|j| 0.05 + ((j * 13) % 17) as f64).collect();
+            let s: Vec<f32> = (0..k).map(|j| 0.5 + 0.03 * j as f32).collect();
+            let imx = ProjImatrix {
+                cols: None,
+                calib: None,
+                calib_raw: Some(d.clone()),
+                block,
+                weight: 1.0,
+                lambda: 1.0,
+            };
+            let p = imx.hessian_prior(k, Some(&s)).unwrap();
+            for i in 0..k {
+                for j in 0..k {
+                    let dense: f64 = (0..k).map(|t| r[i * k + t] * d[t] * r[j * k + t]).sum();
+                    let want = dense / (f64::from(s[i]) * f64::from(s[j]));
+                    assert!((p.get(i, j) - want).abs() < 1e-5, "k={k} ({i}, {j})");
+                }
+            }
+        }
     }
 
     #[test]

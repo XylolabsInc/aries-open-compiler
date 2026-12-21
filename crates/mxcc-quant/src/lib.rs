@@ -842,13 +842,14 @@ mod tests {
             true,
             128,
             Some(GptqImportance {
-                importance: &imp,
+                importance: Some(&imp),
                 weight: 1.0,
                 lambda: 1.0,
+                prior: Some(&imatrix::HessianPrior::new(&imp, 1, None)),
             }),
         );
 
-        // H' = (1/N) X^T X + W * lambda * diag(imp) * mean(diag H) / mean(imp).
+        // H' = (1/N) X^T X + lambda * diag(imp) * mean(diag H) / mean(imp).
         let mut h = vec![0.0f64; k * k];
         for x in &acts {
             for i in 0..k {
@@ -885,5 +886,123 @@ mod tests {
         assert!(o_with < o_plain, "objective {o_with} !< {o_plain}");
         let (i_plain, i_with) = (important(&plain), important(&with));
         assert!(i_with < i_plain, "important columns {i_with} !< {i_plain}");
+    }
+
+    #[test]
+    fn gptq_rotated_prior_keeps_the_importance_shape_inside_one_block() {
+        // One 64-column Walsh-Hadamard block spans the input, so the block mean of the
+        // importance is one constant: as a diagonal prior it only adds damping. The rotated prior
+        // R diag(d) R^T keeps the shape of d. In the unrotated basis 8 of 64 columns are 50x as
+        // important; GPTQ with the rotated prior must beat GPTQ with the constant prior on the
+        // objective tr(dW H' dW^T) of the Hessian with the rotated prior, measured in the
+        // unrotated basis on those 8 columns as well.
+        let (oc, k, n_tok, block) = (24usize, 64usize, 96usize, 64usize);
+        let mut st = 0x5eed_cafeu64;
+        let mut next_f = || -> f32 {
+            st = st
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((st >> 40) as i32 - 8_388_608) as f32) / 8_388_608.0
+        };
+        // Orthonormal Sylvester Walsh-Hadamard matrix of order `block` (symmetric).
+        let r = |i: usize, j: usize| -> f64 {
+            let sign = if (i & j).count_ones().is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            sign / (block as f64).sqrt()
+        };
+        let rotate = |v: &[f32]| -> Vec<f32> {
+            (0..k)
+                .map(|i| (0..k).map(|j| r(i, j) * f64::from(v[j])).sum::<f64>() as f32)
+                .collect()
+        };
+        let acts_raw: Vec<Vec<f32>> = (0..n_tok)
+            .map(|_| (0..k).map(|_| next_f()).collect())
+            .collect();
+        let acts: Vec<Vec<f32>> = acts_raw.iter().map(|x| rotate(x)).collect();
+        let w_raw: Vec<f32> = (0..oc * k).map(|_| 0.3 * next_f()).collect();
+        // W x = (W R)(R x): the rotated weights rows are R applied to each raw row.
+        let w: Vec<f32> = w_raw.chunks_exact(k).flat_map(rotate).collect();
+        let d: Vec<f64> = (0..k)
+            .map(|j| if j % 8 == 3 { 50.0 } else { 1.0 })
+            .collect();
+        let d_mean = d.iter().sum::<f64>() / k as f64;
+        let flat = vec![d_mean; k];
+
+        let exact = imatrix::HessianPrior::new(&d, block, None);
+        let constant = imatrix::HessianPrior::new(&flat, block, None);
+        // Both have the same diagonal (the block mean), so the same scale and act order.
+        assert_eq!(exact.diag(), constant.diag());
+        assert!(exact.get(0, 3).abs() > 1e-9 && constant.get(0, 3) == 0.0);
+        let run = |p: &imatrix::HessianPrior| {
+            quantize_gptq_from_activations_with_importance(
+                &w,
+                oc,
+                k,
+                &acts,
+                4,
+                0.01,
+                true,
+                128,
+                Some(GptqImportance {
+                    importance: None,
+                    weight: 1.0,
+                    lambda: 1.0,
+                    prior: Some(p),
+                }),
+            )
+        };
+        let (with, damp) = (run(&exact), run(&constant));
+        assert_ne!(with.qdata, damp.qdata);
+
+        // H' = (1/N) X^T X + c * R diag(d) R^T with mean(diag(c * prior)) = mean(diag H).
+        let mut h = vec![0.0f64; k * k];
+        for x in &acts {
+            for i in 0..k {
+                for j in 0..k {
+                    h[i * k + j] += f64::from(x[i]) * f64::from(x[j]) / n_tok as f64;
+                }
+            }
+        }
+        let diag_mean = (0..k).map(|i| h[i * k + i]).sum::<f64>() / k as f64;
+        let c = diag_mean / d_mean;
+        for i in 0..k {
+            for j in 0..k {
+                let p: f64 = (0..k).map(|t| r(i, t) * d[t] * r(t, j)).sum();
+                assert!((p - exact.get(i, j)).abs() < 1e-9, "({i}, {j})");
+                h[i * k + j] += c * p;
+            }
+        }
+        let dw = |q: &QuantizedWeight, c: usize, j: usize| {
+            f64::from(w[c * k + j]) - f64::from(q.qdata[c * k + j]) * f64::from(q.scales[c])
+        };
+        let objective = |q: &QuantizedWeight| {
+            let mut total = 0.0f64;
+            for c in 0..oc {
+                for i in 0..k {
+                    for j in 0..k {
+                        total += dw(q, c, i) * h[i * k + j] * dw(q, c, j);
+                    }
+                }
+            }
+            total
+        };
+        // Weight error on the important unrotated columns: (dW R)_j, R symmetric.
+        let important = |q: &QuantizedWeight| {
+            (0..oc)
+                .map(|c| {
+                    (0..k)
+                        .filter(|j| j % 8 == 3)
+                        .map(|j| (0..k).map(|i| dw(q, c, i) * r(i, j)).sum::<f64>().powi(2))
+                        .sum::<f64>()
+                })
+                .sum::<f64>()
+        };
+        let (o_damp, o_with) = (objective(&damp), objective(&with));
+        assert!(o_with < o_damp, "objective {o_with} !< {o_damp}");
+        let (i_damp, i_with) = (important(&damp), important(&with));
+        assert!(i_with < i_damp, "important columns {i_with} !< {i_damp}");
     }
 }

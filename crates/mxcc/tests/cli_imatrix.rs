@@ -16,10 +16,10 @@ use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
 /// Calibration uses `expf` and `powf`, whose rounding differs on Apple silicon.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const IMATRIX_PACK_SHA256: &str =
-    "bb4942983d4c71a796c2226998194be6726925d555c6c0fb931a9fe03ab0bb5c";
+    "f4c20c3112f93c905d19159dad6c145539246c2c03124c52ff2a85253c3dd638";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const IMATRIX_PACK_SHA256: &str =
-    "a7fadc74bd22b2457efdf5893dd89a95deb6396f0868a692ddbe8ab6a8746127";
+    "b38e7d5ae8ac6e7e7540441244c955a7bffc9ed3934beee8465500f5185e2d1d";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 

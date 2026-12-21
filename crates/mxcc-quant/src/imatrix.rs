@@ -436,6 +436,113 @@ pub fn rotate_importance(d: &[f64], block: usize) -> Vec<f64> {
     out
 }
 
+/// The GPTQ Hessian prior `S^-1 R diag(d) R^T S^-1` in the basis the quantizer sees.
+///
+/// `d` is a per-column importance in the unrotated input basis (the basis of llama.cpp's
+/// imatrix), `R` the orthonormal block Walsh-Hadamard rotation of the weights in Sylvester order
+/// with `block`-column blocks, and `S` the SmoothQuant fold (`col_scale[j] = 1 / s_j`). Unlike
+/// [`rotate_importance`], which keeps only the diagonal (the block mean of `d`), the prior keeps
+/// the off-diagonal terms, so it still carries the shape of `d` when one block spans the whole
+/// input. Within a Sylvester block `(R diag(d) R^T)[i][j] = g[i ^ j]` with `g = WHT(d) / block`
+/// (`WHT` unnormalized), so the prior is stored as one kernel of `block` values per block and costs
+/// one Walsh-Hadamard transform of `d`. Columns past the last whole block keep their diagonal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HessianPrior {
+    block: usize,
+    full: usize,
+    kernel: Vec<f64>,
+    col_scale: Option<Vec<f64>>,
+}
+
+impl HessianPrior {
+    /// The prior of `d` under `block`-column rotation blocks (`block <= 1` or not a power of two:
+    /// no rotation, the prior is `S^-1 diag(d) S^-1`). `col_scale`, when given, must have the length
+    /// of `d`.
+    pub fn new(d: &[f64], block: usize, col_scale: Option<Vec<f64>>) -> Self {
+        assert!(
+            col_scale.as_ref().is_none_or(|s| s.len() == d.len()),
+            "col_scale length"
+        );
+        let block = if block > 1 && block.is_power_of_two() && block <= d.len() {
+            block
+        } else {
+            1
+        };
+        let full = d.len() / block * block;
+        let mut kernel = d.to_vec();
+        if block > 1 {
+            let inv = 1.0 / block as f64;
+            for seg in kernel[..full].chunks_exact_mut(block) {
+                let mut h = 1usize;
+                while h < block {
+                    for i in (0..block).step_by(h << 1) {
+                        for j in i..i + h {
+                            let (a, b) = (seg[j], seg[j + h]);
+                            seg[j] = a + b;
+                            seg[j + h] = a - b;
+                        }
+                    }
+                    h <<= 1;
+                }
+                for v in seg.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        }
+        Self {
+            block,
+            full,
+            kernel,
+            col_scale,
+        }
+    }
+
+    /// Number of columns.
+    pub fn len(&self) -> usize {
+        self.kernel.len()
+    }
+
+    /// `true` when the prior has no columns.
+    pub fn is_empty(&self) -> bool {
+        self.kernel.is_empty()
+    }
+
+    /// The columns that share a rotation block with column `c` (only `c` past the last block).
+    pub fn block_of(&self, c: usize) -> std::ops::Range<usize> {
+        if c < self.full {
+            let b0 = c / self.block * self.block;
+            b0..b0 + self.block
+        } else {
+            c..c + 1
+        }
+    }
+
+    fn scale(&self, c: usize) -> f64 {
+        self.col_scale.as_ref().map_or(1.0, |s| s[c])
+    }
+
+    /// Entry `(i, j)`; zero unless `i` and `j` share a rotation block.
+    pub fn get(&self, i: usize, j: usize) -> f64 {
+        let raw = if i < self.full && j < self.full {
+            if i / self.block != j / self.block {
+                return 0.0;
+            }
+            let b0 = i / self.block * self.block;
+            self.kernel[b0 + ((i - b0) ^ (j - b0))]
+        } else if i == j {
+            self.kernel[i]
+        } else {
+            return 0.0;
+        };
+        raw * self.scale(i) * self.scale(j)
+    }
+
+    /// The diagonal: the block mean of `d` (as [`rotate_importance`]) times `col_scale^2`.
+    pub fn diag(&self) -> Vec<f64> {
+        (0..self.len()).map(|c| self.get(c, c)).collect()
+    }
+}
+
 /// Column weights for the clip search and GPTQ: `(1 - weight) * c / mean(c) + weight * d /
 /// mean(d)`, where `d` is the imatrix importance and `c` the calibration diagonal (uniform
 /// weights when `calib` is `None`, as the unweighted clip search uses). `None` when `imatrix`
@@ -1534,6 +1641,51 @@ mod tests {
         // A trailing partial block stays as it is.
         let r = rotate_importance(&[1.0, 3.0, 5.0], 2);
         assert_eq!(r, vec![2.0, 2.0, 5.0]);
+    }
+
+    #[test]
+    fn hessian_prior_is_the_folded_rotation_of_the_diagonal() {
+        // Dense R diag(d) R^T with R block-diagonal of normalized Sylvester blocks, then folded.
+        let (block, k) = (8usize, 24usize);
+        let r = |i: usize, j: usize| -> f64 {
+            if i / block != j / block {
+                return 0.0;
+            }
+            let sign = if ((i % block) & (j % block)).count_ones().is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            sign / (block as f64).sqrt()
+        };
+        let d: Vec<f64> = (0..k).map(|j| 0.1 + (j * 7 % 11) as f64).collect();
+        let u: Vec<f64> = (0..k).map(|j| 0.5 + 0.1 * j as f64).collect();
+        let p = HessianPrior::new(&d, block, Some(u.clone()));
+        assert_eq!(p.len(), k);
+        for i in 0..k {
+            for j in 0..k {
+                let want: f64 = (0..k).map(|t| r(i, t) * d[t] * r(j, t)).sum::<f64>() * u[i] * u[j];
+                assert!((p.get(i, j) - want).abs() < 1e-12, "({i}, {j})");
+            }
+            assert_eq!(p.block_of(i), i / block * block..i / block * block + block);
+        }
+        // The diagonal is the block mean of rotate_importance, folded.
+        let rot = rotate_importance(&d, block);
+        for (j, v) in p.diag().iter().enumerate() {
+            assert!((v - rot[j] * u[j] * u[j]).abs() < 1e-12, "{j}");
+        }
+        // Block 1, or a block that is not a power of two, is the diagonal itself.
+        for b in [1usize, 6] {
+            let p = HessianPrior::new(&d, b, None);
+            assert_eq!(p.diag(), d);
+            assert_eq!(p.get(0, 1), 0.0);
+            assert_eq!(p.block_of(5), 5..6);
+        }
+        // Columns past the last whole block keep their diagonal and no off-diagonal terms.
+        let p = HessianPrior::new(&[1.0, 3.0, 5.0], 2, None);
+        assert_eq!(p.diag(), vec![2.0, 2.0, 5.0]);
+        assert_eq!((p.get(0, 1), p.get(1, 2), p.get(2, 2)), (-1.0, 0.0, 5.0));
+        assert_eq!(p.block_of(2), 2..3);
     }
 
     #[test]

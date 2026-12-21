@@ -77,18 +77,22 @@ struct Cli {
 #[derive(clap::Args)]
 struct LlmQuantArgs {
     /// llama.cpp importance matrix (`llama-imatrix` output, GGUF or legacy .dat). Its
-    /// per-column mean square inputs weight the MSE clip search, and GPTQ also adds them to
-    /// its Hessian as a diagonal prior. Entries map by llama.cpp tensor name (attn_q/k/v,
-    /// attn_output, ffn_gate/up, ffn_down, output); with --hadamard the importance is
-    /// averaged over each rotation block. Llama and Qwen models only.
+    /// per-column mean square inputs weight the MSE clip search (with --hadamard, averaged over
+    /// each rotation block), and GPTQ adds a Hessian prior built from them (see
+    /// --imatrix-lambda). Entries map by llama.cpp tensor name (attn_q/k/v, attn_output,
+    /// ffn_gate/up, ffn_down, output). Llama and Qwen models only.
     #[arg(long)]
     imatrix: Option<PathBuf>,
-    /// Weight W in [0, 1] of the --imatrix importance against the calibration diagonal
-    /// (each normalized to mean 1, then (1 - W) * calib + W * imatrix). Default 1.
+    /// Weight W in [0, 1] of the --imatrix importance against the calibration's own mean square
+    /// input (each normalized to mean 1, then (1 - W) * calib + W * imatrix), in the clip search
+    /// and in the GPTQ prior's d. W = 0 gives the prior of the calibration alone. Default 1.
     #[arg(long)]
     imatrix_weight: Option<f64>,
-    /// Strength of the --imatrix prior that GPTQ adds to its Hessian before damping:
-    /// W * lambda * diag(imatrix), scaled to the mean of diag(H). Default 0.1.
+    /// Strength lambda of the GPTQ Hessian prior with --imatrix: H + c * R^T diag(d) R before
+    /// damping, where d is the blended importance in the unrotated basis, R the --hadamard
+    /// rotation (one Walsh-Hadamard transform per projection) and c sets the prior's mean
+    /// diagonal to lambda * mean(diag(H)). Inputs without an imatrix entry use the calibration's
+    /// own mean square input as d. 0 disables the prior. Default 1.
     #[arg(long)]
     imatrix_lambda: Option<f64>,
     /// Write the calibration input statistics as a llama.cpp GGUF importance matrix
