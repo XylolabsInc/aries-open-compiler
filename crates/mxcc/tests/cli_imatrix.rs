@@ -198,7 +198,7 @@ fn pinned_imatrix_build_keeps_its_bytes() {
 }
 
 #[test]
-fn imatrix_lambda_alone_adds_the_calibration_prior() {
+fn gptq_adds_the_calibration_prior_by_default() {
     let dir = scratch();
     let build_plain = |name: &str, extra: &[&str]| {
         let out_path = dir.join(name);
@@ -207,9 +207,12 @@ fn imatrix_lambda_alone_adds_the_calibration_prior() {
         assert_ok(&mxcc(&args, &[Path::new("-o"), &out_path]), name);
         std::fs::read(&out_path).unwrap()
     };
-    let plain = build_plain("plain.mxqpack", &[]);
+    let plain = build_plain("plain.mxqpack", &["--imatrix-lambda", "0"]);
     let prior = build_plain("prior.mxqpack", &["--imatrix-lambda", "1"]);
+    let default = build_plain("default.mxqpack", &[]);
     assert_ne!(subgraphs(&prior), subgraphs(&plain));
+    let half = build_plain("half.mxqpack", &["--imatrix-lambda", "0.5"]);
+    assert_ne!(subgraphs(&half), subgraphs(&prior));
     let quant = |pack: &[u8]| {
         MxqPackReader::parse(pack)
             .unwrap()
@@ -222,6 +225,9 @@ fn imatrix_lambda_alone_adds_the_calibration_prior() {
     let q = quant(&prior);
     assert!(q.imatrix.is_none());
     assert_eq!(q.gptq_prior.map(|g| g.lambda), Some(1.0));
+    // GPTQ without --imatrix adds the prior at strength 1 unless told otherwise.
+    assert_eq!(subgraphs(&default), subgraphs(&prior));
+    assert_eq!(quant(&default).gptq_prior.map(|g| g.lambda), Some(1.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

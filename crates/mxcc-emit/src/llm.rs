@@ -1303,9 +1303,11 @@ pub struct CompileLlmOptions {
     pub knobs: AriesGemmIsaKnobs,
     /// `--imatrix`: a llama.cpp importance matrix for the clip search and GPTQ. `None` = unused.
     pub imatrix: Option<ImatrixOptions>,
-    /// `--imatrix-lambda` without `--imatrix`: strength of a GPTQ Hessian prior built from the
-    /// calibration's own mean square input alone ([`ProjImatrix::hessian_prior`]). Ignored with
-    /// [`Self::imatrix`], which carries its own strength. `None` = no prior.
+    /// Strength of a GPTQ Hessian prior built from the calibration's own mean square input alone
+    /// ([`ProjImatrix::hessian_prior`]): `--imatrix-lambda` without `--imatrix`, which the CLI
+    /// sets to 1 for calibrated GPTQ builds unless told otherwise. Ignored with
+    /// [`Self::imatrix`], which carries its own strength, and without calibration data. `None` =
+    /// no prior.
     pub calib_prior_lambda: Option<f64>,
     /// Record of the `--bits-map` file for `xylo_quant.bits_map` ([`bits_map_meta`]).
     pub bits_map_meta: Option<BitsMapMeta>,
@@ -5870,9 +5872,10 @@ pub fn compile_llama_to_mxqpack_calibrated(
             default_act_bits: 8,
             default_group_size: 0,
             layers: quant_layers,
+            // Recorded only when GPTQ had calibration statistics to build the prior from.
             gptq_prior: opts
                 .calib_prior_lambda
-                .filter(|_| imatrix_meta.is_none())
+                .filter(|_| imatrix_meta.is_none() && calib.is_some())
                 .map(|lambda| GptqPriorMeta { lambda }),
             imatrix: imatrix_meta,
             bits_map: opts.bits_map_meta.clone(),
@@ -7973,7 +7976,7 @@ mod tests {
     }
 
     #[test]
-    fn imatrix_lambda_without_imatrix_uses_the_calibration_prior() {
+    fn calib_prior_lambda_uses_the_calibration_prior() {
         let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 13);
         let cfg = model.config.clone();
         let toks: Vec<usize> = (0..32).map(|i| (i * 53 + 1) % cfg.vocab_size).collect();
@@ -8048,6 +8051,11 @@ mod tests {
         let q = quant_of(&prior);
         assert!(q.imatrix.is_none());
         assert_eq!(q.gptq_prior.map(|g| g.lambda), Some(1.0));
+        // Without calibration statistics there is no prior to build, and none is recorded.
+        let uncalibrated = compile_llama_to_mxqpack_calibrated(&model, &with_lambda(1.0), None)
+            .unwrap()
+            .0;
+        assert!(quant_of(&uncalibrated).gptq_prior.is_none());
         // Strength 0 keeps the plain codes.
         assert_eq!(
             pack_subgraphs(&build(&with_lambda(0.0))),
