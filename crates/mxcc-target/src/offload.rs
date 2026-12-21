@@ -1,0 +1,557 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! NPU offload of the per-token LLM host ops: SFU `0xF3` tables and the
+//! op inventory that `compile-llm --npu-offload` checks.
+//!
+//! `pack-llm` runs the projections, the LM head and the argmax on the NPU.
+//! The host runs the embedding lookup, the norms, RoPE, attention, the
+//! residual adds, SiLU and the A16 quantization around each dispatch. This
+//! module records, for each of those ops, the NPU route and whether that
+//! route has a clean silicon run. Rule 5 forbids emitting a layout without
+//! one, so `compile-llm --npu-offload` refuses until every op is proven.
+//!
+//! The `0xF3` part is complete: it fits the 128-segment piecewise-linear
+//! table that `SFU_EXEC fl=0xF3` evaluates on 16-bit codes (see
+//! `docs/char-suite/w5-format.md` and `mxcc-sim/src/vm/sfu.rs`) and builds
+//! the 17-line FF48 record for the in-tree P2-14 carrier. A table edit is a
+//! data-only change of a stream that already ran clean.
+
+use mxcc_quant::{ARIES_A16_MAX, ARIES_A16_MIN};
+
+/// Bytes in the 128-entry PWL table (three bytes per segment).
+pub const F3_TABLE_BYTES: usize = 128 * 3;
+/// Lines in the P2-14 FF48 record: header, X offsets, reserved Y, bias,
+/// Mx, unused My, then six table lines.
+pub const F3_RECORD_LINES: usize = 17;
+/// First table line inside the record.
+pub const F3_TABLE_LINE: usize = 11;
+
+const SEGMENT_CODES: i32 = 512;
+const INTERCEPT_MIN: i32 = -(1 << 13);
+const INTERCEPT_MAX: i32 = (1 << 13) - 1;
+const SLOPE_MIN: i32 = -(1 << 9);
+const SLOPE_MAX: i32 = (1 << 9) - 1;
+
+fn round_shift5(x: i64) -> i64 {
+    (x + 16) >> 5
+}
+
+/// The value `SFU fl=0xF3` produces for an already biased, clamped code
+/// `x`, before the final A16 clamp. Mirrors `mxcc-sim` `vm::sfu::pwl`.
+pub fn pwl_eval(table: &[u8], x: i32) -> i64 {
+    let i = (x as u16 >> 9) as usize * 3;
+    let w = i32::from_le_bytes([table[i], table[i + 1], table[i + 2], 0]);
+    let intercept = (w << 8) >> 18;
+    let slope = (w << 22) >> 22;
+    4 * i64::from(intercept) + round_shift5(i64::from(slope * (x & 511)))
+}
+
+/// Full F3 output for an input code with the identity input transform the
+/// record from [`f3_record`] sets (Mx = 1, shift 0, offsets and bias 0).
+pub fn f3_output(table: &[u8], x: i32) -> i32 {
+    let x = x.clamp(ARIES_A16_MIN, ARIES_A16_MAX);
+    pwl_eval(table, x).clamp(i64::from(ARIES_A16_MIN), i64::from(ARIES_A16_MAX)) as i32
+}
+
+fn encode_entry(intercept: i32, slope: i32) -> [u8; 3] {
+    let w = (((intercept & 0x3fff) as u32) << 10) | ((slope & 0x3ff) as u32);
+    let b = w.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
+
+/// Segment `i` covers the codes `base(i)..base(i) + 512`, in unsigned
+/// address order: segments 64..128 hold the negative codes.
+fn segment_base(i: usize) -> i32 {
+    let base = SEGMENT_CODES * i as i32;
+    if i < 64 { base } else { base - 65536 }
+}
+
+/// Fit one segment to `target` (output codes, real valued) by searching the
+/// slope near the chord and centring the intercept on the residual range.
+fn fit_segment(target: &[f64]) -> ([u8; 3], f64) {
+    let last = target.len() - 1;
+    let chord = 32.0 * (target[last] - target[0]) / last.max(1) as f64;
+    let center = (chord.round() as i32).clamp(SLOPE_MIN, SLOPE_MAX);
+    let mut best = (encode_entry(0, 0), f64::INFINITY);
+    for slope in (center - 6).max(SLOPE_MIN)..=(center + 6).min(SLOPE_MAX) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for (t, &y) in target.iter().enumerate() {
+            let r = y - round_shift5(i64::from(slope) * t as i64) as f64;
+            lo = lo.min(r);
+            hi = hi.max(r);
+        }
+        let intercept = (((lo + hi) / 8.0).round() as i32).clamp(INTERCEPT_MIN, INTERCEPT_MAX);
+        let err = target
+            .iter()
+            .enumerate()
+            .map(|(t, &y)| {
+                let m = 4 * i64::from(intercept) + round_shift5(i64::from(slope) * t as i64);
+                let m = m.clamp(i64::from(ARIES_A16_MIN), i64::from(ARIES_A16_MAX));
+                (m as f64 - y).abs()
+            })
+            .fold(0.0, f64::max);
+        if err < best.1 {
+            best = (encode_entry(intercept, slope), err);
+        }
+    }
+    best
+}
+
+/// Functions the offload chains need from `SFU fl=0xF3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum F3Function {
+    /// SwiGLU gate.
+    Silu,
+    /// GeGLU gate (tanh approximation, Gemma).
+    GeluTanh,
+    /// Softmax numerator over `x <= 0`, after the row bound is subtracted.
+    Exp,
+    /// RMSNorm scale from the mean square.
+    Rsqrt,
+    /// Softmax denominator.
+    Reciprocal,
+    /// RMSNorm sum of squares, one lane at a time.
+    Square,
+}
+
+impl F3Function {
+    pub const ALL: [F3Function; 6] = [
+        Self::Silu,
+        Self::GeluTanh,
+        Self::Exp,
+        Self::Rsqrt,
+        Self::Reciprocal,
+        Self::Square,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Silu => "silu",
+            Self::GeluTanh => "gelu_tanh",
+            Self::Exp => "exp",
+            Self::Rsqrt => "rsqrt",
+            Self::Reciprocal => "reciprocal",
+            Self::Square => "square",
+        }
+    }
+
+    /// Real value per input code and per output code. The slope field
+    /// limits a table to about 16 output codes per input code, which caps
+    /// the input range of the steep functions: 32x for rsqrt, 16x for the
+    /// reciprocal.
+    pub fn scales(self) -> (f64, f64) {
+        match self {
+            Self::Silu | Self::GeluTanh => (2f64.powi(-11), 2f64.powi(-11)),
+            Self::Exp => (2f64.powi(-11), 1.0 / f64::from(ARIES_A16_MAX)),
+            Self::Rsqrt => (
+                16.0 / f64::from(ARIES_A16_MAX),
+                2.0f64.sqrt() / f64::from(ARIES_A16_MAX),
+            ),
+            Self::Reciprocal => (
+                16.0 / f64::from(ARIES_A16_MAX),
+                1.0 / f64::from(ARIES_A16_MAX),
+            ),
+            Self::Square => (2f64.powi(-13), 16.0 / f64::from(ARIES_A16_MAX)),
+        }
+    }
+
+    /// Real input range the table is fitted and checked on. Inputs outside
+    /// it are clamped to the nearest end before the function is applied.
+    ///
+    /// The ends sit on the A16 rails or on segment boundaries, so no clamp
+    /// kink falls inside a segment.
+    pub fn domain(self) -> (f64, f64) {
+        let (in_scale, _) = self.scales();
+        let rail = f64::from(ARIES_A16_MAX) * in_scale;
+        match self {
+            Self::Silu | Self::GeluTanh => (-16.0, rail),
+            Self::Exp => (-16.0, 0.0),
+            Self::Rsqrt => (1024.0 * in_scale, 16.0),
+            Self::Reciprocal => (2048.0 * in_scale, 16.0),
+            Self::Square => (-4.0, rail),
+        }
+    }
+
+    /// FP64 reference used for fitting; tests compare against PyTorch FP32.
+    pub fn reference(self, x: f64) -> f64 {
+        let (lo, hi) = self.domain();
+        let x = x.clamp(lo, hi);
+        match self {
+            Self::Silu => x / (1.0 + (-x).exp()),
+            Self::GeluTanh => {
+                let c = (2.0 / std::f64::consts::PI).sqrt();
+                0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).tanh())
+            }
+            Self::Exp => x.exp(),
+            Self::Rsqrt => 1.0 / x.sqrt(),
+            Self::Reciprocal => 1.0 / x,
+            Self::Square => x * x,
+        }
+    }
+}
+
+/// A fitted `0xF3` table with its scales.
+#[derive(Clone, Debug)]
+pub struct F3Table {
+    pub function: F3Function,
+    pub in_scale: f64,
+    pub out_scale: f64,
+    pub table: [u8; F3_TABLE_BYTES],
+    /// Largest distance between the table and the FP64 reference over the
+    /// reachable codes, in output codes.
+    pub max_fit_error_codes: f64,
+}
+
+impl F3Table {
+    pub fn fit(function: F3Function) -> Self {
+        let (in_scale, out_scale) = function.scales();
+        let mut table = [0u8; F3_TABLE_BYTES];
+        let mut worst = 0.0f64;
+        for i in 0..128 {
+            let base = segment_base(i);
+            // The SFU clamps the biased input to the A16 rails first.
+            let end = (base + SEGMENT_CODES).min(ARIES_A16_MAX + 1);
+            let target: Vec<f64> = (base..end)
+                .map(|x| {
+                    (function.reference(f64::from(x) * in_scale) / out_scale)
+                        .clamp(f64::from(ARIES_A16_MIN), f64::from(ARIES_A16_MAX))
+                })
+                .collect();
+            let (entry, err) = fit_segment(&target);
+            table[3 * i..3 * i + 3].copy_from_slice(&entry);
+            worst = worst.max(err);
+        }
+        Self {
+            function,
+            in_scale,
+            out_scale,
+            table,
+            max_fit_error_codes: worst,
+        }
+    }
+
+    /// Real output for a real input, as the SFU computes it.
+    pub fn eval_real(&self, x: f64) -> f64 {
+        let code = (x / self.in_scale)
+            .round()
+            .clamp(f64::from(ARIES_A16_MIN), f64::from(ARIES_A16_MAX)) as i32;
+        f64::from(f3_output(&self.table, code)) * self.out_scale
+    }
+
+    /// The 17-line FF48 record for the P2-14 carrier (record at line 0).
+    pub fn record(&self) -> Vec<u8> {
+        f3_record(&self.table)
+    }
+}
+
+/// Build the P2-14 FF48 record: header byte 48 = 0 and zero nibbles give
+/// shift `max(0, 0 + 0 - 16) = 0`, X offsets and bias are zero and Mx = 1,
+/// so the table sees the input code unchanged.
+pub fn f3_record(table: &[u8; F3_TABLE_BYTES]) -> Vec<u8> {
+    let mut rec = vec![0u8; F3_RECORD_LINES * 64];
+    rec[7 * 64..8 * 64].fill(1); // Mx low byte
+    rec[F3_TABLE_LINE * 64..F3_TABLE_LINE * 64 + F3_TABLE_BYTES].copy_from_slice(table);
+    rec
+}
+
+/// Split A16 codes into the carrier's input bytes: high plane, then low.
+pub fn a16_planes(codes: &[i32; 64]) -> Vec<u8> {
+    let mut out = vec![0u8; 128];
+    for (j, &v) in codes.iter().enumerate() {
+        let (h, l) = mxcc_quant::encode_a16_s8s8_lane(v);
+        out[j] = h as u8;
+        out[64 + j] = l as u8;
+    }
+    out
+}
+
+/// Inverse of [`a16_planes`] for a carrier output.
+pub fn a16_codes(bytes: &[u8]) -> [i32; 64] {
+    std::array::from_fn(|j| 256 * i32::from(bytes[j] as i8) + i32::from(bytes[64 + j] as i8))
+}
+
+/// Where an op runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Host,
+    Npu,
+}
+
+/// Silicon status of an op's NPU route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteStatus {
+    /// Runs on the NPU in today's packs.
+    OnNpu,
+    /// The route's instruction streams are data-only or MOVI twins of
+    /// streams that ran clean; the named window runs them.
+    TwinReady { window: &'static str },
+    /// The route needs a stream without a clean silicon run.
+    NeedsProbe { window: &'static str },
+    /// No route is known with the proven primitives.
+    Blocked,
+}
+
+/// One per-token op of the decoder.
+#[derive(Clone, Copy, Debug)]
+pub struct OffloadOp {
+    pub op: &'static str,
+    pub today: Placement,
+    pub route: &'static str,
+    pub status: RouteStatus,
+    pub evidence: &'static str,
+}
+
+/// The per-token decode ops of the dense Qwen3 / Llama / Gemma 4 path.
+pub const INVENTORY: [OffloadOp; 15] = [
+    OffloadOp {
+        op: "projections",
+        today: Placement::Npu,
+        route: "MAC GEMMs, W8/W6/W4/W2 x A16 -> O16",
+        status: RouteStatus::OnNpu,
+        evidence: "every shipped pack; rule-5 pack gate",
+    },
+    OffloadOp {
+        op: "lm_head",
+        today: Placement::Npu,
+        route: "sharded MAC GEMM",
+        status: RouteStatus::OnNpu,
+        evidence: "every shipped pack",
+    },
+    OffloadOp {
+        op: "argmax",
+        today: Placement::Npu,
+        route: "run_sharded_argmax",
+        status: RouteStatus::OnNpu,
+        evidence: "pack-llm dispatch site argmax",
+    },
+    OffloadOp {
+        op: "embedding",
+        today: Placement::Host,
+        route: "u0 DMA of a pre-quantized A16 row; the per-token source address is a MOVI value",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-embed",
+        },
+        evidence: "CTRL_77 RMEM loads drive no address in any clean stream and the VM treats \
+                   CTRL_77 as a no-op; MOVI-only twins of the input DMA are the proven route",
+    },
+    OffloadOp {
+        op: "rmsnorm",
+        today: Placement::Host,
+        route: "F3 square, ones-weight MAC row sum, F3 rsqrt, E8 scale; gamma folded into the \
+                next projection",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-sfu2",
+        },
+        evidence: "F3 tables are data-only twins (aries-offload-f3); E8 is captured only at \
+                   r63=0 with five (shift, Mx, My) tuples; SFU runs one 64-lane line per op",
+    },
+    OffloadOp {
+        op: "qk_norm",
+        today: Placement::Host,
+        route: "as rmsnorm over 128 or 256 lanes",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-sfu2",
+        },
+        evidence: "as rmsnorm",
+    },
+    OffloadOp {
+        op: "rope",
+        today: Placement::Host,
+        route: "E8 products with per-position cos/sin rows, E0 add; or a 128x128 rotation GEMM",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-sfu2",
+        },
+        evidence: "E8 and E0 two-plane arithmetic has no capture",
+    },
+    OffloadOp {
+        op: "kv_append",
+        today: Placement::Host,
+        route: "u5 64 B line stores into a resident cache region",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-kvt",
+        },
+        evidence: "V rows: mla100-g3b-npuw C1 6/6, C2 4/4; K^T columns need 1-byte strided \
+                   stores, which hung (C3, silicon rule 2)",
+    },
+    OffloadOp {
+        op: "attention_qk",
+        today: Placement::Host,
+        route: "MAC with K^T as weights, or K rows as activations with a q^T broadcast tile",
+        status: RouteStatus::Blocked,
+        evidence: "both routes need one vector moved from lanes to rows per token; no MAC mode \
+                   reads a tile transposed (W5/W6W) and sub-line strided DMA hangs",
+    },
+    OffloadOp {
+        op: "softmax",
+        today: Placement::Host,
+        route: "F3 exp after a row bound, ones-weight MAC sum, F3 reciprocal, E8 scale",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-sfu2",
+        },
+        evidence: "no proven lane max (VEC 30 and E0 reductions unproven); the bound needs a \
+                   row max or a calibrated static bound",
+    },
+    OffloadOp {
+        op: "attention_pv",
+        today: Placement::Host,
+        route: "MAC with p as activation row and resident V rows as W8 weights",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-kvt",
+        },
+        evidence: "V-as-weight layout proven by C1/C2; p must arrive as a row, which needs \
+                   attention_qk",
+    },
+    OffloadOp {
+        op: "residual_add",
+        today: Placement::Host,
+        route: "SFU E0 weighted add with per-lane gains",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-sfu2",
+        },
+        evidence: "E0 fits 534 W5c readbacks, all at zero plane distance (257*byte); 16-bit \
+                   operands with r63 != 0 have no capture",
+    },
+    OffloadOp {
+        op: "silu_mul",
+        today: Placement::Host,
+        route: "F3 SiLU, then E8 product with the up projection",
+        status: RouteStatus::NeedsProbe {
+            window: "aries-offload-sfu2",
+        },
+        evidence: "F3 SiLU is a data-only twin; static scales for the down input cost KL 0.055 \
+                   (mla100-g3b N1 emulation), so the product needs a dynamic row scale",
+    },
+    OffloadOp {
+        op: "a16_quant",
+        today: Placement::Host,
+        route: "on-NPU per-row amax scale, or a static scale where the L2 norm is fixed",
+        status: RouteStatus::Blocked,
+        evidence: "no proven lane max; static scales fit only after an RMSNorm",
+    },
+    OffloadOp {
+        op: "o16_dequant",
+        today: Placement::Host,
+        route: "fold the output scale into the next op's gains",
+        status: RouteStatus::Blocked,
+        evidence: "only meaningful once the consumer op runs on the NPU",
+    },
+];
+
+/// Ops whose NPU route has no clean silicon run yet.
+pub fn unproven_ops() -> Vec<&'static OffloadOp> {
+    INVENTORY
+        .iter()
+        .filter(|o| !matches!(o.status, RouteStatus::OnNpu))
+        .collect()
+}
+
+/// The error `compile-llm --npu-offload` returns while any op is unproven.
+pub fn npu_offload_refusal() -> Option<String> {
+    let pending = unproven_ops();
+    if pending.is_empty() {
+        return None;
+    }
+    let mut msg = String::from(
+        "--npu-offload refused: rule 5 forbids emitting an instruction layout without a clean \
+         silicon run, and these per-token ops have none yet:\n",
+    );
+    for o in pending {
+        let status = match o.status {
+            RouteStatus::TwinReady { window } => format!("twin of a clean stream, window {window}"),
+            RouteStatus::NeedsProbe { window } => format!("needs probe window {window}"),
+            RouteStatus::Blocked => "blocked".to_owned(),
+            RouteStatus::OnNpu => unreachable!(),
+        };
+        msg.push_str(&format!("  {:<13} {} ({})\n", o.op, status, o.evidence));
+    }
+    msg.push_str("Build without --npu-offload for the hybrid pack.");
+    Some(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_encoding_roundtrips_through_the_vm_decoder() {
+        for (intercept, slope) in [(0, 0), (-8192, -512), (8191, 511), (-1, 1), (1234, -77)] {
+            let mut table = [0u8; F3_TABLE_BYTES];
+            table[..3].copy_from_slice(&encode_entry(intercept, slope));
+            for t in [0, 1, 255, 511] {
+                assert_eq!(
+                    pwl_eval(&table, t),
+                    4 * i64::from(intercept) + round_shift5(i64::from(slope) * i64::from(t))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn negative_codes_use_the_upper_segments() {
+        let mut table = [0u8; F3_TABLE_BYTES];
+        table[64 * 3..64 * 3 + 3].copy_from_slice(&encode_entry(-100, 0));
+        table[127 * 3..127 * 3 + 3].copy_from_slice(&encode_entry(77, 0));
+        assert_eq!(pwl_eval(&table, -32768), -400);
+        assert_eq!(pwl_eval(&table, -1), 308);
+        assert_eq!(segment_base(64), -32768);
+        assert_eq!(segment_base(127), -512);
+    }
+
+    #[test]
+    fn fitted_tables_stay_within_a_few_codes_of_the_reference() {
+        for f in F3Function::ALL {
+            let t = F3Table::fit(f);
+            // PWL curvature bounds the error; these are the measured maxima
+            // with a margin, in output codes.
+            let bound = match f {
+                F3Function::Silu | F3Function::GeluTanh => 12.0,
+                F3Function::Exp => 140.0,
+                F3Function::Rsqrt | F3Function::Reciprocal => 300.0,
+                F3Function::Square => 8.0,
+            };
+            assert!(
+                t.max_fit_error_codes <= bound,
+                "{}: {}",
+                f.name(),
+                t.max_fit_error_codes
+            );
+        }
+    }
+
+    #[test]
+    fn record_has_identity_input_and_the_table_at_line_11() {
+        let t = F3Table::fit(F3Function::Silu);
+        let rec = t.record();
+        assert_eq!(rec.len(), 17 * 64);
+        assert!(rec[..7 * 64].iter().all(|&b| b == 0));
+        assert!(rec[7 * 64..8 * 64].iter().all(|&b| b == 1));
+        assert!(rec[8 * 64..11 * 64].iter().all(|&b| b == 0));
+        assert_eq!(&rec[11 * 64..11 * 64 + F3_TABLE_BYTES], &t.table);
+    }
+
+    #[test]
+    fn a16_planes_roundtrip() {
+        let codes: [i32; 64] = std::array::from_fn(|j| (j as i32 - 32) * 1021);
+        assert_eq!(a16_codes(&a16_planes(&codes)), codes);
+    }
+
+    #[test]
+    fn refusal_lists_every_host_op() {
+        let msg = npu_offload_refusal().unwrap();
+        for op in [
+            "embedding",
+            "rmsnorm",
+            "rope",
+            "attention_qk",
+            "softmax",
+            "residual_add",
+            "silu_mul",
+        ] {
+            assert!(msg.contains(op), "{op}");
+        }
+        assert!(msg.contains("rule 5"));
+        assert!(!msg.contains("projections"));
+    }
+}

@@ -5,6 +5,7 @@
 
 pub mod gemm;
 mod layout;
+pub mod offload;
 pub mod probes;
 pub mod probes_a16;
 pub mod probes_char;
