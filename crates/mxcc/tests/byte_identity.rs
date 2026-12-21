@@ -128,6 +128,84 @@ const GOLDEN: &[(&str, &str)] = &[
     ),
 ];
 
+// The same f60f173 builds on Apple silicon. Calibration uses expf and powf,
+// whose rounding depends on the platform. Projection-only hashes are shared.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const APPLE_PACKS: &[(&str, &str)] = &[
+    (
+        "pack/g8a16/w2",
+        "53862f2cd4e94dac6461828a023b8f2240aef9c132ec3d3f24da37b49895f59d",
+    ),
+    (
+        "pack/g8a16/w4",
+        "e5ea12ef20ec5dd1ae05b2594b3450363d7b3dd1a10a657a9fa3538f0269608b",
+    ),
+    (
+        "pack/g8a16/w8",
+        "7e239fccb60330fad36a90c16966d306914923fca863a0016bc023d7af8bc787",
+    ),
+    (
+        "pack/g8a16fm64/w2",
+        "165ef0ca0084fd95c0bd8cdc25b8c74227e36c8c34d7bc8145205e8b3f521a3b",
+    ),
+    (
+        "pack/g8a16fm64/w4",
+        "4feb27708a4c6c7fb76468fa162ef347bf51f05fb54fb89e0f585ef87aad9685",
+    ),
+    (
+        "pack/g8a16fm64/w8",
+        "2654856d0d9310244e5587ae3da5bc272657957bdf95931b651383556784c53a",
+    ),
+    (
+        "pack/g8a16m32/w2",
+        "131e7b96dfa4293e84435a4cb029c2e1dd8828b57f9c17c93b1ed6be28f37ccb",
+    ),
+    (
+        "pack/g8a16m32/w4",
+        "3a1c46df9ac64e00fb71f9e1e3076143d54c86c21dc5b6329c52fe12d1fbe9bf",
+    ),
+    (
+        "pack/g8a16m32/w8",
+        "d5572ffa781c6462e9b8a1ddcbb9215aa6b687c546ce216725030e306519aedd",
+    ),
+    (
+        "pack/g8a8/w2",
+        "086c57f540ffdc32dc7d786d099140dcbc59162af8c162b4d610a809b15d9804",
+    ),
+    (
+        "pack/g8a8/w4",
+        "cf183f210ec3e5ee27d3fab458224475383857331badc17cec74400dc08de833",
+    ),
+    (
+        "pack/g8a8/w8",
+        "9ccb0be0376926f234519615e210b7c7d9fccef747671f746d86279c037707c3",
+    ),
+    (
+        "pack/s4a16/w2",
+        "ab82b41ed4abe1dd14a2bbb9fef0b2e727bacc601fa6c7e287c0bb7d520ea4c3",
+    ),
+    (
+        "pack/s4a16/w4",
+        "c0380079f813394f25fe85dce3370bb2579555a0185c35b6aa3ba85a8284dce0",
+    ),
+    (
+        "pack/s4a16/w8",
+        "a33c094ff996ef9812ff31e066d9cb1bcdbcd6a60b56e2b3833b426353927e61",
+    ),
+    (
+        "pack/s4a8/w2",
+        "e13fbb88f8bb99f31a3a4f7ff74e3b9f1540f57535b48ae24e331d732ea32eb7",
+    ),
+    (
+        "pack/s4a8/w4",
+        "2d64231de28de26b5bdeb739dbd586946529f603e4c84b5a1cbfd1bebbdaa604",
+    ),
+    (
+        "pack/s4a8/w8",
+        "010b93ab9d9265c6da77e466764b671ccc9ec49b67852406fe4616d5c8fdff16",
+    ),
+];
+
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn printing() -> bool {
@@ -140,7 +218,14 @@ fn check(name: &str, bytes: &[u8]) {
         println!("    (\"{name}\", \"{hash}\"),");
         return;
     }
-    let want = GOLDEN
+    let golden = GOLDEN;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let golden = if name.starts_with("pack/") {
+        APPLE_PACKS
+    } else {
+        golden
+    };
+    let want = golden
         .iter()
         .find(|(n, _)| *n == name)
         .unwrap_or_else(|| panic!("no golden hash for {name}"))

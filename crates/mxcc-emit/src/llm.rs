@@ -7400,11 +7400,18 @@ mod tests {
     /// The default headroom keeps O16 packs byte-identical to `784be93`, before the option.
     #[test]
     fn o16_default_headroom_keeps_packs_byte_identical() {
+        // Both calibrated references come from 784be93. The platform expf used
+        // in SwiGLU can round differently before the output scales are set.
+        let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
         let golden = [
             (
                 "qwen3_a16o16_calibrated",
                 1_680_064,
-                "75ca1b06c6c7c73b34208c3a595020e0e2843d4701f24eaaafd946cf81604bd4",
+                if apple {
+                    "828dc720d3343e60fbbec8bb54e46e75761699656a67b5ee38f3bf9658947b17"
+                } else {
+                    "75ca1b06c6c7c73b34208c3a595020e0e2843d4701f24eaaafd946cf81604bd4"
+                },
             ),
             (
                 "qwen3_a16o16_uncalibrated",
@@ -7414,7 +7421,11 @@ mod tests {
             (
                 "qwen3_a16o16_calibrated_g8_m32",
                 1_716_928,
-                "281f807169d82afc7701edb9640e13afa17ddcce91eda52f0cd5c6692c2c25e9",
+                if apple {
+                    "d740750f40bc5c6380f55031ac95bd13690abf6df45125dec3c434c28bef5bbf"
+                } else {
+                    "281f807169d82afc7701edb9640e13afa17ddcce91eda52f0cd5c6692c2c25e9"
+                },
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",
