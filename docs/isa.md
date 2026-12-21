@@ -191,7 +191,7 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 
 - P2-09 depthwise Conv2D (`VEC fl=0x18`, 256/256 exact) uses 512 bytes of post-MAC parameters followed by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights. Inline PWL adds 128 bytes before the taps.
 - SFU headers start at H (`regs[0]`). Byte 48 gives the base shift. F3 uses H+11…H+16 for 128 packed 24-bit PWL entries. The P2-11 VEC `0x30` load covers four lines. Its general transfer function remains open.
-- Binary SFU offsets follow H, followed by bias and two little-endian gains. For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
+- Binary SFU offsets follow H, followed by bias and two little-endian gains. A one-plane bias is a signed byte; a two-plane bias is the unsigned low byte plus 256 times the signed high byte, so bytes (0xff, 2) give +767 (aries-offload E0 and E8 windows, 2026-12-21). For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
 
 ### `0xFF14` IMEM bootstrap, engine priming, and `Global4` / `Global8` gang-dispatch
 

@@ -175,9 +175,15 @@ pub(super) fn execute(
             v.scaled(j, &rec[1 + nx..bias], multiplier(gain + 2, j), product)
         });
         let shift = lane_shift(j);
-        let mut q = round_shift(if product { a * b } else { a + b }, shift) + signed(rec[bias][j]);
+        // A one-plane bias is a signed byte. A split bias reads its first line as the unsigned
+        // low byte and its second as the signed high byte (aries-offload E0 and E8 windows).
+        let offset = if no == 2 {
+            i64::from(rec[bias][j]) + 256 * signed(rec[bias + 1][j])
+        } else {
+            signed(rec[bias][j])
+        };
+        let mut q = round_shift(if product { a * b } else { a + b }, shift) + offset;
         if no == 2 {
-            q += 256 * signed(rec[bias + 1][j]);
             if unary {
                 q = pwl(rec[11..].as_flattened(), clamp16(q));
             }
@@ -694,5 +700,23 @@ mod tests {
         );
         s.write("test", X + 63, &[3]).unwrap();
         assert!(execute(&mut s, "test", 0xe8, BINARY, 0).unwrap());
+    }
+
+    #[test]
+    fn split_bias_reads_an_unsigned_low_byte_and_a_signed_high_byte() {
+        // Zero gains return the bias. With separate planes (r63 = 0x10001) lane 33's bytes
+        // (low 0xff, high 2) give +767 on the card, not +511; lane 34's (0x80, -1) give -128.
+        let mut s = LocalSram::default();
+        let mut t = [[0; 64]; 11];
+        t[0][48] = 8;
+        t[5][33] = 0xff;
+        t[6][33] = 2;
+        t[5][34] = 0x80;
+        t[6][34] = 0xff;
+        s.write("test", SRAM_LUT_BASE, t.as_flattened()).unwrap();
+        assert!(execute(&mut s, "test", 0xe0, E0, 0x0001_0001).unwrap());
+        let (hi, lo) = (get(&s, Y), get(&s, Y + 64));
+        let value = |j: usize| 256 * i32::from(hi[j] as i8) + i32::from(lo[j] as i8);
+        assert_eq!((value(33), value(34), value(0)), (767, -128, 0));
     }
 }
