@@ -25,36 +25,84 @@ on the card. It also reads, validates and diffs `.mxq` files, and includes a
 functional simulator of the NPU, so you can check compiled output against
 FP32 without a card.
 
-## Requirements
+## Quickstart (for agents)
 
-Rust 1.98 or newer and a C compiler (for the bundled zstd). `mxcc` builds and
-runs on Linux and macOS and never opens the card.
-
-## Install
+`mxcc` never opens the card, so the build and the smoke test need no driver,
+device or model download. Check the host:
 
 ```sh
-git clone https://github.com/XylolabsInc/aries-open-compiler.git
+uname -s              # Linux or Darwin
+rustc --version       # rustc 1.98.0 or newer (rust-version in Cargo.toml)
+command -v cc         # a path such as /usr/bin/cc (the bundled zstd is C)
+df -Pk . | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'   # disk-ok
+```
+
+Build release `v0.1.1` into a fresh prefix. The repository has no
+`Cargo.lock`, so Cargo picks the newest crates that support Rust 1.98.
+
+```sh
+git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
 cd aries-open-compiler
-./scripts/install.sh
-export PATH="$HOME/.local/bin:$PATH"
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/mxcc.XXXXXX")
+./scripts/install.sh --prefix "$prefix"   # prints Installed: <prefix>/bin/mxcc
+"$prefix/bin/mxcc" --version              # mxcc 0.1.1
 ```
 
-`install.sh` builds `mxcc` in release mode and copies it to `~/.local/bin`.
-`--prefix DIR` installs under `DIR` instead, and `--check` runs the workspace
-tests afterwards. `--prebuilt` downloads the Linux x86-64 binary from the
-latest GitHub release (v0.1.1) instead of building.
-
-## First run
+Smoke test, no device:
 
 ```sh
-./scripts/quickstart.sh linear
+MXCC="$prefix/bin/mxcc" ./scripts/quickstart.sh linear
 ```
 
-The script generates a one-layer ONNX model, compiles it to an INT8 `.mxq`,
-validates the file and compares four simulated samples with FP32. It prints
-`mxcc quickstart PASS (linear)` when the mean cosine similarity is at least
-0.99. Other test models: `conv`, `conv-bn-relu`, `mlp`, `transformer`,
-`residual`, `inverted`, `se`, `pyramid`.
+Expect exit 0 and `mxcc quickstart PASS (linear)` as the last line. The
+script compiles a generated one-layer ONNX model to INT8, runs `mxcc validate`
+and fails unless the simulated output matches FP32 at a mean cosine of 0.99
+or more. On Linux x86-64 the line before it ends in
+`(4 sample(s)): mean_cos=0.997147, min_cos=0.988770, rmse=0.096631, max_abs=0.951053, argmax_matches=4/4`.
+Workspace tests and Clippy are in [AGENTS.md](AGENTS.md).
+
+Running a bundle on the card needs the device, the
+[driver](https://github.com/XylolabsInc/aries-open-driver) and
+[aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime).
+Build `model.mxqpack` as in
+[Compile an ONNX model for the card](#compile-an-onnx-model-for-the-card),
+then:
+
+```sh
+# needs the device
+aries-rt pack-onnx model.mxqpack --inputs input.npy
+```
+
+Common failures:
+
+- `error: rustc 1.93.1 is not supported by the following packages:` (any rustc below 1.98) → `rustup update stable`.
+- `Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust with rustup, or on Linux x86-64 add `--prebuilt --version v0.1.1` to `install.sh`.
+- `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
+- `mxcc not found. Run ./scripts/install.sh first.` → set `MXCC="$prefix/bin/mxcc"` or put `$prefix/bin` on `PATH`.
+- `failed to unpack package` ... `File exists (os error 17)` → two builds share one `CARGO_HOME` on NFS; give each its own `CARGO_HOME`.
+
+Outputs:
+
+- `mxcc`: `$prefix/bin/mxcc` (`~/.local/bin/mxcc` without `--prefix`).
+- Build tree: `target/` in the checkout, or `$CARGO_TARGET_DIR`; about 0.9 GiB after the release build, with the binary at `release/mxcc`.
+- Crate sources: `$CARGO_HOME/registry` (default `~/.cargo`).
+- `quickstart.sh` works in a `mktemp -d` directory under `$TMPDIR` and deletes it on exit. Compiled files go where `-o` points.
+
+### Slow start (for humans)
+
+`mxcc` runs on your own machine and writes the files that aries-open-runtime
+loads onto the card. You need Rust 1.98 or newer and a C compiler.
+
+1. Clone the repository (`main`, or a release tag such as `v0.1.1`).
+2. `./scripts/install.sh` builds `mxcc` and copies it to `~/.local/bin`; add
+   that to `PATH`. `--prefix DIR` installs elsewhere, `--check` also runs the
+   tests, and `--prebuilt` downloads the Linux x86-64 release binary instead.
+3. `./scripts/quickstart.sh linear` compiles a generated test model and checks
+   it in the simulator. Other test models: `conv`, `conv-bn-relu`, `mlp`,
+   `transformer`, `residual`, `inverted`, `se`, `pyramid`.
+
+Then [compile your own ONNX model](#compile-an-onnx-model-for-the-card) or
+[an LLM](#compile-an-llm).
 
 ## Compile an ONNX model for the card
 
@@ -109,21 +157,6 @@ mxcc inspect-bundle pack.mxqpack --verify
 mxcc eval-llm-kl --model-dir ./Qwen3-1.7B --pack qwen3-1.7b-w8a16.mxqpack \
   --tokens-file heldout.txt
 ```
-
-## Quickstart for agents
-
-From the checkout, with Rust 1.98+ and a C compiler, build into a fresh prefix
-and run the smoke test. No card or download is needed.
-
-```sh
-prefix=$(mktemp -d "${TMPDIR:-/tmp}/aries-open-compiler.XXXXXX") &&
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$prefix/target}" ./scripts/install.sh --prefix "$prefix" &&
-MXCC="$prefix/bin/mxcc" ./scripts/quickstart.sh linear
-```
-
-Expect exit 0 and `mxcc quickstart PASS (linear)` as the last line. Stop on
-any other exit. Workspace tests and lint commands are in
-[AGENTS.md](AGENTS.md).
 
 ## Workspace
 
