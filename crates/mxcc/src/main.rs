@@ -434,6 +434,14 @@ enum Command {
         out: PathBuf,
     },
 
+    /// Generate the NPU-offload SFU 0xF3 tables as data-only twins of P2-14.
+    #[command(name = "probe-suite-offload-f3")]
+    ProbeSuiteOffloadF3 {
+        /// Empty directory for manifest_c.json, manifest_a.json and their files.
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
     /// Generate VM-qualified MLA100 timing and numerics characterization probes.
     ProbeSuiteChar {
         /// Directory for .mxq carriers, raw vectors, and char_manifest.json.
@@ -2493,6 +2501,7 @@ fn main() -> Result<()> {
         Command::ProbeSuiteW5b { out } => probe_suite_w5b::run(&out)?,
         Command::ProbeSuiteW5c { out } => probe_suite_w5b::run_w5c(&out)?,
         Command::ProbeSuiteW5d { out } => probe_suite_w5b::run_w5d(&out)?,
+        Command::ProbeSuiteOffloadF3 { out } => probe_suite_w5b::run_offload_f3(&out)?,
 
         Command::ProbeSuiteChar {
             out,

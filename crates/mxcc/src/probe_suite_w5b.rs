@@ -4,6 +4,7 @@
 //! Ordered W5b, W5c and W5d diagnostics. Each carrier starts from an in-tree
 //! W1 program. W5b/c use single edits. W5d reuses three fixed W5b2 streams.
 
+mod offload;
 mod w5c;
 mod w5d;
 
@@ -331,6 +332,10 @@ pub(crate) fn run_w5c(out: &Path) -> Result<()> {
 
 pub(crate) fn run_w5d(out: &Path) -> Result<()> {
     write(out, w5d::build()?)
+}
+
+pub(crate) fn run_offload_f3(out: &Path) -> Result<()> {
+    write(out, offload::build()?)
 }
 
 fn write(out: &Path, suite: Suite) -> Result<()> {
