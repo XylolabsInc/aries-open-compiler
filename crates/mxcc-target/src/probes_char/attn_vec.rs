@@ -13,7 +13,7 @@
 //! destination, so the readback shows which bytes the VEC word writes.
 
 use mxcc_isa::{
-    DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_SRAM_REGION, DEP_VEC, Instruction, SRAM_ACT_1A,
+    DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_SFU, DEP_SRAM_REGION, DEP_VEC, Instruction, SRAM_ACT_1A,
     SRAM_ACT_2A,
 };
 use serde_json::json;
@@ -33,6 +33,10 @@ pub enum OffloadVecOp {
     KtNewTile,
     /// `VEC fl=0x38`: reduce each 16-bit row across its first lanes.
     RowMax,
+    /// `SFU fl=0xE0` on `rows` 16-bit rows (planes `rows` lines apart).
+    E0Rows,
+    /// `SFU fl=0xE8` on `rows` 16-bit rows (planes `rows` lines apart).
+    E8Rows,
 }
 
 impl OffloadVecOp {
@@ -41,6 +45,8 @@ impl OffloadVecOp {
             Self::KtInsert => 0x10,
             Self::KtNewTile => 0x12,
             Self::RowMax => 0x38,
+            Self::E0Rows => crate::offload::SFU_E0,
+            Self::E8Rows => crate::offload::SFU_E8,
         }
     }
 
@@ -49,6 +55,8 @@ impl OffloadVecOp {
             Self::KtInsert => "v10",
             Self::KtNewTile => "v12",
             Self::RowMax => "v38",
+            Self::E0Rows => "e0r",
+            Self::E8Rows => "e8r",
         }
     }
 
@@ -70,7 +78,7 @@ impl OffloadVecOp {
                 (0, 17, TilePattern::Counter),
                 (0, 64, TilePattern::Counter),
             ],
-            Self::RowMax => &[],
+            Self::RowMax | Self::E0Rows | Self::E8Rows => &[],
         }
     }
 }
@@ -405,8 +413,197 @@ pub fn row_max_program(id: &str, rows: usize, lanes: usize, line2: u8) -> Carrie
     Ok(p.finish(id))
 }
 
+/// Multi-row SFU carriers: (rows, record). The first entry is the canary,
+/// one row, which is the geometry the 1 x 1 windows measure.
+pub const SFU_ROWS_VARIANTS: [(usize, &str); 6] = [
+    (1, "base"),
+    (2, "base"),
+    (7, "base"),
+    (7, "alt"),
+    (7, "nibbles"),
+    (16, "base"),
+];
+
+/// The record lanes for a multi-row SFU carrier: E0 `base` = x - y, `alt` =
+/// (x + y) / 2, `nibbles` = per-lane gains and shifts; E8 `base` = x * y / 2^15,
+/// `alt` = sign-flipped gains, `nibbles` = per-lane gains, shifts and bias.
+fn sfu_rows_lanes(op: OffloadVecOp, record: &str) -> [crate::offload::BinaryLane; 64] {
+    use crate::offload::BinaryLane;
+    let unit = |shift: u8| BinaryLane {
+        shift,
+        mx: 1,
+        my: 1,
+        bias: 0,
+    };
+    std::array::from_fn(|j| match (op, record) {
+        (OffloadVecOp::E0Rows, "base") => BinaryLane { my: -1, ..unit(0) },
+        (OffloadVecOp::E0Rows, "alt") => unit(1),
+        (OffloadVecOp::E0Rows, _) => BinaryLane {
+            shift: 4 + (j % 8) as u8,
+            mx: 1 + j as i16,
+            my: -(1 << (j % 8)),
+            bias: 0,
+        },
+        (_, "base") => unit(15),
+        (_, "alt") => BinaryLane {
+            mx: if j % 2 == 0 { -1 } else { 1 },
+            my: if j % 4 < 2 { 1 } else { -1 },
+            ..unit(15)
+        },
+        _ => BinaryLane {
+            shift: 15 + (j % 8) as u8,
+            mx: 1 << (j % 8),
+            my: 1 + (j / 8) as i16,
+            bias: (j as i32 - 32) * 7,
+        },
+    })
+}
+
+/// X and Y codes for a multi-row SFU carrier, row-major: X rows look like
+/// scores (ramps and pseudo-random values), Y rows like a broadcast row value
+/// (constant per row) so `x - y` is the softmax subtraction.
+pub fn sfu_rows_operands(rows: usize) -> (Vec<i32>, Vec<i32>) {
+    let mut state: u32 = 0x00e0_e800 ^ rows as u32;
+    let mut next = move || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 16) % 65_408) as i32 - 32_768
+    };
+    let mut x = Vec::with_capacity(rows * 64);
+    let mut y = Vec::with_capacity(rows * 64);
+    for h in 0..rows {
+        let row_max = 1_000 * (h as i32 + 1);
+        for d in 0..64 {
+            x.push(match h % 3 {
+                0 => (d as i32 - 32) * 500,
+                1 => next(),
+                _ => row_max - (d as i32) * 37,
+            });
+            y.push(if h % 3 == 1 { next() } else { row_max });
+        }
+    }
+    (x, y)
+}
+
+/// One multi-row SFU carrier: host input = X rows then Y rows (each split
+/// high plane rows, then low plane rows); Y is loaded into the destination,
+/// as the binary SFU ops alias Y and the destination; output = destination.
+pub fn sfu_rows_program(id: &str, op: OffloadVecOp, rows: usize, record: &str) -> Carrier {
+    if !matches!(op, OffloadVecOp::E0Rows | OffloadVecOp::E8Rows) || rows == 0 || rows > 16 {
+        return Err(format!("{id}: unsupported multi-row SFU carrier"));
+    }
+    let rec = crate::offload::binary_record(&sfu_rows_lanes(op, record))
+        .map_err(|e| format!("{id}: {e}"))?;
+    let len = rows * 128;
+    let (x, y) = sfu_rows_operands(rows);
+    let mut input = split_rows(&x);
+    input.extend(split_rows(&y));
+    let mut p = SingleProgram::new(input, len, len, true, Some(rec.as_flattened().to_vec()));
+    let src_ddr = p.input_addr;
+    let out_ddr = p.output_addr;
+    let (insts, patches) = (&mut p.insts, &mut p.patches);
+    insts.extend([
+        Instruction::movi(45, SRAM_ACT_2A),
+        Instruction::movi(29, SRAM_ACT_1A),
+        Instruction::movi(41, len as u32),
+        Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)),
+        Instruction::movi(37, u32::from(DEP_DMA_STORE)),
+        Instruction::movi(44, u32::from(DEP_SFU)),
+        Instruction::movi(12, 128),
+        Instruction::movi(13, rows as u32),
+        Instruction::movi(24, rows as u32),
+    ]);
+    patches.movi(src_ddr, insts.len());
+    insts.push(Instruction::movi(46, src_ddr as u32));
+    patches.movi(src_ddr, insts.len());
+    insts.push(Instruction::movi(43, (src_ddr + len as u64) as u32));
+    patches.movi(out_ddr, insts.len());
+    insts.push(Instruction::movi(47, out_ddr as u32));
+
+    // u0: X rows into ACT2A, then Y rows into ACT1A (the destination).
+    insts.extend([
+        Instruction::sram_region(0x9, 0, 35, 0, 45, 41),
+        Instruction::movi(54, SRAM_ACT_2A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(0, 0, DEP_DMA_ACT_LOAD, DEP_SRAM_REGION | DEP_DMA_ACT_LOAD),
+    ]);
+    patches.dma_load(src_ddr, insts.len());
+    insts.push(Instruction::dma_2d(0, 46, 12, 12, 13, 45, 12, 8, 0));
+    insts.extend([
+        Instruction::sram_region(0x9, 0, 35, 0, 29, 41),
+        Instruction::movi(54, SRAM_ACT_1A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_SFU | DEP_DMA_ACT_LOAD,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
+        ),
+    ]);
+    patches.dma_load(src_ddr, insts.len());
+    insts.push(Instruction::dma_2d(0, 43, 12, 12, 13, 29, 12, 8, 0));
+
+    // SFU: X region on channel 5, destination region on channel 7 for the SFU
+    // unit (the P2-16c channels), record at FF48 line 0, W = 1, H = rows,
+    // steps of one line, Y = destination with a step of one line.
+    insts.extend([
+        Instruction::sram_region(0x5, 0, 0, 0, 45, 41),
+        Instruction::sram_region(0x7, 0, 44, 0, 29, 41),
+        Instruction::movi(54, SRAM_ACT_2A),
+        Instruction::movi(55, SRAM_ACT_1A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(57, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::movi(63, ((rows as u32) << 16) | rows as u32),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_DMA_STORE | DEP_SFU,
+            DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_SFU,
+        ),
+        Instruction::sfu_exec_10([0, 1, 24, 45, 29, 1, 1, 29, 1, 0], op.flag()),
+    ]);
+
+    // u5: the destination rows back to DDR.
+    insts.extend([
+        Instruction::sram_region(0xe, 0, 37, 0, 29, 41),
+        Instruction::movi(54, SRAM_ACT_1A),
+        Instruction::movi(56, len as u32),
+        Instruction::movi(62, 0),
+        Instruction::dep_first(
+            0,
+            0,
+            DEP_DMA_STORE,
+            DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SFU,
+        ),
+    ]);
+    patches.dma_store(out_ddr, insts.len());
+    insts.push(Instruction::dma_2d(5, 29, 12, 12, 13, 47, 12, 0, 8));
+    Ok(p.finish(id))
+}
+
 /// Cases for one operation, canary first.
 pub(super) fn add_offload_vec_cases(op: OffloadVecOp, cases: &mut Vec<CharCase>) {
+    if matches!(op, OffloadVecOp::E0Rows | OffloadVecOp::E8Rows) {
+        for (rows, record) in SFU_ROWS_VARIANTS {
+            cases.push(
+                CharCase::new(
+                    CharFamily::N7,
+                    format!("{}_h{rows}_{record}", op.label()),
+                    CharMode::Single,
+                    &[1],
+                    json!({"operation": op.label(), "sfu_flag": format!("{:#04x}", op.flag()),
+                           "rows": rows, "record": record, "record_line": 0,
+                           "r63": format!("{:#x}", ((rows as u32) << 16) | rows as u32),
+                           "unproven_rule": "multi-row SFU geometry without a silicon capture; diagnostic readback only"}),
+                    move |id, _| sfu_rows_program(id, op, rows, record),
+                )
+                .without_output(),
+            );
+        }
+        return;
+    }
     if op == OffloadVecOp::RowMax {
         for (rows, lanes, line2) in ROW_MAX_VARIANTS {
             cases.push(

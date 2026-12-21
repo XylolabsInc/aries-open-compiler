@@ -418,30 +418,37 @@ mod tests {
     /// passes the static checks without expected outputs.
     #[test]
     fn offload_vec_suites_are_one_stream_with_one_new_vec_word() {
-        for op in [OffloadVecOp::KtInsert, OffloadVecOp::KtNewTile, OffloadVecOp::RowMax] {
+        for op in [
+            OffloadVecOp::KtInsert,
+            OffloadVecOp::KtNewTile,
+            OffloadVecOp::RowMax,
+            OffloadVecOp::E0Rows,
+            OffloadVecOp::E8Rows,
+        ] {
             let artifacts = characterize(generate_offload_vec_probe_suite(op)).unwrap();
-            let expected_len = if op == OffloadVecOp::RowMax {
-                mxcc_target::ROW_MAX_VARIANTS.len()
-            } else {
-                op.variants().len()
+            let expected_len = match op {
+                OffloadVecOp::RowMax => mxcc_target::ROW_MAX_VARIANTS.len(),
+                OffloadVecOp::E0Rows | OffloadVecOp::E8Rows => {
+                    mxcc_target::SFU_ROWS_VARIANTS.len()
+                }
+                _ => op.variants().len(),
             };
             assert_eq!(artifacts.len(), expected_len);
             let shape = movi_shape(&artifacts[0].mxq);
             for artifact in &artifacts {
                 assert_eq!(movi_shape(&artifact.mxq), shape, "{}", artifact.entry.id);
                 assert!(artifact.expected.is_none() && artifact.entry.diagnostic);
-                // The engine init primes VEC with flag 0x00; the carrier adds one word.
-                let vec_flags: Vec<u32> = shape
+                // The engine init primes VEC (flag 0x00) and SFU (flag 0x10);
+                // the carrier adds one VEC or SFU word with the operation's flag.
+                let sfu = matches!(op, OffloadVecOp::E0Rows | OffloadVecOp::E8Rows);
+                let (major, init) = if sfu { (0x18, 0x10) } else { (0x14, 0x00) };
+                let flags: Vec<u32> = shape
                     .iter()
-                    .filter(|(hi, _)| (hi >> 24) & 0xfc == 0x14)
+                    .filter(|(hi, _)| (hi >> 24) & 0xfc == major)
                     .map(|&(_, lo)| lo & 0xff)
+                    .filter(|&f| f != init)
                     .collect();
-                assert_eq!(
-                    vec_flags.iter().filter(|&&f| f != 0).copied().collect::<Vec<_>>(),
-                    vec![u32::from(op.flag())],
-                    "{}",
-                    artifact.entry.id
-                );
+                assert_eq!(flags, vec![u32::from(op.flag())], "{}", artifact.entry.id);
             }
             let ids: BTreeSet<_> = artifacts.iter().map(|a| &a.entry.id).collect();
             assert_eq!(ids.len(), artifacts.len());

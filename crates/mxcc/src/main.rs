@@ -484,7 +484,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm"])]
         offload_cmax: bool,
         /// Generate only the NPU-offload attention VEC characterization carriers for one
-        /// operation (`v10` Kᵀ insert, `v12` Kᵀ new tile, `v38` row max). They carry no expected outputs.
+        /// operation (`v10` Kᵀ insert, `v12` Kᵀ new tile, `v38` row max, `e0r`/`e8r` multi-row SFU). They carry no expected outputs.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm", "offload_cmax"])]
         offload_vec: Option<String>,
         /// Stop after at most this many qualified programs.
@@ -2569,7 +2569,9 @@ fn main() -> Result<()> {
                     "v10" => mxcc_target::OffloadVecOp::KtInsert,
                     "v12" => mxcc_target::OffloadVecOp::KtNewTile,
                     "v38" => mxcc_target::OffloadVecOp::RowMax,
-                    other => bail!("unsupported --offload-vec {other}; expected v10, v12 or v38"),
+                    "e0r" => mxcc_target::OffloadVecOp::E0Rows,
+                    "e8r" => mxcc_target::OffloadVecOp::E8Rows,
+                    other => bail!("unsupported --offload-vec {other}; expected v10, v12, v38, e0r or e8r"),
                 };
                 probe_suite_char::run_offload_vec(&out, op)?;
             } else {
