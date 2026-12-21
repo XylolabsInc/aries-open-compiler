@@ -334,7 +334,10 @@ pub(crate) fn run_w5d(out: &Path) -> Result<()> {
     write(out, w5d::build()?)
 }
 
-pub(crate) fn run_offload_f3(out: &Path, functions: &[mxcc_target::offload::F3Function]) -> Result<()> {
+pub(crate) fn run_offload_f3(
+    out: &Path,
+    functions: &[mxcc_target::offload::F3Function],
+) -> Result<()> {
     write(out, offload::build(functions)?)
 }
 

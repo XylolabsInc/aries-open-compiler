@@ -373,7 +373,14 @@ mod tests {
             .map(|w| {
                 let lo = u32::from_le_bytes(w[..4].try_into().unwrap());
                 let hi = u32::from_le_bytes(w[4..].try_into().unwrap());
-                (hi, if matches!(hi >> 24, 0x20 | 0x24) { 0 } else { lo })
+                (
+                    hi,
+                    if matches!(hi >> 24, 0x20 | 0x24) {
+                        0
+                    } else {
+                        lo
+                    },
+                )
             })
             .collect()
     }
@@ -383,13 +390,17 @@ mod tests {
     /// row-major 64-byte pixels.
     #[test]
     fn offload_cmax_suite_is_movi_twins_and_matches_a_max_reference() {
-        let (artifacts, caps) = qualify(generate_offload_cmax_probe_suite(), CHAR_MAX_PROGRAMS).unwrap();
+        let (artifacts, caps) =
+            qualify(generate_offload_cmax_probe_suite(), CHAR_MAX_PROGRAMS).unwrap();
         assert!(caps.is_empty());
         assert_eq!(artifacts.len(), mxcc_target::OFFLOAD_CMAX_GEOMETRIES.len());
         let n7 = generate_char_probe_suite(&[CharFamily::N7]);
         let carrier = n7
             .iter()
-            .find(|c| c.build(1).is_ok_and(|p| p.id == "N7_maxpool_negative_ties_n1"))
+            .find(|c| {
+                c.build(1)
+                    .is_ok_and(|p| p.id == "N7_maxpool_negative_ties_n1")
+            })
             .unwrap()
             .build(1)
             .unwrap();
@@ -409,7 +420,12 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(artifact.expected.as_deref(), Some(want.as_slice()), "{}", artifact.entry.id);
+            assert_eq!(
+                artifact.expected.as_deref(),
+                Some(want.as_slice()),
+                "{}",
+                artifact.entry.id
+            );
         }
     }
 
@@ -428,9 +444,7 @@ mod tests {
             let artifacts = characterize(generate_offload_vec_probe_suite(op)).unwrap();
             let expected_len = match op {
                 OffloadVecOp::RowMax => mxcc_target::ROW_MAX_VARIANTS.len(),
-                OffloadVecOp::E0Rows | OffloadVecOp::E8Rows => {
-                    mxcc_target::SFU_ROWS_VARIANTS.len()
-                }
+                OffloadVecOp::E0Rows | OffloadVecOp::E8Rows => mxcc_target::SFU_ROWS_VARIANTS.len(),
                 _ => op.variants().len(),
             };
             assert_eq!(artifacts.len(), expected_len);

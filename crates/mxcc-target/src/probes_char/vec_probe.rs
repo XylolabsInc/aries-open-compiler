@@ -262,8 +262,16 @@ pub(super) fn add_timing_cases(cases: &mut Vec<CharCase>) {
 /// Geometries (width, height) of the column-max probes: a positions-to-one
 /// chain of the vertical 3x1 stride-2 MaxPool at W=1 (odd heights cover every
 /// row), plus two wider tiles.
-pub const OFFLOAD_CMAX_GEOMETRIES: [(usize, usize); 8] =
-    [(1, 65), (1, 33), (1, 17), (1, 9), (1, 5), (1, 3), (8, 65), (32, 33)];
+pub const OFFLOAD_CMAX_GEOMETRIES: [(usize, usize); 8] = [
+    (1, 65),
+    (1, 33),
+    (1, 17),
+    (1, 9),
+    (1, 5),
+    (1, 3),
+    (8, 65),
+    (32, 33),
+];
 
 /// Signed 8-bit score planes for the column-max probes, laid out as rows of
 /// `w` 64-byte pixels. Background values come from an LCG in [-128, 96]. Each

@@ -2571,7 +2571,9 @@ fn main() -> Result<()> {
                     "v38" => mxcc_target::OffloadVecOp::RowMax,
                     "e0r" => mxcc_target::OffloadVecOp::E0Rows,
                     "e8r" => mxcc_target::OffloadVecOp::E8Rows,
-                    other => bail!("unsupported --offload-vec {other}; expected v10, v12, v38, e0r or e8r"),
+                    other => bail!(
+                        "unsupported --offload-vec {other}; expected v10, v12, v38, e0r or e8r"
+                    ),
                 };
                 probe_suite_char::run_offload_vec(&out, op)?;
             } else {

@@ -127,7 +127,10 @@ pub(super) fn build(functions: &[F3Function]) -> Result<Suite> {
     // The unchanged carrier first, byte-identical to W1 and W5b2.
     s.program(&bases, "14", Edit::Base)?;
     let mut expected = Vec::new();
-    for f in F3Function::ALL.into_iter().filter(|f| functions.contains(f)) {
+    for f in F3Function::ALL
+        .into_iter()
+        .filter(|f| functions.contains(f))
+    {
         let table = F3Table::fit(f);
         let bytes = twin(&base, &table)?;
         let mxq = MxqFile::parse(&bytes)?;
@@ -513,7 +516,11 @@ mod tests {
         for (name, bytes) in &sub.files {
             assert_eq!(full.files.get(name), Some(bytes), "{name}");
         }
-        assert!(sub.files.keys().all(|n| !n.contains("silu") && !n.contains("square")));
+        assert!(
+            sub.files
+                .keys()
+                .all(|n| !n.contains("silu") && !n.contains("square"))
+        );
         assert!(build(&[]).is_err());
         assert!(build(&[F3Function::Exp, F3Function::Exp]).is_err());
         Ok(())
