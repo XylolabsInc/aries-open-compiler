@@ -13,14 +13,15 @@ const FIT: &[u8] = include_bytes!("../src/timing/calibration/mla100_fw128_fit.js
 const ARCH: &[u8] = include_bytes!("../src/timing/calibration/mla100_fw128_arch.json");
 
 /// Median warm driver window in µs at 16 and 64 loop iterations, for the arch-mac programs whose
-/// two points both lie above the driver's 21 µs completion level. Each median covers 60 warm
-/// calls from two rounds.
+/// two points both lie above the driver's 21 µs completion level. Each median pools the 60 warm
+/// calls of the arch-mac run with the 60 of its byte-identical re-run in aries-arch-mac2, except
+/// the 64-row shapes, which were not re-run.
 const MAC_WARM_US: [(&str, f64, f64); 9] = [
     ("C3_arch_w8a8o16_m2_kt16", 35.0, 87.0),
     ("C3_arch_w4a8o16_m2_kt16", 28.0, 63.0),
-    ("C3_arch_w2a8o16_m2_kt16", 25.0, 51.0),
+    ("C3_arch_w2a8o16_m2_kt16", 25.0, 52.0),
     ("C3_arch_w8a8o16_m16_kt16", 36.0, 93.0),
-    ("C3_arch_w4a8o16_m16_kt16", 29.5, 69.0),
+    ("C3_arch_w4a8o16_m16_kt16", 30.0, 69.0),
     ("C3_arch_w2a8o16_m16_kt16", 29.0, 68.0),
     ("C3_arch_w8a8o16_m64_kt2", 26.0, 57.0),
     ("C3_arch_w4a8o16_m64_kt2", 26.0, 57.0),
@@ -69,9 +70,8 @@ const GAP_MAC_WARM_US: [(&str, f64, f64); 21] = [
     ("C3_archgap_w2a8o16_m4_kt16_r52z", 25.0, 54.0),
 ];
 
-/// The same for two K tiles per pass at 32 and 64 rows. On the card each extra tile still adds
-/// time there, while the replay overlaps the MAC passes with the output store of the previous
-/// iteration and so stays at the store-bound slope; the error is pinned.
+/// The same for two K tiles per pass at 32 and 64 rows, where the replay's loop sits close to
+/// the bound set by the output store of the previous iteration.
 const GAP_MAC_STORE_BOUND_US: [(&str, f64, f64); 4] = [
     ("C3_archgap_w8a8o16_m32_kt4_r52z", 25.0, 52.0),
     ("C3_archgap_w8a8o16_m64_kt4_r52z", 29.0, 67.0),
@@ -171,8 +171,7 @@ fn arch_calibration_matches_measured_mac_loop_slopes() {
             100.0 * error
         );
         // W2 at 16 rows runs as slowly as W4 on the card; the activation-side tile floor
-        // (`mac.L.floor*.A8`) carries that limit. W2 at 2 rows sits where the floor meets the
-        // weight cost and is the largest error (+7.7 %; +3.7 % against the 18:48 re-run).
+        // (`mac.L.floor*.A8`) carries that limit.
         worst = worst.max(error.abs());
     }
     assert!(worst < 0.08, "largest arch-mac slope error {worst}");
@@ -211,7 +210,7 @@ fn arch_calibration_matches_the_arch_gap_mac_loops() {
         );
         worst = worst.max(error.abs());
     }
-    assert!(worst < 0.09, "largest arch-gap slope error {worst}");
+    assert!(worst < 0.06, "largest arch-gap slope error {worst}");
     for (id, n16, n64) in GAP_MAC_STORE_BOUND_US {
         let measured = (n64 - n16) / 48.0;
         let error = (slope_us(case(&cases, id), &arch) - measured) / measured;
@@ -219,7 +218,7 @@ fn arch_calibration_matches_the_arch_gap_mac_loops() {
             "{id}: measured {measured:.4} us/iteration, arch {:+.1} %",
             100.0 * error
         );
-        assert!((-0.22..-0.10).contains(&error), "{id}: {error}");
+        assert!(error.abs() < 0.08, "{id}: {error}");
     }
 }
 
