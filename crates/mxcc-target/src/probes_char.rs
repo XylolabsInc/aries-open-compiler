@@ -47,14 +47,14 @@ pub enum ArchGap {
     /// One O8 shape (M = 64, 16 K tiles per pass) at W8/W4/W2.
     O8,
     /// Resident MAC loops at M = 4 and 8 with 2 and 8 K tiles per pass. Their four replay
-    /// geometries (`ARCH_GAP_NEW_GEOMETRIES`) ran clean on the card once (aries-arch-mac2n,
-    /// 2026-12-21) but are not in the rule 5b clean list yet, so the VM still refuses them.
+    /// geometries (`ARCH_GAP_NEW_GEOMETRIES`) entered the rule 5b clean list after these programs
+    /// ran clean on the card (aries-arch-mac2n, 2026-12-21).
     MacNew,
 }
 
-/// Replay geometries of `ArchGap::MacNew`, in canary order: M = 8 differs from a clean geometry
-/// in K only, M = 4 in K and in r53/r56 (512 with r52 = 0). Until the census adds them, the
-/// suite is a library generator only; `mxcc probe-suite-char` does not offer it.
+/// Replay geometries of `ArchGap::MacNew`, in canary order: M = 8 differed from an earlier clean
+/// geometry in K only, M = 4 in K and in r53/r56 (512 with r52 = 0). The suite is a library
+/// generator; `mxcc probe-suite-char` does not offer it.
 pub const ARCH_GAP_NEW_GEOMETRIES: [[u32; 8]; 4] = [
     [19, 8, 256, 0, 1024, 1024, 512, 512],
     [19, 8, 1024, 0, 1024, 1024, 512, 512],

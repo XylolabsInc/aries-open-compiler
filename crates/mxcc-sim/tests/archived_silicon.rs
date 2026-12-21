@@ -291,13 +291,15 @@ fn replay_w6w(root: &Path, jobs: &[Replay], threads: &rayon::ThreadPool) -> Resu
 }
 
 /// Architecture probe windows (2026-12-21, firmware 1.2.8, stock open driver): arch-mac and
-/// arch-dma, then the arch-gap DMA, MAC and O8 follow-ups. Every record was EXACT or NO_EXPECTED
-/// on the card. Each program is replayed on its own, like W3a2.
-const ARCH: [&str; 5] = ["amac", "adma", "dma2", "mac2", "o8k"];
+/// arch-dma, then the arch-gap DMA, MAC and O8 follow-ups and the MAC loops at 4 and 8 rows.
+/// Every record was EXACT or NO_EXPECTED on the card. Each program is replayed on its own, like
+/// W3a2.
+const ARCH: [&str; 6] = ["amac", "adma", "dma2", "mac2", "o8k", "mac2n"];
 
 /// Exact and unwritten records per architecture window, in `ARCH` order. The unwritten arch-dma
 /// records are the u1 weight-load baselines, which write no output.
-const ARCH_EXPECTED: [(usize, usize); 5] = [(189, 0), (162, 27), (126, 0), (216, 0), (36, 0)];
+const ARCH_EXPECTED: [(usize, usize); 6] =
+    [(189, 0), (162, 27), (126, 0), (216, 0), (36, 0), (135, 0)];
 
 fn replay_arch(
     root: &Path,

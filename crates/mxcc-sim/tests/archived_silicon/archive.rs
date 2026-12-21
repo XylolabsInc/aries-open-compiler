@@ -292,6 +292,16 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
         "o8k",
         &[run("_a", 16, 2), run("_c0", 1, 1), run("_c1", 3, 1)],
     ),
+    (
+        "mac2n",
+        &[
+            run("_a", 60, 2),
+            run("_c0", 3, 1),
+            run("_c1", 2, 1),
+            run("_c2", 2, 1),
+            run("_c3", 8, 1),
+        ],
+    ),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

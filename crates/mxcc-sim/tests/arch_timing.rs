@@ -43,9 +43,9 @@ const MAC_A16_WARM_US: [(&str, f64); 9] = [
 ];
 
 /// Median warm driver window in µs at 16 and 64 loop iterations for the arch-gap resident MAC loops
-/// (aries-arch-mac2 and -o8k, 60 warm calls per point) whose two points both lie above the driver's
-/// completion levels and whose replay is bound by the MAC passes.
-const GAP_MAC_WARM_US: [(&str, f64, f64); 15] = [
+/// (aries-arch-mac2, -o8k and -mac2n, 60 warm calls per point) whose two points both lie above the
+/// driver's completion levels and whose replay is bound by the MAC passes.
+const GAP_MAC_WARM_US: [(&str, f64, f64); 21] = [
     ("C3_archgap_w8a8o16_m32_kt24_r52z", 48.0, 131.0),
     ("C3_archgap_w4a8o16_m32_kt24_r52z", 41.5, 111.0),
     ("C3_archgap_w2a8o16_m32_kt24_r52z", 41.0, 111.0),
@@ -61,6 +61,12 @@ const GAP_MAC_WARM_US: [(&str, f64, f64); 15] = [
     ("C3_archgap_w8a8o8_m64_kt32_r52z", 65.0, 190.0),
     ("C3_archgap_w4a8o8_m64_kt32_r52z", 64.0, 188.0),
     ("C3_archgap_w2a8o8_m64_kt32_r52z", 63.0, 188.0),
+    ("C3_archgap_w8a8o16_m8_kt16_r52z", 35.0, 89.0),
+    ("C3_archgap_w4a8o16_m8_kt16_r52z", 29.0, 65.0),
+    ("C3_archgap_w2a8o16_m8_kt16_r52z", 27.0, 59.0),
+    ("C3_archgap_w8a8o16_m4_kt16_r52z", 35.0, 87.5),
+    ("C3_archgap_w4a8o16_m4_kt16_r52z", 28.0, 63.0),
+    ("C3_archgap_w2a8o16_m4_kt16_r52z", 25.0, 54.0),
 ];
 
 /// The same for two K tiles per pass at 32 and 64 rows. On the card each extra tile still adds
@@ -187,6 +193,9 @@ fn arch_calibration_matches_the_arch_gap_mac_loops() {
     let mut cases = mxcc_target::generate_arch_gap_probe_suite(mxcc_target::ArchGap::Mac);
     cases.extend(mxcc_target::generate_arch_gap_probe_suite(
         mxcc_target::ArchGap::O8,
+    ));
+    cases.extend(mxcc_target::generate_arch_gap_probe_suite(
+        mxcc_target::ArchGap::MacNew,
     ));
     let (fit, arch) = (calibration(FIT), calibration(ARCH));
     let mut worst: f64 = 0.0;
