@@ -42,8 +42,7 @@ export PATH="$HOME/.local/bin:$PATH"
 `install.sh` builds `mxcc` in release mode and copies it to `~/.local/bin`.
 `--prefix DIR` installs under `DIR` instead, and `--check` runs the workspace
 tests afterwards. `--prebuilt` downloads the Linux x86-64 binary from the
-latest GitHub release instead of building; that release (v0.1.0, 2026-12-18)
-is older than `main` and has no `compile-onnx-pack` command.
+latest GitHub release (v0.1.1) instead of building.
 
 ## First run
 
