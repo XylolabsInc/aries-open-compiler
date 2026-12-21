@@ -45,7 +45,7 @@ Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/G
 | `0x00B0_0000`, `0x00B2_0000` | `SRAM_WEIGHT_B0`, `SRAM_WEIGHT_B1` | Double-buffered Weight SRAM banks (`B0`/`B1` ping-pong, `128 KiB` stride) |
 | `0x0880_0000` | `SRAM_GLOBAL_IMEM_BASE` | Cluster Global Core instruction memory (host BAR4: Cluster 0 `0x1_0880_0000`, Cluster 1 `0x1_1880_0000`) |
 | `0x08C0_0000`, `0x0BC0_0000` | `SRAM_GLOBAL_SCRATCH`, `SRAM_BCAST_SCRATCH` | Cluster Global Core scratch and local-broadcast scratch used on warm gang-dispatch entry |
-| `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster-shared L2 SRAM, a 16 MiB address window per cluster. Mobilint gives 16 MiB of shared on-chip memory per cluster; that this window is that memory is our inference. The open driver refuses host DMA into it; BAR4 mappings still reach it |
+| `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster-shared L2 SRAM, a 16 MiB address window per cluster. Mobilint gives 16 MiB of shared on-chip memory per cluster; that this window is that memory is our inference. The open driver refuses host DMA into it; BAR4 mappings still reach it. A `Global4` controller DMA read at offset 0 never completed on the card (500 ms timeout), so `mxcc-sim` refuses every access to this window |
 
 ## Hardware scoreboard (`0x00`, `0x02`, `0x04`, `0x05`, `0x06`)
 

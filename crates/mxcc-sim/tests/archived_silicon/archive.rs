@@ -246,6 +246,15 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
     ("w5b2", &[run("_c", 114, 1), run("_a", 4521, 1)]),
     ("w5c", &[run("_c", 53, 1), run("_a", 2525, 1)]),
     ("w5d", &[run("_c", 134, 1), run("_a", 786, 1)]),
+    (
+        "w6w",
+        &[
+            run("_c1", 16, 1),
+            run("_a1", 1024, 1),
+            run("_c2", 6, 1),
+            run("_a2", 384, 1),
+        ],
+    ),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

@@ -245,7 +245,22 @@ impl LocalSram {
     }
 }
 
-/// Modeled cluster-level SRAM for one ARIES cluster Global Core (Global IMEM, Scratch, L2, Bcast).
+/// Refuse any access that touches the cluster L2 window. The card timed out on the first one it
+/// was given (a Global4 controller read of L2 offset 0), so nothing about L2 is known to work.
+fn refuse_l2(core_name: &str, addr: u32, len: usize) -> Result<(), SimError> {
+    let end = u64::from(addr) + len as u64;
+    if len > 0 && u64::from(addr) < u64::from(CLUSTER_L2_END) && end > u64::from(CLUSTER_L2_START) {
+        return Err(SimError::ClusterL2Unresponsive {
+            core: core_name.to_string(),
+            addr,
+            len,
+        });
+    }
+    Ok(())
+}
+
+/// Modeled cluster-level SRAM for one ARIES cluster Global Core (Global IMEM, Scratch, Bcast). The
+/// cluster L2 window keeps its address range but every access to it fails (see [`refuse_l2`]).
 #[derive(Debug, Clone, Default)]
 pub struct ClusterSram {
     store: PagedSram,
@@ -254,6 +269,7 @@ pub struct ClusterSram {
 
 impl ClusterSram {
     pub fn write(&mut self, core_name: &str, addr: u32, src: &[u8]) -> Result<(), SimError> {
+        refuse_l2(core_name, addr, src.len())?;
         if !in_any_window(addr, src.len(), &CLUSTER_WINDOWS) {
             return Err(SimError::InvalidSramAddress {
                 core: core_name.to_string(),
@@ -269,6 +285,7 @@ impl ClusterSram {
     }
 
     pub fn read(&self, core_name: &str, addr: u32, dst: &mut [u8]) -> Result<(), SimError> {
+        refuse_l2(core_name, addr, dst.len())?;
         if !in_any_window(addr, dst.len(), &CLUSTER_WINDOWS) {
             return Err(SimError::InvalidSramAddress {
                 core: core_name.to_string(),

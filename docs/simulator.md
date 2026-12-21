@@ -11,7 +11,7 @@
 | --- | --- |
 | `crates/mxcc-sim/src/numerics.rs` | Wide `i64` MAC accumulation, `i24` bias addition, Q0.16 multiplier and paired-shift requantization, `W8`/`W4` (`[-8, 7]` wire format)/`W2` `0xFF4C` tile unpacking, 512 B / 640 B `0xFF44` parameter decoding, and inline 4x16 PWL activation LUT evaluation (`fl=0x03`, round-half-up) |
 | `crates/mxcc-sim/src/ddr.rs` | Sparse 4 KiB-paged multi-bank DDR model (`4` banks / `16 GiB` default, configurable up to `8` banks / `32 GiB` in the 36-bit physical space `0x8_0000_0000..0xF_FFFF_FFFF`), bank read/write counters, and MXQv7 `@RLC` (`kind=1/2/5/6`) / MXQv8 `@INB` relocation patching |
-| `crates/mxcc-sim/src/sram.rs` | Per-core local SRAM (`Act 0A..2B`, `Dummy`, `IMEM`, `Param` 64 KiB, `LUT`, `Weight B0/B1`) and cluster global SRAM (`Global IMEM`, `Scratch`, `Cluster L2`, `Broadcast`, and per-core IMEM write apertures) |
+| `crates/mxcc-sim/src/sram.rs` | Per-core local SRAM (`Act 0A..2B`, `Dummy`, `IMEM`, `Param` 64 KiB, `LUT`, `Weight B0/B1`) and cluster global SRAM (`Global IMEM`, `Scratch`, `Broadcast`, and per-core IMEM write apertures; accesses to the `Cluster L2` window fail) |
 | `crates/mxcc-sim/src/dma.rs` | Strict 64-bit DMA decoder and transfer engine for 1D/2D strided DDR <-> SRAM copies (including 4 KiB Single Param SRAM page loads), local-core IMEM loads, `DMA_SYNC`, local/global completion doorbells, and cluster kickoff MMIO |
 | `crates/mxcc-sim/src/vm.rs` | `AriesVm` 64-bit instruction-stream executor supporting cold `0xFF14` boot, warm `0xFF40` re-entry, `Single` / `Global4` / `Global8` cooperative scheduling, `0x70` intra-cluster and `0x0410` inter-cluster barriers, and deadlock detection |
 | `crates/mxcc-sim/src/latency.rs` | Approximate calibrated latency estimator (`approximate = true`) and Chrome Trace / Perfetto JSON exporter (`--trace`) |
@@ -28,6 +28,7 @@
 - `SimError::MalformedDescriptor { core, pc, message }`
 - `SimError::HostReferenceOnly` (raised when `--engine vm` or `AriesVm::load_mxq` receives a `programStatus=host-reference-only` container)
 - `SimError::DdrOutOfBounds`, `SimError::InvalidSramAddress`, `SimError::InvalidPc`, `SimError::ZeroPadExecuted`, `SimError::Deadlock`, `SimError::StepLimitExceeded`
+- `SimError::ClusterL2Unresponsive` for any access to the cluster L2 window (`0x0900_0000..0x0A00_0000`). The card was given one such access, a 4 KiB `Global4` controller copy from L2 offset 0 to the broadcast scratch, and the dispatch timed out after 500 ms. The same copy from the global scratch had just run clean, and only the source immediate differed. No L2 read or write has completed on the card, so the VM does not model the window as memory.
 
 ## Silicon rules and archived replay
 
@@ -45,7 +46,7 @@ The historical A16 numerical fixtures include 28 carriers without a clean rule 5
 
 #### Archived replay gate
 
-Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus. To keep the corpus and pack readers out of some directories, set `MLA100_EXCLUDED_DIRS` to a comma-separated list of directory names. Directories with those names below a capture's stage or run directory, or below a directory the census scans, are refused or skipped. Directories above that root and file names never match, and pack files named in `MLA100_RULE5_PACKS` are read as given. It is empty by default.
+Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c, W5d and W6W captures under `$MLA100_CORPUS_DIR/mla100-corpus-<suite>/`. Each needs `stage-<suite>/` with the manifests and probe files, alongside `mla100-corpus-<suite>-work/run*/` with `results.jsonl` and the `outputs/` dumps. If W4c is in a separate corpus, set `MLA100_W4C_CORPUS_DIR` to its parent corpus. To keep the corpus and pack readers out of some directories, set `MLA100_EXCLUDED_DIRS` to a comma-separated list of directory names. Directories with those names below a capture's stage or run directory, or below a directory the census scans, are refused or skipped. Directories above that root and file names never match, and pack files named in `MLA100_RULE5_PACKS` are read as given. It is empty by default.
 
 ```sh
 (
@@ -55,7 +56,7 @@ Place the unpacked W1, W3a, W3a2, W3b2, W4, W4b, W4c, W5, W5b, W5b2, W5c and W5d
 )
 ```
 
-The gate requires every designated run and checks each recorded ID, round, mode, call list and dump. Only the two recorded cold faults are permitted. It compares 16,263 defined records including the 35 fitted initial-state observations, plus 29 W4c records reported separately. A named check requires the 25 W4 and 13 W4b records whose FF44 tiles exceed the compiler's post-MAC limits (raw bases 70, 78, 126 and 127, lane shifts 49 to 71 before the 6-bit wrap) to replay bit-exact. W1 P2 and the W5-family captures replay in order. W3 power soaks use cold calls. W5b stops after 39 completed canaries and the recorded fault. W5b2 replays 114 canaries and 4,521 measurements. W5c replays 53 canaries and 2,525 measurements. Its five shifted-preload carriers are unverified diagnostics, accounting for five canary and 13 measurement entries outside the capture. W5d adds 134 canaries and 262 ordered triples of seed, pipeline and readback, with 31 calls per entry. All 262 pipeline results match the measured outputs. See [W5 format](char-suite/w5-format.md) for state handling and the distinction between byte and hash comparisons.
+The gate requires every designated run and checks each recorded ID, round, mode, call list and dump. Only the two recorded cold faults are permitted. It compares 16,263 defined records including the 35 fitted initial-state observations, plus 29 W4c records reported separately. A named check requires the 25 W4 and 13 W4b records whose FF44 tiles exceed the compiler's post-MAC limits (raw bases 70, 78, 126 and 127, lane shifts 49 to 71 before the 6-bit wrap) to replay bit-exact. W1 P2 and the W5-family captures replay in order. W3 power soaks use cold calls. W5b stops after 39 completed canaries and the recorded fault. W5b2 replays 114 canaries and 4,521 measurements. W5c replays 53 canaries and 2,525 measurements. Its five shifted-preload carriers are unverified diagnostics, accounting for five canary and 13 measurement entries outside the capture. W5d adds 134 canaries and 262 ordered triples of seed, pipeline and readback, with 31 calls per entry. All 262 pipeline results match the measured outputs. W6W, reported separately, runs 18 resident-weight probes and four controls once as canaries and then on 64 inputs each, 1,430 entries of 31 calls. A probe's entry on input 0 follows a different program, and its cold call can read weights that program left behind, so the gate skips those 36 cold calls and requires every other call, including all 42,900 warm calls, to match. See [W5 format](char-suite/w5-format.md) for state handling and the distinction between byte and hash comparisons.
 
 #### Rule 5 pack gate
 
@@ -98,7 +99,7 @@ Silicon parity comparisons below are against recorded MLA100 (`fw 1.2.8`) hardwa
 | --- | --- | --- | --- |
 | `DYN_DEP_00` / `DYN_DEP_02` | `0x00`, `0x02` | Supported (dynamic scoreboard decode) | `max_err = 0` (`p2_06`, 128/128 exact) |
 | `DEP_FIRST` / `DEP_MID` / `DEP_LAST` / `SRAM_08` | `0x04`, `0x05`, `0x06`, `0x08` | Supported (including `9, a, d, e` region ordering) | `max_err = 0` (all probes) |
-| `DMA_2D` / `DMA_SYNC` / doorbells | `0x0C` | Supported (DDR, local SRAM, 4 KiB Param pages, L2, bcast, IMEM load, cluster kickoff) | `max_err = 0` (`01a..01d`, `p2_18`, `p2_19`) |
+| `DMA_2D` / `DMA_SYNC` / doorbells | `0x0C` | Supported (DDR, local SRAM, 4 KiB Param pages, bcast, IMEM load, cluster kickoff); cluster L2 refused | `max_err = 0` (`01a..01d`, `p2_18`, `p2_19`) |
 | `MAC_EXEC` Linear / GEMM `W8xA8` | `0x10..0x13`, `regs[6] bits[15:14]=00` | Supported (`i64` accum, `i24` bias, Q0.16 + shift) | `max_err = 0` (`02a..03`, `05`, `08`, 7/7 Layer-0 W8) |
 | `MAC_EXEC` Linear / GEMM `W4xA8` | `0x10..0x13`, `regs[6] bits[15:14]=01` (`0x4000`) | Supported (`OC_pair_B32` `(2c, 2c+1)`, `[-8, 7]` wire format) | `max_err = 0` (`04`, `06`, `07`, `09..11`, 7/7 Layer-0 W4, `p2_19`) |
 | `MAC_EXEC` Linear / GEMM `W2xA8` | `0x10..0x13`, `regs[6] bits[15:14]=10` (`0x8000`) | Supported (`{-2,-1,0,+1}` LSB->MSB, `<< 12` byte offset) | `max_err = 0` (`p2_03b`, `p2_03f`, `p2_03g`, 128/128 exact) |
@@ -213,6 +214,30 @@ Lowering the cap would also hurt `M = 128` prefill. The median error is 1.7 % at
 These findings carry post-hoc choices. Changing only the cap was considered after a fit that also moved the activation and weight DMA latencies was seen to break the C-series slope scores, the list of candidate parameters was informed by all three LLM packs, and the W1 rule was set after 51 B/cycle was seen to overshoot `g2_18b`. Taking the cap from W1 rather than from the LLM traces reduces that dependence but does not remove it.
 
 `mxcc sim-fit --corpus DIR --split SPLIT.json` refuses an archive whose manifests differ from the frozen split. The calibration in the repository was fitted on `mla100_fw128_split.json`. An archive that also holds the W3c4 loop-count ladders needs `mla100_fw128_split_w3c4.json`, which adds their two manifest digests and leaves every shape's fold unchanged. W3c4 records join their shapes' folds. Every W3c4 program except the C5 8 × 8 copy has a training shape; that one is a validation shape and has no prediction yet, so the validation C-series slope score stays at 9.69 % median and 37.26 % p90. Like W3c and W3c3, W3c4 is scored per window and kept out of the pooled train and validation rows. Its training records still enter the host submit residual, which moves the `Single` residual from 3.39 to 3.47 µs and the validation submit/wait p90 from 68.51 to 69.05 % warm and from 53.39 to 53.89 % cold.
+
+### Arch-probe MAC terms (opt-in)
+
+`crates/mxcc-sim/src/timing/calibration/mla100_fw128_arch.json` is `mla100_fw128_fit.json` with 19 MAC and MAC output terms refitted to the arch-mac programs (`mxcc probe-suite-char --arch-mac`). Only those terms and `fit_rev` differ, so pass the file's own `platform` to `--cycle-platform`. `mla100_fw128_fit.json` stays the default.
+
+The card ran the 21 arch-mac programs (seven C3 shapes at W8, W4 and W2) at 1, 4, 16 and 64 iterations under firmware 1.2.8 and the stock open driver, 30 warm calls per program and round, with every output exact. The warm driver windows show three things:
+
+- Each K tile after the first in a MAC pass costs its weight bytes at 64 B/cycle plus about 11 cycles, so about 75 cycles at W8, 43 at W4 and 27 at W2. A pass with one K tile costs the same at every width.
+- With 16 A8 rows, W2 runs as slowly as W4 (0.81 against 0.82 µs per iteration). The affine MAC cost cannot express that limit, so this shape is left out of the fit and keeps a −26 % slope error.
+- A program that runs past the second completion level (about 21 µs) finishes 13.06 µs (12.17 to 13.96) after its replayed HALT, not at the next level of the 10.4 µs lattice in `completion.*`. That lattice was fitted under an earlier open driver, and the default calibration keeps it.
+
+| Term | Value | 95 % interval |
+| --- | ---: | --- |
+| `mac.L.kt.W*.A*.O16` | weight bytes per tile / 64 + 10.82 cycles | 8.18 to 13.46 for the constant |
+| Pass with one K tile (`mac.L.m0` + `mac.L.kt`) | 155.92 cycles | 139.36 to 172.48 |
+| `mac.L.row.W*.A16.O16` | 2.21 cycles/row | 1.00 to 3.41 |
+| `out.L.out_row.O16` | 3.96 cycles/row | 3.60 to 4.33 |
+| `mac.L.row.W*.A8.O16` | 0, held | none |
+
+The fit replays each program in the exploratory hazard mode and minimizes the squared relative error of eight A8 per-iteration slopes, the same shapes' 16-iteration windows at half weight, and the nine A16 64-iteration windows, whose shorter runs end on the lattice. Its five free values are the four in the table and the completion offset. The intervals come from the Gauss-Newton covariance. O8 terms keep their default values, since the only O8 shape has one K tile per pass. `cargo test -p mxcc-sim --test arch_timing` replays the programs from the generator: the eight A8 slope errors go from −60 to +78 % with the default calibration to −5.0 to +2.9 % with this file, and the A16 windows land within −6.6 to +2.3 %.
+
+On the held-out LLM table above the file moves each median by at most 0.1 points and each p90 by at most 1.0 point (Gemma-4-E2B-it decode, 64.0 to 65.0 %), because those dispatches wait on DDR. That is not the improvement on held-out decode and `M = 64` required to replace the default, and the C-series validation score has not been rerun with it.
+
+The arch-dma programs ran in the same session. Where a u0 load lands relative to the u5 store of the same iteration (another bank, the paired half of the store's bank, or the store's own slot) moved the 64-iteration window by at most 1 µs at 64 to 2,048 B lines. The replay shows no difference either, and `arch_timing` checks it. The replay misses one effect: from 256 B to 1 KiB lines the load and store loop grows from 28 to 40.5 µs at 64 iterations, while a load alone grows by 1.75 µs and a store alone by 2 µs, so lines of 1 KiB and more no longer overlap. The replay overlaps them at every size and is unchanged, since no line size between 256 B and 1 KiB was measured.
 
 ### Opt-in LLM pack dispatch estimate
 

@@ -220,6 +220,76 @@ fn replay_independent(
     })
 }
 
+struct W6wComparison {
+    diff: Option<String>,
+    cold_skipped: bool,
+    cold_differs: bool,
+}
+
+// W6W probes read resident MAC weights. A probe's entry on input 0 runs right
+// after a different program, and its cold call can return weights left by
+// that program, which a fresh VM does not hold. Only that cold call is
+// skipped. Every other call must match its recorded output.
+fn compare_w6w(job: &Replay) -> Result<W6wComparison> {
+    let e = &job.entry;
+    let cold_skipped = e.params["role"] == "probe" && e.params["lane"] == 0;
+    let mut vm = AriesVm::new(VmConfig {
+        mode: mode(e),
+        ..VmConfig::default()
+    })?;
+    let input: Vec<_> = job.input()?.into_iter().map(|b| b as i8).collect();
+    let mut prog = vm.load_mxq(&job.mxq()?).map_err(|err| job.error(err))?;
+    let dumps = job.dumps()?;
+    let mut diff = None;
+    let mut cold_differs = false;
+    for (i, &id) in job.record.calls.out_ids.iter().enumerate() {
+        let run = execute(&mut vm, &mut prog, &input, job, i)?;
+        if vm.ddr.bank_stats().iter().all(|b| b.write_bytes == 0) {
+            return Err(job.error("expected a written output"));
+        }
+        let data = output(&run, job)?;
+        let card = dumps
+            .get(id)
+            .ok_or_else(|| job.error(format!("missing output {id}")))?;
+        if i == 0 && cold_skipped {
+            cold_differs = data != card;
+        } else if data != card && diff.is_none() {
+            diff = Some(format!("call {i} {}", summary(e, data, card)));
+        }
+    }
+    Ok(W6wComparison {
+        diff,
+        cold_skipped,
+        cold_differs,
+    })
+}
+
+fn replay_w6w(root: &Path, jobs: &[Replay], threads: &rayon::ThreadPool) -> Result<()> {
+    let results: Vec<_> = threads.install(|| jobs.par_iter().map(compare_w6w).collect());
+    let (mut exact, mut skipped, mut stale, mut warm) = (0, 0, 0, 0);
+    for (job, result) in jobs.iter().zip(results) {
+        let c = result?;
+        warm += job.record.calls.out_ids.len().saturating_sub(1);
+        skipped += usize::from(c.cold_skipped);
+        stale += usize::from(c.cold_differs);
+        if let Some(detail) = c.diff {
+            let path = job.dump.strip_prefix(root).unwrap_or(&job.dump);
+            println!("DIFF {} {detail}", path.display());
+        } else {
+            exact += 1;
+        }
+    }
+    let diff = jobs.len() - exact;
+    println!(
+        "W6W TOTAL {} EXACT={exact} DIFF={diff} skipped_cold={skipped} stale_cold={stale} warm_calls={warm}",
+        jobs.len()
+    );
+    if (jobs.len(), exact, skipped, stale, warm) != (1430, 1430, 36, 34, 42_900) {
+        return Err("W6W: expected 1430 exact records, 36 skipped cold calls with 34 stale, and 42,900 warm calls".into());
+    }
+    Ok(())
+}
+
 /// Raw FF44 base bytes above 63 and post-MAC lane shifts above 48 in a
 /// record's parameter tiles. The compiler refuses both in O8 and O16 tiles,
 /// and the cached evaluator refuses O16 tiles outside them. The VM must
@@ -348,6 +418,7 @@ fn archived_silicon() -> Result<()> {
     let w5b2 = collect(&root, &["w5b2"])?;
     let w5c = collect(&root, &["w5c"])?;
     let w5d = collect(&root, &["w5d"])?;
+    let w6w = collect(&root, &["w6w"])?;
 
     let mut repeatability = BTreeMap::<(String, String), Repeatability>::new();
     for job in &w5 {
@@ -391,6 +462,8 @@ fn archived_silicon() -> Result<()> {
         defined_exact += exact;
         defined_diff += diff;
     }
+    // W6W is reported separately, outside the published totals.
+    replay_w6w(&root, &w6w, &threads)?;
     let (exact, diff, fitted) = ordered::run(
         &w1,
         &w5,
