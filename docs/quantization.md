@@ -85,6 +85,15 @@ The importance moves into the basis the quantizer sees. With `--hadamard`, every
 
 Without `--imatrix`, calibrated GPTQ builds add the same prior with `d` set to the calibration's own unrotated mean square input, at strength `--imatrix-lambda` (default `1`), and leave the clip search as it is. The prior regularizes a Hessian estimated from a few thousand calibration tokens with the rotated image of its own unrotated diagonal. Since this became the default, GPTQ builds and `--bits-search-budget` maps differ from those of earlier compilers; `--imatrix-lambda 0` leaves the prior out and gives the codes and pack bytes of builds without it. Builds without calibration tokens, Gemma 4 builds and Raon-1-nano builds go without the prior. `--imatrix-lambda` without `--imatrix` needs `--weights gptq`, and packs record the strength in `xylo_quant.gptq_prior`. Adding `--imatrix FILE` blends the imatrix into `d` as above; `--imatrix-weight` needs `--imatrix`.
 
+Measured on real Qwen3-1.7B Global8 packs (GPTQ, `--hadamard`, A16/O16, `--o16-out-headroom 4`), scored by CpuSim against the FP32 logits of the unquantized model, with a paired bootstrap over token positions for the 95 % interval:
+
+| Build | Eval | KL, `--imatrix-lambda 0` | KL, default (strength 1) | Change (95 % interval) |
+| --- | --- | ---: | ---: | ---: |
+| W8A16, 1,024 calibration tokens | 256 WikiText-2 + 256 chat tokens | 0.00140 | 0.00108 | -23 % (-38 % to -4 %) |
+| W6 on every projection, W8 `lm_head`, 8,192 calibration tokens | 1,024 WikiText-2 tokens | 0.00668 | 0.00536 | -20 % (-28 % to -11 %) |
+
+Packs that were built and published before this default keep their bytes: the default only applies when a pack is compiled again. Rebuilding a published recipe with `--imatrix-lambda 0` reproduces its pack byte for byte (the Qwen3-1.7B W8A16 pin test does this). A rebuild with the default prior has the same programs and new weights, so it needs a fresh accuracy and parity check before it replaces a published pack.
+
 `--imatrix-out FILE` writes the calibration statistics of a build, with any `--weights`, as a GGUF imatrix: `in_sum2` and `counts` of the unrotated inputs under the names above, `imatrix.datasets` set to the calibration file name, `imatrix.chunk_size` to `--calib-seq-len` and `imatrix.chunk_count` to the chunks used. The file follows llama.cpp's layout (GGUF v3, tensor data aligned to 32 bytes at the offsets llama.cpp's GGUF reader checks); `llama-imatrix --in-file FILE --show-statistics` reads it, and the tests read it back with the compiler's reader. Packs record the imatrix in `xylo_quant.imatrix` ([FORMAT_EXT.md](../FORMAT_EXT.md#importance-matrix-and-width-map-imatrix-bits_map)). GPTQ builds with `--imatrix-lambda 0` and without `--imatrix`, and builds with other `--weights` without `--imatrix`, keep the bytes of builds without these options.
 
 ## Mixed-precision search (`--bits-search-budget`)
