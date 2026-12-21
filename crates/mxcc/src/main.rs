@@ -15,15 +15,15 @@ use clap::{Parser, Subcommand};
 use mxcc_calib::{TensorF32, generate_synthetic_calib, read_npy_f32, write_npy_f32};
 use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
-    BitsSearchOptions, BitsSearchReport, CompileGemma4MmOptions, CompileLlmOptions,
-    CompileOnnxPackOptions, ExternalSensitivity, Gemma4AudioConfig, Gemma4SafetensorsDir,
-    Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, ImatrixOptions, LlamaCalibData,
-    LlamaConfig, LlamaWeightSource, O16Headroom, Raon1NanoSafetensorsDir, Raon1NanoWeightSource,
-    SafetensorsDir, SyntheticLlamaModel, bits_map_meta, calib_to_imatrix,
-    calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot,
-    calibrate_raon_fp32_chunks_rot, check_accuracy_multi, compile_file_multi,
-    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
-    compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
+    BitsSearchOptions, BitsSearchReport, CompileGemma4MmOptions, CompileLinearsOptions,
+    CompileLlmOptions, CompileOnnxPackOptions, ExternalSensitivity, Gemma4AudioConfig,
+    Gemma4SafetensorsDir, Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource,
+    ImatrixOptions, LlamaCalibData, LlamaConfig, LlamaWeightSource, O16Headroom,
+    Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SafetensorsDir, SyntheticLlamaModel,
+    bits_map_meta, calib_to_imatrix, calibrate_gemma4_fp32_chunks_rot,
+    calibrate_llama_smooth_fp32_chunks_rot, calibrate_raon_fp32_chunks_rot, check_accuracy_multi,
+    compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    compile_linears_to_mxqpack, compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
     compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
     eval_onnx_pack_bytes, eval_raon_mxqpack_chunks, export_gemma4_layer0_probes,
     export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
@@ -680,6 +680,38 @@ enum Command {
         /// Golden JSON file produced by Hugging Face transformers FP32 reference.
         #[arg(long)]
         golden_json: PathBuf,
+    },
+
+    /// Compile a JSON manifest of independent linear projections (raw FP32 weights and
+    /// calibrated peak gains) into one .mxqpack, for host loops such as VLA policies.
+    CompileLinears {
+        /// Manifest JSON (`model_name`, `projections`); its paths are relative to its directory.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Output .mxqpack bundle path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Weight bits (8 or 4).
+        #[arg(long, default_value_t = 8)]
+        bits: u8,
+        /// Input activation bits (16 = PL_HL_S8S8 A16, 8 = INT8).
+        #[arg(long, default_value_t = 16)]
+        act_bits: u8,
+        /// Output activation bits (16 or 8).
+        #[arg(long, default_value_t = 16)]
+        out_bits: u8,
+        /// O16 output headroom (1, 2 or 4).
+        #[arg(long, default_value = "4", value_parser = parse_o16_headroom)]
+        o16_out_headroom: O16Headroom,
+        /// Core dispatch mode: single, global4, or global8.
+        #[arg(long, default_value = "global8")]
+        core_mode: String,
+        /// Weight quantizer: minmax, mse, gptq.
+        #[arg(long, default_value = "mse")]
+        weights: String,
+        /// OC shards per projection (raised when a shard exceeds the bank budget).
+        #[arg(long, default_value_t = 1)]
+        oc_shards: usize,
     },
 
     /// Compile a Gemma 4 multimodal encoder sidecar (`vision`, `audio`, or `unified`) to .mxqpack.
@@ -3492,6 +3524,48 @@ fn main() -> Result<()> {
                 let ctop5: Vec<(usize, f32)> = cranked.into_iter().take(5).collect();
                 println!("  chat top5 got: {ctop5:?}");
             }
+        }
+
+        Command::CompileLinears {
+            manifest,
+            output,
+            bits,
+            act_bits,
+            out_bits,
+            o16_out_headroom,
+            core_mode,
+            weights,
+            oc_shards,
+        } => {
+            let opts = CompileLinearsOptions {
+                bits,
+                act_bits,
+                out_bits,
+                o16_out_headroom,
+                core_mode: parse_core_mode(&core_mode)?,
+                weight_method: parse_weight_method(&weights)?,
+                oc_shards,
+            };
+            let (bytes, summary) = compile_linears_to_mxqpack(&manifest, &opts)?;
+            if let Some(parent) = output.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&output, &bytes)
+                .with_context(|| format!("writing {}", output.display()))?;
+            for (name, cos) in &summary.calib_cosines {
+                println!("  {name}: cached-sim vs FP32 cosine on calibration rows {cos:.6}");
+            }
+            println!(
+                "Compiled linears -> {} ({} bytes, projections={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB)",
+                output.display(),
+                bytes.len(),
+                summary.projections,
+                summary.subgraphs,
+                summary.host_tensors,
+                (summary.npu_weight_bytes as f64) / (1024.0 * 1024.0),
+            );
         }
 
         Command::CompileGemma4Mm {
