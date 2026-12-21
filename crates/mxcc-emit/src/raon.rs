@@ -192,10 +192,7 @@ impl Raon1NanoConfig {
 
     /// Returns true if any emitted projection uses 16-bit input or output activations.
     pub fn emits_any_a16(&self, opts: &CompileLlmOptions) -> bool {
-        if opts.uses_any_a16() {
-            return true;
-        }
-        false
+        opts.uses_any_a16()
     }
 
     pub fn from_hf_config_json(path: &Path, fallback_name: &str) -> Result<Self> {
@@ -715,10 +712,11 @@ impl Raon1NanoSafetensorsDir {
         if let Some(e) = self.index.get(name) {
             return Ok(e);
         }
-        if name == "lm_head.weight" && self.config.tie_word_embeddings {
-            if let Some(e) = self.index.get("model.embed_tokens.weight") {
-                return Ok(e);
-            }
+        if name == "lm_head.weight"
+            && self.config.tie_word_embeddings
+            && let Some(e) = self.index.get("model.embed_tokens.weight")
+        {
+            return Ok(e);
         }
         Err(EmitError::Other(format!(
             "tensor '{name}' not found in Raon1Nano safetensors"
@@ -1170,17 +1168,17 @@ fn apply_short_conv_seq(
 ) -> Vec<Vec<f32>> {
     let t_len = x.len();
     let mut out = vec![vec![0.0f32; channels]; t_len];
-    for t in 0..t_len {
+    for (t, out_t) in out.iter_mut().enumerate() {
         for c in 0..channels {
             let w_row = &conv_w[c * k..(c + 1) * k];
             let mut acc = 0.0f32;
-            for j in 0..k {
+            for (j, &w) in w_row.iter().enumerate() {
                 let src_t = (t as isize) - ((k - 1 - j) as isize);
                 if src_t >= 0 {
-                    acc += w_row[j] * x[src_t as usize][c];
+                    acc += w * x[src_t as usize][c];
                 }
             }
-            out[t][c] = silu_f32(acc);
+            out_t[c] = silu_f32(acc);
         }
     }
     out
@@ -1702,8 +1700,8 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
                             h_mean[t][d] += streams[t][s * h + d];
                         }
                     }
-                    for d in 0..h {
-                        h_mean[t][d] *= inv_ns;
+                    for v in h_mean[t].iter_mut() {
+                        *v *= inv_ns;
                     }
                 }
                 let pg = matmul_batch_f32(&pg_w, ple_d, h, &h_mean);
@@ -3016,8 +3014,8 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
                             h_mean[t][d] += streams[t][s * h + d];
                         }
                     }
-                    for d in 0..h {
-                        h_mean[t][d] *= inv_ns;
+                    for v in h_mean[t].iter_mut() {
+                        *v *= inv_ns;
                     }
                 }
                 let pg = run_shards_batch(&pg_sh, &prep(&h_mean))?;
@@ -3079,7 +3077,7 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
         for (ti, _) in toks.iter().enumerate() {
             let r = &ref_logits[off + ti];
             let s = &sim_logits[off + ti];
-            let c = f64::from(cosine_f32(r, s));
+            let c = cosine_f32(r, s);
             cos_sum += c;
             if c < cos_min {
                 cos_min = c;
