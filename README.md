@@ -37,16 +37,16 @@ command -v cc         # a path such as /usr/bin/cc (the bundled zstd is C)
 df -Pk . | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'   # disk-ok
 ```
 
-Build `main` into a fresh prefix. `install.sh` runs `cargo build --locked`,
-so the crates come from the committed `Cargo.lock`.
+Build release `v0.1.2` into a fresh prefix. `install.sh` runs
+`cargo build --locked`, so the crates come from the committed `Cargo.lock`.
 
 ```sh
 export CARGO_HOME="$(mktemp -d)"   # shared or NFS hosts: one crate cache per job
-git clone --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
+git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
 cd aries-open-compiler
 prefix=$(mktemp -d "${TMPDIR:-/tmp}/mxcc.XXXXXX")
 ./scripts/install.sh --prefix "$prefix"   # prints Installed: <prefix>/bin/mxcc
-"$prefix/bin/mxcc" --version              # mxcc 0.1.1
+"$prefix/bin/mxcc" --version              # mxcc 0.1.2
 ```
 
 Smoke test, no device:
@@ -77,7 +77,7 @@ aries-rt pack-onnx model.mxqpack --inputs input.npy
 Common failures:
 
 - `error: rustc 1.93.1 is not supported by the following packages:` (any rustc below 1.98) → `rustup update stable`.
-- `Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust with rustup, or on Linux x86-64 add `--prebuilt --version v0.1.1` to `install.sh`.
+- `Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust with rustup, or on Linux x86-64 add `--prebuilt --version v0.1.2` to `install.sh`.
 - `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
 - `mxcc not found. Run ./scripts/install.sh first.` → set `MXCC="$prefix/bin/mxcc"` or put `$prefix/bin` on `PATH`.
 - `failed to unpack package` ... `File exists (os error 17)` → two builds share one `CARGO_HOME` on NFS; give each its own, as in the first install line.
@@ -94,7 +94,7 @@ Outputs:
 `mxcc` runs on your own machine and writes the files that aries-open-runtime
 loads onto the card. You need Rust 1.98 or newer and a C compiler.
 
-1. Clone the repository (`main`, or a release tag such as `v0.1.1`).
+1. Clone the repository (`main`, or a release tag such as `v0.1.2`).
 2. `./scripts/install.sh` builds `mxcc` and copies it to `~/.local/bin`; add
    that to `PATH`. `--prefix DIR` installs elsewhere, `--check` also runs the
    tests, and `--prebuilt` downloads the Linux x86-64 release binary instead.
