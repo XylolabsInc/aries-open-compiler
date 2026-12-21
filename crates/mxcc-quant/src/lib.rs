@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! INT8/INT4 quantization engine and ARIES native tensor/parameter packers.
+//! INT8/INT4 quantization engine, ARIES native tensor/parameter packers, and llama.cpp
+//! importance matrices.
 
+pub mod imatrix;
 pub mod pack;
 pub mod quantize;
 mod w4_hessian;
