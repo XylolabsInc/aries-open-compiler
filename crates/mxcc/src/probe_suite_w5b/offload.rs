@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! aries-offload-f3: the six `SFU fl=0xF3` tables the NPU offload chains
+//! The six `SFU fl=0xF3` tables the NPU offload chains
 //! need (SiLU, GELU-tanh, exp, rsqrt, reciprocal, square), each as a
 //! data-only twin of the P2-14 carrier that ran clean in W1 and W5b2.
 //! Only the FF48 record changes: line 1 (the carrier's X high offset of

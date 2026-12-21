@@ -285,9 +285,10 @@ pub enum RouteStatus {
     /// Runs on the NPU in today's packs.
     OnNpu,
     /// The route's instruction streams are data-only or MOVI twins of
-    /// streams that ran clean; the named window runs them.
+    /// streams that ran clean; the named probe set runs them.
     TwinReady { window: &'static str },
-    /// The route needs a stream without a clean silicon run.
+    /// The route needs a stream without a clean silicon run; the named
+    /// probe set would give it one.
     NeedsProbe { window: &'static str },
     /// No route is known with the proven primitives.
     Blocked,
@@ -331,7 +332,7 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "u0 DMA of a pre-quantized A16 row; the per-token source address is a MOVI value",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-embed",
+            window: "offload-embed",
         },
         evidence: "CTRL_77 RMEM loads drive no address in any clean stream and the VM treats \
                    CTRL_77 as a no-op; MOVI-only twins of the input DMA are the proven route",
@@ -342,9 +343,9 @@ pub const INVENTORY: [OffloadOp; 15] = [
         route: "F3 square, ones-weight MAC row sum, F3 rsqrt, E8 scale; gamma folded into the \
                 next projection",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-sfu2",
+            window: "offload-sfu2",
         },
-        evidence: "F3 tables are data-only twins (aries-offload-f3); E8 is captured only at \
+        evidence: "F3 tables are data-only twins (probe-suite-offload-f3); E8 is captured only at \
                    r63=0 with five (shift, Mx, My) tuples; SFU runs one 64-lane line per op",
     },
     OffloadOp {
@@ -352,7 +353,7 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "as rmsnorm over 128 or 256 lanes",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-sfu2",
+            window: "offload-sfu2",
         },
         evidence: "as rmsnorm",
     },
@@ -361,7 +362,7 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "E8 products with per-position cos/sin rows, E0 add; or a 128x128 rotation GEMM",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-sfu2",
+            window: "offload-sfu2",
         },
         evidence: "E8 and E0 two-plane arithmetic has no capture",
     },
@@ -370,9 +371,9 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "u5 64 B line stores into a resident cache region",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-kvt",
+            window: "offload-kvt",
         },
-        evidence: "V rows: mla100-g3b-npuw C1 6/6, C2 4/4; K^T columns need 1-byte strided \
+        evidence: "V rows: NPU-write probes C1 6/6 and C2 4/4; K^T columns need 1-byte strided \
                    stores, which hung (C3, silicon rule 2)",
     },
     OffloadOp {
@@ -388,7 +389,7 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "F3 exp after a row bound, ones-weight MAC sum, F3 reciprocal, E8 scale",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-sfu2",
+            window: "offload-sfu2",
         },
         evidence: "no proven lane max (VEC 30 and E0 reductions unproven); the bound needs a \
                    row max or a calibrated static bound",
@@ -398,7 +399,7 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "MAC with p as activation row and resident V rows as W8 weights",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-kvt",
+            window: "offload-kvt",
         },
         evidence: "V-as-weight layout proven by C1/C2; p must arrive as a row, which needs \
                    attention_qk",
@@ -408,7 +409,7 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "SFU E0 weighted add with per-lane gains",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-sfu2",
+            window: "offload-sfu2",
         },
         evidence: "E0 fits 534 W5c readbacks, all at zero plane distance (257*byte); 16-bit \
                    operands with r63 != 0 have no capture",
@@ -418,10 +419,10 @@ pub const INVENTORY: [OffloadOp; 15] = [
         today: Placement::Host,
         route: "F3 SiLU, then E8 product with the up projection",
         status: RouteStatus::NeedsProbe {
-            window: "aries-offload-sfu2",
+            window: "offload-sfu2",
         },
         evidence: "F3 SiLU is a data-only twin; static scales for the down input cost KL 0.055 \
-                   (mla100-g3b N1 emulation), so the product needs a dynamic row scale",
+                   (CpuSim emulation of the fused FFN), so the product needs a dynamic row scale",
     },
     OffloadOp {
         op: "a16_quant",
@@ -459,8 +460,8 @@ pub fn npu_offload_refusal() -> Option<String> {
     );
     for o in pending {
         let status = match o.status {
-            RouteStatus::TwinReady { window } => format!("twin of a clean stream, window {window}"),
-            RouteStatus::NeedsProbe { window } => format!("needs probe window {window}"),
+            RouteStatus::TwinReady { window } => format!("twin of a clean stream, probe set {window}"),
+            RouteStatus::NeedsProbe { window } => format!("needs probe set {window}"),
             RouteStatus::Blocked => "blocked".to_owned(),
             RouteStatus::OnNpu => unreachable!(),
         };
