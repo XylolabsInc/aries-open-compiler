@@ -1,4 +1,4 @@
-# Generated from MLA100 probe captures, 12 model packs and 5 rule 5b probe packs.
+# Generated from MLA100 probe captures, 12 model packs and 6 rule 5b probe packs.
 # See docs/simulator.md for the rule 5 census command.
 # Replay geometries are [opcode, M, K, r52, r53, r56, r60, r61].
 
@@ -117,6 +117,9 @@
     [19,64,2048,0,4096,4096,4096,4096],
     [19,64,2048,0,4096,65536,4096,4096],
     [19,64,2048,0,8192,8192,4096,4096],
-    [19,64,2048,0,8192,131072,4096,4096]
+    [19,64,2048,0,8192,131072,4096,4096],
+    [19,128,768,0,0,49152,8192,8192],
+    [19,128,768,0,8192,8192,8192,8192],
+    [19,128,768,0,8192,49152,8192,8192]
   ]
 }
