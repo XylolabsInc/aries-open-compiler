@@ -361,14 +361,6 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
         let (op, inputs) = match n.op_type.as_str() {
             "Concat" => {
                 let axis = attr_int(n, "axis", 0);
-                let inputs = n
-                    .inputs
-                    .iter()
-                    .map(|name| get_val(name, &node_name, &mut graph, &mut name_to_val))
-                    .collect::<Result<Vec<_>>>()?;
-                if inputs.is_empty() {
-                    return Err(invalid("Concat requires at least one input"));
-                }
                 // Fold integer shape concatenations for downstream Reshape/Expand/Slice.
                 if n.inputs.iter().all(|k| const_ints.contains_key(k)) {
                     let mut merged = Vec::new();
@@ -377,17 +369,54 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                     }
                     const_ints.insert(out_name.clone(), merged);
                 }
-                let all_nchw_b1 = matches!(axis, 1 | -3)
-                    && inputs.iter().all(|&id| {
-                        let s = &graph.value(id).ty.shape;
-                        s.len() == 4 && s[0] == 1
-                    });
-                let spatial = if all_nchw_b1 {
-                    crate::Spatial::ConcatChannels
+                let mut skipped_empty: Vec<&[usize]> = Vec::new();
+                let mut non_empty_names: Vec<&String> = Vec::with_capacity(n.inputs.len());
+                for name in &n.inputs {
+                    if let Some(init) = model.initializers.get(name.as_str())
+                        && let Some(ax) = norm_axis(axis, init.dims.len())
+                        && init.dims[ax] == 0
+                        && init.dims.iter().enumerate().all(|(i, &d)| i == ax || d > 0)
+                    {
+                        skipped_empty.push(&init.dims);
+                        continue;
+                    }
+                    non_empty_names.push(name);
+                }
+                let inputs = non_empty_names
+                    .iter()
+                    .map(|name| get_val(name, &node_name, &mut graph, &mut name_to_val))
+                    .collect::<Result<Vec<_>>>()?;
+                if inputs.is_empty() {
+                    return Err(invalid("Concat requires at least one non-empty input"));
+                }
+                let ref_shape = &graph.value(inputs[0]).ty.shape;
+                let ref_ax = norm_axis(axis, ref_shape.len())
+                    .ok_or_else(|| invalid("Concat axis out of range"))?;
+                for empty_dims in skipped_empty {
+                    if empty_dims.len() != ref_shape.len()
+                        || empty_dims
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &d)| i != ref_ax && d != ref_shape[i])
+                    {
+                        return Err(invalid("Concat empty initializer shape mismatch"));
+                    }
+                }
+                if inputs.len() == 1 {
+                    (Op::Identity, inputs)
                 } else {
-                    crate::Spatial::Concat { axis }
-                };
-                (Op::Spatial(spatial), inputs)
+                    let all_nchw_b1 = matches!(axis, 1 | -3)
+                        && inputs.iter().all(|&id| {
+                            let s = &graph.value(id).ty.shape;
+                            s.len() == 4 && s[0] == 1
+                        });
+                    let spatial = if all_nchw_b1 {
+                        crate::Spatial::ConcatChannels
+                    } else {
+                        crate::Spatial::Concat { axis }
+                    };
+                    (Op::Spatial(spatial), inputs)
+                }
             }
             "Slice" => {
                 let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;

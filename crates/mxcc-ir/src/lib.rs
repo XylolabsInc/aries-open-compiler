@@ -69,4 +69,72 @@ mod tests {
         m.initializers.remove("hi");
         assert!(from_onnx(&m).is_err());
     }
+
+    #[test]
+    fn concat_skips_zero_width_padding_initializer() {
+        use mxcc_onnx::{AttrValue, OnnxModel, OnnxNode, OnnxTensor, OnnxValueInfo};
+        use std::collections::{BTreeMap, HashMap};
+
+        let make_model = |extra_input: bool, pad_dims: Vec<usize>| {
+            let mut inputs = vec![OnnxValueInfo {
+                name: "a".into(),
+                dims: vec![1, 4],
+                elem_type: 1,
+            }];
+            let mut cat_inputs = vec!["a".to_string()];
+            if extra_input {
+                inputs.push(OnnxValueInfo {
+                    name: "b".into(),
+                    dims: vec![1, 3],
+                    elem_type: 1,
+                });
+                cat_inputs.push("b".to_string());
+            }
+            cat_inputs.push("pad".to_string());
+            let mut initializers = HashMap::new();
+            initializers.insert(
+                "pad".into(),
+                OnnxTensor {
+                    name: "pad".into(),
+                    dims: pad_dims,
+                    dtype: 10,
+                    f32_data: vec![],
+                    i64_data: vec![],
+                },
+            );
+            let mut attrs = BTreeMap::new();
+            attrs.insert("axis".into(), AttrValue::Int(1));
+            OnnxModel {
+                opset: 17,
+                graph_name: "concat_zero_pad".into(),
+                inputs,
+                outputs: vec![OnnxValueInfo {
+                    name: "out".into(),
+                    dims: vec![1, if extra_input { 7 } else { 4 }],
+                    elem_type: 1,
+                }],
+                initializers,
+                nodes: vec![OnnxNode {
+                    name: "cat".into(),
+                    op_type: "Concat".into(),
+                    inputs: cat_inputs,
+                    outputs: vec!["out".into()],
+                    attrs,
+                }],
+            }
+        };
+
+        // Single non-empty input + [1, 0] pad collapses to Identity with shape [1, 4].
+        let g1 = from_onnx(&make_model(false, vec![1, 0])).expect("single + zero pad");
+        assert_eq!(g1.value(g1.outputs[0]).ty.shape, vec![1, 4]);
+        assert!(matches!(g1.nodes[0].op, Op::Identity));
+
+        // Multiple non-empty inputs + [1, 0] pad stays Concat with shape [1, 7].
+        let g2 = from_onnx(&make_model(true, vec![1, 0])).expect("multi + zero pad");
+        assert_eq!(g2.value(g2.outputs[0]).ty.shape, vec![1, 7]);
+        assert_eq!(g2.nodes[0].inputs.len(), 2);
+
+        // Mismatched non-axis dimension [2, 0] is rejected.
+        assert!(from_onnx(&make_model(false, vec![2, 0])).is_err());
+    }
 }
