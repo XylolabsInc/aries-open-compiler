@@ -122,10 +122,10 @@ Silicon parity comparisons below are against recorded MLA100 (`fw 1.2.8`) hardwa
 
 Coverage summary across automated suites (`cargo test --workspace`):
 
-- 17/17 Phase-1 silicon micro-probes (`00_pure_halt` through `11_gemm_4096x10880_w4_ax31`): pass strict Single MXQv7 compliance validation (`@RLC` `kind=1/2` 4 KiB-aligned + `kind=5/6`, 4 KiB Param SRAM pages with `r54=0x0060_0040`, `SRAM_08` `9, a, d, e` order, adjacent post-init `CTRL_77 r45=0/r44=1` + `MOVI r5, 0`) and run `max_err = 0` on default and multi-bank `@RLC`-relocated DDR bases (cold boot and warm re-entry).
+- 17/17 silicon micro-probes (`00_pure_halt` through `11_gemm_4096x10880_w4_ax31`): pass strict Single MXQv7 compliance validation (`@RLC` `kind=1/2` 4 KiB-aligned + `kind=5/6`, 4 KiB Param SRAM pages with `r54=0x0060_0040`, `SRAM_08` `9, a, d, e` order, adjacent post-init `CTRL_77 r45=0/r44=1` + `MOVI r5, 0`) and run `max_err = 0` on default and multi-bank `@RLC`-relocated DDR bases (cold boot and warm re-entry).
 - 14/14 full-shape Layer-0 `skt/A.X-3.1-Light` projections (`q/k/v/o` `4096x4096`, `gate/up` `4096x10880`, `down` `10880x4096`, W4A8 and W8A8): `max_err = 0` against packed reference.
 - 15/15 synthetic 2-layer Llama `.mxqpack` subgraphs (`compile_llama_to_mxqpack`): `max_err = 0` between `AriesVm` and `simulate_mxq`.
-- 19/19 passing Phase-2.5, `Global4`, and `Global8` probes (`p2_01..p2_04`, `p2_06..p2_10`, `p2_12`, `p2_13`, `p2_18..p2_20`): `max_err = 0` against recorded MLA100 silicon outputs.
+- 19/19 passing `P2`, `Global4`, and `Global8` probes (`p2_01..p2_04`, `p2_06..p2_10`, `p2_12`, `p2_13`, `p2_18..p2_20`): `max_err = 0` against recorded MLA100 silicon outputs.
 - Multi-bank DDR relocation (`4` banks / `16 GiB` sparse address space), MXQv7 `@RLC` and MXQv8 `@INB`, and 4-subgraph sequential chains: `max_err = 0` with low host RAM footprint (`< 2 MiB` resident pages).
 
 ## Approximate calibrated latency model

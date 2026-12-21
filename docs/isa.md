@@ -29,9 +29,9 @@ Instructions are fixed-width 64-bit little-endian words `(lo: u32, hi: u32)` wit
 
 ## Local and global core SRAM map
 
-Confirmed on MLA100 silicon across Phase-1 (`17/17`, plus `85/85` cold/Global4/Global8 gate passes) and the 30-probe Phase-2 gate (`20` pass, `10` diagnostic, `0` fail across cold, after-`Global4`, and after-`Global8` passes):
+Confirmed on MLA100 silicon across the silicon micro-probes (`17/17`, plus `85/85` cold/Global4/Global8 gate passes) and the 30-probe `P2` gate (`20` pass, `10` diagnostic, `0` fail across cold, after-`Global4`, and after-`Global8` passes):
 
-- Ten Phase-2 diagnostics skip the full-buffer cosine gate. These include P2-03e and P2-05b (resident MAC and horizontal expansion), P2-11 (VEC `0x30`), P2-12 (strided copy with retained gaps), P2-13 (zero fill), P2-14, P2-15 and P2-16a/b/c. See [ordered replay](char-suite/w5-format.md) for byte-level coverage.
+- Ten `P2` diagnostics skip the full-buffer cosine gate. These include P2-03e and P2-05b (resident MAC and horizontal expansion), P2-11 (VEC `0x30`), P2-12 (strided copy with retained gaps), P2-13 (zero fill), P2-14, P2-15 and P2-16a/b/c. See [ordered replay](char-suite/w5-format.md) for byte-level coverage.
 
 | Core address | Constant | Role |
 | --- | --- | --- |
@@ -223,7 +223,7 @@ A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` c
 
 ### 16-Bit activations (`A16` / `O16`) on `MAC_EXEC`
 
-Hardware 16-bit input activations (`A16`) and 16-bit post-MAC outputs (`O16`) match live MLA100 silicon bit-exact across all four width modes (`A8->O8`, `A8->O16`, `A16->O8`, `A16->O16`) for `W8` and `W4` (`30/30` Phase-2A probes in `0.35 s`, `0` faults):
+Hardware 16-bit input activations (`A16`) and 16-bit post-MAC outputs (`O16`) match live MLA100 silicon bit-exact across all four width modes (`A8->O8`, `A8->O16`, `A16->O8`, `A16->O16`) for `W8` and `W4` (`30/30` `A16` probes in `0.35 s`, `0` faults):
 
 - Encoding (`PL_HL_S8S8`): each 64-channel tile occupies `128 B` as two planar 64-byte signed slices (`bytes[0..64] = hi_s8`, `bytes[64..128] = lo_s8`, both two's-complement `i8`). Each channel decodes as `V = 256 * hi_s8 + lo_s8` over `[-32768, +32639]` (`-32768 = (-128, 0)`, `+32639 = (+127, +127)`). Encoding clamps `V` to `[-32768, +32639]`, sets `hi = ((V + 128) >> 8) as i8`, and `lo = (V - 256 * hi) as i8`. Both `A16` inputs and `O16` outputs share this layout.
 - Control registers (`M = 1` GEMM): `regs[0]` ORs `0x2000` (`A16` input) and `0x1000` (`O16` output) with the 64-byte parameter line offset; `r63 = (out_is_16 ? 0x0001_0000 : 0) | (in_is_16 ? 1 : 0)`; `regs[9] = 0` for `A8`, `0x0000_0080` for single-tile `A16` (`K = 64`, `SRAM_ACT_1A`), and `0x0001_0080` for dual-bank `A16` (`K >= 128`, `SRAM_ACT_2A` / `SRAM_ACT_2B`, `regs[2] = 2 * bank_tiles - 1`).
