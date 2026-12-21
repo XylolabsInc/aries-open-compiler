@@ -81,6 +81,7 @@ Quantization metadata across layers and groups:
 
 - Global `scheme` (`W8A8`, `W4A8`, `W4A16`, `Int8`, `MixedBit`), `default_weight_bits`, `default_act_bits`, `default_group_size`.
 - Per-layer `LayerQuantMeta`: `name`, `weight_bits`, `act_bits`, `group_size`, `method` (`MinMax`, `Mse`, `SmoothQuant`, `Gptq`, `Awq`, `Mixed`), `scales`, `zero_points`, `smooth_scales`, `outlier_channels`, and `w6_planes` on W6-plane projections.
+- Optional build records `imatrix` and `bits_map` ([below](#importance-matrix-and-width-map-imatrix-bits_map)).
 
 #### W6 planes (`weight_bits = 6`)
 
@@ -91,6 +92,15 @@ A W6 projection stores codes `c` in `[-34, 29]` (one symmetric scale per output 
 - `@WEG`, per 64-output block: the W4 plane of the K-wide block, packed and bank-interleaved exactly as a W4 projection packs it (`K/64 * 2048` B), immediately followed by the W2 plane packed as a W2 projection packs it (`K/64 * 1024` B).
 - The instruction stream chunks each plane on its own into `<= 32`-tile chunks (W4 chunks, then W2 chunks, `K/64` even), and every `MAC_EXEC` selects its chunk's width in its own `regs[6]`.
 - The bundle declares `required_features: ["w6_planes_v1"]` (`MXQP` v2) whenever it contains a W6 projection.
+
+#### Importance matrix and width map (`imatrix`, `bits_map`)
+
+Two optional records describe how `mxcc compile-llm` chose the weights:
+
+- `xylo_quant.imatrix`, present only when `--imatrix FILE` built the pack: `{"sha256": "<hex>", "format": "gguf", "datasets": ["calib.txt"], "chunk_count": 100, "chunk_size": 512, "weight": 1.0, "lambda": 0.1, "entries_used": 197}`. `sha256` is the SHA-256 of the imatrix file and `format` is `"gguf"` or `"dat"`. `datasets`, `chunk_count` and `chunk_size` are copied from the file (`chunk_size` is `0` in a legacy `.dat` file). `weight` and `lambda` are `--imatrix-weight` and `--imatrix-lambda`, and `entries_used` counts the file's entries that describe an input of the build.
+- `xylo_quant.bits_map`, present only when `--bits-map FILE` built the pack: `{"sha256": "<hex>", "rules": [{"layers": "*", "role": "gate_up_proj", "bits": 6}, ...]}`. `sha256` is the SHA-256 of the map file, and `rules` are its rules in file order with `layers` as written and canonical role names, so `{"rules": ...}` is again a valid `--bits-map` file. The width of each projection stays in `LayerQuantMeta.weight_bits`.
+
+Builds without these flags carry neither field and keep their bytes. `aries-ext` (`aries-open-runtime`) deserializes `xylo_quant` without `deny_unknown_fields` and checks the manifest CRC over its raw bytes, so runtimes that predate the fields load these packs and ignore them.
 
 ### 1.7 `xylo_mesh`
 
