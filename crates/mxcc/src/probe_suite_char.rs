@@ -469,6 +469,39 @@ mod tests {
         }
     }
 
+    /// The one-row SFU carriers are inside the VM's 1 x 1 SFU model, so their
+    /// plumbing (X in ACT2A, Y loaded into the destination) can be checked:
+    /// AriesVm must equal the independent lane model on every lane.
+    #[test]
+    fn offload_sfu_rows_canaries_match_the_lane_model_in_the_vm() {
+        use mxcc_target::offload::{a16_codes, binary_lane_ref};
+        for op in [OffloadVecOp::E0Rows, OffloadVecOp::E8Rows] {
+            for case in generate_offload_vec_probe_suite(op) {
+                let probe = case.build(1).unwrap();
+                if probe.params["rows"] != 1 {
+                    continue;
+                }
+                let mut vm = AriesVm::new(VmConfig {
+                    relocate_ddr_base: Some(ARIES_DRAM_BASE_ADDR + 0x20_0000),
+                    allow_experimental_e8: true,
+                    ..VmConfig::default()
+                })
+                .unwrap();
+                let mut loaded = vm.load_mxq(&probe.mxq).unwrap();
+                let input: Vec<i8> = probe.raw_input.iter().map(|&b| b as i8).collect();
+                let out = vm.execute_loaded(&mut loaded, &[&input]).unwrap();
+                let got: Vec<u8> = out.outputs[0].data_i8.iter().map(|&v| v as u8).collect();
+                let x = a16_codes(&probe.raw_input[..128]);
+                let y = a16_codes(&probe.raw_input[128..256]);
+                let record = probe.params["record"].as_str().unwrap();
+                let lanes = mxcc_target::sfu_rows_lanes(op, record);
+                let want: [i32; 64] =
+                    std::array::from_fn(|j| binary_lane_ref(op.flag(), x[j], y[j], lanes[j]));
+                assert_eq!(a16_codes(&got), want, "{}", probe.id);
+            }
+        }
+    }
+
     #[test]
     fn every_artifact_passes_static_scoreboard_and_cold_warm_vm() {
         // Qualification takes place on the serialized and reparsed MXQ at a relocated DDR base.

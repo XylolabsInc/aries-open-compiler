@@ -37,8 +37,8 @@ pub use probes_char::{
     generate_arch_dma_probe_suite, generate_arch_mac_probe_suite, generate_arch_spm_probe_suite,
     generate_char_probe_suite, generate_offload_cmax_probe_suite, generate_offload_vec_probe_suite,
     generate_w4b_probe_suite, generate_w4c_probe_suite, kt_key_rows, kt_program,
-    offload_cmax_input, row_max_program, row_max_scores, sfu_rows_operands, sfu_rows_program,
-    split_rows, validate_char_probe,
+    offload_cmax_input, row_max_program, row_max_scores, sfu_rows_lanes, sfu_rows_operands,
+    sfu_rows_program, split_rows, validate_char_probe,
 };
 pub use probes_g2::{G2ManifestEntry, G2Probe, G2SuiteManifest, generate_g2_probe_suite};
 pub use probes_p2::{

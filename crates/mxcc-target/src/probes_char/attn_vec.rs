@@ -24,6 +24,16 @@ use super::{CharCase, CharFamily, CharMode};
 /// Bytes in one 64 x 64 W8 tile.
 pub const KT_TILE_BYTES: usize = 64 * 64;
 
+/// VEC and SFU operand fields hold five bits, so only r0-r31 can feed them;
+/// the encoders mask larger numbers silently.
+fn exec_regs(regs: [u8; 10]) -> [u8; 10] {
+    assert!(
+        regs.iter().all(|&r| r < 32),
+        "VEC/SFU operand register above r31: {regs:?}"
+    );
+    regs
+}
+
 /// The attention VEC operation a carrier exercises.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OffloadVecOp {
@@ -230,7 +240,7 @@ pub fn kt_program(id: &str, op: OffloadVecOp, column: usize, rows: usize, tile: 
             DEP_DMA_STORE | DEP_VEC,
             DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
         ),
-        Instruction::vec_exec_10([1, 23, 24, 29, 28, 25, 25, 0, 0, 0], op.flag()),
+        Instruction::vec_exec_10(exec_regs([1, 23, 24, 29, 28, 25, 25, 0, 0, 0]), op.flag()),
     ]);
 
     // u5: the tile back to DDR.
@@ -337,6 +347,7 @@ pub fn row_max_program(id: &str, rows: usize, lanes: usize, line2: u8) -> Carrie
         Instruction::movi(26, 0x3000),
         Instruction::movi(27, 0x2000),
         Instruction::movi(28, ((lanes as u32) << 24) | 0x1_0000),
+        Instruction::movi(30, SRAM_ACT_2A),
     ]);
     patches.movi(src_ddr, insts.len());
     insts.push(Instruction::movi(46, src_ddr as u32));
@@ -390,7 +401,7 @@ pub fn row_max_program(id: &str, rows: usize, lanes: usize, line2: u8) -> Carrie
             DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
         ),
         Instruction::vec_exec_10(
-            [26, 1, 24, 45, 29, 1, 1, 27, 28, 0],
+            exec_regs([26, 1, 24, 30, 29, 1, 1, 27, 28, 0]),
             OffloadVecOp::RowMax.flag(),
         ),
     ]);
@@ -427,7 +438,7 @@ pub const SFU_ROWS_VARIANTS: [(usize, &str); 6] = [
 /// The record lanes for a multi-row SFU carrier: E0 `base` = x - y, `alt` =
 /// (x + y) / 2, `nibbles` = per-lane gains and shifts; E8 `base` = x * y / 2^15,
 /// `alt` = sign-flipped gains, `nibbles` = per-lane gains, shifts and bias.
-fn sfu_rows_lanes(op: OffloadVecOp, record: &str) -> [crate::offload::BinaryLane; 64] {
+pub fn sfu_rows_lanes(op: OffloadVecOp, record: &str) -> [crate::offload::BinaryLane; 64] {
     use crate::offload::BinaryLane;
     let unit = |shift: u8| BinaryLane {
         shift,
@@ -511,6 +522,7 @@ pub fn sfu_rows_program(id: &str, op: OffloadVecOp, rows: usize, record: &str) -
         Instruction::movi(12, 128),
         Instruction::movi(13, rows as u32),
         Instruction::movi(24, rows as u32),
+        Instruction::movi(30, SRAM_ACT_2A),
     ]);
     patches.movi(src_ddr, insts.len());
     insts.push(Instruction::movi(46, src_ddr as u32));
@@ -562,7 +574,7 @@ pub fn sfu_rows_program(id: &str, op: OffloadVecOp, rows: usize, record: &str) -
             DEP_DMA_STORE | DEP_SFU,
             DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_SFU,
         ),
-        Instruction::sfu_exec_10([0, 1, 24, 45, 29, 1, 1, 29, 1, 0], op.flag()),
+        Instruction::sfu_exec_10(exec_regs([0, 1, 24, 30, 29, 1, 1, 29, 1, 0]), op.flag()),
     ]);
 
     // u5: the destination rows back to DDR.
