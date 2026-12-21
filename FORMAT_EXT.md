@@ -81,7 +81,7 @@ Quantization metadata across layers and groups:
 
 - Global `scheme` (`W8A8`, `W4A8`, `W4A16`, `Int8`, `MixedBit`), `default_weight_bits`, `default_act_bits`, `default_group_size`.
 - Per-layer `LayerQuantMeta`: `name`, `weight_bits`, `act_bits`, `group_size`, `method` (`MinMax`, `Mse`, `SmoothQuant`, `Gptq`, `Awq`, `Mixed`), `scales`, `zero_points`, `smooth_scales`, `outlier_channels`, and `w6_planes` on W6-plane projections.
-- Optional build records `imatrix` and `bits_map` ([below](#importance-matrix-and-width-map-imatrix-bits_map)).
+- Optional build records `imatrix`, `bits_map` and `gptq_prior` ([below](#importance-matrix-and-width-map-imatrix-bits_map)).
 
 #### W6 planes (`weight_bits = 6`)
 
@@ -95,12 +95,13 @@ A W6 projection stores codes `c` in `[-34, 29]` (one symmetric scale per output 
 
 #### Importance matrix and width map (`imatrix`, `bits_map`)
 
-Two optional records describe how `mxcc compile-llm` chose the weights:
+Three optional records describe how `mxcc compile-llm` chose the weights:
 
-- `xylo_quant.imatrix`, present only when `--imatrix FILE` built the pack: `{"sha256": "<hex>", "format": "gguf", "datasets": ["calib.txt"], "chunk_count": 100, "chunk_size": 512, "weight": 1.0, "lambda": 0.1, "entries_used": 197}`. `sha256` is the SHA-256 of the imatrix file and `format` is `"gguf"` or `"dat"`. `datasets`, `chunk_count` and `chunk_size` are copied from the file (`chunk_size` is `0` in a legacy `.dat` file). `weight` and `lambda` are `--imatrix-weight` and `--imatrix-lambda`, and `entries_used` counts the file's entries that describe an input of the build.
+- `xylo_quant.imatrix`, present only when `--imatrix FILE` built the pack: `{"sha256": "<hex>", "format": "gguf", "datasets": ["calib.txt"], "chunk_count": 100, "chunk_size": 512, "weight": 1.0, "lambda": 1.0, "entries_used": 197}`. `sha256` is the SHA-256 of the imatrix file and `format` is `"gguf"` or `"dat"`. `datasets`, `chunk_count` and `chunk_size` are copied from the file (`chunk_size` is `0` in a legacy `.dat` file). `weight` and `lambda` are `--imatrix-weight` and `--imatrix-lambda`, and `entries_used` counts the file's entries that describe an input of the build.
 - `xylo_quant.bits_map`, present only when `--bits-map FILE` built the pack: `{"sha256": "<hex>", "rules": [{"layers": "*", "role": "gate_up_proj", "bits": 6}, ...]}`. `sha256` is the SHA-256 of the map file, and `rules` are its rules in file order with `layers` as written and canonical role names, so `{"rules": ...}` is again a valid `--bits-map` file. The width of each projection stays in `LayerQuantMeta.weight_bits`.
+- `xylo_quant.gptq_prior`, present only when `--imatrix-lambda` without `--imatrix` built the pack: `{"lambda": 1.0}`, the strength of the GPTQ Hessian prior built from the calibration alone. With `--imatrix`, the strength is `xylo_quant.imatrix.lambda` and this record is absent.
 
-Builds without these flags carry neither field and keep their bytes. `aries-ext` (`aries-open-runtime`) deserializes `xylo_quant` without `deny_unknown_fields` and checks the manifest CRC over its raw bytes, so runtimes that predate the fields load these packs and ignore them.
+Builds without these flags carry none of these fields and keep their bytes. `aries-ext` (`aries-open-runtime`) deserializes `xylo_quant` without `deny_unknown_fields` and checks the manifest CRC over its raw bytes, so runtimes that predate the fields load these packs and ignore them.
 
 ### 1.7 `xylo_mesh`
 
