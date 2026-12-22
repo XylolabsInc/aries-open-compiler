@@ -135,3 +135,25 @@ fn only_equal_files_are_identical() {
         assert_eq!(diff(x, y, false).0, 2);
     }
 }
+
+/// `mxcc diff a b | head`: the reader is gone before the result is written.
+#[test]
+fn a_reader_that_stops_early_changes_nothing() {
+    let dir = Dir(std::env::temp_dir().join(format!("mxcc_cli_diff_pipe_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let (a, b) = (dir.0.join("a.mxq"), dir.0.join("b.mxq"));
+    std::fs::write(&a, gemm(8).to_bytes()).unwrap();
+    std::fs::write(&b, gemm(7).to_bytes()).unwrap();
+    for (other, want) in [(&a, 0), (&b, 1)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mxcc"))
+            .args([Path::new("diff"), &a, other])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!((out.status.code(), &*error), (Some(want), ""));
+    }
+}

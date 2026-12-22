@@ -1280,26 +1280,40 @@ fn main() -> Result<()> {
                 })
             };
             let ((raw_a, ma), (raw_b, mb)) = (load(&a), load(&b));
-            let Some(offset) = first_difference(&raw_a, &raw_b) else {
-                println!("IDENTICAL: {} and {}", a.display(), b.display());
-                return Ok(());
-            };
-            let diffs = diff_containers(&ma, &mb, isa);
-            if diffs.is_empty() {
-                println!(
-                    "SAME CONTENTS, DIFFERENT BYTES: {} ({} bytes) and {} ({} bytes), first at offset 0x{offset:x}",
-                    a.display(),
-                    raw_a.len(),
-                    b.display(),
-                    raw_b.len(),
-                );
-            } else {
-                println!("Found {} difference(s):", diffs.len());
-                for d in diffs {
-                    println!("  {}: {}", d.path, d.detail);
+            use std::fmt::Write as _;
+            use std::io::Write as _;
+            let mut text = String::new();
+            let code = if let Some(offset) = first_difference(&raw_a, &raw_b) {
+                let diffs = diff_containers(&ma, &mb, isa);
+                if diffs.is_empty() {
+                    writeln!(
+                        text,
+                        "SAME CONTENTS, DIFFERENT BYTES: {} ({} bytes) and {} ({} bytes), first at offset 0x{offset:x}",
+                        a.display(),
+                        raw_a.len(),
+                        b.display(),
+                        raw_b.len(),
+                    )?;
+                } else {
+                    writeln!(text, "Found {} difference(s):", diffs.len())?;
+                    for d in diffs {
+                        writeln!(text, "  {}: {}", d.path, d.detail)?;
+                    }
                 }
+                1
+            } else {
+                writeln!(text, "IDENTICAL: {} and {}", a.display(), b.display())?;
+                0
+            };
+            // `mxcc diff a b | head` may stop reading early; the exit code still holds.
+            let mut out = std::io::stdout();
+            match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    eprintln!("Error: writing the result: {e}");
+                    std::process::exit(2);
+                }
+                _ => std::process::exit(code),
             }
-            std::process::exit(1);
         }
 
         Command::SimFit {
