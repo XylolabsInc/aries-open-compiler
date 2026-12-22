@@ -5,6 +5,7 @@
 
 pub mod diff;
 pub mod isa;
+pub mod mac_pairing;
 pub mod scalar;
 pub mod silicon;
 pub mod validate;
