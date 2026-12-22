@@ -896,17 +896,44 @@ fn operand_values(
     Ok(values)
 }
 
+/// The words of a single-core stream from the `CTRL_77` pair after its start-up through its last
+/// store. The loader, start-up and completion around them have their own card runs and changed
+/// since the archive was recorded. Branch targets count from the start of the body.
+fn gemm_body(code: &[u8]) -> Result<Vec<(u32, u32)>> {
+    let words = mxcc_isa::decode_stream(code)?;
+    let start = words
+        .iter()
+        .position(|w| w.major_opcode() == 0x77)
+        .ok_or("no CTRL_77 after the start-up")?;
+    let is_store = |w: &mxcc_isa::Instruction| {
+        w.major_opcode() == 0x0c && w.hi >> 21 & 7 == 5 && *w != mxcc_isa::Instruction::dma_sync(5)
+    };
+    let end = words.iter().rposition(is_store).ok_or("no store")?;
+    words[start..=end]
+        .iter()
+        .map(|w| match w.major_opcode() {
+            0x6a | 0x6b | 0x68 if w.hi != 0x6800_0040 => {
+                let target = (w.lo as usize / 8)
+                    .checked_sub(start)
+                    .ok_or("branch out of the body")?;
+                Ok((w.hi, u32::try_from(target)?))
+            }
+            _ => Ok((w.hi, w.lo)),
+        })
+        .collect()
+}
+
 #[test]
 fn w4_followups_reuse_archived_streams_and_operand_values() -> Result<()> {
     // Include the full immediates: K, pass lengths, accumulator offsets, DMA
     // lengths and branch targets must all match a single recorded carrier.
-    let streams = |mxq: &MxqFile| {
+    let streams = |mxq: &MxqFile| -> Result<Vec<_>> {
         mxq.bundles
             .iter()
             .flat_map(|b| &b.blobs)
-            .filter(|b| matches!(b.kind, BlobKind::Instructions | BlobKind::Bootstrap))
-            .map(|b| b.data.clone())
-            .collect::<Vec<_>>()
+            .filter(|b| b.kind == BlobKind::Instructions)
+            .map(|b| gemm_body(&b.data))
+            .collect()
     };
     let Some(root) = corpus_root()? else {
         return Ok(());
@@ -925,7 +952,7 @@ fn w4_followups_reuse_archived_streams_and_operand_values() -> Result<()> {
         ) && seen.insert(e.mxq.clone())
         {
             let mxq = job.mxq()?;
-            known.insert(streams(&mxq));
+            known.insert(streams(&mxq).map_err(|err| job.error(err))?);
             operands.extend(
                 operand_values(&mxq, &job.input()?, &e.params).map_err(|err| job.error(err))?,
             );
@@ -937,7 +964,7 @@ fn w4_followups_reuse_archived_streams_and_operand_values() -> Result<()> {
     ] {
         for case in &cases {
             let probe = case.build(1).unwrap();
-            let instructions = streams(&probe.mxq);
+            let instructions = streams(&probe.mxq)?;
             assert!(
                 !instructions.is_empty() && known.contains(&instructions),
                 "{}",

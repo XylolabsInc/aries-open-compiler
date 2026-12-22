@@ -8,15 +8,15 @@ use mxcc_container::{
 use mxcc_isa::{
     DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_SRAM_REGION, Instruction, SRAM_ACT_0A,
     SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_BCAST_SCRATCH,
-    SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, emit_imem_bootstrap,
-    encode_stream,
+    SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, encode_stream,
+    program_loader,
 };
 use mxcc_quant::align_up;
 use serde_json::json;
 
 use super::{CHAR_LOOPS, CharCase, CharFamily, CharMode, begin_loop, end_loop, mac, vec_probe};
 use crate::gemm::{
-    emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
+    StartUp, emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
     global_cluster_core_cfgs, global_core_loc,
 };
 use crate::probes::{
@@ -557,7 +557,7 @@ fn global_carrier(
         } else {
             ARIES_IMEM_C1_GLOBAL
         };
-        let bootstrap = emit_imem_bootstrap(ddr_offset(addr), bytes.len(), true).to_vec();
+        let bootstrap = program_loader(ddr_offset(addr), bytes.len(), true).to_vec();
         bundle.blobs.extend([
             BinBlob::new(
                 BlobKind::Instructions,
@@ -646,7 +646,7 @@ fn dispatch(id: &str, mode: CharMode, init: bool, scratch_copies: Option<usize>)
     let locals = (0..mode.cores())
         .map(|_| {
             let mut insts = Vec::new();
-            emit_global_local_prologue(&mut insts, init);
+            emit_global_local_prologue(&mut insts, if init { StartUp::All } else { StartUp::None });
             emit_global_local_epilogue(&mut insts, false);
             (insts, vec![])
         })
@@ -671,7 +671,7 @@ fn global_read(id: &str, mode: CharMode, shape: DmaShape, count: usize) -> Carri
         .map(|core| {
             let mut insts = Vec::new();
             let mut patches = PatchBuilder::default();
-            emit_global_local_prologue(&mut insts, false);
+            emit_global_local_prologue(&mut insts, StartUp::None);
             insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
             patches.movi(in_addr, insts.len());
             dma_registers(
@@ -719,7 +719,7 @@ fn spm_copy(id: &str, count: usize, regs: (u32, u32, u32)) -> Carrier {
     let locals = (0..mode.cores())
         .map(|_| {
             let mut insts = Vec::new();
-            emit_global_local_prologue(&mut insts, false);
+            emit_global_local_prologue(&mut insts, StartUp::None);
             emit_global_local_epilogue(&mut insts, false);
             (insts, vec![])
         })

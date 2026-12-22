@@ -16,7 +16,7 @@ use mxcc_isa::{
     DEP_SFU, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction, MAC_WEIGHT_W4_FLAG,
     SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B,
     SRAM_DUMMY_SCRATCH, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1,
-    emit_imem_bootstrap, encode_stream,
+    encode_stream, finish_single, program_loader, start_all_engines,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_HW_Q7_OFFSET, align_up, decode_post_mac_params, encode_post_mac_params_direct,
@@ -253,12 +253,12 @@ fn emit_prologue(
     insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
 
     if with_engine_init {
-        insts.extend(Instruction::single_core_engine_init());
+        insts.extend(start_all_engines(false));
     }
 }
 
 fn emit_epilogue(insts: &mut Vec<Instruction>) {
-    insts.extend_from_slice(&Instruction::single_core_done_epilogue());
+    insts.extend(finish_single());
     insts.push(Instruction::fence());
     for _ in 0..7 {
         insts.push(Instruction::halt());
@@ -288,7 +288,7 @@ fn build_single_mxq(
         isa_bytes,
     ));
     let boot_bytes =
-        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
+        program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
     blobs.push(BinBlob::new(
         BlobKind::Bootstrap,
         vec![single_loc(ARIES_IMEM_C0_LOCAL0)],
@@ -1823,7 +1823,7 @@ fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: boo
     insts.push(global_barrier(0, 0x1800, 0x0000));
     insts.push(global_barrier(0, 0x0820, 0x1800));
     if use_engine_init {
-        insts.extend(Instruction::single_core_engine_init());
+        insts.extend(start_all_engines(false));
     } else {
         insts.push(Instruction::dma_sync(0));
     }
@@ -1982,8 +1982,7 @@ fn build_global_gemm_mxq(
         } else {
             ARIES_IMEM_C1_GLOBAL
         };
-        let boot_bytes =
-            emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
+        let boot_bytes = program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
         blobs.push(BinBlob::new(
             BlobKind::Bootstrap,
             vec![global_loc(mode_mask, boot_imem)],
@@ -2120,8 +2119,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
             vec![global_loc(0x04, gaddr)],
             gbytes,
         ));
-        let boot_bytes =
-            emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
+        let boot_bytes = program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
         blobs.push(BinBlob::new(
             BlobKind::Bootstrap,
             vec![global_loc(0x04, ARIES_IMEM_C0_GLOBAL)],
@@ -2819,8 +2817,7 @@ fn strict_loud_failures_never_guess_or_noop() {
             vec![global_loc(0x03, gaddr)],
             gbytes,
         ));
-        let boot_bytes =
-            emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
+        let boot_bytes = program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
         blobs.push(BinBlob::new(
             BlobKind::Bootstrap,
             vec![global_loc(0x03, ARIES_IMEM_C0_GLOBAL)],
@@ -3101,9 +3098,9 @@ fn single_mxqv7_compliance_6061089_all_17_probes_and_gemm_relocated() {
                 let insts = decode_stream(&blob.data).expect("decode_stream");
                 if let Some(ei_idx) = insts
                     .iter()
-                    .position(|w| w.hi == 0x0400_0000 && w.lo == 0x0020_0278)
+                    .position(|w| mxcc_isa::is_first_load_gate(*w, false))
                 {
-                    let ei_end = ei_idx + 2;
+                    let ei_end = ei_idx + 1;
                     assert_eq!(insts.get(ei_end + 1), Some(&Instruction::ctrl_77(45, 0)));
                     assert_eq!(insts.get(ei_end + 2), Some(&Instruction::ctrl_77(44, 1)));
                     assert_eq!(insts.get(ei_end + 3), Some(&Instruction::movi(5, 0)));

@@ -366,3 +366,25 @@ fn batched_programs_cost_what_the_card_took_per_k_tile() {
         assert!(error.abs() < 10.0, "{weights} M={rows}: {error:+.1} %");
     }
 }
+
+/// A start-up can leave correct results and still cost time: with one free weight bank instead of
+/// two, no weights load while the MAC works. On the card this projection took 340 µs with both
+/// banks free and 590 µs with one (1,000 warm calls each), and the replay gives 303 and 583.
+#[test]
+fn a_large_projection_loads_weights_while_the_mac_works() {
+    let probe = mxcc_target::build_compile_gemm_probe("p", "1 x 4096 x 4096", 4096, 4096, 8);
+    let cal = calibration(ARCH);
+    let mut vm = AriesVm::new(VmConfig {
+        mode: VmMode::Single,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let mut program = vm.load_mxq(&probe.mxq).unwrap();
+    let mut us = 0.0;
+    for id in 0..2 {
+        let (_, trace) =
+            timing::capture(&mut vm, &mut program, &[&probe.input_i8], &Dispatch { id }).unwrap();
+        us = timing::replay(&trace, &cal).unwrap().cycles as f64 / 1250.0;
+    }
+    assert!((280.0..=360.0).contains(&us), "{us} µs");
+}

@@ -76,7 +76,7 @@ impl Operand {
 
 /// Active E8 products that W5d ran on silicon, as (lane shift, Mx, My).
 /// The arithmetic record used shift 6 and the clip and observation
-/// records shift 23 (`probe_suite_w5b/w5d.rs`).
+/// records shift 23.
 const W5D_E8_PRODUCTS: [(u8, i64, i64); 5] = [
     (6, 1, 1),
     (6, -1, 1),

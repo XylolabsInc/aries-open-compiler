@@ -6,7 +6,6 @@
 mod coco;
 mod probe_suite_char;
 mod probe_suite_w5;
-mod probe_suite_w5b;
 
 use std::path::{Path, PathBuf};
 
@@ -418,53 +417,6 @@ enum Command {
         /// Output directory for generated G2.0 .mxq probes, raw vectors, and g2_manifest.json.
         #[arg(short, long)]
         out: PathBuf,
-    },
-
-    /// Generate ordered W1-only canaries and measurements for unresolved W5 fields.
-    #[command(name = "probe-suite-w5b")]
-    ProbeSuiteW5b {
-        /// Empty directory for manifest_c.json, manifest_a.json and their files.
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-
-    /// Generate W1-only VEC 30 and SFU diagnostics with ordered LUT preloads.
-    #[command(name = "probe-suite-w5c")]
-    ProbeSuiteW5c {
-        /// Empty directory for manifest_c.json, manifest_a.json and their files.
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-
-    /// Generate data-only E8 and VEC 30 diagnostics on the W5b2 streams.
-    #[command(name = "probe-suite-w5d")]
-    ProbeSuiteW5d {
-        /// Empty directory for manifest_c.json, manifest_a.json and their files.
-        #[arg(short, long)]
-        out: PathBuf,
-    },
-
-    /// Generate the NPU-offload SFU 0xF3 tables as data-only twins of P2-14.
-    #[command(name = "probe-suite-offload-f3")]
-    ProbeSuiteOffloadF3 {
-        /// Empty directory for manifest_c.json, manifest_a.json and their files.
-        #[arg(short, long)]
-        out: PathBuf,
-        /// Tables to include, comma separated (silu, gelu_tanh, exp, rsqrt, reciprocal,
-        /// square). Default: all six.
-        #[arg(long, value_delimiter = ',')]
-        functions: Vec<String>,
-    },
-
-    /// Generate the NPU-offload two-plane SFU E8 or E0 probes on P2-16c.
-    #[command(name = "probe-suite-offload-sfu2")]
-    ProbeSuiteOffloadSfu2 {
-        /// Empty directory for manifest_c.json, manifest_a.json and their files.
-        #[arg(short, long)]
-        out: PathBuf,
-        /// `e8` (product) or `e0` (weighted add).
-        #[arg(long)]
-        op: String,
     },
 
     /// Generate VM-qualified MLA100 timing and numerics characterization probes.
@@ -2552,33 +2504,6 @@ fn main() -> Result<()> {
                 out.display(),
                 manifest_path.display()
             );
-        }
-
-        Command::ProbeSuiteW5b { out } => probe_suite_w5b::run(&out)?,
-        Command::ProbeSuiteW5c { out } => probe_suite_w5b::run_w5c(&out)?,
-        Command::ProbeSuiteW5d { out } => probe_suite_w5b::run_w5d(&out)?,
-        Command::ProbeSuiteOffloadF3 { out, functions } => {
-            let selected = if functions.is_empty() {
-                mxcc_target::offload::F3Function::ALL.to_vec()
-            } else {
-                functions
-                    .iter()
-                    .map(|name| {
-                        mxcc_target::offload::F3Function::from_name(name).with_context(|| {
-                            format!("unknown F3 table {name}; expected silu, gelu_tanh, exp, rsqrt, reciprocal or square")
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            };
-            probe_suite_w5b::run_offload_f3(&out, &selected)?
-        }
-        Command::ProbeSuiteOffloadSfu2 { out, op } => {
-            let flag = match op.as_str() {
-                "e8" => mxcc_target::offload::SFU_E8,
-                "e0" => mxcc_target::offload::SFU_E0,
-                other => bail!("unsupported --op {other}; expected e8 or e0"),
-            };
-            probe_suite_w5b::run_offload_sfu2(&out, flag)?
         }
 
         Command::ProbeSuiteChar {

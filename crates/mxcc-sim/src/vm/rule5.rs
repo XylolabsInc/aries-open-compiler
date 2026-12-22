@@ -968,7 +968,7 @@ mod tests {
         let run = |region: Option<u32>, last: Instruction| {
             let mut state = State::default();
             let mut regs = [0; 64];
-            regs[7] = mxcc_isa::SRAM_DONE_DOORBELL;
+            regs[2] = mxcc_isa::SRAM_DONE_DOORBELL;
             let load = region.map(|value| Instruction::movi(54, value));
             for word in load.into_iter().chain([last]) {
                 state.check_region("test", 0, word, &regs)?;
@@ -978,7 +978,7 @@ mod tests {
             }
             Ok::<_, SimError>(())
         };
-        let doorbell = Instruction::single_core_done_epilogue()[5];
+        let doorbell = mxcc_isa::finish_single()[5];
         for last in [Instruction::dma_sync(5), doorbell] {
             run(None, last).unwrap();
             run(Some(0x0060_0040), last).unwrap();

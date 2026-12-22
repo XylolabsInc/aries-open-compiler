@@ -604,8 +604,7 @@ fn validate_isa_blob(
     //   1. Cold (and first post-init single-line) Param SRAM (0x0090_0000) u=1 DMA_2D loads
     //      4096 B pages (>= 4096 B total) with r54 == 0x0060_0040.
     //   2. Output SRAM_08 ch=0xd never precedes input SRAM_08 ch=0x9 (order: 9, a, d, e).
-    //   3. Streams with single_core_engine_init emit adjacent CTRL_77 r45=0 and r44=1 immediately
-    //      after engine_init, and streams emitting standalone movi(r5, 0) before the first
+    //   3. Streams with a start-up emit adjacent CTRL_77 r45=0 and r44=1 immediately after it, and streams emitting standalone movi(r5, 0) before the first
     //      MAC_EXEC zero r5 immediately after that CTRL_77 pair.
     // Global (is_gctrl / is_glocal):
     //   4. GCTRL in containers with 0xFF44 Params broadcasts cold Param SRAM to 0x0b90_0000.
@@ -662,8 +661,8 @@ fn validate_isa_blob(
                 let op = inst.major_opcode();
                 match op {
                     0x04 => {
-                        if inst.hi == 0x0400_0000
-                            && inst.lo == 0x0020_0278
+                        if (crate::startup::is_first_load_gate(*inst, false)
+                            || (inst.hi == 0x0400_0000 && inst.lo == 0x0020_0278))
                             && single_engine_init_idx.is_none()
                         {
                             single_engine_init_idx = Some(idx);
@@ -765,17 +764,12 @@ fn validate_isa_blob(
             }
 
             if let Some(ei) = single_engine_init_idx {
-                let ei_end = if insts
-                    .get(ei + 1)
-                    .is_some_and(|w| w.hi == 0x0c00_0000 && w.lo == 0x0001_0000)
-                    && insts
-                        .get(ei + 2)
-                        .is_some_and(|w| w.hi == 0x0690_0000 && w.lo == 0x0003_0003)
-                {
-                    ei + 2
-                } else {
-                    ei
+                // The word after the gate is the load unit's sync; a feeder rule may follow it.
+                let at = |i: usize, hi: u32, lo: u32| {
+                    insts.get(i).is_some_and(|w| w.hi == hi && w.lo == lo)
                 };
+                let synced = ei + usize::from(at(ei + 1, 0x0c00_0000, 0x0001_0000));
+                let ei_end = synced + usize::from(at(synced + 1, 0x0690_0000, 0x0003_0003));
                 let ctrl77_r45_ok = insts
                     .get(ei_end + 1)
                     .is_some_and(|w| w.hi == 0x7700_002d && w.lo == 0);
@@ -821,10 +815,12 @@ fn validate_isa_blob(
                         format!("{loc_label}[word {idx}]"),
                         "GLOCAL stream uses SINGLE-only u=1 weight DEP 04000000_00420042; fence via 04000000_08400042 -> DMA_2D(u=1) -> 70000000_08400840 -> 04000000_00420840 -> DMA_SYNC(u=1)",
                     );
-                } else if inst.hi == 0x0400_0000 && inst.lo == 0x0020_0278 {
+                } else if crate::startup::is_first_load_gate(*inst, false)
+                    || (inst.hi == 0x0400_0000 && inst.lo == 0x0020_0278)
+                {
                     report.err(
                         format!("{loc_label}[word {idx}]"),
-                        "GLOCAL stream uses SINGLE-only engine-init drain 04000000_00200278 instead of 04000000_00200a78",
+                        "GLOCAL stream starts its first load without waiting for the cluster barrier (0x0800)",
                     );
                 } else if inst.hi == 0x0400_0000 && inst.lo == 0x0040_0440 {
                     report.err(
@@ -856,7 +852,9 @@ fn validate_isa_blob(
 
                 if op == 0x04 && ((inst.hi >> 20) & 0xf) == 0 {
                     active_ch0_dep = Some((idx, inst.lo));
-                    if inst.hi == 0x0400_0000 && matches!(inst.lo, 0x0020_0278 | 0x0020_0a78) {
+                    if crate::startup::is_first_load_gate(*inst, true)
+                        || (inst.hi == 0x0400_0000 && matches!(inst.lo, 0x0020_0278 | 0x0020_0a78))
+                    {
                         seen_engine_init = true;
                     }
                 } else if op == 0x0c {
@@ -1797,8 +1795,9 @@ mod tests {
     use super::*;
     use crate::isa::{
         DEP_DMA_SYS_LOAD, DEP_MAC_OUT, Instruction, SRAM_ACT_0A, SRAM_ACT_1A, SRAM_DUMMY_SCRATCH,
-        SRAM_PARAM_BASE, emit_imem_bootstrap, encode_stream,
+        SRAM_PARAM_BASE, encode_stream,
     };
+    use crate::startup::{program_loader, start_engines};
     use mxcc_container::{
         Bundle, CoreConfig, MxqHeader, RlcGroup, RlcTargetBlob, TARGET_ARCH_ARIES_RB, TensorDesc,
     };
@@ -1824,7 +1823,7 @@ mod tests {
         let isa_bytes = encode_stream(&insts);
         let isa_len = isa_bytes.len();
         let boot_bytes =
-            emit_imem_bootstrap((ISA_ADDR - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
+            program_loader((ISA_ADDR - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
         let blobs = vec![
             BinBlob::new(BlobKind::Weights, vec![single_loc(W_ADDR)], vec![0u8; 4096]),
             BinBlob::new(BlobKind::Params, vec![single_loc(P_ADDR)], vec![0u8; 4096]),
@@ -1969,7 +1968,7 @@ mod tests {
             Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD),
             Instruction::dma_load_1d(26, 22, 7, 6),
         ];
-        insts.extend(Instruction::single_core_engine_init());
+        insts.extend(start_engines(false));
         if include_ctrl77 {
             insts.push(Instruction::ctrl_77(45, 0));
             insts.push(Instruction::ctrl_77(44, 1));
@@ -2147,7 +2146,7 @@ mod tests {
             Instruction::branch(0, 0x40),
             Instruction::fence(),
         ];
-        insts.extend(Instruction::single_core_engine_init());
+        insts.extend(start_engines(false));
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));
         insts.push(Instruction::movi(5, 0));

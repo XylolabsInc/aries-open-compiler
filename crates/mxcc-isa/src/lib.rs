@@ -8,6 +8,7 @@ pub mod isa;
 pub mod mac_pairing;
 pub mod scalar;
 pub mod silicon;
+pub mod startup;
 pub mod validate;
 
 pub use diff::{DiffEntry, diff_containers};
@@ -18,7 +19,11 @@ pub use isa::{
     SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_BCAST_SCRATCH,
     SRAM_CLUSTER_L2_BASE, SRAM_DONE_DOORBELL, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE,
     SRAM_GLOBAL_SCRATCH, SRAM_IMEM_BASE, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0,
-    SRAM_WEIGHT_B1, decode_stream, emit_imem_bootstrap, encode_stream,
+    SRAM_WEIGHT_B1, decode_stream, encode_stream,
+};
+pub use startup::{
+    finish_local, finish_single, is_first_load_gate, program_loader, start_all_engines,
+    start_engines, starts_first_load,
 };
 pub use validate::{
     Finding, SRAM_REGION_MIN_ALIGN, Severity, ValidationReport, dma_sync_u0_in_counted_loop,
@@ -60,26 +65,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_matches_observed_single_core_encoding() {
-        let boot = emit_imem_bootstrap(0x03ac_49c0, 13568, false);
-        let words = decode_stream(&boot).expect("decode 128B");
-        assert_eq!(words.len(), 16);
-        assert_eq!(words[0], Instruction::new(0x6800_0000, 0x0000_0040));
-        assert_eq!(words[1], Instruction::new(0x2000_0008, 0x03ac_49c0));
-        assert_eq!(words[2], Instruction::new(0x6800_0040, 0x0000_0000));
-        assert_eq!(
-            words[3],
-            Instruction::new(0x2400_0187, (0x1000u32 << 16) | 4)
-        );
-        assert_eq!(words[4], Instruction::new(0x2000_0009, 0x0080_0000));
-        assert_eq!(words[5], Instruction::new(0x0400_0000, 0x0040_0000));
-        assert_eq!(words[6], Instruction::new(0x0c24_0c30, 0xe48c_0800));
-        assert_eq!(words[7], Instruction::new(0x6c00_0000, 0x0000_0000));
-        assert_eq!(words[8], Instruction::new(0x6800_0000, 0x0000_0008));
-    }
-
-    #[test]
-    fn dma_2d_and_done_epilogue_match_public_mxq_streams() {
+    fn dma_2d_matches_public_mxq_streams() {
         // AlexNet IMEM bootstrap word 6: DDR[r8] -> IMEM[r9], lines=r7, chunk=r6
         assert_eq!(
             Instruction::dma_load_1d(8, 9, 7, 6),
@@ -101,22 +87,10 @@ mod tests {
         assert_eq!((st.hi >> 21) & 0x7, 5);
         assert_eq!(st.lo & 0xf, 8);
         assert_eq!((st.lo >> 8) & 0xf, 0);
-
-        let ep = Instruction::single_core_done_epilogue();
-        assert_eq!(ep[0], Instruction::new(0x2000_0036, 0x0060_0040));
-        assert_eq!(ep[4], Instruction::new(0x2000_0007, 0x0081_ffc0));
-        assert_eq!(ep[5], Instruction::new(0x0c20_0000, 0x0381_0800));
     }
 
     #[test]
-    fn mac_exec_10_sram_region_and_engine_init_match_public_streams() {
-        // Engine init dummy MAC word observed verbatim across AlexNet, MobileNetV2, Qwen2.5
-        let init_mac = Instruction::mac_exec_10([0, 7, 1, 0, 0, 0, 0, 0, 6, 0], 0x20);
-        assert_eq!(
-            init_mac,
-            Instruction::new((0x10u32 << 24) | 0x0007_0800, 0x0000_c020)
-        );
-
+    fn mac_exec_10_and_sram_region_match_public_streams() {
         // MobileNetV2 [0x00d6] single-tile 1x1 MAC (r0, r29, r26, r0, r0, r30, r31, r0, r0, r0)
         let mob_mac = Instruction::mac_exec_10([0, 29, 26, 0, 0, 30, 31, 0, 0, 0], 0x00);
         assert_eq!(
@@ -140,15 +114,6 @@ mod tests {
         // Qwen2.5 [0x0264] SRAM_08 ch=0x9 slot=r38 umask=r35 zero=r0 sram=r46 len=r45
         let s8 = Instruction::sram_region(0x9, 38, 35, 0, 46, 45);
         assert_eq!(s8, Instruction::new(0x0899_a302, 0xeb40_0801));
-
-        // Engine init is exact 48 words ending with DEP_06 ch=0x9 sig=0x0003 wait=0x0003
-        let init = Instruction::single_core_engine_init();
-        assert_eq!(init.len(), 48);
-        assert_eq!(
-            init[23],
-            Instruction::new((0x10u32 << 24) | 0x0007_0800, 0x0000_c020)
-        );
-        assert_eq!(init[47], Instruction::new(0x0690_0000, 0x0003_0003));
     }
 
     #[test]

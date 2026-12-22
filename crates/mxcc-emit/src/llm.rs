@@ -8570,13 +8570,13 @@ mod tests {
                 if apple {
                     "828dc720d3343e60fbbec8bb54e46e75761699656a67b5ee38f3bf9658947b17"
                 } else {
-                    "75ca1b06c6c7c73b34208c3a595020e0e2843d4701f24eaaafd946cf81604bd4"
+                    "5557af9783af0c1d0955d47a408fe61d158f0d8e0404ae322498cd41e64b4385"
                 },
             ),
             (
                 "qwen3_a16o16_uncalibrated",
                 1_680_064,
-                "df93cfef318838cd13deb2088d8493928c391cccddd4485a60e818103bed660f",
+                "c1dbcacb17e18a870a9568b9a683e9468bb59f768b7b2fd6afca9ff4424aa7d5",
             ),
             (
                 "qwen3_a16o16_calibrated_g8_m32",
@@ -8584,13 +8584,13 @@ mod tests {
                 if apple {
                     "d740750f40bc5c6380f55031ac95bd13690abf6df45125dec3c434c28bef5bbf"
                 } else {
-                    "281f807169d82afc7701edb9640e13afa17ddcce91eda52f0cd5c6692c2c25e9"
+                    "8e3b6104fdb1c31e4afbc9d363d171467ff8085974e51875816267770028ed06"
                 },
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",
                 4_293_559,
-                "1ded86afbe69df7efc7c2c6f0f17a0d212106af7d132de0d9e7f4c632aa12731",
+                "8d714d4dece1d5309b41883c7e0c82d91029c3867533a5e9b6a1b4e93648051a",
             ),
         ];
         for ((name, pack), (want_name, want_len, want_sha)) in
@@ -8945,7 +8945,7 @@ mod tests {
         assert_eq!(pack.len(), 1_680_064);
         assert_eq!(
             mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&pack)),
-            "e132fdad152a03864fdc13c84f1258c2de694b08ffd505dcee95bc50439be890",
+            "0c91ecc9659a0fcd54ff6181bbf41c07005134db88ac0e16f0f9d225f85a54e7",
             "Single unfused Qwen3 pack must stay byte-identical to main"
         );
         let reader = MxqPackReader::parse(&pack).expect("parse single unfused qwen3 pack");

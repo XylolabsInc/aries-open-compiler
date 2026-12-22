@@ -86,6 +86,8 @@ impl GemmData {
         let knobs = AriesGemmIsaKnobs {
             in_act_bits: self.widths.a,
             out_act_bits: self.widths.o,
+            // Other suites graft VEC and SFU work onto these carriers.
+            start_vec_sfu: true,
             ..AriesGemmIsaKnobs::default()
         };
         let input = pack_batched_activations_planar_tile_major(

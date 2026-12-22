@@ -16,7 +16,7 @@ use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
 /// Calibration uses `expf` and `powf`, whose rounding differs on Apple silicon.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const IMATRIX_PACK_SHA256: &str =
-    "f4c20c3112f93c905d19159dad6c145539246c2c03124c52ff2a85253c3dd638";
+    "d4e71e3fc78031e3bc7880b43abb66e8f52bdfcf78a8cdd37298434468df7cf1";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const IMATRIX_PACK_SHA256: &str =
     "b38e7d5ae8ac6e7e7540441244c955a7bffc9ed3934beee8465500f5185e2d1d";
@@ -41,7 +41,7 @@ fn printing() -> bool {
 /// [`PACK_ARGS`] build without `--no-w4-full-range`. Not yet taken on Apple silicon.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const FULL_RANGE_PACK_SHA256: Option<&str> =
-    Some("a0b65c6c3f0264c409d9003c5ef766d210be305cad11a92933239a5fecc924da");
+    Some("dff0f91fa6eef0d0f913b2444d38b4328bb475b12eff67c9b9d2ad612fbe9d52");
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const FULL_RANGE_PACK_SHA256: Option<&str> = None;
 

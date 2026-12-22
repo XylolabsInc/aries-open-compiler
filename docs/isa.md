@@ -37,9 +37,9 @@ Confirmed on MLA100 silicon across the silicon micro-probes (`17/17`, plus `85/8
 | --- | --- | --- |
 | `0x0000_0000`, `0x0010_0000`, `0x0020_0000` | `SRAM_ACT_0A`, `1A`, `2A` | Activation SRAM Bank A slots (inputs, intermediate activations, MAC/VEC/SFU outputs) |
 | `0x0030_0000`, `0x0040_0000`, `0x0050_0000` | `SRAM_ACT_0B`, `1B`, `2B` | Activation SRAM Bank B slots (double-buffered ping-pong) |
-| `0x0060_0040` | `SRAM_DUMMY_SCRATCH` | Scratch address used during cold-start drain, engine init, and completion epilogue |
+| `0x0060_0040` | `SRAM_DUMMY_SCRATCH` | Scratch address for idle MAC ports in the start-up and for `r54` in the completion |
 | `0x0080_0000` | `SRAM_IMEM_BASE` | Local core instruction memory (within a cluster, local cores 0..3 map to `0x0080_0000 + (c << 24)`) |
-| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Local completion doorbell written by the 6-word epilogue, after which the on-chip RISC-V flips the core's bit in `NPU_DONE_TOGGLE` (comment in Mobilint's GPL Linux driver 1.15, `pci.c`) |
+| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Local completion doorbell written by the completion code, after which the on-chip RISC-V flips the core's bit in `NPU_DONE_TOGGLE` (comment in Mobilint's GPL Linux driver 1.15, `pci.c`) |
 | `0x0090_0000` | `SRAM_PARAM_BASE` | `0xFF44` post-MAC parameter SRAM (`64 KiB` / `128` 512 B OC-tiles per chunk; inline LUT at `+0x200`) |
 | `0x00A0_0000` | `SRAM_LUT_BASE` | `0xFF48` VEC/SFU coefficient, DWConv weight, and lookup-table SRAM |
 | `0x00B0_0000`, `0x00B2_0000` | `SRAM_WEIGHT_B0`, `SRAM_WEIGHT_B1` | Double-buffered Weight SRAM banks (`B0`/`B1` ping-pong, `128 KiB` stride) |
@@ -114,9 +114,9 @@ The start-up of a stream has to leave these units in step. A card probe on 2026-
 | `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Function not established |
 | `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Unconditional jump to byte-PC `lo`; `0x6800_0040_0000_0000` is `NOP_STALL` |
 | `0x6A`, `0x6B` | `BEQ`, `BLT` | Silicon-confirmed | Conditional branch (`r[hi[11:6]] == / < r[hi[5:0]]` -> `target_byte_pc = lo`); drives `BR_6b` hardware GEMM loops |
-| `0x6C` | `FENCE` | Silicon-confirmed | Our programs place it after the program-load DMA in the bootstrap, after the entry branch and after the doorbell write; it hung inside a counted loop |
+| `0x6C` | `FENCE` | Silicon-confirmed | Our programs place it after the program-load DMA in the loader, after the entry branch and after the doorbell write; it hung inside a counted loop |
 | `0x70` | `GLOBAL_70` | Silicon-confirmed (`p2_17`, `p2_18` 256/256, `p2_19`, `p2_20`) | Cluster barrier: `hi = 0x7000_0000 \| sub`, `lo = (sig << 16) \| wait`; synchronizes Cluster Global Core with its 4 Local Cores |
-| `0x77` | `CTRL_77` | Silicon-confirmed (`p2_07`, Single cold-start) | Function not established. `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
+| `0x77` | `CTRL_77` | Silicon-confirmed (`p2_07`, Single cold-start) | Function not established. `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) right after the start-up |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive `0x7C00_0000_0000_0000` words on local core; 9 on global core) |
 
 ## Unified 3-engine 10-register format (`MAC`, `VEC`, `SFU`)
@@ -228,19 +228,25 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 - SFU headers start at H (`regs[0]`). Byte 48 gives the base shift. F3 uses H+11…H+16 for 128 packed 24-bit PWL entries. The P2-11 VEC `0x30` load covers four lines. Its general transfer function remains open.
 - Binary SFU offsets follow H, followed by bias and two little-endian gains. A one-plane bias is a signed byte; a two-plane bias is the unsigned low byte plus 256 times the signed high byte, so bytes (0xff, 2) give +767 (aries-offload E0 and E8 windows, 2026-12-21). For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
 
-### `0xFF14` IMEM bootstrap, engine priming, and `Global4` / `Global8` gang-dispatch
+### Program loader, start-up, completion, and `Global4` / `Global8` launch
 
-- Modern 128-byte `0xFF14` bootstrap (`emit_imem_bootstrap`): 9 active words (`BRANCH 0x40`, `MOVI r8/r4 = ddr_prog`, `NOP_STALL`, `MOVI_PAIR len=0x1000, chunks`, `MOVI dst = 0x0080_0000 / 0x0880_0000`, `DEP`, `DMA_LOAD DDR->IMEM`, `FENCE`, `BRANCH 0x08`) load `0xFF40` into IMEM and jump to word 1 while preserving a re-entry branch for subsequent runs.
-- Legacy self-overwriting `0xFF14` bootstrap (`> 128 B`, e.g., `320 B`): older public models overwrite `0x0880_0000` with the main program without restoring an entry trampoline on `HALT`, requiring the runtime to re-upload the bootstrap before every invocation.
-- 48-word `single_core_engine_init()`: runs two dummy MAC cycles (`flags = 0x20`) plus one `VEC` (`0x14`) and one `SFU` (`0x18`) init cycle, drains scoreboard tokens (`0x0278`), and primes `ch=0x9`. Single streams immediately follow it with `CTRL_77` (`7700002d_00000000`, `7700002c_00000001`) and `MOVI r5, 0`.
-- 6-word `single_core_done_epilogue()`: drains pending DMA stores (`u=5`) and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) via `u=1` before `FENCE` + 7 `HALT` words; `NPU_DONE_TOGGLE` then flips.
+The code lives in `crates/mxcc-isa/src/startup.rs`, with tests that count the scoreboard credits it leaves.
+
+- Program loader (`program_loader`, 128 bytes in `0xFF14`): 9 words copy `0xFF40` from DDR to IMEM in 4 KiB lines and continue at word 8 of the new program. The copy overwrites the loader itself, so its fence sits at word 7 and word 8 holds a branch to itself until the new word 8 arrives. Relocation patches word 1 (the address) and word 6 (the transfer).
+- Older public models carry a loader of more than 128 B (320 B, for example). They leave no entry branch behind on `HALT`, so the runtime uploads the loader again before every call.
+- Start-up (`start_engines`): after reset no engine holds a credit, and a credit names the engine it comes from, so only a MAC can create the MAC credits. The start-up runs two no-op MACs (`flags = 0x20`, two rows, one step) under one set of rules each, starts the two sync units, and opens a gate that the first load waits for (`DEP(0x0020, 0x0220)`, plus `0x0800` in a cluster). Three properties matter:
+  - The weights may run two steps ahead of the activation feed, and the feed holds no spare weight credit. With one spare credit there, every activation step used the weights of the step before, and all outputs were wrong.
+  - Both weight banks are free at the end. A start-up with a single no-op MAC frees one, gives the same results, and takes 590 instead of 340 us on a 4096 x 4096 INT8 projection, because no weights load while the MAC works.
+  - `VEC` and `SFU` get no credit. A program that uses them starts with `start_all_engines`, which adds a one-line copy and a one-line fill, and `mxcc validate` refuses the shorter form there.
+- Single streams follow the start-up with `CTRL_77` (`7700002d_00000000`, `7700002c_00000001`) and `MOVI r5, 0`.
+- Completion (`finish_single`): moves `r54` off the output slot, waits for the last store (`u=5`), and writes `SRAM_DONE_DOORBELL` (`0x0081_FFC0`) through `u=1`. `FENCE` and 7 `HALT` words follow; `NPU_DONE_TOGGLE` then flips.
 - 1-Doorbell `Global4` / 2-Doorbell `Global8` gang-dispatch (silicon-confirmed by `p2_18_global4_4core_gang` 256/256 exact, `p2_19_global4_4core_gemm_w4` 256/256 exact, and `p2_20_global8_8core_gemm_w2` 512/512 exact):
   - Host rings a single cluster doorbell (`Global4`: `ARIES_IMEM_C0_GLOBAL`; `Global8`: `ARIES_IMEM_C0_GLOBAL` + `ARIES_IMEM_C1_GLOBAL`). `@CRE` lists 5 entries per cluster (local cores `1..4` with `mode_mask = {0x20, 0x40, 0x80, 0x100} | nib`, plus global core `-2` with `mode_mask = nib`), `@BIN` `TargetLoc`s use `cluster_id = 1`, and `@RLC` `blob_slot`s use `0x00/0x14` for Single, `0x03/0x13` for Global4, and `0x04/0x14` for Global8.
   - On cold start (starting with word-8 `DEP(0x0001, 0x0001)`), the Cluster Global Core (`0x0880_0000`) broadcasts 4 KiB-padded `0xFF44` Param SRAM pages to `0x0B90_0000` (when params exist) and loads all 4 Local Core IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages (`r5 = 0x1000`, `r4 = n_pages`, zero-padded 4 KiB local streams) via `dma_2d(u=0, bs=8, bd=1)`.
   - On every invocation (cold and warm), the Global Core syncs 4 KiB (`r4 = 0x1000`) from `0x08C0_0000 -> 0x0BC0_0000`, kicks all 4 Local Cores via per-core MMIO registers (`((0x10 << 24) | (0x30 << 16) | 0x08) + (c << 8)`), exchanges intra-cluster `0x70` barriers (`0x0021/0x0000`, `0x0010/0x03C8`, `0x03D0/0x0011`, `0x0011/0x03D0`), and rings the cluster completion doorbell (`dma_xfer(0, 0x0101_0801)`).
 
     In `Global8`, Cluster 0 and Cluster 1 also exchange inter-cluster `0x0410` barriers at start (`C0: 0x0010/0x0410 -> 0x0410/0x0010`, `C1: 0x0410/0x0010 -> 0x0010/0x0410`). They exchange them again at completion (`0x0410/0x03D0 -> 0x0011/0x0410` on both clusters), so neither cluster rings its doorbell before all 8 local cores finish.
-  - Each Local Core executes the `0x70` start barrier (`0x1800/0x0000`, `0x0820/0x1800`), consumes the `0x0800` barrier token atomically inside `single_core_engine_init_with_wait(0x0a78)` (or `u=0` wait `0x0820` when engine init is omitted), runs its local compute stream on its OC slice, drains `u=4 -> u=1` (`0x0240/0x0200` + `dma_sync(4)`, `0x0040/0x0240` + `dma_sync(1)`) on MAC streams, and exits through the `0x70` completion epilogue (`0x0081_FFC0` + `0x70 0x1840/0x0840` + `0x0081_FFC0` + `FENCE` + 7 `HALT`). Both Cluster 0 and Cluster 1 use identical cluster-relative local addresses.
+  - Each Local Core executes the `0x70` start barrier (`0x1800/0x0000`, `0x0820/0x1800`), waits for the `0x0800` barrier token in the start-up's gate, runs its local compute stream on its OC slice, drains `u=4 -> u=1` (`0x0240/0x0200` + `dma_sync(4)`, `0x0040/0x0240` + `dma_sync(1)`) on MAC streams, and finishes with `finish_local`: one wait collects the last MAC output and the last store, then the core rings `0x0081_FFC0`, meets the global core at the barrier (`0x1840/0x0840`) and rings again. Both Cluster 0 and Cluster 1 use identical cluster-relative local addresses.
   - `GLOCAL` `u=1` (`DMA_SYS_LOAD`) synchronization contracts enforced by `mxcc validate`:
     - Every `GLOCAL` Weight SRAM (`0x00B0_0000` / `0x00B2_0000`) load fences through local `CTRL_70` (`04000000_08400042 -> DMA_2D(u=1) -> 70000000_08400840 -> 04000000_00420840 -> DMA_SYNC(u=1)`) rather than `SINGLE`-only `04000000_00420042`.
     - Every `GLOCAL` body Param SRAM (`0x0090_0000`) load drains `u=4` (`wait & 0x0240 == 0x0240`), sets `r54 = 0x0060_0040`, executes under `DEP(0x0040, wait)`, and hands off `u=1 -> u=3` via `04000000_01400040 -> DMA_SYNC(u=1)` followed by `04000000_01000140 -> DMA_SYNC(u=3)`.
@@ -254,7 +260,7 @@ A Single-mode stream dispatched on core 0 right after a `Global4` or `Global8` c
 1. Mode-matched `@RLC`/`@INB` region kinds map `Weights` to kind `5`/`6`, `Params`/`Lut`/`Instructions` to kind `6` (never `3`/`4`), and 4 KiB-align I/O regions (kinds `1`/`2`).
 2. `SRAM_08` descriptors in Single streams declare input `ch=0x9` before output `ch=0xd` (order `9, a, d, e`).
 3. Cold `u=1` Param SRAM (`0x0090_0000`) DMA transfers (and post-init single-line Param SRAM loads in streams without a prior cold Param load) set `r54 = 0x0060_0040` and load `4096 B` pages (`>= 4096 B` total).
-4. Streams using `single_core_engine_init()` emit adjacent `CTRL_77 r45=0` (`7700002d_00000000`) and `CTRL_77 r44=1` (`7700002c_00000001`) immediately after `engine_init`, followed immediately by `r5=0` whenever standalone `MOVI r5, 0` appears before the first `MAC_EXEC`.
+4. Streams with a start-up emit adjacent `CTRL_77 r45=0` (`7700002d_00000000`) and `CTRL_77 r44=1` (`7700002c_00000001`) right after it, followed immediately by `r5=0` whenever standalone `MOVI r5, 0` appears before the first `MAC_EXEC`.
 
 ### 16-Bit activations (`A16` / `O16`) on `MAC_EXEC`
 

@@ -148,7 +148,7 @@ fn probe(
                         .iter()
                         .map(|s| s.pc / 8)
                         .collect::<Vec<_>>(),
-                    [0, 8, 1, 2, 3, 4, 5, 6],
+                    [0, 1, 2, 3, 4, 5, 6, 7],
                     "{name}"
                 );
                 assert!(core.steps[prefix].imem_generation > core.steps[0].imem_generation);

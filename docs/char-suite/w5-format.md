@@ -362,10 +362,10 @@ and W5-family calls have IDs. Hash matches provide weaker evidence than dumps.
 
 ## Data-only follow-up on clean streams
 
-`mxcc probe-suite-w5d --out DIR` writes 134 canaries in `manifest_c.json`
-and 786 measurements in `manifest_a.json` to an empty directory. Run C
-then A with `--rounds 1 --first-round-ascending` for each phase. Equal
-timing estimates and ascending IDs preserve capture order. Each of the
+The capture has 134 canaries in `manifest_c.json` and 786 measurements in
+`manifest_a.json`, run C then A in ascending ID order. The generator is
+no longer in the compiler: it rebuilt programs with an older start-up
+sequence. Tag `v0.1.2` still has it. Each of the
 262 settings uses W5b2 A 0099 → `w5b_0100_pipeline_15_r25_0` → 0101 to
 zero ACT1, run the pipeline and read ACT1. Each entry runs once cold
 and 30 times warm. Only A pipeline entries carry `.exp.bin` predictions.

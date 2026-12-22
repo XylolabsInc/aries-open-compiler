@@ -26,7 +26,7 @@ How `mxcc compile-llm` lowers an LLM, what runs on the NPU and the host, and the
 To compile projections up to `102,400 x 4,096` (`lm_head`) without overflowing per-core IMEM, `compile_aries_gemm()` emits `BR_6b` (`BLT`) hardware ping-pong loops:
 
 - Param SRAM chunking: pads `0xFF44` param blobs to 4 KiB page multiples (`>= 4096 B`); single-tile (`K <= 64, N <= 64`) and 1-OC-tile (`chunk_oc == 1`) Single streams load a `4096 B` page into `SRAM_PARAM_BASE` (`0x0090_0000`) with `r54 = 0x0060_0040`, while wider multi-tile chunks load up to `128` OC-tiles (`128 x 512 B = 64 KiB`) per outer pass with `r54 = 0x0060_0040` and mid-stream Param SRAM reload barriers (`gate_proj`/`up_proj` `10,880` = `170` OC-tiles, `lm_head` `102,400` = `1,600` OC-tiles).
-- Single-mode compliance: `emit_prologue()` emits adjacent `CTRL_77 r45=0`, `CTRL_77 r44=1`, and `MOVI r5, 0` immediately after `single_core_engine_init()`, and both single-tile and multi-tile emitters declare `SRAM_08` in `9, a, d, e` order (`ch=0x9` before `ch=0xd`).
+- Single-mode compliance: `emit_prologue()` emits adjacent `CTRL_77 r45=0`, `CTRL_77 r44=1`, and `MOVI r5, 0` right after the start-up, and both single-tile and multi-tile emitters declare `SRAM_08` in `9, a, d, e` order (`ch=0x9` before `ch=0xd`).
 - Weight SRAM super-chunks: tiles `K` into up to `32` K-tiles (`2,048` ICs = `64 KiB` W4 or `128 KiB` INT8) ping-ponged across `SRAM_WEIGHT_B0` (`0x00B0_0000`) and `SRAM_WEIGHT_B1` (`0x00B2_0000`), with Act Bank A/B double buffering (`0x0010_0000` / `0x0040_0000`).
 - IMEM stays under `6 KiB` even for the `102,400 x 4,096` `lm_head`.
 - Optional `--fuse-qkv-mlp --oc-shards N` (`2`/`4`/`8`) vertically fuses QKV/MLP projections and partitions output channels into 64-aligned shards (`258` / `516` / `1,032` subgraphs; `129` waves x `8` cores at 8-core) for parallel core dispatch.
@@ -62,7 +62,7 @@ Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip atten
 | ---: | --- | --- |
 | 1 | `00_pure_halt` | Cold boot + `0x0081_FFC0` DONE doorbell + `FENCE` + 7x `HALT` control |
 | 2 | `01a_dma_minimal` | Minimal scoreboard-fixed `u=0` DDR -> ActSRAM -> `u=5` ActSRAM -> DDR 64 B loopback |
-| 3 | `01b_dma_init_sram08` | 48-word engine init + `SRAM_08` `ch=0x9/0xe` 128 B loopback |
+| 3 | `01b_dma_init_sram08` | Engine start-up + `SRAM_08` `ch=0x9/0xe` 128 B loopback |
 | 4 | `01c_dma_u1_params_weights` | `u=1` Param SRAM (`0x0090_0000`) + Weight SRAM (`0x00B2_0000`) DMA + 64 B loopback |
 | 5 | `01d_u3_handoff_only` | `u=0` -> `SRAM_08 ch=0xa` -> `u=3` sync + `u=1` weights -> `u=5` loopback without `MAC_EXEC` |
 | 6 | `02a_gemm_64x64_i8_id_r5_ch30` | 64x64 INT8 identity `X * I = X` (`Bank B1`, `ch=0x3` flags `0x00`) |

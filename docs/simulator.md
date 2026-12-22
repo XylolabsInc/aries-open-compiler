@@ -32,7 +32,7 @@
 
 ## Silicon rules and archived replay
 
-`mxcc validate` and the probe validator run the same five MLA100 rules on runnable bootstrap and instruction streams in MXQv7 and MXQv8. The VM checks the rules as it executes. Both also check the [start-up credits and `r54`](isa.md#mac-feed-and-weight-credits), because the VM runs MAC, VEC and SFU words without waiting for dependency credits.
+`mxcc validate` and the probe validator run the same five MLA100 rules on runnable loader and instruction streams in MXQv7 and MXQv8. The VM checks the rules as it executes. Both also check the [start-up credits and `r54`](isa.md#mac-feed-and-weight-credits), because the VM runs MAC, VEC and SFU words without waiting for dependency credits.
 
 1. A counted loop cannot contain a reachable `FENCE`.
 2. A DMA transfer with multiple lines under 64 bytes requires contiguous source and destination strides. DMA controls such as controller kicks have no transfer geometry.
@@ -44,7 +44,7 @@ A replay is the MAC's geometry together with the core mode and the weight, input
 
 `Global4` has few entries: W8 A8/O8 at `M = 4` and K = 64, and W8 A16/O16 at K = 256, 384, 1,536 and 4,096. Every other `Global4` program with a replayed MAC is refused until it has run with a receipt, and so are `Single` programs at K values that ran only in `Global8`.
 
-The validator traces each FF14 bootstrap to its IMEM load and checks the loaded FF40 at the next PC with the bootstrap register values. It checks warm entry at word zero separately. The static DMA and SRAM checks follow scalar writes and branches and reject geometry they cannot prove safe. The replay also checks the original MXQ streams and documented call ordering.
+The validator traces each FF14 loader to its IMEM load and checks the loaded FF40 at the next PC with the loader's register values. It checks warm entry at word zero separately. The static DMA and SRAM checks follow scalar writes and branches and reject geometry they cannot prove safe. The replay also checks the original MXQ streams and documented call ordering.
 
 The historical A16 numerical fixtures include 28 carriers without a clean rule 5b precedent. The `probe-suite-a16` command checks all 60 carriers before it writes anything. It exports the other 32, leaves the 28 out of the manifest and lists them by name. Any other validation or layout fault refuses the whole export.
 
@@ -115,7 +115,7 @@ Silicon parity comparisons below are against recorded MLA100 (`fw 1.2.8`) hardwa
 | `VEC_EXEC` 3x3 DWConv and AvgPool (`0xFF48`) | `0x14..0x17`, `fl=0x18` | Supported (17-line DWConv and 12-line AvgPool headers; 16-bit pixels with bit 13 of the record word: one 1 x 8 window with O8 output, or one KH x 1 window at a 64-line row step with 8 taps and O8 or 2, 8, 16 or 32 taps and O16) | `max_err = 0` (`p2_09` 256/256, `p2_10` 64/64, gs-dw 9/9, gs-dwh 8/8, gs-gbp 5/5) |
 | `MAC_EXEC` [input shifts](isa.md#input-shifts) | `regs[0]` bit 14, `regs[9]` bits 15:11 | Supported in the measured forms, others refused | gs-b14s, gs-acc, gs-b14x, gs-b14p, gs-pp, gs-pp2, gs-a8s |
 | `VEC_EXEC` `fl=0x30` | `0x14..0x17` | Two observed P2-11 output values and a constrained P2-15 zero response. Unresolved intermediate reads fail loudly. | W1 P2 and W5 through W5d |
-| `SFU_EXEC` ActSRAM zero-fill and engine-init prime | `0x18..0x1B`, `fl=0x12`, `fl=0x10` | Supported | `max_err = 0` (`p2_13`, 64/64 exact) |
+| `SFU_EXEC` ActSRAM zero-fill and start-up fill | `0x18..0x1B`, `fl=0x12`, `fl=0x10` | Supported | `max_err = 0` (`p2_13`, 64/64 exact) |
 | `SFU_EXEC` add, multiply and PWL (`0x08/48/68/e0/e8/f3`) | `0x18..0x1B` selected flags | Selected 64-lane geometries. Active E8 products other than the five measured W5d (shift, Mx, My) tuples require `--experimental-e8`. | W1 P2 and [W5 through W5d](char-suite/w5-format.md) |
 | `MOVI` / `MOVI_PAIR` / `MOV_PAIR` / `MOV_REG` | `0x20`, `0x24`, `0x2C`, `0x2E` | Supported (`r0=0`, `r1=1` hardware constants) | `max_err = 0` (all probes) |
 | Scalar ALU (`ALU_IMM`, `ALU_REG`) | `0x48`, `0x49`, `0x4C`, `0x4D` | Supported (`add`, `sub`, `mul`, `and`, `shl`, `shr`) | `max_err = 0` (`p2_07`, 64/64 exact) |
@@ -137,7 +137,7 @@ Coverage summary across automated suites (`cargo test --workspace`):
 
 All latency values reported by `mxcc-sim` are approximate estimates, not cycle-accurate hardware timings. Every CLI printout, JSON object (`approximate: true`), and Chrome Trace file includes an explicit approximate-estimate notice.
 
-The model tracks overlapped per-engine clocks (DMA load, DMA store, MAC, VEC, SFU, scalar/barrier) per core and adds a mode-specific launch/bootstrap term. Default `LatencyCalibration` constants are fitted to MLA100 (`fw 1.2.8`) measurements:
+The model tracks overlapped per-engine clocks (DMA load, DMA store, MAC, VEC, SFU, scalar/barrier) per core and adds a mode-specific launch term. Default `LatencyCalibration` constants are fitted to MLA100 (`fw 1.2.8`) measurements:
 
 | Parameter | Default Value | Calibration Anchor |
 | --- | ---: | --- |

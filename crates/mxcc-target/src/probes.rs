@@ -12,8 +12,8 @@ use mxcc_isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
     MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
-    SRAM_DUMMY_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap,
-    encode_stream,
+    SRAM_DUMMY_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, encode_stream,
+    finish_single, program_loader, start_all_engines,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_HW_Q7_OFFSET, align_up, decode_post_mac_params, encode_post_mac_params_direct,
@@ -214,7 +214,7 @@ pub(crate) fn emit_probe_prologue(
     insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
 
     if with_engine_init {
-        insts.extend(Instruction::single_core_engine_init());
+        insts.extend(start_all_engines(false));
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));
         insts.push(Instruction::movi(5, 0));
@@ -222,7 +222,7 @@ pub(crate) fn emit_probe_prologue(
 }
 
 pub(crate) fn emit_probe_epilogue(insts: &mut Vec<Instruction>) {
-    insts.extend_from_slice(&Instruction::single_core_done_epilogue());
+    insts.extend(finish_single());
     insts.push(Instruction::fence());
     for _ in 0..7 {
         insts.push(Instruction::halt());
@@ -772,7 +772,7 @@ pub(crate) fn build_probe_mxq(
     ));
 
     let boot_bytes =
-        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
+        program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
     let boot_patch = RlcPatch {
         base_addr: isa_addr,
         movi_sites: vec![1],
@@ -2046,7 +2046,7 @@ mod tests {
                 p.name
             );
             // Every Single stream that primes engines must emit CTRL_77 r45=0, r44=1 and
-            // movi(r5, 0) immediately adjacent after single_core_engine_init().
+            // movi(r5, 0) right after the start-up.
             for blob in &p.mxq.bundles[0].blobs {
                 if blob.kind == BlobKind::Instructions {
                     let insts = mxcc_isa::decode_stream(&blob.data).expect("decode_stream");

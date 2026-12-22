@@ -13,18 +13,19 @@ use mxcc_container::*;
 use mxcc_isa::{
     DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_SRAM_REGION, Instruction, SRAM_ACT_0A,
     SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_DUMMY_SCRATCH,
-    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap, encode_stream,
+    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, encode_stream, finish_single, program_loader,
+    start_all_engines,
 };
 use mxcc_quant::align_up;
 use serde::{Deserialize, Serialize};
 
 use crate::gemm::{
-    AriesGemmIsaKnobs, AriesGemmSpec, BatchedActLayout, BatchedGemmKnobs, batched_super_chunk_lim,
-    compile_aries_gemm_batched, emit_epilogue, emit_global_controller_stream,
-    emit_global_local_epilogue, emit_global_local_prologue, emit_prologue,
-    global_cluster_core_cfgs, global_core_loc, pack_batched_activations_parity_chunk_row,
-    pack_batched_activations_planar_tile_major, pack_batched_output_planar_per_oc_tile,
-    single_core_loc,
+    AriesGemmIsaKnobs, AriesGemmSpec, BatchedActLayout, BatchedGemmKnobs, StartUp,
+    batched_super_chunk_lim, compile_aries_gemm_batched, emit_epilogue,
+    emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
+    emit_prologue, global_cluster_core_cfgs, global_core_loc,
+    pack_batched_activations_parity_chunk_row, pack_batched_activations_planar_tile_major,
+    pack_batched_output_planar_per_oc_tile, single_core_loc,
 };
 use crate::{CoreMode, SimPlan};
 
@@ -489,7 +490,7 @@ pub(crate) fn build_sram_capacity_probe(
     let body_pc = (insts.len() * 8) as u32;
     insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
 
-    insts.extend(Instruction::single_core_engine_init());
+    insts.extend(start_all_engines(false));
     insts.push(Instruction::ctrl_77(45, 0));
     insts.push(Instruction::ctrl_77(44, 1));
     insts.push(Instruction::movi(5, 0));
@@ -570,7 +571,7 @@ pub(crate) fn build_sram_capacity_probe(
         }
     }
 
-    insts.extend_from_slice(&Instruction::single_core_done_epilogue());
+    insts.extend(finish_single());
     insts.push(Instruction::fence());
     for _ in 0..7 {
         insts.push(Instruction::halt());
@@ -588,7 +589,7 @@ pub(crate) fn build_sram_capacity_probe(
         kind: 6,
     });
     let boot_bytes =
-        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
+        program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
 
     let single_loc = |addr: u64| TargetLoc {
         core_id: 1,
@@ -861,7 +862,7 @@ fn build_dram_bw_single_probe(
     let mut movi_p = Vec::new();
     let mut load_p = Vec::new();
 
-    emit_prologue(&mut insts, false);
+    emit_prologue(&mut insts, StartUp::None);
 
     // Cold 4096 B Param SRAM page load (MXQv7 Single compliance).
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
@@ -972,7 +973,7 @@ fn build_dram_bw_single_probe(
         kind: 6,
     });
     let boot_bytes =
-        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
+        program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false).to_vec();
 
     let mut w_blob = vec![0u8; buf_bytes];
     for (idx, b) in w_blob.iter_mut().step_by(4096).enumerate() {
@@ -1299,7 +1300,7 @@ fn build_dram_bw_global8_probe(
             let mut movi_w = Vec::new();
             let mut load_w = Vec::new();
 
-            emit_global_local_prologue(&mut linsts, false);
+            emit_global_local_prologue(&mut linsts, StartUp::None);
 
             // Stream `passes * per_core_bytes` from `w_bank` into Weight SRAM B0/B1.
             movi_w.push(linsts.len() as u32);
@@ -1453,8 +1454,7 @@ fn build_dram_bw_global8_probe(
         ));
         exec_entries.push((gpatches, gaddr, isa_slot));
 
-        let boot_bytes =
-            emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
+        let boot_bytes = program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
         let boot_patch = RlcPatch {
             base_addr: gaddr,
             movi_sites: vec![1],

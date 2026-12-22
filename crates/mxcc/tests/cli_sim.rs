@@ -485,8 +485,7 @@ fn cli_validate_follows_the_bootstrap_dma_and_preserves_its_registers() {
                 .find(|b| b.kind == BlobKind::Bootstrap)
                 .unwrap();
             let mut words = decode_stream(&boot.data).unwrap();
-            // Move the DMA to word 7, preserving the initial jump to the trampoline.
-            words[0] = Instruction::branch(0, 72);
+            // Move the DMA to word 7.
             words.insert(6, Instruction::nop_stall());
             boot.data = encode_stream(&words);
         }
@@ -500,9 +499,9 @@ fn cli_validate_follows_the_bootstrap_dma_and_preserves_its_registers() {
         words[6] = Instruction::branch_eq(1, 1, 8);
         words[7] = Instruction::halt();
         let entry = if shifted { 8 } else { 7 };
-        // FF14 leaves r6 = 4096. Resetting it to zero hides both violations.
+        // FF14 leaves r4 = 4096. Resetting it to zero hides both violations.
         words[entry..entry + 4].copy_from_slice(&[
-            Instruction::branch_eq(6, 0, 8),
+            Instruction::branch_eq(4, 0, 8),
             Instruction::sram_region(3, 0, 0, 0, 1, 36),
             Instruction::mac_exec_10([0; 10], 0),
             Instruction::halt(),
@@ -592,7 +591,7 @@ fn cli_sim_preserves_cold_only_experimental_e8_status_on_warm_dispatch() {
         .rposition(|word| *word == Instruction::movi(25, 27))
         .unwrap();
     words[header] = Instruction::movi(25, 0);
-    let done = Instruction::single_core_done_epilogue();
+    let done = mxcc_isa::finish_single();
     let end = words.windows(done.len()).position(|w| w == done).unwrap();
     // The warm path skips the SFU and retains the cold output.
     words[0] = Instruction::branch(0, (end * 8) as u32);

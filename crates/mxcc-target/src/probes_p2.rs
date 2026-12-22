@@ -13,8 +13,8 @@ use mxcc_isa::{
     DEP_MAC_OUT, DEP_MAC1, DEP_SFU, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, DEP_VEC,
     Instruction, MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_1A, SRAM_ACT_2A,
     SRAM_ACT_2B, SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE,
-    SRAM_GLOBAL_SCRATCH, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, emit_imem_bootstrap,
-    encode_stream,
+    SRAM_GLOBAL_SCRATCH, SRAM_LUT_BASE, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, encode_stream,
+    finish_local, is_first_load_gate, program_loader, start_all_engines,
 };
 use mxcc_quant::{
     ARIES_POST_MAC_HW_Q7_OFFSET, align_up, encode_post_mac_params_direct,
@@ -24,6 +24,7 @@ use mxcc_quant::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::gemm::{emit_global_local_epilogue, launch_cluster};
 use crate::probes::{
     GeneratedProbe, PatchBuilder, ProbeArena, build_probe_mxq, cpu_ref_gemm_i8,
     emit_multitile_gemm_m1_body_bits, emit_probe_epilogue, emit_probe_prologue, identity_sim_plan,
@@ -194,7 +195,7 @@ pub(crate) fn emit_probe_prologue_with_lut(
     insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
 
     if with_engine_init {
-        insts.extend(Instruction::single_core_engine_init());
+        insts.extend(start_all_engines(false));
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));
         insts.push(Instruction::movi(5, 0));
@@ -520,7 +521,7 @@ fn build_global4_probe_mxq(
     )];
 
     let boot_bytes =
-        emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, true).to_vec();
+        program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, true).to_vec();
     let boot_patch = RlcPatch {
         base_addr: isa_addr,
         movi_sites: vec![1],
@@ -2946,7 +2947,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
 
-        // Exact AlexNet Global4 controller re-entry header (words 0..7)
+        // Warm entry (words 0..7): one bank sync, then on to word 8
         insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
         insts.push(Instruction::nop_stall());
         insts.push(Instruction::dma_sync(0));
@@ -2972,14 +2973,12 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         patches.dma_load(in_addr, in_dma);
 
         // Global Core u=0 DMA: Global SRAM 0x08c0_0000 (bs=1) -> Broadcast 0x0bc0_0000 (bd=1)
-        // (verbatim AlexNet/MobileNetV2/DeiT/ConvNeXt Global4 controller w35..w39 contract)
         insts.push(Instruction::movi(4, SRAM_BCAST_SCRATCH));
         insts.push(Instruction::movi(5, 0x1000));
         insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         insts.push(Instruction::dma_2d(0, 3, 5, 5, 1, 4, 5, 1, 1));
 
-        // Exact AlexNet Global4 completion doorbell (blob#21 words 157..169):
-        // bit-16 (0x0001_0000) sets the hardware completion/doorbell flag on dst=r2 (0x0880_0000)
+        // Completion doorbell: 0x0001_0000 in the low word rings the address in r2
         insts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
         insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         insts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
@@ -3025,8 +3024,8 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
     }
 
     // P2-18: Cluster-0 Global Core -> 4 Local Cores gang-dispatch + 0x7000_0000 barrier (LAST!)
-    // Exact AlexNet Global4 blob#21 + blob#17..20 protocol: 1 host doorbell boots all 4 local
-    // cores via per-core MMIO kickoff registers; each local core copies its own 64B slice (256B total).
+    // One host doorbell starts the global core, which starts all 4 local cores through their start
+    // registers; each local core copies its own 64B slice (256B total).
     {
         let mut arena = ProbeArena::new();
         let in_addr = arena.alloc(256, 4096, 1);
@@ -3053,7 +3052,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             linsts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
             linsts.push(Instruction::dma_sync(0));
 
-            // Exact AlexNet Global4 Local Core start barrier (blob#17 w34..w35 + w81..w82)
+            // Tell the global core this core runs, and wait until all four do
             linsts.push(Instruction::global_barrier(0, 0x1800, 0x0000));
             linsts.push(Instruction::global_barrier(0, 0x0820, 0x1800));
             linsts.push(Instruction::dep_first(
@@ -3105,22 +3104,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             lpatches.movi(out_addr, out_movi);
             lpatches.dma_store(out_addr, out_dma);
 
-            // Exact AlexNet Global4 Local Core epilogue + GLOBAL_70 completion (blob#17 w241..w259)
-            linsts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-            linsts.push(Instruction::dep_first(0x0, 0, 0x0440, 0x0400));
-            linsts.push(Instruction::dma_sync(5));
-            linsts.push(Instruction::dep_first(0x0, 0, 0x0840, 0x0440));
-            linsts.push(Instruction::movi(7, 0x0081_ffc0));
-            linsts.push(Instruction::dma_xfer(0x20_0000, 0x0381_0800));
-            linsts.push(Instruction::fence());
-            linsts.push(Instruction::global_barrier(0, 0x1840, 0x0840));
-            linsts.push(Instruction::dep_first(0x0, 0, 0x0040, 0x0840));
-            linsts.push(Instruction::movi(47, 0x0081_ffc0));
-            linsts.push(Instruction::dma_xfer(0x20_0000, 0x1781_0800));
-            linsts.push(Instruction::fence());
-            for _ in 0..7 {
-                linsts.push(Instruction::halt());
-            }
+            emit_global_local_epilogue(&mut linsts, false);
             while !(linsts.len() * 8).is_multiple_of(4096) {
                 linsts.push(Instruction::zero_pad());
             }
@@ -3129,7 +3113,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             local_blobs_info.push((laddr, lbytes, lpatches.finish()));
         }
 
-        // Global Core controller (exact AlexNet Global4 blob#21 cold 4 KiB page IMEM load + kick + 0x70)
+        // Global core: load the local programs on the first call, then launch on every call
         let mut ginsts = Vec::new();
         let mut gpatches = PatchBuilder::default();
         ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
@@ -3160,52 +3144,10 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             gpatches.dma_load(*laddr, d_idx);
         }
 
-        // Warm re-entry target: Global->Bcast scratch (4 KiB), u=2/u=0/u=3 sync, kick Local Cores 0..3
+        // Every call starts here
         let warm_pc = (ginsts.len() * 8) as u32;
         ginsts[warm_branch_idx] = Instruction::branch(0, warm_pc);
-        ginsts.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
-        ginsts.push(Instruction::movi(3, SRAM_BCAST_SCRATCH));
-        ginsts.push(Instruction::movi(4, 0x1000));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-        ginsts.push(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
-
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0004, 0x0000));
-        ginsts.push(Instruction::dma_sync(2));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0009, 0x0001));
-        ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0008, 0x0001));
-        ginsts.push(Instruction::dma_sync(3));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0008, 0x0008));
-        ginsts.push(Instruction::movi(10, 0x0000_0008));
-        const LOCAL_CORE_KICK_MMIO_BASE: u32 = (0x10u32 << 24) | (0x30u32 << 16) | 0x08;
-        for c in 0u32..4 {
-            ginsts.push(Instruction::movi(11, LOCAL_CORE_KICK_MMIO_BASE + (c << 8)));
-            ginsts.push(Instruction::dma_xfer(0x60_0050, 0x0580_0000));
-            ginsts.push(Instruction::dma_xfer(0x60_0008, 0x0580_0000));
-            ginsts.push(Instruction::dma_xfer(0x60_0000, 0x0580_0000));
-        }
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0018, 0x0008));
-        ginsts.push(Instruction::dma_sync(3));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-        ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-
-        // Exact AlexNet Global4 start & completion cluster barriers (blob#21 w68..w73 & w153..w169)
-        ginsts.push(Instruction::global_barrier(2, 0x0021, 0x0000));
-        ginsts.push(Instruction::global_barrier(0, 0x0010, 0x03c8));
-        ginsts.push(Instruction::global_barrier(0, 0x0011, 0x0010));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0011, 0x0031));
-        ginsts.push(Instruction::dma_xfer(0x00_0410, 0x2005_0001));
-        ginsts.push(Instruction::global_barrier(0, 0x03d0, 0x0011));
-        ginsts.push(Instruction::global_barrier(0, 0x0011, 0x03d0));
-        ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0011));
-        ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-        ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
-        ginsts.push(Instruction::fence());
-        for _ in 0..9 {
-            ginsts.push(Instruction::halt());
-        }
+        ginsts.extend(launch_cluster(None));
         while !(ginsts.len() * 8).is_multiple_of(64) {
             ginsts.push(Instruction::zero_pad());
         }
@@ -3246,7 +3188,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
 
         let boot_bytes =
-            emit_imem_bootstrap((g_addr - ARIES_DRAM_BASE_ADDR) as u32, g_len, true).to_vec();
+            program_loader((g_addr - ARIES_DRAM_BASE_ADDR) as u32, g_len, true).to_vec();
         blobs.push(BinBlob::new(
             BlobKind::Bootstrap,
             vec![global4_loc(ARIES_IMEM_C0_GLOBAL)],
@@ -4112,7 +4054,7 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
         peer_ops.push(ops);
     }
 
-    // 6. Inspect every Local core stream (4 KiB page size, atomic 0x0a78 init, u=4->u=1 drain).
+    // 6. Inspect every Local core stream (4 KiB page size, gated first load, u=4->u=1 drain).
     for (li, (addr, byte_len, linsts)) in local_streams.iter().enumerate() {
         if *byte_len < 4096 || !byte_len.is_multiple_of(4096) {
             return Err(format!(
@@ -4143,15 +4085,16 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
                 .any(|&w| w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0820));
             if stray_pre_sync {
                 return Err(format!(
-                    "LOCAL[{li}] (0x{addr:x}) has stray pre-init u=0 wait 0x0820 instead of atomic 0x0a78 drain"
+                    "LOCAL[{li}] (0x{addr:x}) has stray pre-init u=0 wait 0x0820 instead of one wait for the engines and the barrier"
                 ));
             }
-            let has_0a78 = linsts
-                .iter()
-                .any(|&w| w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0a78));
-            if !has_0a78 {
+            let gated = linsts.iter().any(|&w| {
+                is_first_load_gate(w, true)
+                    || w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0a78)
+            });
+            if !gated {
                 return Err(format!(
-                    "LOCAL[{li}] (0x{addr:x}) engine init missing final u=0 wait 0x0a78"
+                    "LOCAL[{li}] (0x{addr:x}) first load does not wait for the engines and the cluster barrier together"
                 ));
             }
         }
@@ -4184,12 +4127,16 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
                     "LOCAL[{li}] (0x{addr:x}) MAC stream missing GLOCAL u=1 CTRL_70 weight-load fence"
                 ));
             }
+            // Either the store unit's drain feeds u=1 through its own sync, or the doorbell
+            // write itself waits for u=4.
             let has_u4_to_u1 = linsts.windows(4).any(|win| {
                 win[0] == Instruction::dep_first(0x0, 0, 0x0240, 0x0200)
                     && win[1] == Instruction::dma_sync(4)
                     && win[2] == Instruction::dep_first(0x0, 0, 0x0040, 0x0240)
                     && win[3] == Instruction::dma_sync(1)
-            });
+            }) || linsts
+                .windows(finish_local(true).len())
+                .any(|win| win == finish_local(true));
             if !has_u4_to_u1 {
                 return Err(format!(
                     "LOCAL[{li}] (0x{addr:x}) MAC stream missing u=4 -> u=1 epilogue drain before 0x70"
@@ -4222,7 +4169,9 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
             }
             if op == 0x04 && ((w.hi >> 20) & 0xf) == 0 {
                 active_dep = Some(w.lo);
-                if w.hi == 0x0400_0000 && matches!(w.lo, 0x0020_0278 | 0x0020_0a78) {
+                if is_first_load_gate(w, true)
+                    || (w.hi == 0x0400_0000 && matches!(w.lo, 0x0020_0278 | 0x0020_0a78))
+                {
                     seen_engine_init = true;
                 }
             } else if op == 0x0c {
@@ -4493,12 +4442,13 @@ mod tests {
         }
         assert!(verify_global_cluster_contract(&bad_g8).is_err());
 
-        // Defect 6: stray pre-init u=0 wait 0x0820 before engine init (and 0x0278 instead of 0x0a78).
+        // Defect 6: the first load does not wait for the cluster barrier.
         let mut bad_init = p19.clone();
         let mut ws = decode_stream(&bad_init.bundles[0].blobs[p19_inst0].data).unwrap();
         for w in &mut ws {
-            if *w == Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0a78) {
-                *w = Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0x0278);
+            // Drop the cluster barrier from the first load's wait.
+            if is_first_load_gate(*w, true) {
+                w.lo &= !0x0800;
             }
         }
         bad_init.bundles[0].blobs[p19_inst0].data = encode_stream(&ws);

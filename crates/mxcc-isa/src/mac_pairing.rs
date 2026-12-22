@@ -313,6 +313,7 @@ fn unprimed_unit(words: &[Instruction], entry: usize) -> Option<(usize, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::startup::{start_all_engines, start_engines};
 
     fn known(words: &[Instruction]) -> StartupCredits {
         match startup_credits(words, 0, &[]) {
@@ -368,10 +369,12 @@ mod tests {
 
     #[test]
     fn the_shipped_startup_leaves_no_lead() {
-        for wait in [0x0278, 0x0a78] {
-            let s = stream(Instruction::single_core_engine_init_with_wait(wait));
-            let p = known(&s);
-            assert_eq!((p.feed_lead(), p.stuck), (0, false));
+        for in_cluster in [false, true] {
+            for words in [start_engines(in_cluster), start_all_engines(in_cluster)] {
+                let p = known(&stream(words));
+                assert_eq!((p.feed_lead(), p.stuck), (0, false));
+                assert_eq!(p.free_weight_banks(), 2);
+            }
         }
     }
 
@@ -391,7 +394,7 @@ mod tests {
             Instruction::dep_first(0, 0, 0x0020, 0),
             Instruction::dma_sync(0),
         ];
-        words.extend(Instruction::single_core_engine_init());
+        words.extend(start_all_engines(false));
         words
     }
 

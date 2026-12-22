@@ -53,7 +53,7 @@ use std::collections::BTreeMap;
 use mxcc_calib::CalibrationStats;
 use mxcc_container::*;
 use mxcc_ir::{FusedAct, Graph, Op, ValueId};
-use mxcc_isa::{Instruction, emit_imem_bootstrap, encode_stream};
+use mxcc_isa::{Instruction, encode_stream, program_loader};
 use mxcc_quant::{
     DepthwiseLayout, QuantConfig, WeightQuantMethod, align_up, apply_smoothquant_to_weights,
     build_activation_lut_i8, compute_smoothquant_scales, encode_post_mac_params,
@@ -977,7 +977,7 @@ impl Target for AriesMla100 {
                 cluster_id,
                 mode_mask: if is_global { mode_nibble } else { 0x20 },
             };
-            let boot_bytes = emit_imem_bootstrap(
+            let boot_bytes = program_loader(
                 (prog_addr - ARIES_DRAM_BASE_ADDR) as u32,
                 prog_len,
                 is_global,

@@ -20,8 +20,8 @@ use mxcc_isa::{
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
     MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
     SRAM_ACT_2A, SRAM_ACT_2B, SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE,
-    SRAM_GLOBAL_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, emit_imem_bootstrap,
-    encode_stream,
+    SRAM_GLOBAL_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, encode_stream,
+    finish_local, finish_single, program_loader, start_all_engines, start_engines,
 };
 use mxcc_quant::{
     ARIES_O16_HEADROOM_LOG2_MAX, ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_SHIFT_OFFSET, align_up,
@@ -39,8 +39,11 @@ use crate::{CoreMode, SimOp, SimOpKind, SimPlan, TargetError};
 /// ceiling, updating `AriesGemmIsaKnobs::default()` updates every compiled GEMM subgraph at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AriesGemmIsaKnobs {
-    /// Emit the 48-word single-core engine priming sequence before GEMM execution.
+    /// Start the MAC and the sync units before the first load ([`start_engines`]).
     pub use_engine_init: bool,
+    /// Start VEC and SFU as well ([`start_all_engines`]). Set it when VEC or SFU work is added to
+    /// the program afterwards; plain GEMMs use neither.
+    pub start_vec_sfu: bool,
     /// `DEP ch=0x3` bit-18 commit flag (`0x04_0000`) on the final K-pass writing INT8 output.
     pub ch3_commit_flag: u32,
     /// When `true`, also set `ch3_commit_flag` on non-committing K-accumulation passes.
@@ -70,6 +73,7 @@ impl Default for AriesGemmIsaKnobs {
     fn default() -> Self {
         Self {
             use_engine_init: true,
+            start_vec_sfu: false,
             ch3_commit_flag: DEP_CH3_COMMIT_FLAG,
             ch3_flag_all_passes: false,
             w4_reg6_flag: MAC_WEIGHT_W4_FLAG,
@@ -828,7 +832,7 @@ fn partition_oc_tiles(oc_tiles: usize, n_slices: usize) -> Vec<(usize, usize)> {
 }
 
 /// Local core prologue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
-pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
+pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, start: StartUp) {
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
     }
@@ -848,10 +852,9 @@ pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engin
     // Cluster start barrier (0x70) synchronized with Global Core before first ActLoad
     insts.push(Instruction::global_barrier(0, 0x1800, 0x0000));
     insts.push(Instruction::global_barrier(0, 0x0820, 0x1800));
-    if use_engine_init {
-        // Consume 0x70's 0x0800 token atomically with engine-init drain (0x0a78 = 0x0800 | 0x0278),
-        // matching AlexNet, MobileNetV2, and ConvNeXt-Tiny Global4/Global8 local streams.
-        insts.extend(Instruction::single_core_engine_init_with_wait(0x0a78));
+    if let Some(words) = start.words(true) {
+        // The first load waits for the engines and for the cluster barrier in one step.
+        insts.extend(words);
     } else {
         insts.push(Instruction::dep_first(
             0x0,
@@ -863,43 +866,105 @@ pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engin
     }
 }
 
-/// Local core epilogue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
-///
-/// When `drain_u4_to_u1` is true (MAC/GEMM streams), drains `u=4` (`MAC -> ActSRAM` sync) into
-/// `u=1` prior to the `0x0081_ffc0` + `0x70` completion handshake, matching public `AlexNet`,
-/// `MobileNetV2`, `ConvNeXt-Tiny`, and `DeiT-Tiny` `Global4`/`Global8` local epilogues.
-pub(crate) fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, drain_u4_to_u1: bool) {
-    if drain_u4_to_u1 {
-        insts.push(Instruction::dep_first(
-            0x0,
-            0,
-            DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
-            DEP_SYNC_MAC_OUT,
-        ));
-        insts.push(Instruction::dma_sync(4));
-        insts.push(Instruction::dep_first(
-            0x0,
-            0,
-            DEP_DMA_SYS_LOAD,
-            DEP_SYNC_MAC_OUT | DEP_DMA_SYS_LOAD,
-        ));
-        insts.push(Instruction::dma_sync(1));
-    }
-    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, 0x0440, 0x0400));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, 0x0840, 0x0440));
-    insts.push(Instruction::movi(7, 0x0081_ffc0));
-    insts.push(Instruction::dma_xfer(0x20_0000, 0x0381_0800));
-    insts.push(Instruction::fence());
-    insts.push(Instruction::global_barrier(0, 0x1840, 0x0840));
-    insts.push(Instruction::dep_first(0x0, 0, 0x0040, 0x0840));
-    insts.push(Instruction::movi(47, 0x0081_ffc0));
-    insts.push(Instruction::dma_xfer(0x20_0000, 0x1781_0800));
-    insts.push(Instruction::fence());
+/// Finish a local core of a `Global4` / `Global8` program. `after_mac` also collects the last MAC
+/// output before the doorbell.
+pub(crate) fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, after_mac: bool) {
+    insts.extend(finish_local(after_mac));
     for _ in 0..7 {
         insts.push(Instruction::halt());
     }
+}
+
+/// Start the four local cores of a cluster, wait for them and ring the completion doorbell.
+/// `cluster` is this cluster's index in a Global8 program, or `None` for Global4.
+///
+/// Scoreboard bits on the global core: `u=0` 0x1, `u=3` 0x8, the barrier 0x10, the start token
+/// 0x20, the local cores 0x40 to 0x200 and the other cluster 0x400.
+pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
+    const R_BELL: u8 = 2;
+    const R_START: u8 = 10;
+    const R_CORE: u8 = 11;
+    const LOCALS: u16 = 0x03c0;
+    const START_REGISTERS: u32 = (0x10 << 24) | (0x30 << 16) | 0x08;
+    let wait_for = |signal, wait| Instruction::global_barrier(0, signal, wait);
+    let dep = |signal, wait| Instruction::dep_first(0, 0, signal, wait);
+    // A `u=0` sync that names bank 1, where the parameters and the local programs go.
+    let bank1_sync = Instruction::dma_xfer(0, 0x0001_0001);
+
+    // Start registers of the four cores, and the first of the three values written to each.
+    let mut v: Vec<Instruction> = (0..4)
+        .map(|c| Instruction::movi(R_CORE + c, START_REGISTERS + (u32::from(c) << 8)))
+        .collect();
+    v.push(Instruction::movi(R_START, 8));
+    // Copy the 4 KiB of run parameters to all local cores.
+    v.extend([
+        Instruction::movi(2, SRAM_GLOBAL_SCRATCH),
+        Instruction::movi(3, SRAM_BCAST_SCRATCH),
+        Instruction::movi(4, 0x1000),
+        dep(0x0001, 0x0001),
+        Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1),
+        dep(0x0009, 0x0001),
+        bank1_sync,
+    ]);
+    // Write 8, 1 and 0 to each core's start register. The first write waits for the sync above,
+    // so no core starts before its parameters and its program are in place.
+    for core in 0..4 {
+        for (step, value) in [R_START, 1, 0].into_iter().enumerate() {
+            match (core, step) {
+                (0, 0) => v.push(dep(0x0008, 0x0001)),
+                (0, 1) => v.push(dep(0x0008, 0x0008)),
+                _ => {}
+            }
+            v.push(Instruction::dma_2d(
+                3,
+                0,
+                0,
+                value,
+                0,
+                R_CORE + core,
+                0,
+                0,
+                0,
+            ));
+        }
+    }
+    v.extend([
+        dep(0x0018, 0x0008),
+        Instruction::dma_sync(3),
+        dep(0x0001, 0x0001),
+        bank1_sync,
+        Instruction::global_barrier(2, 0x0021, 0x0000),
+        // All four cores have started.
+        wait_for(0x0010, 0x0008 | LOCALS),
+    ]);
+    // Meet the other cluster: cluster 1 speaks first, cluster 0 answers.
+    match cluster {
+        Some(0) => v.extend([wait_for(0x0010, 0x0410), wait_for(0x0410, 0x0010)]),
+        Some(_) => v.extend([wait_for(0x0410, 0x0010), wait_for(0x0010, 0x0410)]),
+        None => {}
+    }
+    v.extend([
+        wait_for(0x0011, 0x0010),
+        dep(0x0011, 0x0031),
+        Instruction::dma_xfer(0x00_0410, 0x2005_0001),
+        // Nothing but the bell reads this register from here on.
+        Instruction::movi(R_BELL, SRAM_GLOBAL_IMEM_BASE),
+        // Release the local cores; the next barrier waits until they are done.
+        wait_for(LOCALS | 0x0010, 0x0011),
+    ]);
+    if cluster.is_some() {
+        v.push(wait_for(0x0410, LOCALS | 0x0010));
+        v.push(wait_for(0x0011, 0x0410));
+    } else {
+        v.push(wait_for(0x0011, LOCALS | 0x0010));
+    }
+    v.extend([
+        dep(0x0001, 0x0011),
+        Instruction::dma_xfer(0, 0x0101_0801),
+        Instruction::fence(),
+    ]);
+    v.extend([Instruction::halt(); 9]);
+    v
 }
 
 /// Emit a Cluster Global Core controller stream (`0x0880_0000`) that cold-loads all 4 Local Core
@@ -959,70 +1024,10 @@ pub(crate) fn emit_global_controller_stream(
         gpatches.dma_load(laddr, d_idx);
     }
 
-    // Warm re-entry target: Global->Bcast scratch (4 KiB), u=2/u=0/u=3 sync, kick Local Cores 0..3
+    // Every call starts here once the local cores hold their programs.
     let warm_pc = (ginsts.len() * 8) as u32;
     ginsts[warm_branch_idx] = Instruction::branch(0, warm_pc);
-    ginsts.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
-    ginsts.push(Instruction::movi(3, SRAM_BCAST_SCRATCH));
-    ginsts.push(Instruction::movi(4, 0x1000));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-    ginsts.push(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
-
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0004, 0x0000));
-    ginsts.push(Instruction::dma_sync(2));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0009, 0x0001));
-    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0008, 0x0001));
-    ginsts.push(Instruction::dma_sync(3));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0008, 0x0008));
-    ginsts.push(Instruction::movi(10, 0x0000_0008));
-    const LOCAL_CORE_KICK_MMIO_BASE: u32 = (0x10u32 << 24) | (0x30u32 << 16) | 0x08;
-    for c in 0u32..4 {
-        ginsts.push(Instruction::movi(11, LOCAL_CORE_KICK_MMIO_BASE + (c << 8)));
-        ginsts.push(Instruction::dma_xfer(0x60_0050, 0x0580_0000));
-        ginsts.push(Instruction::dma_xfer(0x60_0008, 0x0580_0000));
-        ginsts.push(Instruction::dma_xfer(0x60_0000, 0x0580_0000));
-    }
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0018, 0x0008));
-    ginsts.push(Instruction::dma_sync(3));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-
-    // Intra-cluster (and inter-cluster 0x0410 for Global8) start & completion 0x70 barriers
-    ginsts.push(Instruction::global_barrier(2, 0x0021, 0x0000));
-    ginsts.push(Instruction::global_barrier(0, 0x0010, 0x03c8));
-    if is_global8 {
-        if cluster_idx == 0 {
-            ginsts.push(Instruction::global_barrier(0, 0x0010, 0x0410));
-            ginsts.push(Instruction::global_barrier(0, 0x0410, 0x0010));
-        } else {
-            ginsts.push(Instruction::global_barrier(0, 0x0410, 0x0010));
-            ginsts.push(Instruction::global_barrier(0, 0x0010, 0x0410));
-        }
-    }
-    ginsts.push(Instruction::global_barrier(0, 0x0011, 0x0010));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0011, 0x0031));
-    ginsts.push(Instruction::dma_xfer(0x00_0410, 0x2005_0001));
-    ginsts.push(Instruction::global_barrier(0, 0x03d0, 0x0011));
-    if is_global8 {
-        // Symmetric inter-cluster completion handshake: each cluster waits for all 4 of its
-        // local cores (0x03c0 + self 0x0010), sends 0x0400 to its peer cluster, and awaits the
-        // peer's 0x0400 so neither cluster rings its completion doorbell before all 8 local
-        // cores finish.
-        ginsts.push(Instruction::global_barrier(0, 0x0410, 0x03d0));
-        ginsts.push(Instruction::global_barrier(0, 0x0011, 0x0410));
-    } else {
-        ginsts.push(Instruction::global_barrier(0, 0x0011, 0x03d0));
-    }
-    ginsts.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0011));
-    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-    ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-    ginsts.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
-    ginsts.push(Instruction::fence());
-    for _ in 0..9 {
-        ginsts.push(Instruction::halt());
-    }
+    ginsts.extend(launch_cluster(is_global8.then_some(cluster_idx)));
     while !(ginsts.len() * 8).is_multiple_of(64) {
         ginsts.push(Instruction::zero_pad());
     }
@@ -1030,7 +1035,38 @@ pub(crate) fn emit_global_controller_stream(
     (ginsts, gpatches.finish())
 }
 
-pub(crate) fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
+/// Which engines a program starts before its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartUp {
+    /// None: the body only moves data or runs scalar work.
+    None,
+    /// MAC and sync units.
+    Mac,
+    /// MAC, sync units, VEC and SFU.
+    All,
+}
+
+impl StartUp {
+    fn words(self, in_cluster: bool) -> Option<Vec<Instruction>> {
+        match self {
+            Self::None => None,
+            Self::Mac => Some(start_engines(in_cluster)),
+            Self::All => Some(start_all_engines(in_cluster)),
+        }
+    }
+}
+
+impl AriesGemmIsaKnobs {
+    pub(crate) fn start_up(&self) -> StartUp {
+        match (self.use_engine_init, self.start_vec_sfu) {
+            (false, _) => StartUp::None,
+            (true, false) => StartUp::Mac,
+            (true, true) => StartUp::All,
+        }
+    }
+}
+
+pub(crate) fn emit_prologue(insts: &mut Vec<Instruction>, start: StartUp) {
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
     }
@@ -1061,8 +1097,8 @@ pub(crate) fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool)
     let body_pc = (insts.len() * 8) as u32;
     insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
 
-    if use_engine_init {
-        insts.extend(Instruction::single_core_engine_init());
+    if let Some(words) = start.words(false) {
+        insts.extend(words);
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));
         insts.push(Instruction::movi(5, 0));
@@ -1070,7 +1106,7 @@ pub(crate) fn emit_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool)
 }
 
 pub(crate) fn emit_epilogue(insts: &mut Vec<Instruction>) {
-    insts.extend_from_slice(&Instruction::single_core_done_epilogue());
+    insts.extend(finish_single());
     insts.push(Instruction::fence());
     for _ in 0..7 {
         insts.push(Instruction::halt());
@@ -1754,7 +1790,7 @@ fn emit_general_gemm_m1_stream(
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
     let mut insts = Vec::new();
     let mut patches = GemmPatches::default();
-    emit_prologue(&mut insts, knobs.use_engine_init);
+    emit_prologue(&mut insts, knobs.start_up());
     emit_general_gemm_m1_body(
         &mut insts,
         &mut patches,
@@ -1788,7 +1824,7 @@ fn emit_single_tile_stream(
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
     let mut insts = Vec::new();
     let mut patches = GemmPatches::default();
-    emit_prologue(&mut insts, knobs.use_engine_init);
+    emit_prologue(&mut insts, knobs.start_up());
 
     let in_is_16 = knobs.in_is_16();
     let out_is_16 = knobs.out_is_16();
@@ -2170,7 +2206,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                 let isa_len = isa_bytes.len();
                 let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6, spec.name)?;
                 let boot_bytes =
-                    emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
+                    program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
                         .to_vec();
                 let boot_patch = RlcPatch {
                     base_addr: isa_addr,
@@ -2240,7 +2276,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         let p_byte_off = (tile_start * 512) as u32;
                         let mut linsts = Vec::new();
                         let mut lpatches = GemmPatches::default();
-                        emit_global_local_prologue(&mut linsts, spec.knobs.use_engine_init);
+                        emit_global_local_prologue(&mut linsts, spec.knobs.start_up());
                         emit_general_gemm_m1_body(
                             &mut linsts,
                             &mut lpatches,
@@ -2310,8 +2346,7 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                     });
 
                     let boot_bytes =
-                        emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true)
-                            .to_vec();
+                        program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
                     let boot_patch = RlcPatch {
                         base_addr: gaddr,
                         movi_sites: vec![1],
@@ -4173,7 +4208,7 @@ fn emit_single_tile_stream_batched(
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
     let mut insts = Vec::new();
     let mut patches = GemmPatches::default();
-    emit_prologue(&mut insts, knobs.use_engine_init);
+    emit_prologue(&mut insts, knobs.start_up());
 
     let in_is_16 = knobs.in_is_16();
     let in_tile_bytes = knobs.in_tile_bytes();
@@ -4593,7 +4628,7 @@ pub fn compile_aries_gemm_batched(
                 } else {
                     let mut sinsts = Vec::new();
                     let mut spatches = GemmPatches::default();
-                    emit_prologue(&mut sinsts, spec.knobs.use_engine_init);
+                    emit_prologue(&mut sinsts, spec.knobs.start_up());
                     emit_general_gemm_batched_body(
                         &mut sinsts,
                         &mut spatches,
@@ -4620,7 +4655,7 @@ pub fn compile_aries_gemm_batched(
                 let isa_len = isa_bytes.len();
                 let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6, spec.name)?;
                 let boot_bytes =
-                    emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
+                    program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
                         .to_vec();
                 let boot_patch = RlcPatch {
                     base_addr: isa_addr,
@@ -4690,7 +4725,7 @@ pub fn compile_aries_gemm_batched(
                         let p_byte_off = (tile_start * 512) as u32;
                         let mut linsts = Vec::new();
                         let mut lpatches = GemmPatches::default();
-                        emit_global_local_prologue(&mut linsts, spec.knobs.use_engine_init);
+                        emit_global_local_prologue(&mut linsts, spec.knobs.start_up());
                         emit_general_gemm_batched_body(
                             &mut linsts,
                             &mut lpatches,
@@ -4762,8 +4797,7 @@ pub fn compile_aries_gemm_batched(
                     });
 
                     let boot_bytes =
-                        emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true)
-                            .to_vec();
+                        program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
                     let boot_patch = RlcPatch {
                         base_addr: gaddr,
                         movi_sites: vec![1],
@@ -5350,7 +5384,7 @@ pub fn compile_aries_gemm_variants(
                 } else {
                     let mut sinsts = Vec::new();
                     let mut spatches = GemmPatches::default();
-                    emit_prologue(&mut sinsts, spec.knobs.use_engine_init);
+                    emit_prologue(&mut sinsts, spec.knobs.start_up());
                     emit_general_gemm_batched_body(
                         &mut sinsts,
                         &mut spatches,
@@ -5377,7 +5411,7 @@ pub fn compile_aries_gemm_variants(
                 let isa_len = isa_bytes.len();
                 let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6, spec.name)?;
                 let boot_bytes =
-                    emit_imem_bootstrap((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
+                    program_loader((isa_addr - ARIES_DRAM_BASE_ADDR) as u32, isa_len, false)
                         .to_vec();
                 let boot_patch = RlcPatch {
                     base_addr: isa_addr,
@@ -5441,7 +5475,7 @@ pub fn compile_aries_gemm_variants(
                         let p_byte_off = (tile_start * 512) as u32;
                         let mut linsts = Vec::new();
                         let mut lpatches = GemmPatches::default();
-                        emit_global_local_prologue(&mut linsts, spec.knobs.use_engine_init);
+                        emit_global_local_prologue(&mut linsts, spec.knobs.start_up());
                         if m_rows == 1 {
                             emit_general_gemm_m1_body(
                                 &mut linsts,
@@ -5528,8 +5562,7 @@ pub fn compile_aries_gemm_variants(
                     ));
 
                     let boot_bytes =
-                        emit_imem_bootstrap((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true)
-                            .to_vec();
+                        program_loader((gaddr - ARIES_DRAM_BASE_ADDR) as u32, glen, true).to_vec();
                     let boot_patch = RlcPatch {
                         base_addr: gaddr,
                         movi_sites: vec![1],
@@ -6034,7 +6067,8 @@ mod tests {
                 }
                 0x0c => {
                     let u = (hi >> 21) & 7;
-                    let is_sync = lo == 0x0001_0000 || lo == 0x0381_0800;
+                    // A transfer with bit 16 set moves no data: a sync or a doorbell.
+                    let is_sync = lo & 0x0001_0000 != 0;
                     if !is_sync {
                         let ra = ((hi >> 15) & 63) as usize;
                         let rc = ((hi >> 3) & 63) as usize;
@@ -6110,7 +6144,7 @@ mod tests {
                     for (i, slot) in mregs.iter_mut().enumerate() {
                         *slot = ((word >> (53 - i * 5)) & 0x1f) as usize;
                     }
-                    // Skip the two dummy MACs in single_core_engine_init (flags == 0x20)
+                    // Skip the no-op MACs of the start-up (flags == 0x20)
                     if (lo & 0xff) == 0x00 {
                         if expect_param_reload_ch3_wait {
                             let ch3_first_wait = pending[0x3].first().map(|&(_, w)| w).unwrap_or(0);
@@ -6376,9 +6410,9 @@ mod tests {
             let insts = mxcc_isa::decode_stream(&isa_blob.data).expect("decode_stream");
             let ei_idx = insts
                 .iter()
-                .position(|w| w.hi == 0x0400_0000 && w.lo == 0x0020_0278)
-                .expect("engine_init");
-            let ei_end = ei_idx + 2;
+                .position(|w| mxcc_isa::is_first_load_gate(*w, false))
+                .expect("start-up gate");
+            let ei_end = ei_idx + 1;
             assert_eq!(
                 insts.get(ei_end + 1),
                 Some(&Instruction::ctrl_77(45, 0)),
@@ -6397,6 +6431,44 @@ mod tests {
                 "{name} missing adjacent movi(r5, 0) at word {}",
                 ei_end + 3
             );
+        }
+    }
+
+    #[test]
+    fn a_cluster_launch_keeps_its_order() {
+        for cluster in [None, Some(0), Some(1)] {
+            let words = launch_cluster(cluster);
+            let at = |want: Instruction| words.iter().position(|w| *w == want).unwrap();
+            let sync = Instruction::dma_xfer(0, 0x0001_0001);
+            let starts: Vec<usize> = (0..words.len())
+                .filter(|&i| words[i].major_opcode() == 0x0c && words[i].hi >> 21 & 7 == 3)
+                .filter(|&i| words[i].lo & 0x0001_0000 == 0)
+                .collect();
+            assert_eq!(starts.len(), 12, "three writes for each of four cores");
+            // The copy, its bank 1 sync, then the first start write, which waits for that sync.
+            let copy = at(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
+            assert!(copy < at(sync) && at(sync) < starts[0]);
+            assert_eq!(
+                words[starts[0] - 1],
+                Instruction::dep_first(0, 0, 0x0008, 0x0001)
+            );
+            // The cores are released only after all four checked in, and the bell comes last.
+            let checked_in = at(Instruction::global_barrier(0, 0x0010, 0x03c8));
+            let release = at(Instruction::global_barrier(0, 0x03d0, 0x0011));
+            let bell = at(Instruction::dma_xfer(0, 0x0101_0801));
+            assert!(starts[11] < checked_in && checked_in < release && release < bell);
+            assert_eq!(
+                words[bell - 1],
+                Instruction::dep_first(0, 0, 0x0001, 0x0011)
+            );
+            assert_eq!(words[bell + 1], Instruction::fence());
+            // The two clusters of a Global8 program must not both wait first.
+            let first = |c| {
+                launch_cluster(Some(c))
+                    .into_iter()
+                    .find(|w| w.major_opcode() == 0x70 && (w.lo | w.lo >> 16) & 0x0400 != 0)
+            };
+            assert_ne!(first(0), first(1));
         }
     }
 
