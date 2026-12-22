@@ -18,6 +18,7 @@
 //!   a Bank-0 `@PRM` slab, per-expert `out_scales`, and Cauchy-Schwarz `max_w_l2` guards —
 //!   consumed directly by `aries_ext::moe_dispatch::MoeLayerDispatch`.
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -82,12 +83,12 @@ fn decode_optional_host_tensor_f32(
 
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + (-x).p_exp())
 }
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + (-x).p_exp())
 }
 
 fn swiglu_vec(gate: &[f32], up: &[f32]) -> Vec<f32> {
@@ -137,11 +138,11 @@ fn rope_inplace_simple(x: &mut [f32], head_dim: usize, pos: usize, rope_theta: f
     let mut sin = Vec::with_capacity(half);
     for i in 0..half {
         let inv_freq = rope_theta
-            .powf(2.0 * (i as f64) / (head_dim as f64))
+            .p_powf(2.0 * (i as f64) / (head_dim as f64))
             .recip();
         let angle = (pos as f64) * inv_freq;
-        cos.push(angle.cos() as f32);
-        sin.push(angle.sin() as f32);
+        cos.push(angle.p_cos() as f32);
+        sin.push(angle.p_sin() as f32);
     }
     for head in x.chunks_exact_mut(head_dim) {
         for i in 0..half {
@@ -183,7 +184,7 @@ fn causal_gqa_step_f32(
         }
         let mut sum_e = 0.0f64;
         for s in &mut scores {
-            *s = (*s - max_s).exp();
+            *s = (*s - max_s).p_exp();
             sum_e += *s;
         }
         let inv = 1.0 / sum_e.max(1e-30);
@@ -3230,12 +3231,12 @@ pub fn eval_minicpm5_moe_mxqpack_chunks<S: MiniCpm5MoEWeightSource>(
 
     let denom = total_tok.max(1) as f64;
     let fp32_ppl = if nll_positions > 0 {
-        (fp32_nll_sum / nll_positions as f64).exp()
+        (fp32_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
     let quant_ppl = if nll_positions > 0 {
-        (sim_nll_sum / nll_positions as f64).exp()
+        (sim_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };

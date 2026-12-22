@@ -21,6 +21,7 @@
 //!   `softcap(gate, 4.0) * sigmoid(gate) * softcap(up, 25.0)`), stored in 4-bank DDR slabs
 //!   consumed directly by `aries_ext::moe_dispatch::MoeLayerDispatch`.
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -69,13 +70,13 @@ type CrossPassMsgs = Vec<Vec<[Vec<f32>; 4]>>;
 
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + (-x).p_exp())
 }
 
 #[inline]
 fn softcap_f32(x: f32, cap: f32) -> f32 {
     if cap > 0.0 {
-        (x / cap).tanh() * cap
+        (x / cap).p_tanh() * cap
     } else {
         x
     }
@@ -463,7 +464,7 @@ impl InklingAttnState {
 
             let mut sum_e = 0.0f64;
             for sc in &mut scores {
-                *sc = (*sc - max_s).exp();
+                *sc = (*sc - max_s).p_exp();
                 sum_e += *sc;
             }
             let inv = 1.0 / sum_e.max(1e-30);
@@ -520,7 +521,7 @@ fn attn_res_f32(
 
         let mut sum_e = 0.0f64;
         for sc in &mut scores {
-            *sc = (*sc - max_s).exp();
+            *sc = (*sc - max_s).p_exp();
             sum_e += *sc;
         }
         let inv = 1.0 / sum_e.max(1e-30);
@@ -559,7 +560,7 @@ fn loop_gate_f32(
     let fg = matvec_f32(&z, forget, h, gate_rank);
     let gn = matvec_f32(&z, gain, h, gate_rank);
     (0..h)
-        .map(|i| (1.0 - fg[i].tanh()) * h_vec[i] + gn[i].tanh() * m_vec[i])
+        .map(|i| (1.0 - fg[i].p_tanh()) * h_vec[i] + gn[i].p_tanh() * m_vec[i])
         .collect()
 }
 
@@ -592,8 +593,8 @@ fn compute_cross_pass_msgs_token(
                 .sum::<f64>()
                 * inv_sqrt_h;
             let m = s0.max(s1);
-            let e0 = (s0 - m).exp();
-            let e1 = (s1 - m).exp();
+            let e0 = (s0 - m).p_exp();
+            let e1 = (s1 - m).p_exp();
             let inv = 1.0 / (e0 + e1).max(1e-30);
             let p0 = (e0 * inv) as f32;
             let p1 = (e1 * inv) as f32;
@@ -2029,7 +2030,7 @@ fn run_fp32_layer_pass<S: Inkling2LoopWeightSource>(
 
             let tau = if is_glob {
                 let ratio = ((pos + 1) as f64 / (cfg.log_scaling_n_floor.max(1) as f64)).max(1.0);
-                1.0 + cfg.log_scaling_alpha * (ratio.ln() as f32)
+                1.0 + cfg.log_scaling_alpha * (ratio.p_ln() as f32)
             } else {
                 1.0
             };
@@ -3969,7 +3970,7 @@ fn run_sim_layer_pass(
             let t = cursor + pos;
             let tau = if is_glob {
                 let ratio = ((pos + 1) as f64 / (cfg.log_scaling_n_floor.max(1) as f64)).max(1.0);
-                1.0 + cfg.log_scaling_alpha * (ratio.ln() as f32)
+                1.0 + cfg.log_scaling_alpha * (ratio.p_ln() as f32)
             } else {
                 1.0
             };
@@ -4473,12 +4474,12 @@ pub fn eval_inkling2_loop_mxqpack_chunks<S: Inkling2LoopWeightSource>(
 
     let denom = total_tok.max(1) as f64;
     let fp32_ppl = if nll_positions > 0 {
-        (fp32_nll_sum / nll_positions as f64).exp()
+        (fp32_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
     let quant_ppl = if nll_positions > 0 {
-        (sim_nll_sum / nll_positions as f64).exp()
+        (sim_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
@@ -4642,15 +4643,15 @@ mod tests {
         let u = vec![1.0f32, -5.0, 100.0];
         let act = softcap_swiglu_vec(&g, &u, 4.0, 25.0);
         for ((&gv, &uv), &av) in g.iter().zip(&u).zip(&act) {
-            let expected = ((gv / 4.0).tanh() * 4.0)
-                * (1.0 / (1.0 + (-gv).exp()))
-                * ((uv / 25.0).tanh() * 25.0);
+            let expected = ((gv / 4.0).p_tanh() * 4.0)
+                * (1.0 / (1.0 + (-gv).p_exp()))
+                * ((uv / 25.0).p_tanh() * 25.0);
             assert!((av - expected).abs() < 1e-6);
         }
         // Un-softcapped sigmoid differs noticeably from sigmoid(softcap(10.0, 4.0)).
-        let wrong = ((10.0f32 / 4.0).tanh() * 4.0)
-            * (1.0 / (1.0 + (-((10.0f32 / 4.0).tanh() * 4.0)).exp()))
-            * ((100.0f32 / 25.0).tanh() * 25.0);
+        let wrong = ((10.0f32 / 4.0).p_tanh() * 4.0)
+            * (1.0 / (1.0 + (-((10.0f32 / 4.0).p_tanh() * 4.0)).p_exp()))
+            * ((100.0f32 / 25.0).p_tanh() * 25.0);
         assert!((act[2] - wrong).abs() > 1.0);
     }
 

@@ -517,7 +517,7 @@ impl LlamaConfig {
         {
             let inv = cap.recip();
             for v in logits.iter_mut() {
-                *v = cap * (*v * inv).tanh();
+                *v = cap * (*v * inv).p_tanh();
             }
         }
     }

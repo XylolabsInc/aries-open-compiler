@@ -30,6 +30,7 @@
 //!   (e.g., `W4` hot + `W2` cold experts in the same layer) plus scalar-gated shared expert
 //!   (`sigmoid(x @ shared_expert_gate.T) * shared_swiglu(x)`).
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -97,12 +98,12 @@ fn f32_to_bf16(v: f32) -> u16 {
 
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + (-x).p_exp())
 }
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + (-x).p_exp())
 }
 
 #[inline]
@@ -110,9 +111,9 @@ fn softplus_f32(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        x.p_exp()
     } else {
-        (1.0 + x.exp()).ln()
+        (1.0 + x.p_exp()).p_ln()
     }
 }
 
@@ -721,8 +722,8 @@ fn qwen4_gdn_chunk_f32(
                 }
 
                 let beta = sigmoid_f32(b_vals[t][h_idx]);
-                let g = -a_log[h_idx].exp() * softplus_f32(a_vals[t][h_idx] + dt_bias[h_idx]);
-                let decay = g.exp();
+                let g = -a_log[h_idx].p_exp() * softplus_f32(a_vals[t][h_idx] + dt_bias[h_idx]);
+                let decay = g.p_exp();
 
                 for s in &mut state {
                     *s *= decay;
@@ -817,11 +818,11 @@ fn partial_rope_inplace(
     let mut sin = Vec::with_capacity(rot_half);
     for i in 0..rot_half {
         let inv_freq = rope_theta
-            .powf(2.0 * (i as f64) / (rotary_dim as f64))
+            .p_powf(2.0 * (i as f64) / (rotary_dim as f64))
             .recip();
         let angle = (pos as f64) * inv_freq;
-        cos.push(angle.cos() as f32);
-        sin.push(angle.sin() as f32);
+        cos.push(angle.p_cos() as f32);
+        sin.push(angle.p_sin() as f32);
     }
     for head in x.chunks_exact_mut(head_dim) {
         for i in 0..rot_half {
@@ -863,7 +864,7 @@ fn causal_gqa_step_f32(
         }
         let mut sum_e = 0.0f64;
         for s in &mut scores {
-            *s = (*s - max_s).exp();
+            *s = (*s - max_s).p_exp();
             sum_e += *s;
         }
         let inv = 1.0 / sum_e.max(1e-30);
@@ -899,7 +900,7 @@ fn route_softmax_topk_f32(
     let mut sum_e = 0.0f64;
     let mut probs = Vec::with_capacity(num_experts);
     for &l in &logits {
-        let p = (l - max_l).exp();
+        let p = (l - max_l).p_exp();
         sum_e += f64::from(p);
         probs.push(p);
     }
@@ -4862,12 +4863,12 @@ pub fn eval_qwen4_moe_mxqpack_chunks<S: Qwen4MoEWeightSource>(
 
     let denom = total_tok.max(1) as f64;
     let fp32_ppl = if nll_positions > 0 {
-        (fp32_nll_sum / nll_positions as f64).exp()
+        (fp32_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
     let quant_ppl = if nll_positions > 0 {
-        (sim_nll_sum / nll_positions as f64).exp()
+        (sim_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };

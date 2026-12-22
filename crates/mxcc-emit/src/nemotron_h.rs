@@ -24,6 +24,7 @@
 //!   `1` shared `ReLU^2` expert (`I_shared = 3712`), emitted in the wire-compatible 4-bank DDR
 //!   slab format consumed directly by `aries_ext::moe_dispatch::MoeLayerDispatch`.
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -105,12 +106,12 @@ fn decode_optional_host_tensor_f32(
 
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + (-x).p_exp())
 }
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + (-x).p_exp())
 }
 
 #[inline]
@@ -118,9 +119,9 @@ fn softplus_f32(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        x.p_exp()
     } else {
-        (1.0 + x.exp()).ln()
+        (1.0 + x.p_exp()).p_ln()
     }
 }
 
@@ -192,8 +193,8 @@ fn mamba2_step_f32(
         if let Some(hi) = dt_max {
             dt = dt.min(hi);
         }
-        let a_val = -host.a_log[h_idx].exp();
-        let d_a = (a_val * dt).exp();
+        let a_val = -host.a_log[h_idx].p_exp();
+        let d_a = (a_val * dt).p_exp();
         let d_h = host.d[h_idx];
         let b_g = &b_c[g * d_state..(g + 1) * d_state];
         let c_g = &c_c[g * d_state..(g + 1) * d_state];
@@ -259,7 +260,7 @@ fn causal_gqa_step_f32(
         }
         let mut sum_e = 0.0f64;
         for s in &mut scores {
-            *s = (*s - max_s).exp();
+            *s = (*s - max_s).p_exp();
             sum_e += *s;
         }
         let inv = 1.0 / sum_e.max(1e-30);
@@ -3311,12 +3312,12 @@ pub fn eval_nemotron_h_mxqpack_chunks<S: NemotronHWeightSource>(
 
     let denom = total_tok.max(1) as f64;
     let fp32_ppl = if nll_positions > 0 {
-        (fp32_nll_sum / nll_positions as f64).exp()
+        (fp32_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
     let quant_ppl = if nll_positions > 0 {
-        (sim_nll_sum / nll_positions as f64).exp()
+        (sim_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
