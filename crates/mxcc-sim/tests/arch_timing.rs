@@ -249,10 +249,9 @@ fn wide_u0_u5_lines_serialize_with_the_arch_calibration() {
     }
     // 256 B lines overlapped on the card and still overlap; 1 KiB lines did not.
     let pair = |line: u32| case(&cases, &format!("C6_arch_u0_u5_b{line}_slot2a"));
-    assert_eq!(
-        warm_halt(pair(256), 64, &fit),
-        warm_halt(pair(256), 64, &arch)
-    );
+    let short = window_us(warm_halt(pair(256), 64, &arch), &arch);
+    println!("256 B: measured 28 us at 64 iterations, arch {short:.1}");
+    assert!((26.0..31.0).contains(&short), "256 B: {short}");
     let kib = window_us(warm_halt(pair(1024), 64, &arch), &arch);
     println!("1024 B: measured 40-41 us at 64 iterations, arch {kib:.1}");
     assert!((38.0..44.0).contains(&kib), "1024 B: {kib}");
@@ -301,5 +300,34 @@ fn arch_completion_terms_follow_the_stock_driver_levels() {
             (new - measured).abs() / measured < 0.1,
             "{id} x{count}: {new}"
         );
+    }
+}
+
+/// The W1 bandwidth program moves 64 MiB over four banks with all eight cores. The card took
+/// 1,063 us under the earlier open driver and 1,064 us under the stock one, and 262.83 us for each
+/// further 16 MiB (aries-perf-p1stream).
+#[test]
+fn global8_stream_matches_the_measured_ceiling() {
+    let probe = mxcc_target::generate_g2_probe_suite()
+        .into_iter()
+        .find(|p| p.id == "g2_18b_bw_g8_dma_4bank_64m")
+        .expect("stream program");
+    let mut vm = AriesVm::new(VmConfig {
+        mode: VmMode::Global8,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let mut program = vm.load_mxq(&probe.mxq).unwrap();
+    let input: Vec<_> = probe.raw_input.iter().map(|&b| b as i8).collect();
+    let (_, trace) =
+        timing::capture(&mut vm, &mut program, &[&input], &Dispatch { id: 0 }).unwrap();
+    for (json, range) in [(FIT, 890.0..930.0), (ARCH, 1055.0..1075.0)] {
+        let cal = calibration(json);
+        let window = window_us(
+            timing::replay(&trace, &cal).unwrap().cycles,
+            &calibration(ARCH),
+        );
+        println!("measured 1064 us, replay {window:.1}");
+        assert!(range.contains(&window), "{window}");
     }
 }

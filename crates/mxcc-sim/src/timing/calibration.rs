@@ -296,6 +296,9 @@ pub(crate) const DMA_TERMS: [(&str, Spec); 9] = [
     ("tail", SETUP),
 ];
 
+/// Optional terms of a route whose lines overlap in flight. They come together or not at all.
+const LINE_WINDOW_TERMS: [&str; 5] = ["window", "flight", "flight_head", "flight_body", "gap"];
+
 pub(crate) const ROUTES: &[&str] = &[
     "dma.u0.ddr.act",
     "dma.u0.ddr.dummy",
@@ -493,6 +496,19 @@ fn extra(name: &str) -> Option<Spec> {
             unit: "B",
             range: [0.0, 1_048_576.0],
         }),
+        ["dma", "pair", "overlap"] => Some(SETUP),
+        ["dma", rest @ .., term]
+            if ROUTES.contains(&format!("dma.{}", rest.join(".")).as_str()) =>
+        {
+            match *term {
+                "window" => Some(COUNT),
+                "flight" => Some(SETUP),
+                "gap" => Some(slope("cycle/line")),
+                "flight_head" | "flight_body" => Some(RATE),
+                _ => None,
+            }
+        }
+        ["fence", "weight", "mac_overlap"] => Some(COUNT),
         ["mac", "L", "floor", "A8" | "A16"] => Some(slope("cycle/tile")),
         ["mac", "L", "floor_row", "A8" | "A16"] => Some(slope("cycle/row/tile")),
         ["Q" | "A", unit] if UNITS.iter().any(|u| u.to_string() == *unit) => Some(COUNT),
@@ -706,6 +722,21 @@ pub fn load(json: &[u8], platform: &Platform) -> Result<Calibration, TimingError
                 if !doc.params.contains_key(&key) {
                     return Err(invalid(format!("missing active parameter {key}")));
                 }
+            }
+        }
+    }
+    for name in doc.params.keys() {
+        let Some(route) = name
+            .rsplit_once('.')
+            .filter(|(route, term)| LINE_WINDOW_TERMS.contains(term) && ROUTES.contains(route))
+            .map(|(route, _)| route)
+        else {
+            continue;
+        };
+        for term in LINE_WINDOW_TERMS {
+            let key = format!("{route}.{term}");
+            if !doc.params.contains_key(&key) {
+                return Err(invalid(format!("missing active parameter {key}")));
             }
         }
     }

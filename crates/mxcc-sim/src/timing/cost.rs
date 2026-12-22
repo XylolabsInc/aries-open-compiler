@@ -26,6 +26,8 @@ pub(crate) struct Demand {
     pub ii: Tick,
     pub latency: Tick,
     pub tail: Tick,
+    /// Shortest time from start to retirement, whatever the transfer does.
+    pub floor: Tick,
     pub transfer: VecDeque<Service>,
     pub ports: Vec<Service>,
 }
@@ -36,6 +38,7 @@ impl Demand {
             ii,
             latency,
             tail: 0,
+            floor: 0,
             transfer: VecDeque::new(),
             ports: Vec::new(),
         }
@@ -371,6 +374,47 @@ fn affine(
     ))
 }
 
+/// Time an unshared transfer takes when its lines overlap in flight, for routes with
+/// `{route}.window` in the calibration. A line occupies one of `window` slots for its flight time
+/// and needs the bus for `len / rate`, or `gap` cycles if that is longer. The result is a floor:
+/// lines wait for the bus while others fly, so on a shared bus the flight time is hidden and the
+/// transfer takes as long as its share of the bus.
+fn line_window(
+    cal: &Calibration,
+    route: &str,
+    lines: u64,
+    len: u32,
+) -> Result<Option<Tick>, TimingError> {
+    if lines == 0 || !cal.contains(&format!("{route}.window")) {
+        return Ok(None);
+    }
+    let term = |name: &str| cal.get(&format!("{route}.{name}"));
+    let window = term("window")? as usize;
+    let bytes = f64::from(len);
+    let head = bytes.min(FLIGHT_HEAD_BYTES);
+    let flight =
+        term("flight")? + head / term("flight_head")? + (bytes - head) / term("flight_body")?;
+    let gap = term("gap")?;
+    let service = bytes / term("rate")?;
+    let mut done = VecDeque::with_capacity(window);
+    let (mut issue, mut last) = (0.0f64, 0.0f64);
+    for i in 0..lines {
+        if i > 0 {
+            issue += gap;
+            last += service.max(gap);
+        }
+        if done.len() == window {
+            issue = issue.max(done.pop_front().expect("full window"));
+        }
+        last = last.max(issue + flight);
+        done.push_back(last);
+    }
+    Ok(Some(cycles(term("setup")? + last)?))
+}
+
+/// Line bytes up to which the flight time grows at `flight_head` instead of `flight_body`.
+const FLIGHT_HEAD_BYTES: f64 = 256.0;
+
 fn dma(
     step: &Step,
     unit: u8,
@@ -488,11 +532,16 @@ fn dma(
             ("page", pages),
         ],
     )?)?;
+    let (latency, floor) = match line_window(cal, &route, n, len)? {
+        Some(floor) => (0, floor),
+        None => (latency, 0),
+    };
     let tail = cycles(cal.get(&format!("{route}.tail"))?)?;
     Ok(Demand {
         ii,
         latency,
         tail,
+        floor,
         transfer: segments,
         ports: Vec::new(),
     })

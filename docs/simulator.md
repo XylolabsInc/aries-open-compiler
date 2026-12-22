@@ -262,7 +262,7 @@ The card ran the four suites under firmware 1.2.8 and the stock open driver, 30 
 | `mac.L.row.W*.A8.O8` | 0 | assumed |
 | `dma.pair.serial_line` | 256 B | 256 to 384 B |
 
-The floor line is a least-squares fit to the per-tile costs where the weight side no longer decides (W2 and W4 at 32 rows, all widths at 64, W2 at 4 and 8), with intervals from its standard errors. `arch_timing` checks the arch-gap programs too. The 21 MAC and O8 slopes that the MAC passes bound, six of them at 4 and 8 rows, land within −0.9 to +3.4 %, against −65 to −25 % with the default calibration. The two-tile loops at 32 and 64 rows land within −5.1 to −2.0 %, and with their 64-iteration windows the 4 and 8 row loops within −0.7 to +3.4 %. Over all 54 MAC programs the median error is 1.2 %, the p90 4.3 % and the largest 6.6 % (an A16 window). The 384 to 768 B load and store loop comes out 4.3 to 9.3 % slow, where the default is 42 to 45 % fast.
+The floor line is a least-squares fit to the per-tile costs where the weight side no longer decides (W2 and W4 at 32 rows, all widths at 64, W2 at 4 and 8), with intervals from its standard errors. `arch_timing` checks the arch-gap programs too. The 21 MAC and O8 slopes that the MAC passes bound, six of them at 4 and 8 rows, land within −0.9 to +3.4 %, against −65 to −25 % with the default calibration. The two-tile loops at 32 and 64 rows land within −5.1 to −2.0 %, and with their 64-iteration windows the 4 and 8 row loops within −0.7 to +3.4 %. Over all 54 MAC programs the median error is 1.2 %, the p90 4.3 % and the largest 6.6 % (an A16 window). The 384 to 768 B load and store loop came out 4.3 to 9.3 % slow, where the default is 42 to 45 % fast; the terms in the next section bring it to −4.7 to +0.2 %.
 
 The file also carries completion terms for the stock open driver, fitted on the warm driver windows of all 348 arch-mac, arch-dma and arch-gap programs against their HALT replayed with this file. Up to 3.75 µs of HALT a program completes at 11 µs (116 programs), past that at 22 µs (55 programs), and once HALT plus 13.86 µs is later, at that time (175 programs with at least 8 µs of HALT; 95 % interval of the median 13.73 to 14.27 µs). The optional `completion.tail_ns` expresses this: with it, the lattice stops after its second level and `driver_completion_ns` becomes the later of that level and HALT plus the tail. Over the 348 programs the median error is 2.6 % and the p90 10.0 %, against 6.6 % and 78.3 % with the earlier lattice, whose 1.93 µs threshold puts programs of 2 to 3.75 µs on the 21.4 µs level. The largest errors are programs near the threshold that complete at 12 to 13 µs. `arch_timing` uses these terms for its windows.
 
@@ -273,9 +273,43 @@ The file also carries completion terms for the stock open driver, fitted on the 
 | `completion.threshold_ns` | 3,750 ns | 4 of 152 programs under 6 µs of HALT on the other side |
 | `completion.tail_ns` | 13,860 ns | 13,730 to 14,270 ns |
 
-One miss remains: single u0 loads at 384 to 768 B come out 14 % fast. The load and store pair keeps about 90 cycles of overlap on the card, so correcting the load alone would make the pair slow; it needs a partial-overlap term as well.
+Before the line-window terms below, single u0 loads at 384 to 768 B came out 14 % fast in this file.
 
-Scored with `sim-fit` on the archive with the W3c4 ladders, this file leaves the C-series slope scores at the default's 9.69 % median and 37.26 % p90 in validation (7.77 and 18.58 % in training), because no C-series slope group is limited by multi-tile A8 MACs or by a wide u0 and u5 pair. Whole-program errors improve a little: the validation warm submit/wait error goes from 10.11 / 69.05 % to 9.80 / 66.77 % (median / p90) and the training warm driver median from 4.42 to 2.73 %. On the held-out LLM table above the file moves each median by at most 0.1 points and each p90 by at most 1.0 point (Gemma-4-E2B-it decode, 64.0 to 65.0 %), because those dispatches wait on DDR. That is not the improvement on held-out decode and `M = 64` required to replace the default.
+Scored with `sim-fit` on the archive with the W3c4 ladders, the arch-gap terms alone leave the C-series slope scores at the default's 9.69 % median and 37.26 % p90 in validation (7.77 and 18.58 % in training), because no C-series slope group is limited by multi-tile A8 MACs or by a wide u0 and u5 pair. Whole-program errors improve a little: the validation warm submit/wait error goes from 10.11 / 69.05 % to 9.80 / 66.77 % (median / p90) and the training warm driver median from 4.42 to 2.73 %. On the held-out LLM table above the file moves each median by at most 0.1 points and each p90 by at most 1.0 point (Gemma-4-E2B-it decode, 64.0 to 65.0 %), because those dispatches wait on DDR. That is not the improvement on held-out decode and `M = 64` required to replace the default.
+
+#### Line window and stream terms
+
+The C4 loops of the W3a2 capture time one transfer of 1 to 64 lines at 64 B to 4 KiB per line. A cost per line plus a rate misses them by 10 % rms and up to 25 %: four 64 B lines take only 17 cycles longer than one, but 64 lines take 30 cycles each. A limit on lines in flight fits both. Up to eight lines fly at once, each keeps its slot for its flight time, and lines share the bus. That leaves 1.2 % rms and 3.2 % at most over 31 load slopes, and the same for the store. Limits of 6, 7 and 10 lines leave 3 to 5 %; nine cannot be told from eight with these line counts.
+
+| Term | u0 and u1 loads | u5 store |
+| --- | ---: | ---: |
+| `window` | 8 lines | 8 lines |
+| `flight` | 246.68 cycles | 202.15 cycles |
+| `flight_head`, first 256 B of a line | 4.44 B/cycle | 10.53 B/cycle |
+| `flight_body`, rest of the line | 42.69 B/cycle | 26.04 B/cycle |
+| `gap`, least spacing of lines | 8.07 cycles | 8.32 cycles |
+| `rate`, bus share of one core | 50.65 B/cycle | 25.28 B/cycle |
+
+The result is the shortest time a transfer can take. When cores share the DDR, lines wait for the bus while others fly, so the replay hides the flight time and a transfer takes its share of the bus. The five new terms are optional and come together; only `mla100_fw128_arch.json` has them.
+
+The chip read cap in this file is now measured. A `Global8` DMA over four banks at 1, 2, 4 and 8 passes of 16 MiB takes 262.83 µs per pass (95 % 262.38 to 263.28), or 51.06 B/cycle. It was an assumed 64 B/cycle.
+
+Two more terms go with these. `dma.pair.overlap` starts the later of a serialized u0 and u5 pair 52 cycles into the earlier one's flight and keeps the pair in program order. `fence.weight.mac_overlap` lets a MAC pass finish beside the weight-load fence. That one was chosen on the `M = 128` rows below. With it, some reloads of an activation slot no longer have an ordering proof, so the file replays in the exploratory hazard mode, which orders them itself and reports the added cycles.
+
+| Compared with the card | Before | With these terms |
+| --- | ---: | ---: |
+| C4 loop slopes, 64 of them, median error | 9.0 % | 1.1 % |
+| Load and store pair, 384 to 768 B, worst slope | +9.3 % | −4.7 % |
+| 64 MiB `Global8` stream, window 1,064 µs | 909 µs | 1,067 µs |
+| One-row dispatches of Llama-3.2-1B, Qwen3-4B and Llama-3.1-8B packs, median / worst | 17.1 / 19.9 % | 1.1 / 2.4 % |
+| `M = 64` dispatches of the last two, median / worst | 15.7 / 21.5 % | 2.6 / 4.3 % |
+| Gemma-4-12B-it `M = 128`, four projections, worst | −4.4 % | −4.8 % |
+
+The dispatch rows compare the cold HALT plus 24.1 µs of host time with the median time from submit to completion in one traced run per pack. The 24.1 µs is the intercept of the 1B pack's own decode dispatches; nothing else was fitted to these packs. The replay stays 1 to 2 % fast on most of them because decode streams at 50.1 B/cycle, slightly below the pure stream.
+
+Known misses: 256 B lines that cross a 4 KiB page come out about 22 % fast, VEC and SFU loops have no fitted fixed cost and can be far off, and MAC rows above 64 use the 64-row floor.
+
+The default stays `mla100_fw128_fit.json`. This file replays with measured DDR terms and is the one to use for pack timing.
 
 ### Opt-in LLM pack dispatch estimate
 

@@ -911,7 +911,11 @@ impl<'a> Run<'a> {
 
     /// Line length of a 2-D DMA job, if the job is one.
     fn dma_line(&self, j: JobId) -> Option<u32> {
-        match self.step(self.jobs[j].step).work {
+        self.step_line(self.jobs[j].step)
+    }
+
+    fn step_line(&self, id: StepId) -> Option<u32> {
+        match self.step(id).work {
             super::Work::Dma { geometry, .. } => Some(geometry.len),
             _ => None,
         }
@@ -937,7 +941,15 @@ impl<'a> Run<'a> {
         }
         // A timing rule, not a data dependency: it blocks the start but adds no ordering edge,
         // so the hazard checker still sees the two transfers as unordered.
-        if self.cores[c].queue(other).active.iter().any(|&k| wide(k)) {
+        let queue = self.cores[c].queue(other);
+        // With an overlap term the pair also keeps program order when both could start.
+        let first = self.cal.contains("dma.pair.overlap")
+            && queue.waiting.front().is_some_and(|&k| {
+                wide(k)
+                    && self.jobs[k].step.seq < self.jobs[j].step.seq
+                    && self.job_guard(k).reason.is_none()
+            });
+        if first || queue.active.iter().any(|&k| wide(k)) {
             g.block(Stall::Fabric);
         }
         Ok(())
@@ -1002,8 +1014,37 @@ impl<'a> Run<'a> {
         Ok(true)
     }
 
+    /// Cycles of a serialized u0/u5 pair that run side by side (`dma.pair.overlap`): the later
+    /// transfer sets up while the last line of the earlier one is still in flight. The earlier
+    /// one has retired by now, so the time comes off the later one's floor.
+    fn pair_overlap(&self, j: JobId) -> Result<Tick, TimingError> {
+        const KEY: &str = "dma.pair.overlap";
+        let other = match self.jobs[j].unit {
+            Unit::Dma(0) => Unit::Dma(5),
+            Unit::Dma(5) => Unit::Dma(0),
+            _ => return Ok(0),
+        };
+        if !self.cal.contains(KEY) || !self.cal.contains("dma.pair.serial_line") {
+            return Ok(0);
+        }
+        let limit = self.cal.get("dma.pair.serial_line")?;
+        let queue = self.cores[self.jobs[j].core].queue(other);
+        let Some(retired) = queue.last_retire else {
+            return Ok(0);
+        };
+        let earlier = self.graph.marks[retired].pos.0;
+        let wide = |line: Option<u32>| line.is_some_and(|len| f64::from(len) > limit);
+        if !wide(self.dma_line(j)) || !wide(self.step_line(earlier)) {
+            return Ok(0);
+        }
+        let since = self.now - self.graph.marks[retired].tick;
+        Ok((self.cal.get(KEY)? as Tick).saturating_sub(since))
+    }
+
     fn start(&mut self, j: JobId, g: &Guard) -> Result<(), TimingError> {
+        let overlap = self.pair_overlap(j)?;
         let job = &mut self.jobs[j];
+        job.demand.floor = job.demand.floor.saturating_sub(overlap);
         let mark = self.graph.add(
             self.now,
             job.position(Point::Start),
@@ -1080,10 +1121,15 @@ impl<'a> Run<'a> {
             return self.arrive(j, request);
         }
         job.last_byte = Some(self.now);
-        let tick = plus(self.now, job.demand.tail)?;
+        let start = self.graph.marks[job.start.expect("started")].tick;
+        let tick = plus(self.now, job.demand.tail)?.max(plus(start, job.demand.floor)?);
         let (id, sub) = (job.step, job.subindex);
         job.arithmetic = true;
-        self.physical_done(j);
+        // Lines of a windowed transfer are in flight until the floor ends, so its source stays
+        // busy as long.
+        if job.demand.floor == 0 {
+            self.physical_done(j);
+        }
         self.event(tick, Phase::Retire, id, sub, Event::Tail(j));
         Ok(())
     }
@@ -1177,7 +1223,8 @@ impl<'a> Run<'a> {
         let start = self.graph.marks[job.start.expect("started")].tick;
         let last = self.graph.marks[job.last_read.expect("physically done")].tick;
         let mut stalls = std::mem::take(&mut job.stalls.totals);
-        let base = plus(plus(start, job.demand.latency)?, job.isolated_service)?;
+        let base = plus(plus(start, job.demand.latency)?, job.isolated_service)?
+            .max(plus(start, job.demand.floor)?);
         if let Some(byte) = job.last_byte
             && byte > base
             && job.part != Part::MacPeer
@@ -1185,7 +1232,7 @@ impl<'a> Run<'a> {
             self.graph.marks[job.last_read.expect("physically done")].stall = Some(Stall::Fabric);
             stalls.insert(Stall::Fabric, byte - base);
         }
-        let expected = plus(last, job.demand.tail)?;
+        let expected = plus(last, job.demand.tail)?.max(plus(start, job.demand.floor)?);
         if self.now > expected {
             self.graph.marks[commit].stall = Some(Stall::Retirement);
             stalls.insert(Stall::Retirement, self.now - expected);
@@ -1312,15 +1359,27 @@ impl<'a> Run<'a> {
             if (sig, wait) == (0x0820, 0x1800) {
                 g.require(signal.released, Stall::Barrier);
             }
+            // The weight-load fence (0x0840) lets a running MAC pass finish beside it when the
+            // calibration says so. The completion barrier (0x1840) always waits for every unit.
+            let beside_mac = sig == 0x0840 && self.cal.contains("fence.weight.mac_overlap");
+            let waits =
+                |u: Unit| !(beside_mac && matches!(u, Unit::Mac0 | Unit::Mac1 | Unit::MacOut));
             if matches!(sig, 0x0840 | 0x1840) {
                 if core.scalar_active != 0
                     || UNITS
                         .iter()
-                        .any(|&u| u != Unit::Control && !core.queue(u).drained())
+                        .any(|&u| u != Unit::Control && waits(u) && !core.queue(u).drained())
                 {
                     g.block(Stall::SyncDrain);
                 }
-                g.edges.extend(core.drain_edges());
+                g.edges.extend(
+                    core.scalar_retired.iter().copied().chain(
+                        UNITS
+                            .iter()
+                            .filter(|&&u| waits(u))
+                            .filter_map(|&u| core.queue(u).last_retire),
+                    ),
+                );
             }
         }
     }
