@@ -9,7 +9,7 @@ Sources: `crates/mxcc-isa/src/isa.rs`, `crates/mxcc-isa/src/validate.rs`, `crate
 
 ## Scope
 
-This is the instruction set of the NPU cores, local and global. It is Mobilint's own 64-bit format, not RISC-V. The die also has a RISC-V CPU block (Mobilint, ISSCC 2026) that this reference does not cover; Mobilint's Linux driver says it flips the per-core done bits in `NPU_DONE_TOGGLE`. The Mobilint material we read does not name that core (the ISSCC die plot labels it only "RISC-V"); SEMIFIVE's 14 nm AI Inference SoC Platform, on which ARIES is built, carries four SiFive U74 cores ([lineage and sources](https://github.com/XylolabsInc/aries-open-suite/blob/main/docs/hardware-architecture.md#soc-lineage-and-ip)).
+This is the instruction set of the NPU cores, local and global. It is Mobilint's own 64-bit format, not RISC-V. The die also has a separate RISC-V CPU block (Mobilint, ISSCC 2026), which this reference does not cover.
 
 Mobilint lists 1, 2, 3, 4 and 8-bit weights and 8 and 16-bit activations for its NPU ([NPU architecture](https://www.mobilint.com/products/npu-architecture)). This reference decodes 8, 4 and 2-bit weights and 8 and 16-bit activations. The `MAC_EXEC` weight-width field has no 1-bit or 3-bit code ([`regs[6]`](#mac_exec-0x100x13)); whether those widths exist in another field is open.
 
@@ -39,13 +39,13 @@ Confirmed on MLA100 silicon across the silicon micro-probes (`17/17`, plus `85/8
 | `0x0030_0000`, `0x0040_0000`, `0x0050_0000` | `SRAM_ACT_0B`, `1B`, `2B` | Activation SRAM Bank B slots (double-buffered ping-pong) |
 | `0x0060_0040` | `SRAM_DUMMY_SCRATCH` | Scratch address used during cold-start drain, engine init, and completion epilogue |
 | `0x0080_0000` | `SRAM_IMEM_BASE` | Local core instruction memory (within a cluster, local cores 0..3 map to `0x0080_0000 + (c << 24)`) |
-| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Local completion doorbell written by the 6-word epilogue, after which the on-chip RISC-V flips the core's bit in `NPU_DONE_TOGGLE` (comment in Mobilint's Linux driver 1.15, `pci.c`) |
+| `0x0081_FFC0` | `SRAM_DONE_DOORBELL` | Local completion doorbell written by the 6-word epilogue, after which the on-chip RISC-V flips the core's bit in `NPU_DONE_TOGGLE` (comment in Mobilint's GPL Linux driver 1.15, `pci.c`) |
 | `0x0090_0000` | `SRAM_PARAM_BASE` | `0xFF44` post-MAC parameter SRAM (`64 KiB` / `128` 512 B OC-tiles per chunk; inline LUT at `+0x200`) |
 | `0x00A0_0000` | `SRAM_LUT_BASE` | `0xFF48` VEC/SFU coefficient, DWConv weight, and lookup-table SRAM |
 | `0x00B0_0000`, `0x00B2_0000` | `SRAM_WEIGHT_B0`, `SRAM_WEIGHT_B1` | Double-buffered Weight SRAM banks (`B0`/`B1` ping-pong, `128 KiB` stride) |
 | `0x0880_0000` | `SRAM_GLOBAL_IMEM_BASE` | Cluster Global Core instruction memory (host BAR4: Cluster 0 `0x1_0880_0000`, Cluster 1 `0x1_1880_0000`) |
 | `0x08C0_0000`, `0x0BC0_0000` | `SRAM_GLOBAL_SCRATCH`, `SRAM_BCAST_SCRATCH` | Cluster Global Core scratch and local-broadcast scratch used on warm gang-dispatch entry |
-| `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster-shared L2 SRAM, a 16 MiB address window per cluster. Mobilint gives 16 MiB of shared on-chip memory per cluster; that this window is that memory is our inference. The open driver refuses host DMA into it; BAR4 mappings still reach it. A `Global4` controller DMA read at offset 0 never completed on the card (500 ms timeout), so `mxcc-sim` refuses every access to this window |
+| `0x0900_0000` | `SRAM_CLUSTER_L2_BASE` | Cluster memory, a 16 MiB address window per cluster. The open driver refuses host DMA into it; BAR4 mappings still reach it. A `Global4` controller DMA read at offset 0 never completed on the card (500 ms timeout), so `mxcc-sim` refuses every access to this window |
 
 ## Hardware scoreboard (`0x00`, `0x02`, `0x04`, `0x05`, `0x06`)
 
@@ -63,8 +63,8 @@ Dynamic DEP (0x00/0x02, silicon-confirmed by p2_06_dyn_dep_00_02_cmov 128/128 ex
 
 | Bitmask | Constant | Hardware Unit / Barrier |
 | --- | --- | --- |
-| `0x0001` | `DEP_MAC0` | MAC engine 0 |
-| `0x0002` | `DEP_MAC1` | MAC engine 1 (`DEP_MAC_ENG = 0x0003`) |
+| `0x0001` | `DEP_MAC0` | MAC bit 0 |
+| `0x0002` | `DEP_MAC1` | MAC bit 1 (`DEP_MAC_ENG = 0x0003`) |
 | `0x0004` | `DEP_MAC_OUT` | MAC post-processor output stage |
 | `0x0008` | `DEP_VEC` | Vector / pool unit (`0x14`) |
 | `0x0010` | `DEP_SFU` | Special function unit (`0x18`) |
@@ -74,7 +74,7 @@ Dynamic DEP (0x00/0x02, silicon-confirmed by p2_06_dyn_dep_00_02_cmov 128/128 ex
 | `0x0200` | `DEP_SYNC_MAC_OUT` | Sync unit 4 (MAC -> Activation SRAM / DMA store barrier) |
 | `0x0400` | `DEP_DMA_STORE` | DMA unit 5 (Activation SRAM -> DDR) |
 | `0x0800` | `none` | Local-core `0x70` cluster barrier channel (`Global4` / `Global8`) |
-| `0xC000` | `DEP_SRAM_REGION` | `SRAM_08` region hazard/coherency tracker bits |
+| `0xC000` | `DEP_SRAM_REGION` | `SRAM_08` region bits |
 
 On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) selects final INT8 commit to Activation SRAM on the last K-accumulation pass (probes `02a..02c`, `05..06`).
 
@@ -84,7 +84,7 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | --- | --- | --- | --- |
 | `0x00`, `0x02` | `DYN_DEP` | Silicon-confirmed (`p2_06` 128/128) | Register-sourced scoreboard descriptor: `sig = r[lo[23:18]]`, `wait = r[lo[5:0]]`, `ch = hi[23:20]` |
 | `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Immediate scoreboard dependency descriptor `lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]` |
-| `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Region coherency tracker: `hi = 0x0800_0000 \| (ch<<20) \| (r_slot<<14) \| (r_um<<8) \| (r_z<<2) \| (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) \| (r_len<<22) \| 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
+| `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x0, 0x3, 0x4, 0x7, 0x9, 0xa, 0xd, 0xe`) | Activation SRAM region word: `hi = 0x0800_0000 \| (ch<<20) \| (r_slot<<14) \| (r_um<<8) \| (r_z<<2) \| (r_addr>>4)`, `lo = ((r_addr&0xF)<<28) \| (r_len<<22) \| 0x0801`. Channels: `0x0/0x3` VEC in/out (`0x0`/`0x8`), `0x4/0x7` SFU in/out (`0x10`/`0x0`), `0x9` `u=0` ActLoad (`0x20`), `0xa/0xb` `u=3` Act->MAC (`0x0`/`0x100`), `0xd` `ch=0x3` MAC out (`0x4`), `0xe` `u=5` Store (`0x400`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DMA: `hi = 0x0C00_0000 \| (u<<21) \| (r_src<<15) \| (r_sstr<<9) \| (r_len<<3) \| (r_lines>>3)`, `lo = ((r_lines&7)<<29) \| (r_dst<<23) \| (r_dstr<<17) \| (bank_src<<8) \| bank_dst`. Banks: `8` = DDR, `0` = local SRAM, `1` = cluster SRAM/IMEM. `DMA_SYNC(u)`: `hi = 0x0C00_0000 \| (u<<21)`, `lo = 0x0001_0000` |
 | `0x10..0x13` | `MAC_EXEC` | Silicon-confirmed (Linear/1x1 W8/W4/W2, ReLU, PWL LUT, 3x3 s=1/s=2 Conv2D) | 10-register MAC (`bits[63:58] = 0b000100`); details below |
 | `0x14..0x17` | `VEC_EXEC` | W1 `0x00` and `0x18` exact, `0x10`, `0x12` and `0x38` exact in their measured forms, `0x30` partially decoded | 10-register vector/spatial engine (`bits[63:58] = 0b000101`) |
@@ -92,15 +92,15 @@ On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`,
 | `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` |
 | `0x2C`, `0x2E` | `MOV_PAIR`, `MOV_REG` | Silicon-confirmed | Register-to-register move (`0x2E`: `rd = hi[5:0], rs = lo[31:26]`; `0x2C`: dual move) |
-| `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Address generation / conditional scoreboard helper family |
+| `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Function not established |
 | `0x48`, `0x49` | `ALU_IMM` | Silicon-confirmed (`p2_07` 64/64: `+`, `-`, `*`, `&`, `<<`, `>>`) | `0x48` `hi[23:20]` subop (`0x0/0x1` add, `0x2` shl, `0x4` shr, `0x8/0x9` mul, `0xa` and), `rs = hi[11:6]`, `rd = hi[5:0]`, `imm = lo`; `0x49` is `sub_imm` (`rd = r[rs] - lo`) |
 | `0x4C`, `0x4D`, `0x50` | `ALU_REG` | Silicon-confirmed (`p2_07` 64/64: `0x4c` add/mul, `0x4d` sub) | `0x4c` `hi[23:18]` (`0x00` add, `0x20` mul), `rs2 = hi[17:12]`, `rs1 = hi[11:6]`, `rd = hi[5:0]`; `0x4d` is `sub_reg` (`rd = r[rs1] - r[rs2]`) |
-| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Post-MAC parameter fetch configuration |
+| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Function not established |
 | `0x68` | `BRANCH` / `NOP_STALL` | Silicon-confirmed | Unconditional jump to byte-PC `lo`; `0x6800_0040_0000_0000` is `NOP_STALL` |
 | `0x6A`, `0x6B` | `BEQ`, `BLT` | Silicon-confirmed | Conditional branch (`r[hi[11:6]] == / < r[hi[5:0]]` -> `target_byte_pc = lo`); drives `BR_6b` hardware GEMM loops |
-| `0x6C` | `FENCE` | Silicon-confirmed | Pipeline and DMA completion barrier |
+| `0x6C` | `FENCE` | Silicon-confirmed | Our programs place it after the program-load DMA in the bootstrap, after the entry branch and after the doorbell write; it hung inside a counted loop |
 | `0x70` | `GLOBAL_70` | Silicon-confirmed (`p2_17`, `p2_18` 256/256, `p2_19`, `p2_20`) | Cluster barrier: `hi = 0x7000_0000 \| sub`, `lo = (sig << 16) \| wait`; synchronizes Cluster Global Core with its 4 Local Cores |
-| `0x77` | `CTRL_77` | Silicon-confirmed (`p2_07`, Single cold-start) | Scalar control op `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
+| `0x77` | `CTRL_77` | Silicon-confirmed (`p2_07`, Single cold-start) | Function not established. `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) immediately after `single_core_engine_init()` |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive `0x7C00_0000_0000_0000` words on local core; 9 on global core) |
 
 ## Unified 3-engine 10-register format (`MAC`, `VEC`, `SFU`)

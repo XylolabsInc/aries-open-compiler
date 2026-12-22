@@ -322,7 +322,7 @@ fn build_mac_probe(cfg: MacProbeCfg<'_>) -> Phase2Probe {
     ));
     insts.push(Instruction::dma_sync(3));
 
-    // 3. Load weights DDR -> Weight SRAM B0 via 2D u=1 DMA (line <= 4096B AXI4 ceiling)
+    // 3. Load weights DDR -> Weight SRAM B0 via 2D u=1 DMA (line <= 4096B)
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     let w_movi = insts.len();
     insts.push(Instruction::movi(

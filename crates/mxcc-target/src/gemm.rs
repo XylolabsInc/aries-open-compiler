@@ -1153,7 +1153,7 @@ fn emit_one_oc_tile_step(
             SRAM_WEIGHT_B1
         };
 
-        // 1. Load this K-chunk's weights via 2D u=1 DMA (line len = 2048B W4 / 4096B INT8 <= AXI4 4 KiB).
+        // 1. Load this K-chunk's weights via 2D u=1 DMA (line len = 2048B W4 / 4096B INT8 <= 4 KiB).
         // In Global4/Global8 local streams, every u=1 Weight SRAM load must fence through local
         // CTRL_70 (0x0840/0x0840) + DMA_SYNC(u=1) before releasing MAC_W (0x0042).
         let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
@@ -2673,7 +2673,7 @@ pub const fn batched_super_chunk_lim(m_rows: u32, in_tile_bytes: u32, max_k_tile
 }
 
 /// Factor a 64-byte-aligned contiguous DMA transfer into `(lines, line_len)` with
-/// `line_len <= 4096` (respecting the AXI4 4 KiB per-line burst limit) and maximal burst length.
+/// `line_len <= 4096` (the largest line we have run on the card) and maximal burst length.
 #[inline]
 fn contiguous_dma_2d_shape(total_bytes: u32) -> (u32, u32) {
     debug_assert!(total_bytes > 0 && total_bytes.is_multiple_of(64));
@@ -4204,7 +4204,7 @@ fn emit_single_tile_stream_batched(
     patches.movi(p_addr, p_movi);
     patches.dma_load(p_addr, p_dma);
 
-    // Load input activations (multi-line 2D when in_bytes > 4096 to respect AXI4 4 KiB line limit)
+    // Load input activations (multi-line 2D when in_bytes > 4096; 4 KiB is the largest line we have run)
     insts.push(Instruction::movi(43, SRAM_ACT_1A));
     insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
     insts.push(Instruction::movi(38, in_bytes));
@@ -6280,7 +6280,7 @@ mod tests {
                 );
                 assert!(
                     st.u1_max_line <= 4096,
-                    "{label} ({mode}): u=1 line len {}B > 4096B AXI4 limit",
+                    "{label} ({mode}): u=1 line len {}B > 4096B line limit",
                     st.u1_max_line
                 );
                 let p_chunk_max = knobs.max_param_oc_tiles_per_chunk.max(2);

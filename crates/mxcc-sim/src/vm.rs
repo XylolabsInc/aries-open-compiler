@@ -1708,7 +1708,7 @@ impl AriesVm {
                 }
                 self.clusters[cl].local_cores[lc].pc = pc + 8;
             }
-            // Systolic MAC engine (0x10..=0x13)
+            // MAC engine (0x10..=0x13)
             0x10..=0x13 => {
                 let cluster = &mut self.clusters[cl];
                 let core = &mut cluster.local_cores[lc];

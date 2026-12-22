@@ -77,7 +77,7 @@ pub fn generate_arch_gap_probe_suite(gap: ArchGap) -> Vec<CharCase> {
     cases
 }
 
-/// Cluster L2 window reads and writes by the Global4 GCU copy (MLA100 architecture study).
+/// Cluster L2 window reads and writes by the Global4 global-core copy (MLA100 architecture study).
 ///
 /// DMA unit concurrency and activation-SRAM placement (MLA100 architecture study): MOVI twins of
 /// the clean C6 u0/u5 carrier plus C4 single-unit baselines at the same line sizes.

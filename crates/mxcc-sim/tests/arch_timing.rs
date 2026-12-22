@@ -97,8 +97,8 @@ fn window_us(cycles: u64, cal: &Calibration) -> f64 {
 }
 
 /// Median warm driver window in µs at 64 iterations for the u0 load plus u5 store loop, by line
-/// size and by where the load lands: another bank, the paired half of the store's bank, or the
-/// store's own slot.
+/// size and by where the load lands: another window, the window 3 MiB from the
+/// store's, or the store's own window.
 const DMA_PLACEMENT_US: [(u32, [f64; 3]); 4] = [
     (64, [26.0, 26.0, 26.0]),
     (256, [28.0, 28.0, 28.0]),

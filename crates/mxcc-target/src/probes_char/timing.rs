@@ -485,7 +485,7 @@ fn add_dma_cases(cases: &mut Vec<CharCase>) {
 }
 
 type LocalStream = (Vec<Instruction>, Vec<RlcPatch>);
-/// GCU broadcast copy loop count and an optional (source, destination, length) retarget.
+/// global-core broadcast copy loop count and an optional (source, destination, length) retarget.
 type ScratchLoop = (usize, Option<(u32, u32, u32)>);
 
 /// Mirrors the G2 Global8 DMA carrier's page-sized local IMEMs, controller placement and RLC slots.
@@ -710,7 +710,7 @@ fn global_read(id: &str, mode: CharMode, shape: DmaShape, count: usize) -> Carri
     )
 }
 
-/// Global4 GCU copy loop with the warm-path copy retargeted (see `insert_broadcast_loop`).
+/// Global4 global-core copy loop with the warm-path copy retargeted (see `insert_broadcast_loop`).
 fn spm_copy(id: &str, count: usize, regs: (u32, u32, u32)) -> Carrier {
     let mode = CharMode::Global4;
     let mut arena = ProbeArena::new();
@@ -735,7 +735,7 @@ fn spm_copy(id: &str, count: usize, regs: (u32, u32, u32)) -> Carrier {
     )
 }
 
-/// Arch-spm grid: the clean Global4 GCU scratch-to-broadcast copy, then the
+/// Arch-spm grid: the clean Global4 global-core scratch-to-broadcast copy, then the
 /// same copy reading or writing the cluster L2 window (0x0900_0000..0x0A00_0000) at four offsets,
 /// and an L2-to-L2 copy across 4 MiB, all 4 KiB (the cluster contract requires the 4 KiB sync). Only
 /// the source and destination MOVI immediates differ from the clean program. Timing only; the runner

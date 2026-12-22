@@ -30,8 +30,8 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 
 | Tag | Version | Structure and Role |
 | --- | --- | --- |
-| `@MMA` | v7, v8 | Model Metadata Archive: `entry_count` (`0` on legacy v7 like `bert-base-uncased`, `1` on current v7/v8), `schema_flags` (`0x1fe0`), big-endian MsgPack (`info`, `provenance`, `sg1`, optional `xylo_ext`), checksum, sentinels |
-| `@GCX` | v8 | Graph Context Extension: 20-byte header + sentinel before `@BDY` |
+| `@MMA` | v7, v8 | Model metadata: `entry_count` (`0` on legacy v7 like `bert-base-uncased`, `1` on current v7/v8), `schema_flags` (`0x1fe0`), big-endian MsgPack (`info`, `provenance`, `sg1`, optional `xylo_ext`), checksum, sentinels |
+| `@GCX` | v8 | 20-byte header + sentinel before `@BDY` |
 | `@MTA` | v7, v8 | Bundle metadata: two `u32` tags + sentinel |
 | `@CRE` | v7, v8 | Core-slot list: `(core_id: i16, cluster_id: u16, mode_mask: u32)`. `core_id` is `1..=4` (local) or `-2` (`0xFFFE`, global); `cluster_id` is `1` (cl0) or `2` (cl1); `mode_mask & 0xF` is `0=Single, 1=Multi, 3=Global4, 4=Global8` |
 | `@IPT`, `@OPT` | v7, v8 | Input/output tensor descriptors: name, `TargetLoc` array (24 B each, 36-bit `npu_addr` `<= 0xF_FFFF_FFFF`), 68-byte geometry (`tensor_flags`, `dtype_code`, `layout_ver`, `orig_shape`, `logical_shape`, `padded_shape`, `dynamic_axes`, `quant_mode`), `scales: [f32]`, `zero_points: [i8]`, optional scatter-gather map (`tensor_flags & 0x0002`) |
@@ -41,7 +41,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 | `@CAD` | v7, v8 | Cache descriptors (LLM KV caches): `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64)`. Two buffers per layer on inspected LLMs |
 | `@RLC` | v7 | Relocation groups: `regions` (`npu_addr`, `size`, `kind`), `patches` (`base_addr`, word-index lists `L0`/`L1`/`L2`), `target_blobs` (`blob_addr`, `blob_slot`) |
 | `@INB` | v8 | Variant instruction blobs: `@BIN`-shaped `0xFF40`/`0xFF14` blob + inline `regions`, `patches`, `variant_id: u32` |
-| `@IVG` | v8 | Instruction Variant Graph: maps mode keys (`0x80 = Single`, `0x83 = Global4`, `0x84 = Global8`) to ordered `(variant_id, name, conditions)` predicates over `(S, P)` |
+| `@IVG` | v8 | Maps mode keys (`0x80 = Single`, `0x83 = Global4`, `0x84 = Global8`) to ordered `(variant_id, name, conditions)` predicates over `(S, P)` |
 
 ### `@IPT` / `@OPT` tensor flags and data types
 
