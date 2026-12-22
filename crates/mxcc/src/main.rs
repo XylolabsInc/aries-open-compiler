@@ -42,7 +42,7 @@ use mxcc_ext::{
     MxqPackValidator, PackHfOptions, XyloArch, XyloDynParams, XyloExt, attach_xylo_ext_file,
     extract_xylo_ext_from_mxq, hex_encode, pack_hf_bundle_dir, sha256_bytes,
 };
-use mxcc_isa::{Severity, decode_stream, diff_containers};
+use mxcc_isa::{Severity, decode_stream, diff_containers, first_difference};
 use mxcc_onnx::{generate_synthetic_onnx, load_file};
 use mxcc_quant::imatrix::Imatrix;
 use mxcc_quant::{
@@ -197,10 +197,12 @@ enum Command {
         files: Vec<PathBuf>,
     },
 
-    /// Compare two .mxq files structurally and optionally disassemble ISA word differences.
+    /// Compare all sections of two .mxq files, programs included. Exit code 0: the files are
+    /// identical; 1: they differ; 2: a file cannot be read.
     Diff {
         a: PathBuf,
         b: PathBuf,
+        /// List the first 16 instruction words that differ in each program.
         #[arg(long)]
         isa: bool,
     },
@@ -1270,17 +1272,34 @@ fn main() -> Result<()> {
         }
 
         Command::Diff { a, b, isa } => {
-            let (_, ma) = load_mxq(&a)?;
-            let (_, mb) = load_mxq(&b)?;
+            // 1 means "differ", so a file that cannot be read needs a code of its own.
+            let load = |path: &Path| {
+                load_mxq(path).unwrap_or_else(|e| {
+                    eprintln!("Error: {e:?}");
+                    std::process::exit(2)
+                })
+            };
+            let ((raw_a, ma), (raw_b, mb)) = (load(&a), load(&b));
+            let Some(offset) = first_difference(&raw_a, &raw_b) else {
+                println!("IDENTICAL: {} and {}", a.display(), b.display());
+                return Ok(());
+            };
             let diffs = diff_containers(&ma, &mb, isa);
             if diffs.is_empty() {
-                println!("IDENTICAL: {} and {}", a.display(), b.display());
+                println!(
+                    "SAME CONTENTS, DIFFERENT BYTES: {} ({} bytes) and {} ({} bytes), first at offset 0x{offset:x}",
+                    a.display(),
+                    raw_a.len(),
+                    b.display(),
+                    raw_b.len(),
+                );
             } else {
                 println!("Found {} difference(s):", diffs.len());
                 for d in diffs {
                     println!("  {}: {}", d.path, d.detail);
                 }
             }
+            std::process::exit(1);
         }
 
         Command::SimFit {

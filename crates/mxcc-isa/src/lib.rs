@@ -11,7 +11,7 @@ pub mod silicon;
 pub mod startup;
 pub mod validate;
 
-pub use diff::{DiffEntry, diff_containers};
+pub use diff::{DiffEntry, diff_containers, first_difference};
 pub use isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC0, DEP_MAC1, DEP_SFU, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT,

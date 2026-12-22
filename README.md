@@ -173,7 +173,7 @@ audio encoders. Ready-built bundles are in the
 ```sh
 mxcc inspect model.mxq --mma --isa --relocs   # header, metadata, disassembly
 mxcc validate model.mxq                       # container and ISA checks
-mxcc diff a.mxq b.mxq                         # structural diff
+mxcc diff a.mxq b.mxq                         # exit code 0: identical, 1: they differ, 2: a file cannot be read
 mxcc roundtrip model.mxq                      # byte-identical re-serialization
 mxcc sim model.mxq --inputs x.npy --outputs out/
 mxcc inspect-bundle pack.mxqpack --verify
