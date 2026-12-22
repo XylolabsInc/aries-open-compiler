@@ -10,13 +10,49 @@ use std::path::{Path, PathBuf};
 
 use crate::paths;
 
-use mxcc_container::MxqFile;
+use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_ext::mxqpack::{EntryKind, MxqPackReader};
 use mxcc_ext::{hex_encode, sha256_bytes};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-pub const REQUIRED_PACKS: usize = 22;
+pub const REQUIRED_PACKS: usize = 25;
+
+/// The variants of a subgraph that ran on the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ran {
+    All,
+    OneRow,
+    Batched,
+}
+
+/// Probe packs that ran only in part, by fingerprint: four Qwen3.8-27B layers in W2, W4 and W6,
+/// and six SmolVLA projections.
+const PARTIAL_PACKS: [(&str, &[(&str, Ran)]); 2] = [
+    (
+        "05e1b4d9e9e77378dbb2c582fc42aeff7724025c0631d0de3221fe552ab2617a",
+        &[
+            ("layer_00_gdn_in_proj.mxq", Ran::OneRow),
+            ("layer_01_gdn_in_proj.mxq", Ran::OneRow),
+            ("layer_02_gdn_in_proj.mxq", Ran::OneRow),
+            ("layer_03_qkv_proj.mxq", Ran::OneRow),
+            ("layer_00_down_proj.mxq", Ran::OneRow),
+            ("layer_01_down_proj.mxq", Ran::OneRow),
+            ("layer_02_down_proj.mxq", Ran::OneRow),
+        ],
+    ),
+    (
+        "0921ed7540864131f1501a9b696939537dfc4535726bb29011f8dc9a3930f060",
+        &[
+            ("action_in.mxq", Ran::All),
+            ("expert_01_k.mxq", Ran::All),
+            ("action_out.mxq", Ran::Batched),
+            ("vision_connector.mxq", Ran::Batched),
+            ("prefix_00_down.mxq", Ran::Batched),
+            ("vision_00_down.mxq", Ran::Batched),
+        ],
+    ),
+];
 
 pub fn parse_pack_paths(value: &OsStr) -> Result<Vec<PathBuf>> {
     let paths: Vec<_> = std::env::split_paths(value).collect();
@@ -33,10 +69,21 @@ pub fn parse_pack_paths(value: &OsStr) -> Result<Vec<PathBuf>> {
 }
 
 pub fn pack_paths() -> Result<Option<Vec<PathBuf>>> {
-    configured_packs(
+    let paths = configured_packs(
         std::env::var_os("MLA100_RULE5_PACKS").as_deref(),
         std::env::var_os("MLA100_RULE5_PACK_INVENTORY").as_deref(),
-    )
+    )?;
+    if let Some(paths) = &paths {
+        // A rebuilt copy of a partial pack would otherwise count as one that ran in full.
+        let found: BTreeSet<_> = paths
+            .iter()
+            .map(|p| fingerprint(p))
+            .collect::<Result<_>>()?;
+        if let Some((id, _)) = PARTIAL_PACKS.iter().find(|(id, _)| !found.contains(*id)) {
+            return Err(format!("the pack list lacks the partial pack {id}").into());
+        }
+    }
+    Ok(paths)
 }
 
 fn configured_packs(
@@ -93,7 +140,27 @@ fn fingerprint(path: &Path) -> Result<String> {
     Ok(hex_encode(&sha256_bytes(&bytes)))
 }
 
-pub fn subgraph_names<'a>(pack: &'a MxqPackReader<'_>) -> Result<Vec<&'a str>> {
+/// The subgraphs of a pack that ran on the card, and which of their variants did.
+pub fn ran_subgraphs<'a>(path: &Path, pack: &'a MxqPackReader<'_>) -> Result<Vec<(&'a str, Ran)>> {
+    let names = subgraph_names(pack)?;
+    let fingerprint = fingerprint(path)?;
+    let Some((_, legs)) = PARTIAL_PACKS.iter().find(|(id, _)| *id == fingerprint) else {
+        return Ok(names.into_iter().map(|name| (name, Ran::All)).collect());
+    };
+    let ran: Vec<_> = names
+        .iter()
+        .filter_map(|&name| {
+            let (_, ran) = legs.iter().find(|(leg, _)| *leg == name)?;
+            Some((name, *ran))
+        })
+        .collect();
+    if ran.len() != legs.len() {
+        return Err(format!("expected the subgraphs {legs:?} in {names:?}").into());
+    }
+    Ok(ran)
+}
+
+fn subgraph_names<'a>(pack: &'a MxqPackReader<'_>) -> Result<Vec<&'a str>> {
     let names: Vec<_> = pack
         .manifest
         .entries
@@ -107,11 +174,38 @@ pub fn subgraph_names<'a>(pack: &'a MxqPackReader<'_>) -> Result<Vec<&'a str>> {
     Ok(names)
 }
 
-pub fn read_subgraph(pack: &MxqPackReader<'_>, name: &str) -> Result<MxqFile> {
+/// Read a subgraph with only the variants that ran.
+pub fn read_subgraph(pack: &MxqPackReader<'_>, name: &str, ran: Ran) -> Result<MxqFile> {
     let bytes = pack
         .read_entry(name)
         .map_err(|err| format!("{name}: {err}"))?;
-    MxqFile::parse(&bytes).map_err(|err| format!("{name}: {err}").into())
+    let mut mxq = MxqFile::parse(&bytes).map_err(|err| format!("{name}: {err}"))?;
+    if ran == Ran::All {
+        return Ok(mxq);
+    }
+    for bundle in &mut mxq.bundles {
+        let TailSection::V8InbIvg { inb, ivg } = &mut bundle.tail else {
+            return Err(format!("{name}: no variants to choose from").into());
+        };
+        let streams = [BlobKind::Bootstrap, BlobKind::Instructions];
+        if bundle.blobs.iter().any(|blob| streams.contains(&blob.kind)) {
+            return Err(format!("{name}: streams outside the variant table").into());
+        }
+        let mut kept = BTreeSet::new();
+        for dispatch in ivg {
+            // One row has no condition, or the condition rows = 1.
+            dispatch.variants.retain(|variant| {
+                let one_row = variant.conds.iter().all(|cond| cond.value == 1);
+                one_row == (ran == Ran::OneRow)
+            });
+            kept.extend(dispatch.variants.iter().map(|variant| variant.variant_idx));
+        }
+        inb.retain(|entry| kept.contains(&entry.variant_id));
+        if kept.is_empty() {
+            return Err(format!("{name}: no {ran:?} variant").into());
+        }
+    }
+    Ok(mxq)
 }
 
 #[cfg(test)]

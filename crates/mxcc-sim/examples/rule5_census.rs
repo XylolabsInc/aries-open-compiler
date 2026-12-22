@@ -21,10 +21,10 @@ mod archive;
 
 #[path = "../tests/support/rule5_packs.rs"]
 mod rule5_packs;
-use rule5_packs::{Result, pack_paths, read_subgraph, subgraph_names};
+use rule5_packs::{Result, pack_paths, ran_subgraphs, read_subgraph};
 
 const DATA_HEADER: &str =
-    "# Generated from MLA100 probe captures, 13 model packs and 9 rule 5b probe packs.
+    "# Generated from MLA100 probe captures, 13 model packs and 12 rule 5b probe packs.
 # See docs/simulator.md for the rule 5 census command.
 # Replays are [core mode, weight bits, input bits, output bits, [opcode, M, K, r52, r53, r56, r60, r61]].";
 
@@ -87,9 +87,9 @@ fn inspect(census: &mut Census, path: &Path) -> Result<()> {
 
 fn inspect_pack(census: &mut Census, path: &Path) -> Result<usize> {
     let pack = MxqPackReader::from_file(File::open(path)?)?;
-    let names = subgraph_names(&pack)?;
-    for name in &names {
-        let mxq = read_subgraph(&pack, name)?;
+    let names = ran_subgraphs(path, &pack)?;
+    for &(name, ran) in &names {
+        let mxq = read_subgraph(&pack, name, ran)?;
         census
             .inspect(&mxq)
             .map_err(|err| format!("{name}: {err}"))?;

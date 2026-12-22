@@ -17,12 +17,12 @@ use rayon::prelude::*;
 mod paths;
 #[path = "support/rule5_packs.rs"]
 mod support;
-use support::{Result, pack_paths, read_subgraph, subgraph_names};
+use support::{Result, pack_paths, ran_subgraphs, read_subgraph};
 
-/// Totals for the reviewed 22-pack inventory. Every variant must run cold
+/// Totals for the reviewed 25-pack inventory. Every variant that ran must run cold
 /// and then warm.
-const EXPECTED_SUBGRAPHS: usize = 2322;
-const EXPECTED_VARIANTS: usize = 3948;
+const EXPECTED_SUBGRAPHS: usize = 2341;
+const EXPECTED_VARIANTS: usize = 3974;
 
 /// Variants and the cold and warm dispatches that completed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -182,11 +182,11 @@ fn verify_subgraph(mxq: &MxqFile) -> Result<Counts> {
 
 fn verify_pack(path: &Path) -> Result<(usize, Counts)> {
     let pack = MxqPackReader::from_file(File::open(path)?)?;
-    let names = subgraph_names(&pack)?;
+    let names = ran_subgraphs(path, &pack)?;
     let counts = names
         .par_iter()
-        .map(|name| -> Result<Counts> {
-            let mxq = read_subgraph(&pack, name)?;
+        .map(|&(name, ran)| -> Result<Counts> {
+            let mxq = read_subgraph(&pack, name, ran)?;
             verify_subgraph(&mxq).map_err(|err| format!("{name}: {err}").into())
         })
         .try_reduce(Counts::default, |a, b| Ok(a + b))?;
