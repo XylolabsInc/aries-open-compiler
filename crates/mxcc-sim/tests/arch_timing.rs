@@ -7,7 +7,9 @@
 
 use mxcc_sim::timing::{self, Calibration, Dispatch, HazardMode, Platform};
 use mxcc_sim::{AriesVm, VmConfig, VmMode};
-use mxcc_target::{CharCase, CharMode, ReplayGrid};
+use mxcc_target::{
+    AriesGemmIsaKnobs, AriesGemmSpec, CharCase, CharMode, ReplayGrid, compile_aries_gemm,
+};
 
 const FIT: &[u8] = include_bytes!("../src/timing/calibration/mla100_fw128_fit.json");
 const ARCH: &[u8] = include_bytes!("../src/timing/calibration/mla100_fw128_arch.json");
@@ -387,4 +389,61 @@ fn a_large_projection_loads_weights_while_the_mac_works() {
         us = timing::replay(&trace, &cal).unwrap().cycles as f64 / 1250.0;
     }
     assert!((280.0..=360.0).contains(&us), "{us} µs");
+}
+
+/// Median warm driver window in µs of one-row W8 and W4 GEMMs on one core with A16 input and O16
+/// output, by weight bits, K and output count. The card ran them as projections of Qwen3-1.7B and
+/// Qwen3-4B, 500 warm calls each.
+const SINGLE_A16_WARM_US: [(u8, usize, usize, f64); 4] = [
+    (8, 2048, 1536, 80.0),
+    (4, 2048, 1536, 61.0),
+    (8, 2560, 2432, 196.0),
+    (4, 2560, 2432, 131.0),
+];
+
+/// A K tile costs about 20 cycles more on A16 input than on A8. With the A8 cost these programs
+/// replay 7 to 26 % fast.
+#[test]
+fn single_core_a16_programs_take_their_measured_time() {
+    let cal = calibration(ARCH);
+    for (bits, k, n, measured) in SINGLE_A16_WARM_US {
+        let high = if bits == 4 { 7 } else { 127 };
+        let weights: Vec<i8> = (0..n * k)
+            .map(|i| (i * 37 % (2 * high + 1)) as i8 - high as i8)
+            .collect();
+        let mxq = compile_aries_gemm(&AriesGemmSpec {
+            name: "single",
+            m: 1,
+            k,
+            n,
+            bits,
+            w_q: &weights,
+            w_scales: &vec![1.0; n],
+            bias: None,
+            in_scale: 1.0,
+            out_scale: 1e4,
+            out_scales: None,
+            core_mode: mxcc_target::CoreMode::Single,
+            mxq_version: 7,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+        })
+        .unwrap();
+        let mut vm = AriesVm::new(VmConfig {
+            mode: VmMode::Single,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut program = vm.load_mxq(&mxq).unwrap();
+        let input = vec![0i8; 2 * k];
+        let mut cycles = 0;
+        for id in 0..2 {
+            let (_, trace) =
+                timing::capture(&mut vm, &mut program, &[&input], &Dispatch { id }).unwrap();
+            cycles = timing::replay(&trace, &cal).unwrap().cycles;
+        }
+        let replay = window_us(cycles, &cal);
+        let error = 100.0 * (replay / measured - 1.0);
+        println!("W{bits} K={k} N={n}: measured {measured} us, replay {replay:.1} ({error:+.1} %)");
+        assert!(error.abs() < 8.0, "W{bits} K={k} N={n}: {error:+.1} %");
+    }
 }

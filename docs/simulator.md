@@ -232,13 +232,15 @@ The card ran the 21 arch-mac programs (seven C3 shapes at W8, W4 and W2) at 1, 4
 
 | Term | Value | 95 % interval |
 | --- | ---: | --- |
-| `mac.L.kt.W*.A*.O16` | weight bytes per tile / 64 + 10.82 cycles | 8.18 to 13.46 for the constant |
-| Pass with one K tile (`mac.L.m0` + `mac.L.kt`) | 155.92 cycles | 139.36 to 172.48 |
+| `mac.L.kt.W*.A8.O16` | weight bytes per tile / 64 + 10.82 cycles | 8.18 to 13.46 for the constant |
+| `mac.L.kt.W*.A16.O16` | weight bytes per tile / 64 + 30.82 cycles, set later (see "Line window and stream terms") | none |
+| Pass with one K tile (`mac.L.m0` + `mac.L.kt`), A8 | 155.92 cycles | 139.36 to 172.48 |
+| The same, A16 | 130.92 cycles, set later | none |
 | `mac.L.row.W*.A16.O16` | 2.21 cycles/row | 1.00 to 3.41 |
 | `out.L.out_row.O16` | 3.96 cycles/row | 3.60 to 4.33 |
 | `mac.L.row.W*.A8.O16` | 0, held (1.5 since the arch-gap fit below) | none |
 
-The fit replays each program in the exploratory hazard mode and minimizes the squared relative error of eight A8 per-iteration slopes, the same shapes' 16-iteration windows at half weight, and the nine A16 64-iteration windows, whose shorter runs end on the lattice. Its five free values are the four in the table and the completion offset. The intervals come from the Gauss-Newton covariance. `cargo test -p mxcc-sim --test arch_timing` replays the programs from the generator: the nine A8 slope errors go from −60 to +78 % with the default calibration to −0.8 to +4.5 % with this file, and the A16 windows land within −6.6 to +2.3 %.
+The fit replays each program in the exploratory hazard mode and minimizes the squared relative error of eight A8 per-iteration slopes, the same shapes' 16-iteration windows at half weight, and the nine A16 64-iteration windows, whose shorter runs end on the lattice. Its five free values are the four in the table and the completion offset. The intervals come from the Gauss-Newton covariance. `cargo test -p mxcc-sim --test arch_timing` replays the programs from the generator: the nine A8 slope errors go from −60 to +78 % with the default calibration to −0.8 to +4.5 % with this file, and the A16 windows land within −5.9 to +4.4 % with the later A16 tile cost.
 
 The arch-dma programs ran in the same session. Where a u0 load lands relative to the u5 store of the same iteration (another window, the window 3 MiB from the store's, or the store's own window) moved the 64-iteration window by at most 1 µs at 64 to 2,048 B lines. The replay shows no difference either, and `arch_timing` checks it. From 256 B to 1 KiB lines the load and store loop grows from 28 to 40.5 µs at 64 iterations, while a load alone grows by 1.75 µs and a store alone by 2 µs, so lines of 1 KiB and more no longer overlap. The arch-gap windows place the change between 256 and 384 B.
 
@@ -262,7 +264,7 @@ The card ran the four suites under firmware 1.2.8 and the stock open driver, 30 
 | `mac.L.row.W*.A8.O8` | 0 | assumed |
 | `dma.pair.serial_line` | 256 B | 256 to 384 B |
 
-The floor line is a least-squares fit to the per-tile costs where the weight side no longer decides (W2 and W4 at 32 rows, all widths at 64, W2 at 4 and 8), with intervals from its standard errors. `arch_timing` checks the arch-gap programs too. The 21 MAC and O8 slopes that the MAC passes bound, six of them at 4 and 8 rows, land within −0.9 to +3.4 %, against −65 to −25 % with the default calibration. The two-tile loops at 32 and 64 rows land within −5.1 to −2.0 %, and with their 64-iteration windows the 4 and 8 row loops within −0.7 to +3.4 %. Over all 54 MAC programs the median error is 1.2 %, the p90 4.3 % and the largest 6.6 % (an A16 window). The 384 to 768 B load and store loop came out 4.3 to 9.3 % slow, where the default is 42 to 45 % fast; the terms in the next section bring it to −4.7 to +0.2 %.
+The floor line is a least-squares fit to the per-tile costs where the weight side no longer decides (W2 and W4 at 32 rows, all widths at 64, W2 at 4 and 8), with intervals from its standard errors. `arch_timing` checks the arch-gap programs too. The 21 MAC and O8 slopes that the MAC passes bound, six of them at 4 and 8 rows, land within −0.9 to +3.4 %, against −65 to −25 % with the default calibration. The two-tile loops at 32 and 64 rows land within −5.1 to −2.0 %, and with their 64-iteration windows the 4 and 8 row loops within −0.7 to +3.4 %. Over all 54 MAC programs the median error was 1.2 % and the p90 4.3 % when these terms were fitted. The 384 to 768 B load and store loop came out 4.3 to 9.3 % slow, where the default is 42 to 45 % fast; the terms in the next section bring it to −4.7 to +0.2 %.
 
 The file also carries completion terms for the stock open driver, fitted on the warm driver windows of all 348 arch-mac, arch-dma and arch-gap programs against their HALT replayed with this file. Up to 3.75 µs of HALT a program completes at 11 µs (116 programs), past that at 22 µs (55 programs), and once HALT plus 13.86 µs is later, at that time (175 programs with at least 8 µs of HALT; 95 % interval of the median 13.73 to 14.27 µs). The optional `completion.tail_ns` expresses this: with it, the lattice stops after its second level and `driver_completion_ns` becomes the later of that level and HALT plus the tail. Over the 348 programs the median error is 2.6 % and the p90 10.0 %, against 6.6 % and 78.3 % with the earlier lattice, whose 1.93 µs threshold puts programs of 2 to 3.75 µs on the 21.4 µs level. The largest errors are programs near the threshold that complete at 12 to 13 µs. `arch_timing` uses these terms for its windows.
 
@@ -298,6 +300,8 @@ The chip read cap in this file is now measured. A `Global8` DMA over four banks 
 
 Local SRAM belongs to one core, so this file gives a cluster four times and the chip eight times the 256 B/cycle assumed for a core. The default file has 256 B/cycle for all cores together, and then eight cores that run 16-bit MAC passes at 64 or 128 rows wait for each other.
 
+A K tile costs 20 cycles more on A16 input than on A8, and a MAC pass 45 fewer. The earlier fit shared one tile cost between the two, and only the A8 loops pinned it down. The two values were picked by hand from a small scan against the `Single` projections in the table below (500 warm calls each). Several points score about the same, and that row is a fit and not a check. The pack dispatches were not used and improve slightly. The A16 MAC loops stay within 6 %, and `Global8` programs hardly move because DDR limits them.
+
 `Single` programs that reload an activation slot have no ordering proof that the strict hazard check accepts. The file therefore replays in the exploratory mode, which orders them itself and reports the added cycles. The `Global4` and `Global8` programs below pass the strict check too.
 
 | Compared with the card | Before | With these terms |
@@ -305,9 +309,10 @@ Local SRAM belongs to one core, so this file gives a cluster four times and the 
 | C4 loop slopes, 64 of them, median error | 9.0 % | 1.1 % |
 | Load and store pair, 384 to 768 B, worst slope | +9.3 % | −4.7 % |
 | 64 MiB `Global8` stream, window 1,064 µs | 909 µs | 1,067 µs |
-| One-row dispatches of Llama-3.2-1B, Qwen3-4B and Llama-3.1-8B packs, median / worst | 17.1 / 19.9 % | 1.5 / 2.4 % |
-| `M = 64` dispatches of the last two, median / worst | 15.7 / 21.5 % | 3.5 / 4.0 % |
-| Gemma-4-12B-it `M = 128`, four projections, median / worst | 3.0 / 4.4 % | 2.7 / 5.5 % |
+| One-row dispatches of Llama-3.2-1B, Qwen3-4B and Llama-3.1-8B packs, median / worst | 17.1 / 19.9 % | 1.3 / 2.4 % |
+| `M = 64` dispatches of the last two, median / worst | 15.7 / 21.5 % | 3.2 / 3.7 % |
+| Gemma-4-12B-it `M = 128`, four projections, median / worst | 3.0 / 4.4 % | 2.4 / 4.9 % |
+| `Single` projections of Qwen3-1.7B and Qwen3-4B, 14 of them, W8 and W4, median / worst | 12.6 / 30.5 % | 2.5 / 25.0 % |
 
 The dispatch rows compare the cold HALT plus 24.1 µs of host time with the median time from submit to completion in one traced run per pack. The 24.1 µs is the intercept of the 1B pack's own decode dispatches; nothing else was fitted to these packs. The replay stays 1 to 2 % fast on most one-row dispatches because decode streams at 50.1 B/cycle, slightly below the pure stream.
 
@@ -315,16 +320,18 @@ The replay grid programs give the time for each further 64 input channels, from 
 
 | `Global8`, A16 O16, three output tiles per core | Card | Replay |
 | --- | ---: | ---: |
-| W8, 1 row, K = 384 to 32,768 | 1.569 µs | −0.7 % |
-| W6, 1 row, K = 384 to 16,384 | 1.231 µs | −3.3 % |
-| W8, 64 rows, K = 384 to 1,792 | 2.497 µs | +5.2 % |
-| W6, 64 rows, K = 256 to 896 | 3.343 µs | −3.5 % |
-| W8, 128 rows, K = 256 to 896 | 3.527 µs | +3.6 % |
-| W6, 128 rows, K = 256 to 512 | 5.500 µs | −8.1 % |
+| W8, 1 row, K = 384 to 16,384 | 1.569 µs | −0.3 % |
+| W6, 1 row, K = 384 to 7,168 | 1.231 µs | −3.3 % |
+| W8, 64 rows, K = 384 to 1,792 | 2.497 µs | +5.8 % |
+| W6, 64 rows, K = 256 to 896 | 3.343 µs | −3.0 % |
+| W8, 128 rows, K = 256 to 896 | 3.527 µs | +4.0 % |
+| W6, 128 rows, K = 256 to 512 | 5.500 µs | −7.6 % |
 
 W6 weights are a W4 and a W2 plane of K channels each, so there the time covers one tile of both.
 
-Known misses: `Single` W8 GEMMs at one row and K = 2,560 to 9,728 come out about 24 % fast per K tile, 256 B lines that cross a 4 KiB page about 22 % fast, VEC and SFU loops have no fitted fixed cost and can be far off, and MAC rows above 64 use the 64-row floor.
+The card column is the slope over every K that ran, and the replay column the slope between the two K given.
+
+Known misses: `Single` GEMMs with only three to five output tiles come out 5 to 48 % fast, with 1 to 15 µs of fixed time missing; 256 B lines that cross a 4 KiB page about 22 % fast, VEC and SFU loops have no fitted fixed cost and can be far off, and MAC rows above 64 use the 64-row floor.
 
 The default stays `mla100_fw128_fit.json`. This file replays with measured DDR terms and is the one to use for pack timing.
 
