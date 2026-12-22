@@ -5,12 +5,14 @@
 //! publishing them. Validation shares the VM's rule 5 checks for both entry paths.
 
 mod attn_vec;
+mod grid;
 mod mac;
 mod numerics;
 mod timing;
 mod vec_probe;
 mod w4;
 
+pub use grid::{ReplayGrid, generate_replay_grid_probe_suite};
 pub use w4::{generate_w4b_probe_suite, generate_w4c_probe_suite};
 
 use std::fmt;

@@ -11,9 +11,10 @@ use mxcc_sim::{AriesVm, VmConfig, VmMode};
 use mxcc_target::{
     ArchGap, CHAR_MAX_BYTES, CHAR_MAX_DEVICE_US, CHAR_MAX_PROGRAMS, CHAR_SUITE, CharCase,
     CharFamily, CharManifestEntry, CharMode, CharProbe, CharSuiteManifest, OffloadVecOp,
-    generate_arch_dma_probe_suite, generate_arch_gap_probe_suite, generate_arch_mac_probe_suite,
-    generate_arch_spm_probe_suite, generate_char_probe_suite, generate_offload_cmax_probe_suite,
-    generate_offload_vec_probe_suite, generate_w4b_probe_suite, generate_w4c_probe_suite,
+    ReplayGrid, generate_arch_dma_probe_suite, generate_arch_gap_probe_suite,
+    generate_arch_mac_probe_suite, generate_arch_spm_probe_suite, generate_char_probe_suite,
+    generate_offload_cmax_probe_suite, generate_offload_vec_probe_suite,
+    generate_replay_grid_probe_suite, generate_w4b_probe_suite, generate_w4c_probe_suite,
     validate_char_probe,
 };
 
@@ -317,6 +318,24 @@ pub(crate) fn run_offload_vec(out: &Path, op: OffloadVecOp) -> Result<()> {
     let total = artifacts.len();
     write_suite(out, artifacts, &[])?;
     println!("{total} characterization programs in {}", out.display());
+    Ok(())
+}
+
+pub(crate) fn run_replay_grid(
+    out: &Path,
+    grid: ReplayGrid,
+    max_programs: Option<usize>,
+) -> Result<()> {
+    let cases = generate_replay_grid_probe_suite(grid);
+    let max = max_programs.unwrap_or(CHAR_MAX_PROGRAMS);
+    let (artifacts, caps) = qualify_capped(cases, max, ARCH_GAP_MAX_DEVICE_US)?;
+    ensure!(
+        caps.is_empty(),
+        "a replay grid program exceeds the latency cap"
+    );
+    let total = artifacts.len();
+    write_suite(out, artifacts, &caps)?;
+    println!("{total} programs in {}", out.display());
     Ok(())
 }
 
