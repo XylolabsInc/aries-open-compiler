@@ -1694,12 +1694,17 @@ impl Qwen4MoESafetensorsDir {
                 return Ok(vec![ent]);
             }
         }
-        for stem in ["embeddings", "ngram_embeddings", "embedding_parts"] {
-            let first = format!("{p}.{stem}.0.weight");
+        for prefix in [
+            "ngram_embedding.shard_",
+            "embeddings.",
+            "ngram_embeddings.",
+            "embedding_parts.",
+        ] {
+            let first = format!("{p}.{prefix}0.weight");
             if self.index.contains_key(&first) {
                 let mut parts = Vec::new();
                 for idx in 0..self.config.split_ngram_parts.max(1024) {
-                    let key = format!("{p}.{stem}.{idx}.weight");
+                    let key = format!("{p}.{prefix}{idx}.weight");
                     if let Some(ent) = self.index.get(&key) {
                         parts.push(ent);
                     } else {
