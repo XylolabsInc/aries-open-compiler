@@ -39,7 +39,7 @@ To compile projections up to `102,400 x 4,096` (`lm_head`) without overflowing p
 
 All 7 linear projections per layer (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`) and `lm_head` run on ARIES; RMSNorm, RoPE, SwiGLU, and cached attention run on host (SmoothQuant + homogeneous dynamic A8).
 
-Batch-1 greedy measurements on MLA100 (`aries-open-driver@a1bfa28`, `mxcc` v4 and `b92a448` for 1-core W8A8, AVX-512 host ops on fused builds, `fw 1.2.8`, IOMMU `DMA`, MTP off; from `XylolabsInc/npu-benchmarks`):
+Batch-1 greedy measurements on MLA100 (`aries-open-driver` before v0.1.0 (2026-12-15), `mxcc` v4 and, for 1-core W8A8, a development build before v0.1.0 (2026-12-16), AVX-512 host ops on fused builds, `fw 1.2.8`, IOMMU `DMA`, MTP off; from `XylolabsInc/npu-benchmarks`):
 
 | Quantization arm | Prompt | Resident DDR (MiB) | Load (s) | Decode (tokens/s) | Total / NPU / Host (ms/tok) | Bit-exact / Output check |
 | --- | --- | ---: | ---: | ---: | --- | --- |
@@ -48,7 +48,7 @@ Batch-1 greedy measurements on MLA100 (`aries-open-driver@a1bfa28`, `mxcc` v4 an
 | W4A8 + W8 head, 2-core fused + `--mmap-imem` (`258` subgraphs) | KO / EN chat (16 out) | 3,489.31 | 4.05 | 14.08 / 14.07 | 71.00 / 69.86 / 1.14 (71.05 / 69.87 / 1.18) | Coherent KO/EN; bit-identical vs 4-core and 8-core fused |
 | W4A8 + W8 head, 1-core `--parallel-qkv` (`225` subgraphs) | EN / KO chat (16 out) | 3,483.25 | 4.28 | 11.87 / 11.84 | 84.27 / 81.66 / 2.61 (84.47 / 81.73 / 2.74) | Layer-0 7/7 projections bit-exact (`max_err = 0`, `cos = 1.000000`) |
 | W8A8, 8-core fused + `--mmap-imem` (`1,032` subgraphs) | EN / KO chat (9 / 16 out) | 6,593.31 | 6.51 | 8.37 / 8.36 | 119.48 / 117.87 / 1.60 (119.60 / 117.94 / 1.67) | Clean EOS on EN chat (`Seoul.`); Layer-0 7/7 bit-exact |
-| W8A8, 1-core (`225` subgraphs, `b92a448`) | EN / KO (16 out) | 6,546.94 | 9.30 (`8.57` KO) | 6.56 / 6.54 | 152.37 / 149.42 / 2.95 (152.97 / 149.46 / 3.51) | Answers `Seoul.` on capital prompt; Layer-0 7/7 bit-exact |
+| W8A8, 1-core (`225` subgraphs, 2026-12-16 build) | EN / KO (16 out) | 6,546.94 | 9.30 (`8.57` KO) | 6.56 / 6.54 | 152.37 / 149.42 / 2.95 (152.97 / 149.46 / 3.51) | Answers `Seoul.` on capital prompt; Layer-0 7/7 bit-exact |
 
 These runs used older `mxcc` and `aries-rt` builds, and the row labels keep their `pack-llm` flags. Current `pack-llm` maps IMEM by default (`--no-mmap-imem` turns it off) and has no `--parallel-qkv` flag.
 
