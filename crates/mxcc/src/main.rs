@@ -3529,6 +3529,11 @@ fn main() -> Result<()> {
             for (name, cos) in &summary.calib_cosines {
                 println!("  {name}: cached-sim vs FP32 cosine on calibration rows {cos:.6}");
             }
+            for (name, count) in &summary.zero_outputs {
+                println!(
+                    "  {name}: {count} outputs have a zero gain and are zero on every calibration row"
+                );
+            }
             let unchecked = summary.projections - summary.calib_cosines.len();
             if unchecked > 0 {
                 eprintln!(

@@ -133,6 +133,8 @@ pub struct CompileLinearsSummary {
     /// `(name, cosine)` of the cached simulator against FP32 on each projection's calibration
     /// rows (projections without calibration rows are not listed).
     pub calib_cosines: Vec<(String, f64)>,
+    /// `(name, count)` of outputs with a zero gain that are zero on every calibration row.
+    pub zero_outputs: Vec<(String, usize)>,
 }
 
 fn read_f32_file(path: &Path, expect: Option<usize>) -> Result<Vec<f32>> {
@@ -169,7 +171,8 @@ fn read_f32_file(path: &Path, expect: Option<usize>) -> Result<Vec<f32>> {
     Ok(v)
 }
 
-/// Read a layer's gains. A single zero is allowed: an output that is always zero has no gain.
+/// Read a layer's gains. Single zeros pass here; [`check_gains`] wants proof that such an output is
+/// always zero.
 fn read_gain(base: &Path, e: &LinearEntry) -> Result<Vec<f32>> {
     let gain = read_f32_file(&base.join(&e.gain), Some(e.n))
         .map_err(|error| EmitError::Other(format!("{}: {error}", e.name)))?;
@@ -185,10 +188,23 @@ fn read_gain(base: &Path, e: &LinearEntry) -> Result<Vec<f32>> {
 /// Refuse gains that cannot belong to these weights. `fp` holds the FP32 outputs of `rows`. Gains
 /// from another layer, in other units or for transposed weights are smaller than what the rows
 /// show in at least one channel, and their outputs would be cut off.
-fn check_gains(name: &str, gain: &[f32], rows: &[Vec<f32>], fp: &[Vec<f32>]) -> Result<()> {
+///
+/// A zero gain says that the output is always zero, so every row must show exactly that. Returns the
+/// number of such outputs.
+fn check_gains(name: &str, gain: &[f32], rows: &[Vec<f32>], fp: &[Vec<f32>]) -> Result<usize> {
+    let zeros = gain.iter().filter(|&&g| g == 0.0).count();
+    // Rows that are all zero give zero outputs for any weights.
+    if zeros > 0 && rows.iter().flatten().all(|&x| x == 0.0) {
+        return Err(EmitError::Other(format!(
+            "{name}: {zeros} gains are zero; that needs calibration rows (calib) with other values than zero, to show that these outputs are always zero"
+        )));
+    }
     for (x, y) in rows.iter().zip(fp) {
         let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let over = |(y, g): (&f32, &f32)| y.abs() > GAIN_SLACK * g.max(1e-6) * peak;
+        let over = |(y, &g): (&f32, &f32)| {
+            let most = if g == 0.0 { 0.0 } else { GAIN_SLACK * g * peak };
+            y.abs() > most
+        };
         if let Some(c) = y.iter().zip(gain).position(over) {
             return Err(EmitError::Other(format!(
                 "{name}: output {c} reaches a gain of {} on the calibration rows, the gain file says {}; \
@@ -198,7 +214,7 @@ fn check_gains(name: &str, gain: &[f32], rows: &[Vec<f32>], fp: &[Vec<f32>]) -> 
             )));
         }
     }
-    Ok(())
+    Ok(zeros)
 }
 
 /// The per-channel output scales `compile-llm` derives from peak gains: every channel of a
@@ -329,7 +345,10 @@ pub fn compile_linears_manifest(
         let rows: &[Vec<f32>] = calib_rows.as_deref().unwrap_or_default();
         let mut fp = matmul_batch_f32(rows, &w, oc, ic);
         // Every row counts here: a transposed layer can pass on the first few.
-        check_gains(&e.name, &gain, rows, &fp)?;
+        let zeros = check_gains(&e.name, &gain, rows, &fp)?;
+        if zeros > 0 {
+            summary.zero_outputs.push((e.name.clone(), zeros));
+        }
         fp.truncate(COSINE_ROWS);
         if let Some(bp) = &e.bias {
             let b = read_f32_file(&base.join(bp), Some(oc))?;
@@ -700,6 +719,42 @@ mod tests {
                 "{name}"
             );
         }
+        // An output that is always zero may have a zero gain, if the rows show it.
+        let zero = |w: &[f32], g: &[f32]| {
+            write_f32(&dir.0.join("w.f32"), w);
+            write_f32(&dir.0.join("g.f32"), g);
+        };
+        let (mut dead_w, mut dead_g) = (w.clone(), gain.clone());
+        dead_w[7 * 256..8 * 256].fill(0.0);
+        dead_g[7] = 0.0;
+        zero(&dead_w, &dead_g);
+        let (_, summary) = compile_linears_manifest(&manifest, &dir.0, &options()).unwrap();
+        assert_eq!(summary.zero_outputs, [("p0".to_owned(), 1)]);
+        let mut unproven = manifest.clone();
+        unproven.projections[0].calib = None;
+        assert!(
+            build(&unproven, options())
+                .unwrap_err()
+                .contains("1 gains are zero")
+        );
+        let xs = std::fs::read(dir.0.join("c.f32")).unwrap();
+        std::fs::write(dir.0.join("c.f32"), vec![0; xs.len()]).unwrap();
+        assert!(
+            build(&manifest, options())
+                .unwrap_err()
+                .contains("1 gains are zero")
+        );
+        std::fs::write(dir.0.join("c.f32"), xs).unwrap();
+        // Far below any rounding limit, but not zero.
+        dead_w[7 * 256] = 1e-12;
+        zero(&dead_w, &dead_g);
+        assert!(
+            build(&manifest, options())
+                .unwrap_err()
+                .contains("output 7 reaches")
+        );
+        zero(&w, &gain);
+
         let mut no_rows = manifest.clone();
         no_rows.projections[0].calib = None;
         build(&no_rows, options()).unwrap();
