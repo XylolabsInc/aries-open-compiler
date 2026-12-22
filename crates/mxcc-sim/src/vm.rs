@@ -2869,8 +2869,8 @@ fn execute_vec_exec(
             // low plane `r63 & 0xffff` lines later. Bit 12 selects O16 output, its low plane
             // `r63 >> 16` lines after the high one. The card ran one 1 x 8 window with the low plane
             // eight lines on and O8 output (aries-gscale dw), and one KH x 1 window over rows 64
-            // lines apart with the low plane on the next line, for 8 taps with O8 and 8, 16 or 32
-            // taps with O16 (aries-gscale dwh). None of them had an inline table in the record.
+            // lines apart with the low plane on the next line, for 8 taps with O8 and 2, 8, 16 or
+            // 32 taps with O16 (aries-gscale dwh and gbp). None of them had an inline table in the record.
             let row = (w_in, h_in, pad_cfg, kcfg) == (8, 1, 0, 7 << 24);
             let column = |taps: &[usize]| {
                 (w_in, in_stride, out_stride, pad_cfg) == (1, 64, 1, 0)
@@ -2881,7 +2881,7 @@ fn execute_vec_exec(
                 (0, _) => (false, false),
                 (2, 8) if row => (true, false),
                 (2, 1) if column(&[8]) => (true, false),
-                (3, 0x0001_0001) if column(&[8, 16, 32]) => (true, true),
+                (3, 0x0001_0001) if column(&[2, 8, 16, 32]) => (true, true),
                 _ => {
                     return Err(SimError::UnsupportedSubOp {
                         core: core.name.clone(),

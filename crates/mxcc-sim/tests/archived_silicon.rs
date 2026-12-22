@@ -396,7 +396,7 @@ fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
 /// FF44 bytes and a regs[0] half that do nothing, the 64-byte shift table of regs[0] bit 14, and
 /// the regs[9] shift of one A16 tile. The two grid windows hold 92 replayed GEMMs, with the same
 /// canary first in each.
-const EXACT_WINDOWS: [(&str, usize); 12] = [
+const EXACT_WINDOWS: [(&str, usize); 13] = [
     ("gs-fsb", 12),
     ("gs-b14s", 14),
     ("gs-acc", 12),
@@ -407,6 +407,7 @@ const EXACT_WINDOWS: [(&str, usize); 12] = [
     ("gs-a8s", 6),
     ("gs-dw", 10),
     ("gs-dwh", 9),
+    ("gs-gbp", 7),
     ("grid2", 82),
     ("grid2-long", 12),
 ];

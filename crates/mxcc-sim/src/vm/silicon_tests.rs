@@ -261,7 +261,7 @@ fn vec_windows_over_16_bit_pixels_match_the_measured_forms() {
         }
         assert_eq!(out[64..], [0; 64]);
     }
-    for n in [8, 16, 32] {
+    for n in [2, 8, 16, 32] {
         let out = run_wide_vec(down(0x3000, 0x1_0001, n), false).unwrap();
         let (high, low) = out.split_at(64);
         for (c, (&high, &low)) in high.iter().zip(low).enumerate() {
