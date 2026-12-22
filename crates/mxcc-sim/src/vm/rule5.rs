@@ -49,6 +49,25 @@ struct Mac {
 type Pair = (Fill, Mac);
 type ReplayGeometry = [u32; 8];
 
+fn canonical_probe_geometry([op, m, k, r52, r53, r56, r60, r61]: ReplayGeometry) -> bool {
+    // M=1 A16 loads alternating 64-channel tiles into two banks. With an odd tile
+    // count the second bank contains one fewer 128-byte tile, so r56 holds K - 64.
+    let odd_tile_bank = m == 1 && k % 128 == 64 && r56 == k - 64;
+    op == 19
+        && matches!(m, 1 | 32 | 64 | 128)
+        && k >= 64
+        && k.is_multiple_of(64)
+        && r52 == 0
+        && r60 == 64 * m
+        && r61 == 64 * m
+        && (r53 == 0 || r53 == 64 * m || r53 == 128 * m)
+        && (r56 == 64 * m
+            || r56 == 128 * m
+            || r56 == m.saturating_mul(k)
+            || r56 == m.saturating_mul(k) / 2
+            || odd_tile_bank)
+}
+
 #[derive(Deserialize)]
 struct CleanData {
     independent_pair: Pair,
@@ -204,22 +223,9 @@ impl State {
                     raw_hi: hi,
                     raw_lo: lo,
                 };
-                let allow_canonical_new =
-                    std::env::var_os("MXCC_ALLOW_NEW_RULE5B").is_some_and(|v| v == "1") && {
-                        let [op, m, k, r52, r53, r56, r60, r61] = geometry;
-                        op == 19
-                            && matches!(m, 1 | 32 | 64 | 128)
-                            && k >= 64
-                            && k % 64 == 0
-                            && r52 == 0
-                            && r60 == 64 * m
-                            && r61 == 64 * m
-                            && (r53 == 0 || r53 == 64 * m || r53 == 128 * m)
-                            && (r56 == 64 * m
-                                || r56 == 128 * m
-                                || r56 == m.saturating_mul(k)
-                                || r56 == m.saturating_mul(k) / 2)
-                    };
+                let allow_canonical_new = std::env::var_os("MXCC_ALLOW_NEW_RULE5B")
+                    .is_some_and(|v| v == "1")
+                    && canonical_probe_geometry(geometry);
                 if census.is_none()
                     && replayed
                     && !CLEAN.replay_geometries.contains(&geometry)
@@ -688,6 +694,18 @@ impl Census {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_geometry_accepts_odd_a16_bank_length() {
+        let geometry = [19, 1, 1856, 0, 0, 1792, 64, 64];
+        assert!(canonical_probe_geometry(geometry));
+        assert!(!CLEAN.replay_geometries.contains(&geometry));
+        assert!(!canonical_probe_geometry([19, 1, 1856, 0, 0, 1728, 64, 64]));
+        assert!(!canonical_probe_geometry([19, 1, 1920, 0, 0, 1856, 64, 64]));
+        assert!(!canonical_probe_geometry([
+            19, 64, 1856, 0, 0, 1792, 4096, 4096
+        ]));
+    }
 
     #[test]
     fn standalone_cold_branch_needs_the_bootstrap_registers() {
