@@ -508,7 +508,6 @@ fn extra(name: &str) -> Option<Spec> {
                 _ => None,
             }
         }
-        ["fence", "weight", "mac_overlap"] => Some(COUNT),
         ["mac", "L", "floor", "A8" | "A16"] => Some(slope("cycle/tile")),
         ["mac", "L", "floor_row", "A8" | "A16"] => Some(slope("cycle/row/tile")),
         ["Q" | "A", unit] if UNITS.iter().any(|u| u.to_string() == *unit) => Some(COUNT),

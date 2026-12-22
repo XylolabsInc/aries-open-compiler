@@ -7,7 +7,7 @@
 
 use mxcc_sim::timing::{self, Calibration, Dispatch, HazardMode, Platform};
 use mxcc_sim::{AriesVm, VmConfig, VmMode};
-use mxcc_target::{CharCase, CharMode};
+use mxcc_target::{CharCase, CharMode, ReplayGrid};
 
 const FIT: &[u8] = include_bytes!("../src/timing/calibration/mla100_fw128_fit.json");
 const ARCH: &[u8] = include_bytes!("../src/timing/calibration/mla100_fw128_arch.json");
@@ -329,5 +329,40 @@ fn global8_stream_matches_the_measured_ceiling() {
         );
         println!("measured 1064 us, replay {window:.1}");
         assert!(range.contains(&window), "{window}");
+    }
+}
+
+/// Device time in µs for each further 64 input channels of the Global8 grid programs, from the
+/// medians of their warm driver windows on the card. Each program has three output tiles per core.
+/// The two K lie at or near the ends of the range that ran.
+const GRID_US_PER_K_TILE: [(&str, usize, usize, usize, f64); 6] = [
+    ("w8", 1, 384, 16384, 1.569),
+    ("w6", 1, 384, 7168, 1.231),
+    ("w8", 64, 384, 1792, 2.497),
+    ("w6", 64, 256, 896, 3.343),
+    ("w8", 128, 256, 896, 3.527),
+    ("w6", 128, 256, 512, 5.500),
+];
+
+/// Local SRAM belongs to one core, so eight cores have eight times its bandwidth. With one budget
+/// for all of them the batched programs replayed 15 to 32 % slow.
+#[test]
+fn batched_programs_cost_what_the_card_took_per_k_tile() {
+    let mut cases = mxcc_target::generate_replay_grid_probe_suite(ReplayGrid::Decode);
+    cases.extend(mxcc_target::generate_replay_grid_probe_suite(
+        ReplayGrid::Batched,
+    ));
+    let cal = calibration(ARCH);
+    for (weights, rows, short, long, measured) in GRID_US_PER_K_TILE {
+        let halt = |k| {
+            let id = format!("C3_grid_global8_{weights}a16o16_m{rows}_k{k}");
+            warm_halt(case(&cases, &id), 1, &cal) as f64 / 1250.0
+        };
+        let replay = (halt(long) - halt(short)) / ((long - short) / 64) as f64;
+        let error = 100.0 * (replay / measured - 1.0);
+        println!(
+            "{weights} M={rows}: measured {measured:.3} us, replay {replay:.3} ({error:+.1} %)"
+        );
+        assert!(error.abs() < 10.0, "{weights} M={rows}: {error:+.1} %");
     }
 }

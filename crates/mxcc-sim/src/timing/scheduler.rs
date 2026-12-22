@@ -1359,26 +1359,19 @@ impl<'a> Run<'a> {
             if (sig, wait) == (0x0820, 0x1800) {
                 g.require(signal.released, Stall::Barrier);
             }
-            // The weight-load fence (0x0840) lets a running MAC pass finish beside it when the
-            // calibration says so. The completion barrier (0x1840) always waits for every unit.
-            let beside_mac = sig == 0x0840 && self.cal.contains("fence.weight.mac_overlap");
-            let waits =
-                |u: Unit| !(beside_mac && matches!(u, Unit::Mac0 | Unit::Mac1 | Unit::MacOut));
             if matches!(sig, 0x0840 | 0x1840) {
                 if core.scalar_active != 0
                     || UNITS
                         .iter()
-                        .any(|&u| u != Unit::Control && waits(u) && !core.queue(u).drained())
+                        .any(|&u| u != Unit::Control && !core.queue(u).drained())
                 {
                     g.block(Stall::SyncDrain);
                 }
                 g.edges.extend(
-                    core.scalar_retired.iter().copied().chain(
-                        UNITS
-                            .iter()
-                            .filter(|&&u| waits(u))
-                            .filter_map(|&u| core.queue(u).last_retire),
-                    ),
+                    core.scalar_retired
+                        .iter()
+                        .copied()
+                        .chain(UNITS.iter().filter_map(|&u| core.queue(u).last_retire)),
                 );
             }
         }

@@ -294,20 +294,37 @@ The result is the shortest time a transfer can take. When cores share the DDR, l
 
 The chip read cap in this file is now measured. A `Global8` DMA over four banks at 1, 2, 4 and 8 passes of 16 MiB takes 262.83 µs per pass (95 % 262.38 to 263.28), or 51.06 B/cycle. It was an assumed 64 B/cycle.
 
-Two more terms go with these. `dma.pair.overlap` starts the later of a serialized u0 and u5 pair 52 cycles into the earlier one's flight and keeps the pair in program order. `fence.weight.mac_overlap` lets a MAC pass finish beside the weight-load fence. That one was chosen on the `M = 128` rows below. With it, some reloads of an activation slot no longer have an ordering proof, so the file replays in the exploratory hazard mode, which orders them itself and reports the added cycles.
+`dma.pair.overlap` goes with these. It starts the later of a serialized u0 and u5 pair 52 cycles into the earlier one's flight and keeps the pair in program order.
+
+Local SRAM belongs to one core, so this file gives a cluster four times and the chip eight times the 256 B/cycle assumed for a core. The default file has 256 B/cycle for all cores together, and then eight cores that run 16-bit MAC passes at 64 or 128 rows wait for each other.
+
+`Single` programs that reload an activation slot have no ordering proof that the strict hazard check accepts. The file therefore replays in the exploratory mode, which orders them itself and reports the added cycles. The `Global4` and `Global8` programs below pass the strict check too.
 
 | Compared with the card | Before | With these terms |
 | --- | ---: | ---: |
 | C4 loop slopes, 64 of them, median error | 9.0 % | 1.1 % |
 | Load and store pair, 384 to 768 B, worst slope | +9.3 % | −4.7 % |
 | 64 MiB `Global8` stream, window 1,064 µs | 909 µs | 1,067 µs |
-| One-row dispatches of Llama-3.2-1B, Qwen3-4B and Llama-3.1-8B packs, median / worst | 17.1 / 19.9 % | 1.1 / 2.4 % |
-| `M = 64` dispatches of the last two, median / worst | 15.7 / 21.5 % | 2.6 / 4.3 % |
-| Gemma-4-12B-it `M = 128`, four projections, worst | −4.4 % | −4.8 % |
+| One-row dispatches of Llama-3.2-1B, Qwen3-4B and Llama-3.1-8B packs, median / worst | 17.1 / 19.9 % | 1.5 / 2.4 % |
+| `M = 64` dispatches of the last two, median / worst | 15.7 / 21.5 % | 3.5 / 4.0 % |
+| Gemma-4-12B-it `M = 128`, four projections, median / worst | 3.0 / 4.4 % | 2.7 / 5.5 % |
 
-The dispatch rows compare the cold HALT plus 24.1 µs of host time with the median time from submit to completion in one traced run per pack. The 24.1 µs is the intercept of the 1B pack's own decode dispatches; nothing else was fitted to these packs. The replay stays 1 to 2 % fast on most of them because decode streams at 50.1 B/cycle, slightly below the pure stream.
+The dispatch rows compare the cold HALT plus 24.1 µs of host time with the median time from submit to completion in one traced run per pack. The 24.1 µs is the intercept of the 1B pack's own decode dispatches; nothing else was fitted to these packs. The replay stays 1 to 2 % fast on most one-row dispatches because decode streams at 50.1 B/cycle, slightly below the pure stream.
 
-Known misses: 256 B lines that cross a 4 KiB page come out about 22 % fast, VEC and SFU loops have no fitted fixed cost and can be far off, and MAC rows above 64 use the 64-row floor.
+The replay grid programs give the time for each further 64 input channels, from their warm driver windows. No term was fitted to them, but the batched rows are what showed the shared SRAM budget to be wrong: with it they were 15 to 32 % slow. The one-row programs were not used for any term.
+
+| `Global8`, A16 O16, three output tiles per core | Card | Replay |
+| --- | ---: | ---: |
+| W8, 1 row, K = 384 to 32,768 | 1.569 µs | −0.7 % |
+| W6, 1 row, K = 384 to 16,384 | 1.231 µs | −3.3 % |
+| W8, 64 rows, K = 384 to 1,792 | 2.497 µs | +5.2 % |
+| W6, 64 rows, K = 256 to 896 | 3.343 µs | −3.5 % |
+| W8, 128 rows, K = 256 to 896 | 3.527 µs | +3.6 % |
+| W6, 128 rows, K = 256 to 512 | 5.500 µs | −8.1 % |
+
+W6 weights are a W4 and a W2 plane of K channels each, so there the time covers one tile of both.
+
+Known misses: `Single` W8 GEMMs at one row and K = 2,560 to 9,728 come out about 24 % fast per K tile, 256 B lines that cross a 4 KiB page about 22 % fast, VEC and SFU loops have no fitted fixed cost and can be far off, and MAC rows above 64 use the 64-row floor.
 
 The default stays `mla100_fw128_fit.json`. This file replays with measured DDR terms and is the one to use for pack timing.
 
