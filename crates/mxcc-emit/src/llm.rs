@@ -7594,6 +7594,13 @@ mod tests {
     }
 
     #[test]
+    fn argmax_keeps_the_first_of_equal_maxima() {
+        assert_eq!(argmax_f32(&[1.0, 19.25, -3.0, 19.25]), 1);
+        assert_eq!(argmax_f32(&[2.0, 2.0]), 0);
+        assert_eq!(argmax_f32(&[]), 0);
+    }
+
+    #[test]
     fn imatrix_weights_the_mse_clip_search_after_the_smoothquant_fold() {
         let (oc, ic) = (8usize, 64usize);
         let w: Vec<f32> = (0..oc * ic)
