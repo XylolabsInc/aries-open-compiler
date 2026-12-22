@@ -38,6 +38,8 @@ use mxcc_isa::scalar::{ScalarRegisters, alu_result};
 
 pub mod rule5;
 mod sfu;
+#[cfg(test)]
+mod silicon_tests;
 
 const MAX_VM_TENSOR_BYTES: usize = 256 * 1024 * 1024;
 
