@@ -17,8 +17,12 @@ use crate::isa::Instruction;
 
 const FEED: usize = 0;
 const WEIGHT: usize = 1;
+/// Weight loads (`u1`).
+const LOAD: usize = 6;
 /// `MAC_EXEC` flags of the start-up no-op.
 const NOOP_MAC: u32 = 0x20;
+/// Low word of a DMA word that only synchronizes.
+const SYNC: u32 = 0x0001_0000;
 const UNITS: usize = 14;
 /// Barrier bits a cluster's global core sets; a local stream cannot count them.
 const GLOBAL_BITS: u32 = 0x3000;
@@ -33,12 +37,20 @@ pub struct StartupCredits {
     pub credits: [[u32; UNITS]; UNITS],
     /// A MAC step of the start-up still waits for a credit nobody has signalled.
     pub stuck: bool,
+    /// Units whose `DMA_SYNC` still waits when the real MAC is issued.
+    pub blocked_syncs: u32,
 }
 
 impl StartupCredits {
     /// Steps the activation feed runs ahead of the weights in every later MAC. Must be 0.
     pub fn feed_lead(&self) -> u32 {
         self.credits[FEED][WEIGHT]
+    }
+
+    /// Weight banks free for the next load. Every archived start-up that could be counted left one
+    /// or two.
+    pub fn free_weight_banks(&self) -> u32 {
+        self.credits[LOAD][WEIGHT]
     }
 }
 
@@ -83,7 +95,7 @@ impl Model {
     }
 }
 
-/// Count the start-up of a decoded stream from `entry` (word 0 for a warm call, 8 for a cold one)
+/// Count the start-up of a decoded stream from `entry` (see [`entries`])
 /// to its first real `MAC_EXEC`. Works for single-core and cluster-local streams.
 ///
 /// `held` lists credits that exist at the entry as `(to, from, count)`, for example those of the
@@ -104,6 +116,9 @@ pub fn startup_credits(
     }
     let mut regs = [0u32; 64];
     regs[1] = 1;
+    // Registers written by a word this count does not evaluate.
+    let mut unknown = 0u64;
+    let mut syncs = [0u32; UNITS];
     // FIRST, MID and LAST per channel; MID stays valid across MACs that do not rewrite it.
     let mut rules = [[None; 3]; 16];
     let mut single = None;
@@ -116,11 +131,17 @@ pub fn startup_credits(
         let (hi, lo) = (word.hi, word.lo);
         let mut next = pc + 1;
         match word.major_opcode() {
-            0x20 => regs[(hi & 63) as usize] = lo,
+            0x20 => {
+                regs[(hi & 63) as usize] = lo;
+                unknown &= !(1 << (hi & 63));
+            }
             0x24 => {
                 regs[(hi >> 6 & 63) as usize] = lo >> 16;
                 regs[(hi & 63) as usize] = lo & 0xffff;
+                unknown &= !(1 << (hi >> 6 & 63) | 1 << (hi & 63));
             }
+            0x2c => unknown |= 1 << (hi >> 6 & 63) | 1 << (hi & 63),
+            0x2e | 0x48 | 0x49 | 0x4c | 0x4d => unknown |= 1 << (hi & 63),
             0x00 | 0x02 if hi != 0 || lo != 0 => {
                 return Pairing::Unknown("register-sourced dependency word in the start-up");
             }
@@ -134,9 +155,17 @@ pub fn startup_credits(
             0x0c => {
                 let unit = [5, 6, 7, 8, 9, 10, 7, 7][(hi >> 21 & 7) as usize];
                 model.queues[unit].extend(single.take());
+                if lo == SYNC {
+                    model.drain();
+                    syncs[unit] = model.queues[unit].len() as u32;
+                }
             }
             0x10..=0x13 if lo & 0xff == NOOP_MAC => {
-                let steps = regs[(hi >> 16 & 31) as usize];
+                let rows = (hi >> 16 & 31) as usize;
+                if unknown >> rows & 1 != 0 {
+                    return Pairing::Unknown("no-op MAC with a computed row count");
+                }
+                let steps = regs[rows];
                 if !(2..=256).contains(&steps) {
                     return Pairing::Unknown("no-op MAC with an unmeasured row count");
                 }
@@ -163,6 +192,9 @@ pub fn startup_credits(
                 return Pairing::Known(Box::new(StartupCredits {
                     word: pc,
                     stuck: model.queues[..3].iter().any(|q| !q.is_empty()),
+                    blocked_syncs: (0..UNITS)
+                        .filter(|&u| syncs[u] != 0 && !model.queues[u].is_empty())
+                        .fold(0, |bits, u| bits | 1 << u),
                     credits: model.credits,
                 }));
             }
@@ -177,6 +209,105 @@ pub fn startup_credits(
         pc = next;
     }
     Pairing::Unknown("loop before the first real MAC")
+}
+
+/// A fault of a stream's start-up, or a reason it could not be counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupIssue {
+    /// The program would compute wrong values, wait forever, or use a unit it never primed.
+    Fault {
+        word: usize,
+        message: String,
+    },
+    Uncounted(&'static str),
+    /// Exact but slow: no weight bank is free for the next load, so loads wait for the MAC. A
+    /// 4096 x 4096 GEMM on one core went from 340 to 590 us (measured 2026-12-22).
+    Slow {
+        word: usize,
+    },
+}
+
+/// Where a call enters a stream: word 0 when warm, word 7 on the first call after a load.
+pub fn entries(words: &[Instruction]) -> impl Iterator<Item = (&'static str, usize)> {
+    let cold = crate::silicon::has_cold_entry(words).then_some(("cold", 7));
+    [("warm", 0)].into_iter().chain(cold)
+}
+
+/// Check the start-up of a decoded single-core or cluster-local stream from one of its
+/// [`entries`].
+pub fn check_startup(words: &[Instruction], entry: usize) -> Vec<StartupIssue> {
+    let mut issues = Vec::new();
+    // The bootstrap leaves the `u1` credit of its own load for the cold entry. A cluster-local
+    // stream also waits for the barrier of its global core, which is not counted.
+    let held: &[_] = if entry == 0 { &[] } else { &[(LOAD, LOAD, 1)] };
+    let local = words.iter().any(|word| word.major_opcode() == 0x70);
+    match startup_credits(words, entry, held) {
+        Pairing::Known(state) if state.feed_lead() != 0 => issues.push(StartupIssue::Fault {
+            word: state.word,
+            message: format!(
+                "the start-up leaves the MAC feed {} step(s) ahead of the weights",
+                state.feed_lead()
+            ),
+        }),
+        Pairing::Known(state) if state.stuck => issues.push(StartupIssue::Fault {
+            word: state.word,
+            message: "a start-up MAC step waits for a credit nobody signals".into(),
+        }),
+        Pairing::Known(state) if state.blocked_syncs != 0 && !local => {
+            issues.push(StartupIssue::Fault {
+                word: state.word,
+                message: format!(
+                    "a start-up DMA_SYNC waits for a credit nobody signals (units {:#x})",
+                    state.blocked_syncs
+                ),
+            });
+        }
+        Pairing::Known(state) if state.free_weight_banks() == 0 => {
+            issues.push(StartupIssue::Slow { word: state.word });
+        }
+        Pairing::Known(_) | Pairing::NotApplicable => {}
+        Pairing::Unknown(why) => issues.push(StartupIssue::Uncounted(why)),
+    }
+    if let Some((word, unit)) = unprimed_unit(words, entry) {
+        issues.push(StartupIssue::Fault {
+            word,
+            message: format!("{unit} runs after a start-up that never primed it"),
+        });
+    }
+    issues
+}
+
+/// The first `VEC_EXEC` or `SFU_EXEC` of a stream whose start-up runs the no-op MACs but not that
+/// unit's own no-op. The full start-up runs one of each after the no-op MACs, before any transfer.
+fn unprimed_unit(words: &[Instruction], entry: usize) -> Option<(usize, &'static str)> {
+    let mut noop_mac = false;
+    let mut primed = [false; 2];
+    let mut pc = entry;
+    for _ in 0..words.len() {
+        let word = words.get(pc)?;
+        pc += 1;
+        match word.major_opcode() {
+            0x10..=0x13 if word.lo & 0xff == NOOP_MAC => noop_mac = true,
+            0x14..=0x17 if noop_mac => primed[0] = true,
+            0x18..=0x1b if noop_mac => primed[1] = true,
+            0x0c if word.lo == SYNC => {}
+            0x0c | 0x10..=0x13 if noop_mac => break,
+            0x6a | 0x6b | 0x7c => break,
+            0x68 if word.hi == 0x6800_0000 => pc = (word.lo / 8) as usize,
+            _ => {}
+        }
+    }
+    if !noop_mac {
+        return None;
+    }
+    words
+        .iter()
+        .enumerate()
+        .find_map(|(i, word)| match word.major_opcode() {
+            0x14..=0x17 if !primed[0] => Some((i, "VEC")),
+            0x18..=0x1b if !primed[1] => Some((i, "SFU")),
+            _ => None,
+        })
 }
 
 #[cfg(test)]
@@ -250,6 +381,62 @@ mod tests {
         assert_eq!((p.feed_lead(), p.stuck), (1, false));
         let fixed = known(&stream(two_noops(2)));
         assert_eq!((fixed.feed_lead(), fixed.stuck), (0, false));
+    }
+
+    /// The full start-up after the `u1` and `u0` syncs that open a stream.
+    fn full_startup() -> Vec<Instruction> {
+        let mut words = vec![
+            Instruction::dep_first(0, 0, 0x0040, 0),
+            Instruction::dma_sync(1),
+            Instruction::dep_first(0, 0, 0x0020, 0),
+            Instruction::dma_sync(0),
+        ];
+        words.extend(Instruction::single_core_engine_init());
+        words
+    }
+
+    #[test]
+    fn a_sync_must_not_wait_for_a_unit_that_never_ran() {
+        let vec = |word: &Instruction| matches!(word.major_opcode(), 0x14..=0x17);
+        let sfu = |word: &Instruction| matches!(word.major_opcode(), 0x18..=0x1b);
+        let full = stream(full_startup());
+        assert_eq!(check_startup(&full, 0), []);
+        // The last u0 sync still waits for both no-ops.
+        let mut short = full.clone();
+        short.retain(|word| !vec(word) && !sfu(word));
+        let issues = check_startup(&short, 0);
+        assert!(
+            matches!(&issues[..], [StartupIssue::Fault { message, .. }] if message.contains("DMA_SYNC")),
+            "{issues:?}"
+        );
+        // A cluster-local stream waits for its global core as well, so its syncs are not judged.
+        short.push(Instruction::new(0x7000_0000, 0));
+        assert_eq!(check_startup(&short, 0), []);
+    }
+
+    #[test]
+    fn a_unit_needs_its_own_no_op() {
+        let vec = Instruction::vec_exec_10([10, 2, 3, 4, 5, 6, 7, 0, 9, 0], 0x18);
+        let sfu = Instruction::new(0x1801_080e, 0x009c_2010);
+        let load = Instruction::dma_load_1d(4, 5, 6, 7);
+        let full = full_startup();
+        for (op, unit) in [(vec, "VEC"), (sfu, "SFU")] {
+            let mut short = stream(two_noops(2));
+            assert_eq!(check_startup(&short, 0), []);
+            short.extend([load, op]);
+            let last = short.len() - 1;
+            let message = format!("{unit} runs after a start-up that never primed it");
+            let fault = StartupIssue::Fault {
+                word: last,
+                message,
+            };
+            assert_eq!(check_startup(&short, 0), [fault]);
+
+            let mut primed = full.clone();
+            primed.extend([load, op]);
+            primed.extend(body());
+            assert_eq!(check_startup(&primed, 0), []);
+        }
     }
 
     #[test]

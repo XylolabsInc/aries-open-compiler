@@ -35,6 +35,7 @@ use crate::numerics::{
 use crate::sram::{ClusterSram, LOCAL_PARAM_END, LocalSram};
 use crate::timing::decode::{Control, branch_taken, decode_10_regs};
 use crate::timing::trace::{Access, ComputeMemory, CoreId, Sink, Work};
+use mxcc_isa::mac_pairing::StartupIssue;
 use mxcc_isa::scalar::{ScalarRegisters, alu_result};
 
 pub mod rule5;
@@ -308,7 +309,7 @@ impl CoreExecState {
         self.mac_acc.clear();
         self.mac_slot_shift = 0;
         self.mac_pass = 0;
-        self.rule5.reset();
+        self.rule5 = rule5::State::default();
         self.timeline = CoreTimeline::new(self.timeline.pid, self.name.clone());
     }
 }
@@ -630,6 +631,28 @@ impl AriesVm {
     ) -> Result<LoadedProgram, SimError> {
         // Gather all blobs + optional patches from MXQv7 (@BIN + @RLC) or MXQv8 (@BIN + @INB)
         let (all_blobs, patches_by_blob) = collect_bundle_blobs_and_patches(bundle, variant_filter);
+
+        // The VM runs MAC, VEC and SFU words without counting dependency credits, so it refuses a
+        // start-up that would pair them wrongly on the card.
+        for blob in all_blobs
+            .iter()
+            .filter(|b| b.kind == BlobKind::Instructions)
+        {
+            let words = mxcc_isa::decode_stream(&blob.data)
+                .map_err(|e| SimError::Container(format!("instruction stream: {e}")))?;
+            if mxcc_isa::silicon::is_controller(&words) {
+                continue;
+            }
+            for (_, entry) in mxcc_isa::mac_pairing::entries(&words) {
+                for issue in mxcc_isa::mac_pairing::check_startup(&words, entry) {
+                    if let StartupIssue::Fault { word, message } = issue {
+                        return Err(SimError::Container(format!(
+                            "start-up from word {entry}, word {word}: {message}"
+                        )));
+                    }
+                }
+            }
+        }
 
         let blob_mode = select_exec_mode(bundle, &all_blobs, self.config.mode)?;
         let target_nib: u32 = match blob_mode {
@@ -1589,6 +1612,7 @@ impl AriesVm {
         if self.enforce_mac_precedent {
             let cluster = &mut self.clusters[cl];
             let core = &mut cluster.local_cores[lc];
+            core.rule5.check_region(&core_name, pc, word, &core.regs)?;
             core.rule5.observe(
                 rule5::Site {
                     modes: &[self.replay_mode],
@@ -2114,6 +2138,8 @@ fn execute_branch_op(
 // N12_w2a16o16_w4b_interior_n1 OC41/57 put slot 7 before 6 in both
 // interior passes. Model the lower middle at the corresponding edge.
 // The comparisons constrain its direction more tightly than its distance.
+// A 16-tile pass on A8 input takes the same order on the card. It is not modeled: the order only
+// matters once a sum reaches the i30 rail, and an A8 sum cannot below K = 32,768.
 fn gemm_tile_order(tiles: usize, a16: bool, last: bool) -> impl Iterator<Item = usize> {
     let middle = a16.then_some((tiles - 1) / 2);
     middle

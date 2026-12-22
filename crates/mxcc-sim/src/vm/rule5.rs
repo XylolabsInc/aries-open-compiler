@@ -197,6 +197,8 @@ pub(super) struct State {
     open: Vec<Fill>,
     // A wait affects every earlier fill. Only the suffix can be independent.
     waited: usize,
+    /// The stream itself has written `r54`.
+    region_written: bool,
 }
 
 /// Where a word sits: the core modes its stream runs in, its core and its address. An empty mode
@@ -213,6 +215,46 @@ impl State {
     pub(super) fn reset(&mut self) {
         self.open.clear();
         self.waited = 0;
+    }
+
+    /// `r54` names the SRAM region of a DMA and keeps its value into the next warm call. In every
+    /// program that ran, a stream that wrote `r54` had it outside activation SRAM again when it
+    /// drained the stores (`u5` sync) and rang the doorbell. One that did not is unproven.
+    pub(super) fn check_region(
+        &mut self,
+        core: &str,
+        pc: u32,
+        word: Instruction,
+        regs: &[u32; 64],
+    ) -> Result<(), SimError> {
+        const ACTIVATION_END: u32 = 0x0060_0000;
+        let Instruction { hi, lo } = word;
+        let op = word.major_opcode();
+        let scalar = mxcc_isa::scalar::ScalarRegisters::decode(op, hi, lo);
+        match op {
+            0x24 | 0x2c if scalar.dst_hi == 54 => self.region_written = true,
+            0x20 | 0x24 | 0x2c | 0x2e | 0x48 | 0x49 | 0x4c | 0x4d if scalar.dst == 54 => {
+                self.region_written = true;
+            }
+            0x0c if self.region_written && regs[54] < ACTIVATION_END => {
+                let doorbell = (hi >> 21) & 7 == 1
+                    && regs[usize::from(DmaRegisters::decode(hi, lo).dst)]
+                        == mxcc_isa::SRAM_DONE_DOORBELL;
+                if doorbell || word == Instruction::dma_sync(5) {
+                    return Err(SimError::MalformedDescriptor {
+                        core: core.into(),
+                        pc,
+                        message: format!(
+                            "{} with r54=0x{:08x} in activation SRAM never ran on the card",
+                            if doorbell { "doorbell" } else { "u5 sync" },
+                            regs[54]
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn observe(
@@ -653,6 +695,9 @@ fn inspect_entry(
                 }
             }
         }
+        if census.is_none() {
+            state.check_region(core, pc, word, &regs)?;
+        }
         state.observe(
             Site { modes, core, pc },
             word,
@@ -916,6 +961,35 @@ mod tests {
         assert!(check(&[clean.mode], clean.widths).is_ok());
         assert!(check(&[], clean.widths).is_ok());
         assert!(check(&[clean.mode, ReplayMode::Unknown], clean.widths).is_err());
+    }
+
+    #[test]
+    fn the_done_region_must_leave_activation_sram() {
+        let run = |region: Option<u32>, last: Instruction| {
+            let mut state = State::default();
+            let mut regs = [0; 64];
+            regs[7] = mxcc_isa::SRAM_DONE_DOORBELL;
+            let load = region.map(|value| Instruction::movi(54, value));
+            for word in load.into_iter().chain([last]) {
+                state.check_region("test", 0, word, &regs)?;
+                if word.major_opcode() == 0x20 {
+                    regs[54] = word.lo;
+                }
+            }
+            Ok::<_, SimError>(())
+        };
+        let doorbell = Instruction::single_core_done_epilogue()[5];
+        for last in [Instruction::dma_sync(5), doorbell] {
+            run(None, last).unwrap();
+            run(Some(0x0060_0040), last).unwrap();
+            for inside in [0, mxcc_isa::SRAM_ACT_1A, 0x005f_ffc0] {
+                assert!(run(Some(inside), last).is_err(), "{inside:x}");
+            }
+        }
+        // Other syncs ran with r54 in activation SRAM.
+        for unit in [0, 1, 3, 4] {
+            run(Some(0), Instruction::dma_sync(unit)).unwrap();
+        }
     }
 
     #[test]

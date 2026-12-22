@@ -78,6 +78,22 @@ Dynamic DEP (0x00/0x02, silicon-confirmed by p2_06_dyn_dep_00_02_cmov 128/128 ex
 
 On `DEP ch=0x3` (MAC post-processor), bit 18 (`DEP_CH3_COMMIT_FLAG = 0x04_0000`, `hi = 0x0434_0000` / `0x0634_0000`) selects final INT8 commit to Activation SRAM on the last K-accumulation pass (probes `02a..02c`, `05..06`).
 
+### MAC feed and weight credits
+
+A MAC runs one step per row and K tile. The activation feed (bit 0, channel 9), the weights (bit 1, channel 5) and the post-MAC stage (bit 2, channel 3) each take the FIRST word of their channel on the first step, MID on the ones between and LAST on the last. A MID word holds for later MACs that do not write it.
+
+The start-up of a stream has to leave these units in step. A card probe on 2026-12-22 (`fw 1.2.8`) used a start-up whose first feed step did not wait for the weights. That left one spare credit, every activation step met the weight tile of the step before it, and the output was wrong without a fault. `mxcc_isa::mac_pairing` counts the credits from the entry of a stream to its first real MAC.
+
+| Start-up | `mxcc validate` | VM |
+| --- | --- | --- |
+| Feed ahead of the weights, or a MAC step that waits for a credit nobody signals | Error | Refused |
+| A `DMA_SYNC` that waits for a credit nobody signals, in a single-core stream | Error | Refused |
+| No-op MACs but no no-op of VEC or SFU, in a stream that uses that unit | Error | Refused |
+| No weight bank free for the next load. Results stay exact, but one 4096 x 4096 GEMM took 590 µs instead of 340 | Warning | Runs |
+| A branch or a register-sourced dependency word before the first real MAC, so the credits cannot be counted | Warning | Runs |
+
+`r54` names the SRAM region of a DMA and keeps its value into the next warm call. A stream that has written `r54` must point it outside activation SRAM (`0x000000` to `0x5fffff`) before it drains the stores with a `u5` sync and before it rings the doorbell. No program ran on the card without that, so the VM refuses it as unproven, and so does the validator in streams with a MAC. Both start each call as if `r54` had not been written.
+
 ## Opcode table
 
 | Opcode (`hi[31:24]`) | Mnemonic | Status | Decoded Encoding and Semantics |

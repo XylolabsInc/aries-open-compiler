@@ -3,7 +3,7 @@
 
 //! Static safety and consistency validator for `.MXQ` containers and ARIES instruction streams.
 
-use crate::mac_pairing::Pairing;
+use crate::mac_pairing::StartupIssue;
 use mxcc_container::{
     ARIES_DRAM_BASE_ADDR, BinBlob, BlobKind, MxqFile, RlcPatch, RlcRegion, TailSection, TargetLoc,
 };
@@ -615,34 +615,22 @@ fn validate_isa_blob(
     if !is_bootstrap {
         let is_gctrl = crate::silicon::is_controller(&insts);
 
-        // The card pairs activations with the wrong weights, without a fault, when the start-up
-        // leaves the MAC feed a spare credit.
-        for (name, entry) in [("warm", 0), ("cold", 8)] {
-            let pairing = match crate::mac_pairing::startup_credits(&insts, entry, &[]) {
-                Pairing::Known(state) => state,
-                Pairing::NotApplicable => continue,
-                Pairing::Unknown(why) => {
-                    report.warn(
+        for (name, entry) in crate::mac_pairing::entries(&insts) {
+            for issue in crate::mac_pairing::check_startup(&insts, entry) {
+                match issue {
+                    StartupIssue::Fault { word, message } => report.err(
+                        format!("{loc_label}[word {word}]"),
+                        format!("{name} entry: {message}"),
+                    ),
+                    StartupIssue::Slow { word } => report.warn(
+                        format!("{loc_label}[word {word}]"),
+                        format!("{name} entry: the start-up leaves no free weight bank, so every weight load waits for the MAC"),
+                    ),
+                    StartupIssue::Uncounted(why) => report.warn(
                         loc_label,
                         format!("{name} entry: MAC feed/weight credits not counted: {why}"),
-                    );
-                    continue;
-                }
-            };
-            let at = format!("{loc_label}[word {}]", pairing.word);
-            if pairing.feed_lead() != 0 {
-                report.err(
-                    at,
-                    format!(
-                        "{name} entry: the start-up leaves the MAC feed {} step(s) ahead of the weights",
-                        pairing.feed_lead()
                     ),
-                );
-            } else if pairing.stuck {
-                report.err(
-                    at,
-                    format!("{name} entry: a start-up MAC step waits for a credit nobody signals"),
-                );
+                }
             }
         }
         let is_glocal = !is_gctrl && insts.iter().any(|w| w.major_opcode() == 0x70);
