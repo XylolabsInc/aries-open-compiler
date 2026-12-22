@@ -19,10 +19,10 @@ mod paths;
 mod support;
 use support::{Result, pack_paths, read_subgraph, subgraph_names};
 
-/// Totals for the reviewed 12-pack inventory. Every variant must run cold
+/// Totals for the reviewed 22-pack inventory. Every variant must run cold
 /// and then warm.
-const EXPECTED_SUBGRAPHS: usize = 2048;
-const EXPECTED_VARIANTS: usize = 3409;
+const EXPECTED_SUBGRAPHS: usize = 2322;
+const EXPECTED_VARIANTS: usize = 3948;
 
 /// Variants and the cold and warm dispatches that completed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

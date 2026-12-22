@@ -755,6 +755,7 @@ mod tests {
 
     #[test]
     fn compile_llm_synthetic_2layer_llama_w8_and_w4_matches_fp32_reference() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_tiny(), 20261215);
         let calib_tokens = [3usize, 17, 42, 101];
         let (_, calib_scales) =
@@ -981,6 +982,7 @@ mod tests {
 
     #[test]
     fn llm_gptq_mixed_w2_and_global4_global8_gang_dispatch_end_to_end() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         use mxcc_ext::MxqPackReader;
         use mxcc_target::CoreMode;
 
@@ -1147,6 +1149,7 @@ mod tests {
 
     #[test]
     fn compile_llm_synthetic_qwen3_qknorm_tied_gptq_global8_matches_fp32() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         use mxcc_ext::{ArchFamily, MxqPackReader};
         use mxcc_target::{CoreMode, verify_global_cluster_contract};
 
@@ -1289,6 +1292,7 @@ mod tests {
 
     #[test]
     fn compile_llm_synthetic_qwen35_gdn_qgate_hadamard_gptq_global8_matches_fp32() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         use mxcc_container::MxqFile;
         use mxcc_ext::{ArchFamily, MxqPackReader};
         use mxcc_quant::WeightQuantMethod;
@@ -1567,6 +1571,7 @@ mod tests {
 
     #[test]
     fn a16_o16_llm_and_gemma4_end_to_end_upgrade_mxqp_v2_and_match_vm_bit_exact() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         use crate::gemma4::{
             Gemma4Config, SyntheticGemma4Model, calibrate_gemma4_fp32_chunks_rot,
             compile_gemma4_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks,

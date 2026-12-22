@@ -5988,11 +5988,14 @@ pub(crate) fn cosine_f32(a: &[f32], b: &[f32]) -> f64 {
 }
 
 pub(crate) fn argmax_f32(v: &[f32]) -> usize {
-    v.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+    // The first maximum wins a tie, as in the runtime's token choice.
+    let mut best = 0;
+    for (i, x) in v.iter().enumerate().skip(1) {
+        if x.total_cmp(&v[best]).is_gt() {
+            best = i;
+        }
+    }
+    best
 }
 
 /// Detailed multi-chunk WikiText-2 / held-out evaluation report comparing exact FP32 reference
@@ -8549,6 +8552,7 @@ mod tests {
     /// The default headroom keeps O16 packs byte-identical to `784be93`, before the option.
     #[test]
     fn o16_default_headroom_keeps_packs_byte_identical() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         // Both calibrated references come from 784be93. The platform expf used
         // in SwiGLU can round differently before the output scales are set.
         let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
@@ -8683,6 +8687,7 @@ mod tests {
     /// file as O16 and only the output shape says so.
     #[test]
     fn o16_tiles_outside_the_limits_are_refused() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         let (_, pack) = o16_reference_packs()
             .into_iter()
             .next()
@@ -8737,6 +8742,7 @@ mod tests {
     /// applies no scale there) without refusing the file, and stays quiet on the real tiles.
     #[test]
     fn validate_warns_about_active_o16_lanes_below_zero() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         let (_, pack) = o16_reference_packs()
             .into_iter()
             .next()
@@ -8769,6 +8775,7 @@ mod tests {
 
     #[test]
     fn o16_headroom_4_changes_only_o16_scales_and_bases() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         let model = SyntheticLlamaModel::generate(LlamaConfig::synthetic_qwen3_tiny(), 42);
         let tokens = [2usize, 7, 13, 29];
         let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(
@@ -9531,6 +9538,7 @@ mod tests {
 
     #[test]
     fn w6_bits_map_pack_carries_plane_metadata_and_cached_sim_matches_vm() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         let model = SyntheticLlamaModel::generate(w6_test_config(), 7);
         let tokens = [2usize, 7, 13, 29];
         let (_, calib) = calibrate_llama_smooth_fp32_chunks_rot(

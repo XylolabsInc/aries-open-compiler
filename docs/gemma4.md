@@ -58,7 +58,7 @@ mxcc eval-llm-kl --model-dir /path/to/gemma-4-E2B-it \
 
 # Compile multimodal sidecar (vision | audio | unified)
 mxcc compile-gemma4-mm --model-dir /path/to/gemma-4-E2B-it \
-  --modality vision --oc-shards 4 --core-mode single -o gemma4_e2b_vision.mxqpack
+  --modality vision --core-mode global8 -o gemma4_e2b_vision.mxqpack
 
 # Verify host FP32 reference against a PyTorch golden JSON
 mxcc check-gemma4-golden --model-dir /path/to/gemma-4-E2B-it --golden-json golden.json

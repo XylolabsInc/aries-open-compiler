@@ -3234,6 +3234,7 @@ mod tests {
 
     #[test]
     fn synthetic_raon1_nano_w8a16o16_roundtrip_high_cosine() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         let cfg = Raon1NanoConfig::synthetic_tiny();
         let model = SyntheticRaon1NanoModel::generate(cfg, 42);
         let toks = [1usize, 7, 19, 43, 88, 12];

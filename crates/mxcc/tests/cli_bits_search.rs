@@ -49,6 +49,8 @@ const BASE: &[&str] = &[
 
 fn run(extra: &[&str], paths: &[(&str, &Path)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mxcc"));
+    // The synthetic shapes have no card precedent in these modes and widths.
+    cmd.env("MXCC_ALLOW_NEW_RULE5B", "1");
     cmd.args(BASE).args(extra);
     for (flag, p) in paths {
         cmd.arg(flag).arg(p);

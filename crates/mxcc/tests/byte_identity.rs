@@ -308,6 +308,8 @@ fn compile_pack(bits: u8, args: &[&str], bits_map: Option<&str>) -> Vec<u8> {
     let out = dir.join("pack.mxqpack");
     let b = bits.to_string();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mxcc"));
+    // The synthetic shapes have no card precedent in these modes and widths.
+    cmd.env("MXCC_ALLOW_NEW_RULE5B", "1");
     cmd.args([
         "compile-llm",
         "--synthetic-llama",

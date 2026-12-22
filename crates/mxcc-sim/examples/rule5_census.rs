@@ -24,9 +24,9 @@ mod rule5_packs;
 use rule5_packs::{Result, pack_paths, read_subgraph, subgraph_names};
 
 const DATA_HEADER: &str =
-    "# Generated from MLA100 probe captures, 12 model packs and 6 rule 5b probe packs.
+    "# Generated from MLA100 probe captures, 13 model packs and 9 rule 5b probe packs.
 # See docs/simulator.md for the rule 5 census command.
-# Replay geometries are [opcode, M, K, r52, r53, r56, r60, r61].";
+# Replays are [core mode, weight bits, input bits, output bits, [opcode, M, K, r52, r53, r56, r60, r61]].";
 
 fn clean_programs(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut programs = BTreeSet::new();

@@ -696,6 +696,7 @@ mod tests {
 
     #[test]
     fn aries_vm_matches_sim_plan_bit_exact_across_synthetic_2layer_llama_subgraphs() {
+        mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
         use crate::llm::{
             CompileLlmOptions, LlamaConfig, SyntheticLlamaModel, compile_llama_to_mxqpack,
         };

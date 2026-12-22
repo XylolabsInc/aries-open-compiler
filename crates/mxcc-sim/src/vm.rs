@@ -378,6 +378,8 @@ pub struct AriesVm {
     pub config: VmConfig,
     pub ddr: DdrMemory,
     enforce_mac_precedent: bool,
+    /// Core mode of the running dispatch, for rule 5b.
+    replay_mode: rule5::ReplayMode,
     clusters: [ClusterState; 2],
     inter_cluster_start_sig: [bool; 2],
     inter_cluster_done_sig: [bool; 2],
@@ -404,6 +406,7 @@ impl AriesVm {
             config,
             ddr,
             enforce_mac_precedent: true,
+            replay_mode: rule5::ReplayMode::Single,
             clusters: [ClusterState::new(0), ClusterState::new(1)],
             inter_cluster_start_sig: [false; 2],
             inter_cluster_done_sig: [false; 2],
@@ -1050,6 +1053,11 @@ impl AriesVm {
             LatencyExecMode::Global4 => 0.35,
             LatencyExecMode::Global8 => 0.19,
         };
+        self.replay_mode = match mode {
+            LatencyExecMode::Single => rule5::ReplayMode::Single,
+            LatencyExecMode::Global4 => rule5::ReplayMode::Global4,
+            LatencyExecMode::Global8 => rule5::ReplayMode::Global8,
+        };
         let cal = self.config.latency_calibration.clone();
         let record_trace = self.config.record_trace;
         let max_steps = self.config.max_steps_per_core;
@@ -1573,8 +1581,11 @@ impl AriesVm {
             let cluster = &mut self.clusters[cl];
             let core = &mut cluster.local_cores[lc];
             core.rule5.observe(
-                &core_name,
-                pc,
+                rule5::Site {
+                    modes: &[self.replay_mode],
+                    core: &core_name,
+                    pc,
+                },
                 word,
                 &core.regs,
                 || {
@@ -4340,7 +4351,14 @@ mod tests {
                         let bytes = mxq.to_bytes();
                         let reparsed = mxcc_container::MxqFile::parse(&bytes).expect("reparse");
                         let vrep = crate::validate_container(&reparsed);
-                        assert!(vrep.is_ok(), "validate failed: {:?}", vrep.findings);
+                        // A16 input with O8 output has not run at this shape.
+                        assert!(
+                            vrep.errors().all(
+                                |e| in_b == 16 && e.message.contains("rule 5b replay geometry")
+                            ),
+                            "validate failed: {:?}",
+                            vrep.findings
+                        );
 
                         let row_in = if in_b == 16 { 128 } else { 64 };
                         let mut all_in = vec![0u8; m * row_in];
@@ -4370,7 +4388,7 @@ mod tests {
                                 .collect()
                             };
 
-                        let mut vm = AriesVm::new(VmConfig::default()).unwrap();
+                        let mut vm = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
                         let mut prog = vm.load_mxq(&reparsed).unwrap();
                         for pass in ["cold", "warm"] {
                             let res = vm.execute_loaded(&mut prog, &[&packed_i8]).unwrap();
@@ -4803,15 +4821,19 @@ mod tests {
             let rep = crate::validate_container(&hybrid);
             let ref_errs: Vec<_> = rep_ref.errors().map(|f| f.message.clone()).collect();
             let hyb_errs: Vec<_> = rep.errors().map(|f| f.message.clone()).collect();
-            assert_eq!(
-                hyb_errs, ref_errs,
-                "hybrid introduced validation error beyond g8_ref (k={k} n={n} bits={bits} out={out_bits})"
+            // Global4 decode has no clean run at these widths, so rule 5b may refuse either
+            // container. Nothing else may.
+            assert!(
+                ref_errs
+                    .iter()
+                    .chain(&hyb_errs)
+                    .all(|e| e.contains("rule 5b replay geometry")),
+                "k={k} n={n} bits={bits} out={out_bits}: {ref_errs:?} {hyb_errs:?}"
             );
             if bits == 8 {
                 assert!(
-                    rep.is_ok(),
-                    "W8A16O16 hybrid must pass strict validation with 0 errors: {:?}",
-                    hyb_errs
+                    ref_errs.is_empty(),
+                    "W8A16O16 Global8 ran clean: {ref_errs:?}"
                 );
             }
 
@@ -4820,12 +4842,12 @@ mod tests {
                 .map(|i| ((i * 19 + 5) % 21) as i8 - 10)
                 .collect();
 
-            let mut vm_ref = AriesVm::new(VmConfig::default()).unwrap();
+            let mut vm_ref = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let mut p_ref = vm_ref.load_mxq_variant(&g8_ref, 1).unwrap();
             assert_eq!(p_ref.mode, LatencyExecMode::Global8);
             let o_ref = vm_ref.execute_loaded(&mut p_ref, &[&x_row]).unwrap();
 
-            let mut vm_hyb = AriesVm::new(VmConfig::default()).unwrap();
+            let mut vm_hyb = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let mut p_hyb = vm_hyb.load_mxq_variant(&hybrid, 1).unwrap();
             assert_eq!(p_hyb.mode, LatencyExecMode::Global4);
             let o_hyb = vm_hyb.execute_loaded(&mut p_hyb, &[&x_row]).unwrap();
@@ -4834,7 +4856,7 @@ mod tests {
                 "decode mismatch k={k} n={n} bits={bits} out={out_bits}"
             );
 
-            let mut vm_pre = AriesVm::new(VmConfig::default()).unwrap();
+            let mut vm_pre = AriesVm::new_for_numerics_test(VmConfig::default()).unwrap();
             let p_pre = vm_pre.load_mxq_variant(&hybrid, m_batch).unwrap();
             assert_eq!(p_pre.mode, LatencyExecMode::Global8);
         }

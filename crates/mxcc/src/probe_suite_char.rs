@@ -860,13 +860,14 @@ mod tests {
                 assert!(entry.expected.is_some(), "{}", entry.id);
                 if entry.params["operation"] == "mac" {
                     let value = |key: &str| entry.params[key].as_u64().unwrap();
-                    let (m, k, out) = (value("m"), value("k"), value("out_act_bits") / 8);
-                    let geometry = format!(
-                        "[19,{m},{k},0,{o},{o},{r},{r}]",
-                        o = 64 * m * out,
+                    let (m, k) = (value("m"), value("k"));
+                    let [w, a, out] = ["weight_bits", "in_act_bits", "out_act_bits"].map(value);
+                    let replay = format!(
+                        "[\"single\",{w},{a},{out},[19,{m},{k},0,{o},{o},{r},{r}]]",
+                        o = 8 * m * out,
                         r = 64 * m
                     );
-                    assert!(clean.contains(&geometry), "{}: {geometry}", entry.id);
+                    assert!(clean.contains(&replay), "{}: {replay}", entry.id);
                 }
             }
             assert_eq!(same, anchors, "{gap:?}");

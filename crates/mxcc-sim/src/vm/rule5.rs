@@ -47,12 +47,77 @@ struct Mac {
 }
 
 type Pair = (Fill, Mac);
-type ReplayGeometry = [u32; 8];
+/// `[opcode, M, K, r52, r53, r56, r60, r61]` of a replayed MAC.
+pub type ReplayGeometry = [u32; 8];
+
+/// Core mode a stream ran in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayMode {
+    Single,
+    Global4,
+    Global8,
+    /// The receipt does not name the mode. An entry like this clears no program.
+    Unknown,
+}
+
+impl ReplayMode {
+    /// Mode nibble of a container location.
+    fn from_mask(mode_mask: u32) -> Self {
+        match mode_mask & 0xf {
+            0 => Self::Single,
+            3 => Self::Global4,
+            4 => Self::Global8,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What rule 5b needs a silicon precedent for. A clean run in one core mode or width says nothing
+/// about another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(from = "ReplayTuple", into = "ReplayTuple")]
+pub struct ReplayKey {
+    pub mode: ReplayMode,
+    /// Weight, input and output bits. 0 means the receipt does not name the width, or, for the
+    /// weights, the resident `regs[6]` code 11.
+    pub widths: [u8; 3],
+    pub geometry: ReplayGeometry,
+}
+
+/// `[mode, weight bits, input bits, output bits, geometry]`, the form in `rule5_clean.txt`.
+type ReplayTuple = (ReplayMode, u8, u8, u8, ReplayGeometry);
+
+impl From<ReplayTuple> for ReplayKey {
+    fn from((mode, w, a, o, geometry): ReplayTuple) -> Self {
+        Self {
+            mode,
+            widths: [w, a, o],
+            geometry,
+        }
+    }
+}
+
+impl From<ReplayKey> for ReplayTuple {
+    fn from(key: ReplayKey) -> Self {
+        let [w, a, o] = key.widths;
+        (key.mode, w, a, o, key.geometry)
+    }
+}
+
+/// Activation widths from the plane distances in r63: input in the low half, output in the high.
+fn activation_bits(r63: u32) -> [u8; 2] {
+    [r63 & 0xffff, r63 >> 16].map(|distance| if distance == 0 { 8 } else { 16 })
+}
+
+fn weight_bits(reg6: u32) -> u8 {
+    [8, 4, 2, 0][(reg6 >> 14 & 3) as usize]
+}
 
 #[derive(Deserialize)]
 struct CleanData {
     independent_pair: Pair,
-    replay_geometries: BTreeSet<ReplayGeometry>,
+    replays: BTreeSet<ReplayKey>,
 }
 
 static CLEAN: LazyLock<CleanData> = LazyLock::new(|| {
@@ -61,6 +126,16 @@ static CLEAN: LazyLock<CleanData> = LazyLock::new(|| {
         .expect("rule 5 clean data header");
     serde_json::from_str(data).expect("rule 5 clean data")
 });
+
+/// Let every test of this process compile and run replays without a card precedent. Only for tests
+/// of quantization, packing and numerics on small synthetic shapes.
+#[cfg(any(test, feature = "test-numerics"))]
+#[doc(hidden)]
+pub fn allow_unproven_replays_in_tests() {
+    UNPROVEN_REPLAYS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static UNPROVEN_REPLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn branch_contexts(insts: &[Instruction]) -> Vec<Context> {
     let mut contexts = vec![Context::Straight; insts.len()];
@@ -124,6 +199,16 @@ pub(super) struct State {
     waited: usize,
 }
 
+/// Where a word sits: the core modes its stream runs in, its core and its address. An empty mode
+/// list means the caller has only the instruction words; such a stream needs a precedent in any
+/// known mode.
+#[derive(Clone, Copy)]
+pub(super) struct Site<'a> {
+    pub modes: &'a [ReplayMode],
+    pub core: &'a str,
+    pub pc: u32,
+}
+
 impl State {
     pub(super) fn reset(&mut self) {
         self.open.clear();
@@ -132,8 +217,7 @@ impl State {
 
     pub(super) fn observe(
         &mut self,
-        core: &str,
-        pc: u32,
+        Site { modes, core, pc }: Site<'_>,
         word: Instruction,
         regs: &[u32; 64],
         context: impl FnOnce() -> Result<Context, SimError>,
@@ -204,8 +288,39 @@ impl State {
                     raw_hi: hi,
                     raw_lo: lo,
                 };
-                let allow_canonical_new =
-                    std::env::var_os("MXCC_ALLOW_NEW_RULE5B").is_some_and(|v| v == "1") && {
+                // Both the runtime width bits and r63 name the activation widths, so a replay whose two
+                // disagree has no key.
+                let [a, o] = activation_bits(regs[63]);
+                if census.is_none() && replayed {
+                    let width_bits = u32::from(o == 16) << 12 | u32::from(a == 16) << 13;
+                    if operands[0] & 0xb000 != width_bits {
+                        return Err(unsupported(format!(
+                            "rule 5b replay with regs[0]=0x{:08x} and r63=0x{:08x} disagreeing on the activation widths",
+                            operands[0], regs[63]
+                        )));
+                    }
+                    // Only the A8 input shifts ran on a replay, single-core (b14s, b14p, b14x, a8s),
+                    // so no other shifted replay may borrow a plain replay's precedent.
+                    let shifts = (operands[0] & 0x4000 != 0, operands[9] & 0xf800 != 0);
+                    let ran = match (shifts, [weight_bits(operands[6]), a, o]) {
+                        ((false, false), _) => true,
+                        ((true, false), [4, 8, 16]) => geometry[1..3] == [8, 64],
+                        ((false, true), [2, 8, 8]) => geometry[1..3] == [1, 256],
+                        _ => false,
+                    };
+                    let single = modes.iter().all(|&mode| mode == ReplayMode::Single);
+                    if !ran || (shifts != (false, false) && !single) {
+                        return Err(unsupported(
+                            "rule 5b replay with an input shift has no clean silicon precedent"
+                                .into(),
+                        ));
+                    }
+                }
+                let widths = [weight_bits(operands[6]), a, o];
+                let allow_canonical_new = widths[0] != 0
+                    && !modes.contains(&ReplayMode::Unknown)
+                    && std::env::var_os("MXCC_ALLOW_NEW_RULE5B").is_some_and(|v| v == "1")
+                    && {
                         let [op, m, k, r52, r53, r56, r60, r61] = geometry;
                         op == 19
                             && matches!(m, 1 | 32 | 64 | 128)
@@ -220,14 +335,25 @@ impl State {
                                 || r56 == m.saturating_mul(k)
                                 || r56 == m.saturating_mul(k) / 2)
                     };
-                if census.is_none()
-                    && replayed
-                    && !CLEAN.replay_geometries.contains(&geometry)
-                    && !allow_canonical_new
-                {
-                    return Err(unsupported(format!(
-                        "rule 5b replay geometry {geometry:x?} has no clean silicon precedent"
-                    )));
+                let key = |mode| ReplayKey {
+                    mode,
+                    widths,
+                    geometry,
+                };
+                let unproven_ok = UNPROVEN_REPLAYS.load(std::sync::atomic::Ordering::Relaxed);
+                if census.is_none() && replayed && !allow_canonical_new && !unproven_ok {
+                    let clean = |mode| CLEAN.replays.contains(&key(mode));
+                    let known = [ReplayMode::Single, ReplayMode::Global4, ReplayMode::Global8];
+                    let precedent = if modes.is_empty() {
+                        known.into_iter().any(clean)
+                    } else {
+                        modes.iter().all(|&m| m != ReplayMode::Unknown && clean(m))
+                    };
+                    if !precedent {
+                        return Err(unsupported(format!(
+                            "rule 5b replay geometry {geometry:x?} with W/A/O bits {widths:?} in {modes:?} has no clean silicon precedent"
+                        )));
+                    }
                 }
                 if census.is_some() || !independent.is_empty() {
                     let mac = Mac {
@@ -240,7 +366,7 @@ impl State {
                     if let Some(census) = census {
                         census.macs.insert(mac);
                         if replayed {
-                            census.replay_geometries.insert(geometry);
+                            census.replays.extend(modes.iter().map(|&m| key(m)));
                         }
                         census
                             .pairs
@@ -327,19 +453,22 @@ struct Load {
     entry: Entry,
 }
 
-/// Check rule 5 for a standalone FF40 using the standard entry points.
+/// Check rule 5 for a standalone FF40 using the standard entry points. The words alone do not name
+/// the core mode, so a replay passes with a precedent in any mode: this is not a card safety check.
 /// Use `crate::validate_container` to resolve the actual bootstrap state.
 pub fn validate_stream(insts: &[Instruction]) -> Result<(), String> {
     if silicon::has_cold_entry(insts) {
         inspect_entry(
             insts,
             Entry::standalone(silicon::is_controller(insts)),
+            &[],
             None,
             None,
         )
         .map_err(|e| format!("cold entry: {e}"))?;
     }
-    inspect_entry(insts, Entry::reset(), None, None).map_err(|e| format!("warm entry: {e}"))?;
+    inspect_entry(insts, Entry::reset(), &[], None, None)
+        .map_err(|e| format!("warm entry: {e}"))?;
     Ok(())
 }
 
@@ -366,7 +495,13 @@ pub(crate) fn inspect_bundle(
                 error(format!("{location}[word {i}]"), msg)
             });
         }
-        match inspect_entry(&words, Entry::reset(), Some(global), census.as_deref_mut()) {
+        match inspect_entry(
+            &words,
+            Entry::reset(),
+            &blob_modes(blob),
+            Some(global),
+            census.as_deref_mut(),
+        ) {
             Ok(Some(load)) => loads.push((variant, location, load, false)),
             Ok(None) => error(location, "bootstrap did not load IMEM".into()),
             Err(e) => error(location, format!("bootstrap entry: {e}")),
@@ -380,6 +515,7 @@ pub(crate) fn inspect_bundle(
             continue;
         };
         let global = silicon::is_controller(&words);
+        let modes = blob_modes(blob);
         let mut check = |label: &str, entry: Entry| {
             if census.is_none() {
                 silicon::validate_entry(
@@ -395,7 +531,7 @@ pub(crate) fn inspect_bundle(
                     },
                 );
             }
-            if let Err(e) = inspect_entry(&words, entry, None, census.as_deref_mut()) {
+            if let Err(e) = inspect_entry(&words, entry, &modes, None, census.as_deref_mut()) {
                 error(location.clone(), format!("{label} entry: {e}"));
             }
         };
@@ -429,9 +565,23 @@ pub(crate) fn inspect_bundle(
     }
 }
 
+/// Core modes a blob is placed for, without repeats. A blob without a location is unknown.
+fn blob_modes(blob: &BinBlob) -> Vec<ReplayMode> {
+    let modes: BTreeSet<_> = blob
+        .locs
+        .iter()
+        .map(|loc| ReplayMode::from_mask(loc.mode_mask))
+        .collect();
+    if modes.is_empty() {
+        return vec![ReplayMode::Unknown];
+    }
+    modes.into_iter().collect()
+}
+
 fn inspect_entry(
     insts: &[Instruction],
     entry: Entry,
+    modes: &[ReplayMode],
     bootstrap: Option<bool>,
     mut census: Option<&mut Census>,
 ) -> Result<Option<Load>, SimError> {
@@ -504,8 +654,7 @@ fn inspect_entry(
             }
         }
         state.observe(
-            core,
-            pc,
+            Site { modes, core, pc },
             word,
             &regs,
             || Ok(contexts[i]),
@@ -590,7 +739,7 @@ pub struct Census {
     macs: BTreeSet<Mac>,
     pairs: BTreeSet<Pair>,
     independent_pairs: BTreeSet<Pair>,
-    replay_geometries: BTreeSet<ReplayGeometry>,
+    replays: BTreeSet<ReplayKey>,
 }
 
 impl Census {
@@ -610,11 +759,21 @@ impl Census {
         Ok(())
     }
 
+    /// Replayed MACs seen here.
+    pub fn replays(&self) -> &BTreeSet<ReplayKey> {
+        &self.replays
+    }
+
+    /// Replayed MACs seen here that the compiled clean data does not clear.
+    pub fn replays_without_precedent(&self) -> impl Iterator<Item = &ReplayKey> {
+        self.replays.difference(&CLEAN.replays)
+    }
+
     pub fn summary(&self) -> String {
         format!(
-            "{} independent pairs, {} replay geometries, {} MAC keys, {} open-fill pairs",
+            "{} independent pairs, {} replay keys, {} MAC keys, {} open-fill pairs",
             self.independent_pairs.len(),
-            self.replay_geometries.len(),
+            self.replays.len(),
             self.macs.len(),
             self.pairs.len()
         )
@@ -625,11 +784,16 @@ impl Census {
         if !self.independent_pairs.contains(&previous.independent_pair) {
             dropped.push(format!("independent pair {:?}", previous.independent_pair));
         }
-        for geometry in previous
-            .replay_geometries
-            .difference(&self.replay_geometries)
-        {
-            dropped.push(format!("replay geometry {geometry:?}"));
+        for key in previous.replays.difference(&self.replays) {
+            // A receipt that names the mode and widths replaces an unknown entry.
+            let named = key.mode == ReplayMode::Unknown
+                && self
+                    .replays
+                    .iter()
+                    .any(|k| k.mode != ReplayMode::Unknown && k.geometry == key.geometry);
+            if !named {
+                dropped.push(format!("replay {key:?}"));
+            }
         }
         if !dropped.is_empty() {
             return Err(io::Error::other(format!(
@@ -662,11 +826,11 @@ impl Census {
         writeln!(out, "{{\n  \"independent_pair\": [")?;
         writeln!(out, "    {},", serde_json::to_string(fill)?)?;
         writeln!(out, "    {}\n  ],", serde_json::to_string(mac)?)?;
-        writeln!(out, "  \"replay_geometries\": [")?;
-        let mut geometries = self.replay_geometries.iter().peekable();
-        while let Some(geometry) = geometries.next() {
-            let comma = if geometries.peek().is_some() { "," } else { "" };
-            writeln!(out, "    {}{comma}", serde_json::to_string(geometry)?)?;
+        writeln!(out, "  \"replays\": [")?;
+        let mut keys = self.replays.iter().peekable();
+        while let Some(key) = keys.next() {
+            let comma = if keys.peek().is_some() { "," } else { "" };
+            writeln!(out, "    {}{comma}", serde_json::to_string(key)?)?;
         }
         writeln!(out, "  ]\n}}")
     }
@@ -706,22 +870,128 @@ mod tests {
     }
 
     #[test]
+    fn a_precedent_clears_only_its_own_mode_and_widths() {
+        let clean = CLEAN
+            .replays
+            .iter()
+            .find(|k| k.mode != ReplayMode::Unknown && k.widths[0] == 8)
+            .expect("a known replay");
+        let [opcode, m, k, r52, r53, r56, r60, r61] = clean.geometry;
+        let check = |modes: &[ReplayMode], [w, a, o]: [u8; 3]| {
+            let mut regs = [0; 64];
+            (regs[2], regs[3]) = (m, k);
+            regs[4] = if w == 4 { 0x4000 } else { 0 };
+            [regs[52], regs[53], regs[56], regs[60], regs[61]] = [r52, r53, r56, r60, r61];
+            regs[63] = u32::from(a == 16) | u32::from(o == 16) << 16;
+            regs[5] = u32::from(o == 16) << 12 | u32::from(a == 16) << 13;
+            let mut word = Instruction::mac_exec_10([5, 2, 0, 0, 0, 3, 4, 0, 0, 0], 0);
+            word.hi = word.hi & 0x00ff_ffff | opcode << 24;
+            let straight = || Ok(Context::Straight);
+            let site = Site {
+                modes,
+                core: "test",
+                pc: 0,
+            };
+            State::default().observe(site, word, &regs, straight, None)
+        };
+        let mut refused = 0;
+        for mode in [
+            ReplayMode::Single,
+            ReplayMode::Global4,
+            ReplayMode::Global8,
+            ReplayMode::Unknown,
+        ] {
+            for widths in [[8, 8, 8], [8, 8, 16], [8, 16, 16], [4, 8, 8], [4, 16, 16]] {
+                let key = ReplayKey {
+                    mode,
+                    widths,
+                    geometry: clean.geometry,
+                };
+                let expected = mode != ReplayMode::Unknown && CLEAN.replays.contains(&key);
+                refused += usize::from(!expected);
+                assert_eq!(check(&[mode], widths).is_ok(), expected, "{key:?}");
+            }
+        }
+        assert!(refused > 0);
+        assert!(check(&[clean.mode], clean.widths).is_ok());
+        assert!(check(&[], clean.widths).is_ok());
+        assert!(check(&[clean.mode, ReplayMode::Unknown], clean.widths).is_err());
+    }
+
+    #[test]
+    fn only_shifted_replays_that_ran_pass() {
+        // regs[0] flags, regs[9], weight field, rows, K, r56, r63
+        type Case = (u32, u32, u32, u32, u32, u32, u32);
+        let check = |mode, (reg0, reg9, w, m, k, r56, r63): Case| {
+            let mut regs = [0; 64];
+            (regs[2], regs[3], regs[4], regs[29], regs[6]) = (m, k, w, reg0, reg9);
+            let r53 = if reg0 & 0x1000 != 0 { 128 * m } else { 64 * m };
+            [regs[53], regs[56], regs[60], regs[61]] = [r53, r56, 64 * m, 64 * m];
+            regs[63] = r63;
+            // Registers 24 to 31 in the first operand make the opcode byte 19, as in the recorded runs.
+            let word = Instruction::mac_exec_10([29, 2, 0, 0, 0, 3, 4, 0, 0, 6], 0);
+            let site = Site {
+                modes: &[mode],
+                core: "test",
+                pc: 0,
+            };
+            let straight = || Ok(Context::Straight);
+            State::default().observe(site, word, &regs, straight, None)
+        };
+        let table: Case = (0x5000, 0, 0x4000, 8, 64, 512, 8 << 16);
+        let slot: Case = (0, 2 << 11, 0x8000, 1, 256, 128, 0);
+        let refused = |mode, case| {
+            check(mode, case).is_err_and(|e| e.to_string().contains("with an input shift"))
+        };
+        for case in [table, slot] {
+            check(ReplayMode::Single, case).unwrap();
+            assert!(refused(ReplayMode::Global8, case));
+        }
+        assert!(refused(
+            ReplayMode::Single,
+            (0x5000, 0, 0, 8, 64, 512, 8 << 16)
+        ));
+        assert!(refused(
+            ReplayMode::Single,
+            (0x5000, 0, 0x4000, 8, 128, 512, 8 << 16)
+        ));
+        assert!(refused(
+            ReplayMode::Single,
+            (0x5000, 2 << 11, 0x4000, 8, 64, 512, 8 << 16)
+        ));
+        assert!(refused(
+            ReplayMode::Single,
+            (0, 2 << 11, 0x8000, 1, 128, 128, 0)
+        ));
+        assert!(refused(
+            ReplayMode::Single,
+            (0x3000, 0x1_1080, 0, 1, 256, 128, 0x1_0001)
+        ));
+        let mismatch = check(ReplayMode::Single, (0x1000, 0, 0x4000, 8, 64, 512, 0));
+        assert!(mismatch.unwrap_err().to_string().contains("disagreeing"));
+    }
+
+    #[test]
     fn clean_data_cannot_drop_or_replace_keys() {
         let mut census = Census::default();
         let mut bytes = Vec::new();
         let err = census.write_clean_data(&mut bytes).unwrap_err().to_string();
-        assert!(err.contains("independent pair") && err.contains("replay geometry [19, 1, 256,"));
+        assert!(err.contains("independent pair") && err.contains("replay ReplayKey {"));
         assert!(bytes.is_empty());
         census.independent_pairs.insert(CLEAN.independent_pair);
-        census.replay_geometries = CLEAN.replay_geometries.clone();
+        census.replays = CLEAN.replays.clone();
         census.write_clean_data(&mut bytes).unwrap();
         let mut existing: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        existing["replay_geometries"][0] = serde_json::json!([19, 1, 999, 0, 0, 128, 64, 64]);
+        existing["replays"][0] =
+            serde_json::json!(["global8", 8, 16, 16, [19, 1, 999, 0, 0, 128, 64, 64]]);
         let err = census
             .check_existing(&existing.to_string())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("would drop replay geometry [19, 1, 999,"));
+        assert!(
+            err.contains("would drop replay ReplayKey { mode: Global8")
+                && err.contains("[19, 1, 999,")
+        );
         assert!(census.check_existing("{").is_err());
     }
 }

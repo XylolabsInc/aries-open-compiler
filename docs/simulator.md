@@ -38,7 +38,11 @@
 2. A DMA transfer with multiple lines under 64 bytes requires contiguous source and destination strides. DMA controls such as controller kicks have no transfer geometry.
 3. `SRAM_08` accepts 1 MiB slot bases and `0x101000` on channels 3 and 0xE.
 4. A counted loop cannot contain a reachable unit-0 `DMA_SYNC`.
-5. An independent unit-1 weight fill at a MAC and a replayed MAC with `r51 = 0` require an observed descriptor or geometry, respectively.
+5. An independent unit-1 weight fill at a MAC and a replayed MAC with `r51 = 0` require an observed descriptor or replay, respectively.
+
+A replay is the MAC's geometry together with the core mode and the weight, input and output widths it ran with. A clean run in one mode or width clears no other. Each entry of `rule5_clean.txt` is `[core mode, weight bits, input bits, output bits, [opcode, M, K, r52, r53, r56, r60, r61]]`. The census reads the mode from the container and the widths from `regs[6]` and `r63`, so every entry has a receipt that names them. An entry with mode `unknown` would clear nothing.
+
+`Global4` has a single entry (W8, A8/O8, `M = 4`, K = 64). Every other `Global4` program with a replayed MAC is refused until it has run with a receipt, and so are `Single` programs at K values that ran only in `Global8`, such as the Gemma 4 vision widths 768 and 3,072.
 
 The validator traces each FF14 bootstrap to its IMEM load and checks the loaded FF40 at the next PC with the bootstrap register values. It checks warm entry at word zero separately. The static DMA and SRAM checks follow scalar writes and branches and reject geometry they cannot prove safe. The replay also checks the original MXQ streams and documented call ordering.
 
