@@ -394,8 +394,9 @@ fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
 
 /// aries-gscale windows (2026-12-22, firmware 1.2.8, stock open driver) and their record counts:
 /// FF44 bytes and a regs[0] half that do nothing, the 64-byte shift table of regs[0] bit 14, and
-/// the regs[9] shift of one A16 tile.
-const GSCALE: [(&str, usize); 10] = [
+/// the regs[9] shift of one A16 tile. The two grid windows hold 92 replayed GEMMs, with the same
+/// canary first in each.
+const EXACT_WINDOWS: [(&str, usize); 12] = [
     ("gs-fsb", 12),
     ("gs-b14s", 14),
     ("gs-acc", 12),
@@ -406,22 +407,24 @@ const GSCALE: [(&str, usize); 10] = [
     ("gs-a8s", 6),
     ("gs-dw", 10),
     ("gs-dwh", 9),
+    ("grid2", 82),
+    ("grid2-long", 12),
 ];
 
-fn replay_gscale(
+fn replay_exact_windows(
     root: &Path,
     windows: &[(&str, Vec<Replay>)],
     threads: &rayon::ThreadPool,
 ) -> Result<()> {
     let mut total = 0;
-    for ((window, jobs), (_, expected)) in windows.iter().zip(GSCALE) {
+    for ((window, jobs), (_, expected)) in windows.iter().zip(EXACT_WINDOWS) {
         let replay = replay_independent(root, window, jobs, threads)?;
         if (replay.exact, replay.diff, jobs.len()) != (expected, 0, expected) {
             return Err(format!("{window}: expected {expected} records, all exact").into());
         }
         total += replay.exact;
     }
-    println!("GSCALE TOTAL {total} EXACT={total}");
+    println!("EXACT WINDOWS TOTAL {total} EXACT={total}");
     Ok(())
 }
 
@@ -562,7 +565,7 @@ fn archived_silicon() -> Result<()> {
         .iter()
         .map(|&(w, e8, _, skip)| collect(&root, &[w]).map(|jobs| (w, e8, skip, jobs)))
         .collect::<Result<_>>()?;
-    let gscale: Vec<_> = GSCALE
+    let exact_windows: Vec<_> = EXACT_WINDOWS
         .iter()
         .map(|&(w, _)| collect(&root, &[w]).map(|jobs| (w, jobs)))
         .collect::<Result<_>>()?;
@@ -624,7 +627,7 @@ fn archived_silicon() -> Result<()> {
         return Err("archived replay did not match the required exact coverage".into());
     }
     replay_offload(&offload)?;
-    replay_gscale(&root, &gscale, &threads)?;
+    replay_exact_windows(&root, &exact_windows, &threads)?;
     Ok(())
 }
 
