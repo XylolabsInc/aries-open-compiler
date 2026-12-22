@@ -6,8 +6,12 @@
 pub mod bits_search;
 pub mod gemma4;
 pub mod gemma4_mm;
+pub mod inkling2_loop;
 pub mod llm;
+pub mod minicpm5_moe;
+pub mod nemotron_h;
 pub mod onnx_pack;
+pub mod qwen4_moe;
 pub mod raon;
 pub mod sim;
 pub mod yolo;
@@ -45,6 +49,12 @@ pub use gemma4_mm::{
     forward_gemma4_audio_fp32, forward_gemma4_unified_audio_fp32,
     forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32,
 };
+pub use inkling2_loop::{
+    Inkling2LoopConfig, Inkling2LoopSafetensorsDir, Inkling2LoopWeightSource,
+    SyntheticInkling2LoopModel, calibrate_inkling2_loop_fp32_chunks_rot,
+    compile_inkling2_loop_to_mxqpack_calibrated, eval_inkling2_loop_mxqpack_chunks,
+    is_inkling2_loop_config_json,
+};
 pub use llm::{
     BitsRule, CalibInputStats, CompileLlmOptions, CompileLlmSummary, ImatrixColumns,
     ImatrixOptions, LlamaCalibData, LlamaCalibResult, LlamaConfig, LlamaWeightSource,
@@ -57,10 +67,31 @@ pub use llm::{
     imatrix_inputs, parse_a16_proj_spec, parse_bits_map, parse_layer_spec, parse_proj_spec,
     resolve_imatrix_columns, verify_llama_mxqpack,
 };
+pub use minicpm5_moe::{
+    MiniCpm5MoEConfig, MiniCpm5MoESafetensorsDir, MiniCpm5MoEWeightSource,
+    SyntheticMiniCpm5MoEModel, calibrate_minicpm5_moe_fp32_chunks_rot,
+    compile_minicpm5_moe_to_mxqpack_calibrated, eval_minicpm5_moe_mxqpack_chunks,
+    is_minicpm5_moe_config_json,
+};
+pub use nemotron_h::{
+    NemotronHBlockKind, NemotronHConfig, NemotronHExpertBitsMap, NemotronHSafetensorsDir,
+    NemotronHWeightSource, SyntheticNemotronHModel, calibrate_nemotron_h_fp32_chunks_rot,
+    compile_nemotron_h_to_mxqpack_calibrated, compile_nemotron_h_to_mxqpack_with_expert_bits,
+    eval_nemotron_h_mxqpack_chunks, is_nemotron_h_config_json,
+};
 pub use onnx_pack::{
     CompileOnnxPackOptions, CompileOnnxPackSummary, ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION,
     OnnxPackOp, OnnxPackOpKind, OnnxPackPlan, compile_onnx_file_to_mxqpack,
     compile_onnx_to_mxqpack, eval_onnx_pack_bytes,
+};
+pub use qwen4_moe::{
+    PLE_INT2_SIDECAR_HEADER_BYTES, PLE_INT2_SIDECAR_MAGIC, PLE_INT2_SIDECAR_VERSION,
+    Qwen4MoEConfig, Qwen4MoEExpertBitsMap, Qwen4MoESafetensorsDir, Qwen4MoEWeightSource,
+    SyntheticQwen4MoEModel, calibrate_qwen4_moe_fp32_chunks_rot,
+    compile_qwen4_moe_to_mxqpack_calibrated, compile_qwen4_moe_to_mxqpack_with_expert_bits,
+    dequant_ple_int2_b32_sym_row, encode_ple_int2_sidecar_bytes, eval_qwen4_moe_mxqpack_chunks,
+    is_qwen4_moe_config_json, pack_ple_int2_b32_sym, ple_int2_row_bytes, qwen4_ngram_row_ids,
+    write_ple_int2_sidecar,
 };
 pub use raon::{
     Raon1NanoConfig, Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SyntheticRaon1NanoModel,

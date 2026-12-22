@@ -197,6 +197,16 @@ pub struct LlamaConfig {
     pub attention_multiplier: Option<f32>,
     #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
     pub logits_scaling: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_rope_theta: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_norm_eps: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qk_scale_factor: Option<f32>,
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub output_multiplier: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_logit_softcapping: Option<f32>,
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
     pub tie_word_embeddings: bool,
@@ -216,6 +226,29 @@ impl LlamaConfig {
     pub fn is_lfm(&self) -> bool {
         let low = self.model_type.to_ascii_lowercase();
         low == "lfm2" || low == "lfm3"
+    }
+
+    /// Returns `true` for Muse-Glimmer text backbones (`muse_glimmer` / `muse_glimmer_text`).
+    pub fn is_muse_glimmer(&self) -> bool {
+        let low = self.model_type.to_ascii_lowercase();
+        low == "muse_glimmer" || low == "muse_glimmer_text"
+    }
+
+    /// Returns `true` when the final RMSNorm uses zero-centered `(1 + w)` weights.
+    /// Muse-Glimmer uses zero-centered sandwich norms inside every layer, but a plain
+    /// (one-centered) final `model.language_model.norm.weight`.
+    pub fn final_norm_zero_centered(&self) -> bool {
+        self.zero_centered_norm && !self.is_muse_glimmer()
+    }
+
+    /// Returns `true` when layer `l` disables RoPE (NoPE: `layer_rope_theta[l] <= 0.0`).
+    pub fn is_nope_layer(&self, l: usize) -> bool {
+        self.layer_rope_theta.get(l).is_some_and(|&t| t <= 0.0)
+    }
+
+    /// RMSNorm epsilon used for sandwich post-attention and post-FFN norms.
+    pub fn effective_post_norm_eps(&self) -> f32 {
+        self.post_norm_eps.unwrap_or(self.rms_norm_eps)
     }
 
     /// Returns `true` when layer `l` is an LFM2/LFM3 gated `ShortConv` (`conv`) layer.
@@ -244,8 +277,21 @@ impl LlamaConfig {
         }
     }
 
-    /// Per-layer `(rope_theta, partial_rotary_factor, rotary_dim)` accounting for `sliding_attention`.
+    /// Per-layer `(rope_theta, partial_rotary_factor, rotary_dim)` accounting for
+    /// `layer_rope_theta` (including `0.0` NoPE layers) and `sliding_attention`.
     pub fn layer_rope_params(&self, l: usize) -> (f64, f64, usize) {
+        if let Some(&theta) = self.layer_rope_theta.get(l) {
+            if theta <= 0.0 {
+                return (0.0, 0.0, 0);
+            }
+            let prf = if self.is_sliding_attn_layer(l) {
+                self.sliding_partial_rotary_factor
+            } else {
+                self.partial_rotary_factor
+            };
+            let r = ((self.head_dim as f64) * prf).round() as usize;
+            return (theta, prf, r.clamp(2, self.head_dim) & !1);
+        }
         if self.is_sliding_attn_layer(l) {
             let theta = self.sliding_rope_theta.unwrap_or(self.rope_theta);
             let prf = self.sliding_partial_rotary_factor;
@@ -282,12 +328,57 @@ impl LlamaConfig {
         )
     }
 
+    pub fn post_op_ln_key(&self, src: &dyn LlamaWeightSource, l: usize) -> Option<String> {
+        let lfm = self.tkey(&format!("layers.{l}.post_operator_norm.weight"));
+        if src.has_tensor(&lfm) {
+            return Some(lfm);
+        }
+        let pre_ff = self.tkey(&format!("layers.{l}.pre_feedforward_layernorm.weight"));
+        let post_attn = self.tkey(&format!("layers.{l}.post_attention_layernorm.weight"));
+        if src.has_tensor(&pre_ff) && src.has_tensor(&post_attn) {
+            return Some(post_attn);
+        }
+        None
+    }
+
     pub fn post_ln_key(&self, src: &dyn LlamaWeightSource, l: usize) -> String {
+        let pre_ff = self.tkey(&format!("layers.{l}.pre_feedforward_layernorm.weight"));
+        if src.has_tensor(&pre_ff) {
+            return pre_ff;
+        }
         self.resolve_tkey(
             src,
             &format!("layers.{l}.post_attention_layernorm.weight"),
             &format!("layers.{l}.ffn_norm.weight"),
         )
+    }
+
+    pub fn post_ffn_ln_key(&self, src: &dyn LlamaWeightSource, l: usize) -> Option<String> {
+        let lfm = self.tkey(&format!("layers.{l}.post_ffn_norm.weight"));
+        if src.has_tensor(&lfm) {
+            return Some(lfm);
+        }
+        let gemma = self.tkey(&format!("layers.{l}.post_feedforward_layernorm.weight"));
+        if src.has_tensor(&gemma) {
+            return Some(gemma);
+        }
+        None
+    }
+
+    pub fn lm_head_key(&self, src: &dyn LlamaWeightSource) -> String {
+        if self.tie_word_embeddings {
+            return self.tkey("embed_tokens.weight");
+        }
+        for cand in [
+            "lm_head.weight".to_string(),
+            "language_model.lm_head.weight".to_string(),
+            self.tkey("lm_head.weight"),
+        ] {
+            if src.has_tensor(&cand) {
+                return cand;
+            }
+        }
+        "lm_head.weight".to_string()
     }
 
     pub fn o_proj_key(&self, src: &dyn LlamaWeightSource, l: usize) -> String {
@@ -312,6 +403,43 @@ impl LlamaConfig {
             &format!("layers.{l}.self_attn.k_norm.weight"),
             &format!("layers.{l}.self_attn.k_layernorm.weight"),
         )
+    }
+
+    /// Resolve an optional separate attention output gate weight (`gate_proj`, `g_proj`,
+    /// `att_gate`, `attn_gate`, `output_gate`, or `o_gate`) under `self.tensor_prefix`.
+    pub fn attn_gate_key(&self, src: &dyn LlamaWeightSource, l: usize) -> Option<String> {
+        for stem in [
+            "gate_proj",
+            "g_proj",
+            "att_gate",
+            "attn_gate",
+            "output_gate",
+            "o_gate",
+        ] {
+            let k = self.tkey(&format!("layers.{l}.self_attn.{stem}.weight"));
+            if src.has_tensor(&k) {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// Resolve an optional bias paired with [`Self::attn_gate_key`].
+    pub fn attn_gate_bias_key(&self, src: &dyn LlamaWeightSource, l: usize) -> Option<String> {
+        for stem in [
+            "gate_proj",
+            "g_proj",
+            "att_gate",
+            "attn_gate",
+            "output_gate",
+            "o_gate",
+        ] {
+            let k = self.tkey(&format!("layers.{l}.self_attn.{stem}.bias"));
+            if src.has_tensor(&k) {
+                return Some(k);
+            }
+        }
+        None
     }
 
     pub fn mlp_gate_key(&self, src: &dyn LlamaWeightSource, l: usize) -> String {
@@ -357,10 +485,41 @@ impl LlamaConfig {
         r.clamp(2, self.head_dim) & !1
     }
 
-    /// Attention score scale (`attention_multiplier` for Granite muP, otherwise `1 / sqrt(head_dim)`).
+    /// Attention score scale (`attention_multiplier` for Granite muP, `qk_scale_factor / sqrt(head_dim)`
+    /// for Muse-Glimmer, otherwise `1 / sqrt(head_dim)`).
     pub fn attn_scale(&self) -> f64 {
-        self.attention_multiplier
-            .map_or_else(|| 1.0 / (self.head_dim as f64).sqrt(), f64::from)
+        if let Some(m) = self.attention_multiplier {
+            f64::from(m)
+        } else if let Some(s) = self.qk_scale_factor {
+            f64::from(s) / (self.head_dim as f64).sqrt()
+        } else {
+            1.0 / (self.head_dim as f64).sqrt()
+        }
+    }
+
+    /// Apply configured logit post-processing (`logits_scaling`, `output_multiplier`,
+    /// `final_logit_softcapping`) in place on one logit row.
+    pub fn apply_logit_postproc(&self, logits: &mut [f32]) {
+        if self.logits_scaling != 1.0 {
+            let inv = self.logits_scaling.recip();
+            for v in logits.iter_mut() {
+                *v *= inv;
+            }
+        }
+        if self.output_multiplier != 1.0 {
+            let mul = self.output_multiplier;
+            for v in logits.iter_mut() {
+                *v *= mul;
+            }
+        }
+        if let Some(cap) = self.final_logit_softcapping
+            && cap > 0.0
+        {
+            let inv = cap.recip();
+            for v in logits.iter_mut() {
+                *v = cap * (*v * inv).tanh();
+            }
+        }
     }
 
     /// Output dimension of `self_attn.q_proj` (`2 * num_heads * head_dim` when `attn_output_gate` is set).
@@ -426,6 +585,11 @@ impl LlamaConfig {
             residual_multiplier: 1.0,
             attention_multiplier: None,
             logits_scaling: 1.0,
+            layer_rope_theta: Vec::new(),
+            post_norm_eps: None,
+            qk_scale_factor: None,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
             bos_token_id: Some(0),
             eos_token_ids: vec![0],
             tie_word_embeddings: false,
@@ -469,6 +633,11 @@ impl LlamaConfig {
             residual_multiplier: 1.0,
             attention_multiplier: None,
             logits_scaling: 1.0,
+            layer_rope_theta: Vec::new(),
+            post_norm_eps: None,
+            qk_scale_factor: None,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: false,
@@ -513,6 +682,11 @@ impl LlamaConfig {
             residual_multiplier: 1.0,
             attention_multiplier: None,
             logits_scaling: 1.0,
+            layer_rope_theta: Vec::new(),
+            post_norm_eps: None,
+            qk_scale_factor: None,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
@@ -619,9 +793,69 @@ impl LlamaConfig {
             residual_multiplier: 1.0,
             attention_multiplier: None,
             logits_scaling: 1.0,
+            layer_rope_theta: Vec::new(),
+            post_norm_eps: None,
+            qk_scale_factor: None,
+            output_multiplier: 1.0,
+            final_logit_softcapping: None,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             tie_word_embeddings: true,
+        }
+    }
+
+    /// Tiny deterministic 4-layer Muse-Glimmer exercising 3:1 sliding-window + full-attention NoPE
+    /// (`layer_rope_theta = [500000, 500000, 500000, 0]`), 4-norm sandwich with `post_norm_eps`,
+    /// `qk_scale_factor`, `output_multiplier`, and `final_logit_softcapping`.
+    pub fn synthetic_muse_glimmer_tiny() -> Self {
+        Self {
+            model_name: "synthetic-muse-glimmer-4L-256".to_string(),
+            model_type: "muse_glimmer_text".to_string(),
+            tensor_prefix: "model.language_model".to_string(),
+            hidden_size: 256,
+            intermediate_size: 512,
+            num_hidden_layers: 4,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            vocab_size: 512,
+            max_position_embeddings: 4096,
+            rope_theta: 500_000.0,
+            llama3_rope_scaling: None,
+            partial_rotary_factor: 1.0,
+            rms_norm_eps: 1e-5,
+            zero_centered_norm: true,
+            attn_output_gate: false,
+            layer_types: vec![
+                "sliding_attention".to_string(),
+                "sliding_attention".to_string(),
+                "sliding_attention".to_string(),
+                "full_attention".to_string(),
+            ],
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
+            linear_conv_kernel_dim: 4,
+            sliding_window: Some(4),
+            sliding_rope_theta: None,
+            sliding_partial_rotary_factor: 1.0,
+            conv_l_cache: 0,
+            use_sandwich_norm: true,
+            num_loops: 1,
+            skip_loop_final_norm: false,
+            embedding_multiplier: 1.0,
+            residual_multiplier: 1.0,
+            attention_multiplier: None,
+            logits_scaling: 1.0,
+            layer_rope_theta: vec![500_000.0, 500_000.0, 500_000.0, 0.0],
+            post_norm_eps: Some(1e-8),
+            qk_scale_factor: Some(3.87),
+            output_multiplier: 0.196_116_14,
+            final_logit_softcapping: Some(20.0),
+            bos_token_id: Some(1),
+            eos_token_ids: vec![2],
+            tie_word_embeddings: false,
         }
     }
 
@@ -798,6 +1032,12 @@ impl LlamaConfig {
                 } else if archs.is_some_and(|a| {
                     a.iter()
                         .filter_map(serde_json::Value::as_str)
+                        .any(|s| s.contains("MuseGlimmer"))
+                }) {
+                    "muse_glimmer_text".to_string()
+                } else if archs.is_some_and(|a| {
+                    a.iter()
+                        .filter_map(serde_json::Value::as_str)
                         .any(|s| s.contains("Qwen3"))
                 }) {
                     "qwen3".to_string()
@@ -823,10 +1063,14 @@ impl LlamaConfig {
             let low = model_type.to_ascii_lowercase();
             low == "qwen3_5" || low == "qwen3_5_text"
         };
+        let is_muse = {
+            let low = model_type.to_ascii_lowercase();
+            low == "muse_glimmer" || low == "muse_glimmer_text"
+        };
         let zero_centered_norm = v
             .get("zero_centered_norm")
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(is_q35);
+            .unwrap_or(is_q35 || is_muse);
         let attn_output_gate = v
             .get("attn_output_gate")
             .and_then(serde_json::Value::as_bool)
@@ -926,6 +1170,35 @@ impl LlamaConfig {
             Some(_) => Some(opt_pos_f32("attention_multiplier", 1.0)?),
         };
         let logits_scaling = opt_pos_f32("logits_scaling", 1.0)?;
+        let layer_rope_theta: Vec<f64> = v
+            .get("layer_rope_theta")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|x| {
+                        x.as_f64().ok_or_else(|| {
+                            EmitError::Other(
+                                "config.json 'layer_rope_theta' entries must be numbers".into(),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<f64>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let post_norm_eps = match v.get("post_norm_eps") {
+            None | Some(serde_json::Value::Null) => is_muse.then_some(1e-8),
+            Some(_) => Some(opt_pos_f32("post_norm_eps", rms_norm_eps)?),
+        };
+        let qk_scale_factor = match v.get("qk_scale_factor") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => Some(opt_pos_f32("qk_scale_factor", 1.0)?),
+        };
+        let output_multiplier = opt_pos_f32("output_multiplier", 1.0)?;
+        let final_logit_softcapping = match v.get("final_logit_softcapping") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => Some(opt_pos_f32("final_logit_softcapping", 1.0)?),
+        };
         let tensor_prefix = v
             .get("tensor_prefix")
             .and_then(serde_json::Value::as_str)
@@ -980,6 +1253,11 @@ impl LlamaConfig {
             residual_multiplier,
             attention_multiplier,
             logits_scaling,
+            layer_rope_theta,
+            post_norm_eps,
+            qk_scale_factor,
+            output_multiplier,
+            final_logit_softcapping,
             bos_token_id,
             eos_token_ids,
             tie_word_embeddings,
@@ -1079,6 +1357,7 @@ pub fn parse_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
             "k" | "k_proj" => "k_proj",
             "v" | "v_proj" => "v_proj",
             "o" | "o_proj" => "o_proj",
+            "attn_gate" | "attn_gate_proj" | "att_gate" | "g_proj" => "attn_gate_proj",
             "qkv" | "qkv_proj" => "qkv_proj",
             "gate" | "gate_proj" => "gate_proj",
             "up" | "up_proj" => "up_proj",
@@ -1095,6 +1374,18 @@ pub fn parse_proj_spec(spec: &str) -> Result<BTreeSet<String>> {
             "ple_proj" | "per_layer_projection" => "ple_proj",
             "ple_model_proj" | "per_layer_model_projection" => "ple_model_proj",
             "qk" | "qk_proj" => "qk_proj",
+            "moe_gate_up" | "moe_gate_up_proj" => "moe_gate_up_proj",
+            "moe_gate" | "moe_gate_proj" => "moe_gate_proj",
+            "moe_up" | "moe_up_proj" => "moe_up_proj",
+            "moe_down" | "moe_down_proj" => "moe_down_proj",
+            "shared_gate_up" | "shared_gate_up_proj" => "shared_gate_up_proj",
+            "shared_gate" | "shared_gate_proj" => "shared_gate_proj",
+            "shared_up" | "shared_up_proj" => "shared_up_proj",
+            "shared_down" | "shared_down_proj" => "shared_down_proj",
+            "mamba_in" | "mamba_in_proj" => "mamba_in_proj",
+            "mamba_out" | "mamba_out_proj" => "mamba_out_proj",
+            "mlp_up" | "mlp_up_proj" => "mlp_up_proj",
+            "mlp_down" | "mlp_down_proj" => "mlp_down_proj",
             other => {
                 return Err(EmitError::Other(format!(
                     "unknown projection '{other}' in --mixed-w8-projs (expected q_proj, k_proj, v_proj, o_proj, qkv_proj, gate_proj, up_proj, gate_up_proj, down_proj, gdn_in_proj, gdn_qkv_proj, gdn_z_proj, gdn_out_proj, lm_head)"
@@ -1771,8 +2062,19 @@ impl SafetensorsDir {
 
         if index.contains_key("model.language_model.embed_tokens.weight") {
             config.tensor_prefix = "model.language_model".to_string();
+        } else if index.contains_key("language_model.model.embed_tokens.weight") {
+            config.tensor_prefix = "language_model.model".to_string();
         } else if index.contains_key("model.embed_tokens.weight") {
             config.tensor_prefix = "model".to_string();
+        }
+        let q0_key = config.tkey("layers.0.self_attn.q_proj.weight");
+        if let Some(q_ent) = index.get(&q0_key) {
+            let q_dim = config.num_attention_heads * config.head_dim;
+            if q_ent.shape.first() == Some(&(2 * q_dim)) {
+                config.attn_output_gate = true;
+            } else if q_ent.shape.first() == Some(&q_dim) {
+                config.attn_output_gate = false;
+            }
         }
 
         Ok(Self {
@@ -2045,15 +2347,26 @@ impl SyntheticLlamaModel {
                         config.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
                         make_mat(&mut st, config.num_attention_heads, h, inv_h * 0.5),
                     );
+                } else if config.is_muse_glimmer() && !config.attn_output_gate {
+                    tensors.insert(
+                        config.tkey(&format!("layers.{l}.self_attn.g_proj.weight")),
+                        make_mat(&mut st, q_dim, h, inv_h * 0.5),
+                    );
                 }
                 tensors.insert(
                     config.tkey(&format!("layers.{l}.self_attn.o_proj.weight")),
                     make_mat(&mut st, h, q_dim, inv_h * 0.7),
                 );
             }
-            if config.use_sandwich_norm {
+            let is_muse_glimmer = config.is_muse_glimmer();
+            if config.use_sandwich_norm && !is_muse_glimmer {
                 tensors.insert(
                     config.tkey(&format!("layers.{l}.post_operator_norm.weight")),
+                    make_norm(&mut st, h, zc),
+                );
+            } else if is_muse_glimmer {
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.post_attention_layernorm.weight")),
                     make_norm(&mut st, h, zc),
                 );
             }
@@ -2063,6 +2376,13 @@ impl SyntheticLlamaModel {
                     format!("layers.{l}.feed_forward.w1.weight"),
                     format!("layers.{l}.feed_forward.w3.weight"),
                     format!("layers.{l}.feed_forward.w2.weight"),
+                )
+            } else if is_muse_glimmer {
+                (
+                    format!("layers.{l}.pre_feedforward_layernorm.weight"),
+                    format!("layers.{l}.mlp.gate_proj.weight"),
+                    format!("layers.{l}.mlp.up_proj.weight"),
+                    format!("layers.{l}.mlp.down_proj.weight"),
                 )
             } else {
                 (
@@ -2079,9 +2399,14 @@ impl SyntheticLlamaModel {
                 config.tkey(&down_s),
                 make_mat(&mut st, h, inter, inv_i * 0.7),
             );
-            if config.use_sandwich_norm {
+            if config.use_sandwich_norm && !is_muse_glimmer {
                 tensors.insert(
                     config.tkey(&format!("layers.{l}.post_ffn_norm.weight")),
+                    make_norm(&mut st, h, zc),
+                );
+            } else if is_muse_glimmer {
+                tensors.insert(
+                    config.tkey(&format!("layers.{l}.post_feedforward_layernorm.weight")),
                     make_norm(&mut st, h, zc),
                 );
             }
@@ -2091,7 +2416,10 @@ impl SyntheticLlamaModel {
         } else {
             "norm.weight"
         };
-        tensors.insert(config.tkey(final_norm_s), make_norm(&mut st, h, zc));
+        tensors.insert(
+            config.tkey(final_norm_s),
+            make_norm(&mut st, h, config.final_norm_zero_centered()),
+        );
         if !config.tie_word_embeddings {
             tensors.insert(
                 "lm_head.weight".to_string(),
@@ -2206,6 +2534,65 @@ pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
     }
 }
 
+fn rms_norm_no_weight_inplace(x: &mut [f32], eps: f32) {
+    let d = x.len();
+    if d == 0 {
+        return;
+    }
+    let mean_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (d as f64);
+    let inv = (mean_sq + f64::from(eps)).sqrt().recip() as f32;
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+}
+
+fn rms_norm_rows_no_weight_inplace(rows: &mut [Vec<f32>], eps: f32) {
+    for row in rows {
+        rms_norm_no_weight_inplace(row, eps);
+    }
+}
+
+fn rms_norm_heads_no_weight_inplace(x: &mut [f32], head_dim: usize, eps: f32) {
+    if head_dim == 0 {
+        return;
+    }
+    for head in x.chunks_exact_mut(head_dim) {
+        rms_norm_no_weight_inplace(head, eps);
+    }
+}
+
+enum AttnGateWeights {
+    Head(Vec<f32>),
+    Elem { w: Vec<f32>, bias: Option<Vec<f32>> },
+}
+
+fn read_attn_gate(
+    src: &dyn LlamaWeightSource,
+    cfg: &LlamaConfig,
+    l: usize,
+    q_dim: usize,
+) -> Result<Option<AttnGateWeights>> {
+    let Some(key) = cfg.attn_gate_key(src, l) else {
+        return Ok(None);
+    };
+    let (shape, w) = src.read_tensor_f32(&key)?;
+    if shape == [cfg.num_attention_heads, cfg.hidden_size] {
+        Ok(Some(AttnGateWeights::Head(w)))
+    } else if shape == [q_dim, cfg.hidden_size] {
+        let bias = cfg
+            .attn_gate_bias_key(src, l)
+            .map(|bk| src.read_tensor_f32(&bk))
+            .transpose()?
+            .map(|(_, b)| b);
+        Ok(Some(AttnGateWeights::Elem { w, bias }))
+    } else {
+        Err(EmitError::Other(format!(
+            "tensor '{key}' unexpected shape {shape:?} (expected [{}, {}] or [{q_dim}, {}])",
+            cfg.num_attention_heads, cfg.hidden_size, cfg.hidden_size
+        )))
+    }
+}
+
 fn llama3_inv_freq(rope_theta: f64, exponent: f64, scaling: &Llama3RopeScaling) -> f32 {
     // Match PyTorch's FP32 rounding of the power and its scalar-over-tensor divisions.
     let theta = f64::from(rope_theta as f32);
@@ -2295,6 +2682,9 @@ fn rope_inplace_zero_tail(
 
 fn rope_inplace_for_layer(x: &mut [f32], cfg: &LlamaConfig, layer: usize, pos: usize) {
     let (theta, prf, rdim) = cfg.layer_rope_params(layer);
+    if theta <= 0.0 || rdim == 0 {
+        return;
+    }
     if cfg.zero_tail_rope() && prf < 1.0 {
         rope_inplace_zero_tail(x, cfg.head_dim, prf, pos, theta);
     } else {
@@ -3193,6 +3583,9 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
         chunks.iter().flat_map(|ch| ch.iter().copied()),
     )?;
     scale_rows_inplace(&mut h_states, cfg.embedding_multiplier);
+    if cfg.is_muse_glimmer() {
+        rms_norm_rows_no_weight_inplace(&mut h_states, cfg.rms_norm_eps);
+    }
     drop(embed);
     let total_tok = h_states.len();
 
@@ -3203,7 +3596,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
     let verbose = cfg.hidden_size >= 1024;
     let final_norm = adjust_zero_centered(
         src.read_tensor_f32(&cfg.final_norm_key(src))?.1,
-        cfg.zero_centered_norm,
+        cfg.final_norm_zero_centered(),
     );
     let num_loops = cfg.num_loops.max(1);
 
@@ -3230,17 +3623,19 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                 src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
                 cfg.zero_centered_norm,
             );
-            let post_op_norm = src
-                .read_optional_tensor_f32(
-                    &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
-                )?
+            let post_op_norm = cfg
+                .post_op_ln_key(src, l)
+                .map(|k| src.read_tensor_f32(&k))
+                .transpose()?
                 .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
             let post_ln = adjust_zero_centered(
                 src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
                 cfg.zero_centered_norm,
             );
-            let post_ffn_norm = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
+            let post_ffn_norm = cfg
+                .post_ffn_ln_key(src, l)
+                .map(|k| src.read_tensor_f32(&k))
+                .transpose()?
                 .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
             let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
             let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
@@ -3290,7 +3685,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                     &mut h_states,
                     &os,
                     post_op_norm.as_deref(),
-                    cfg.rms_norm_eps,
+                    cfg.effective_post_norm_eps(),
                     cfg.residual_multiplier,
                 );
                 let xns_cal = if hadamard_max_block > 1 {
@@ -3478,17 +3873,25 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                 let k_norm = src
                     .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
                     .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-                let head_gate = src
-                    .read_optional_tensor_f32(
-                        &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-                    )?
-                    .map(|(_, v)| v);
+                let attn_gate = read_attn_gate(src, cfg, l, q_dim)?;
                 let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
                 let sw = cfg.sliding_window_for_layer(l);
 
                 let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
                 let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
                 let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+                let ags_opt: Option<Vec<Vec<f32>>> = match attn_gate {
+                    Some(AttnGateWeights::Elem { ref w, ref bias }) => {
+                        let mut ags = matmul_batch_f32(&xns, w, q_dim, cfg.hidden_size);
+                        if let Some(b) = bias {
+                            for row in &mut ags {
+                                add_bias_inplace(row, Some(b));
+                            }
+                        }
+                        Some(ags)
+                    }
+                    _ => None,
+                };
 
                 let mut attns = Vec::with_capacity(total_tok);
                 let mut cursor = 0usize;
@@ -3512,9 +3915,21 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                         };
                         if let Some(ref qn) = q_norm {
                             rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                        } else if cfg.is_muse_glimmer() {
+                            rms_norm_heads_no_weight_inplace(
+                                &mut q,
+                                cfg.head_dim,
+                                cfg.rms_norm_eps,
+                            );
                         }
                         if let Some(ref kn) = k_norm {
                             rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                        } else if cfg.is_muse_glimmer() {
+                            rms_norm_heads_no_weight_inplace(
+                                &mut k,
+                                cfg.head_dim,
+                                cfg.rms_norm_eps,
+                            );
                         }
                         rope_inplace_for_layer(&mut q, cfg, l, pos);
                         rope_inplace_for_layer(&mut k, cfg, l, pos);
@@ -3530,10 +3945,12 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                             cfg.attn_scale(),
                             sw,
                         );
-                        if let Some(ref gate) = gate_opt {
+                        if let Some(ref ags) = ags_opt {
+                            apply_sigmoid_gate_inplace(&mut attn, &ags[idx]);
+                        } else if let Some(ref gate) = gate_opt {
                             apply_sigmoid_gate_inplace(&mut attn, gate);
                         }
-                        if let Some(ref hg) = head_gate {
+                        if let Some(AttnGateWeights::Head(ref hg)) = attn_gate {
                             apply_head_gate_inplace(
                                 &mut attn,
                                 &xns[idx],
@@ -3558,7 +3975,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                     &mut h_states,
                     &os,
                     post_op_norm.as_deref(),
-                    cfg.rms_norm_eps,
+                    cfg.effective_post_norm_eps(),
                     cfg.residual_multiplier,
                 );
                 let xns_cal = if hadamard_max_block > 1 {
@@ -3576,15 +3993,15 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                     .get(&format!("layer_{l:02}_qkv"))
                     .cloned()
                     .unwrap_or_else(|| {
-                        compute_smooth_group(
-                            &xns_cal,
-                            &[
-                                (&qw, q_proj_dim, cfg.hidden_size),
-                                (&kw, kv_dim, cfg.hidden_size),
-                                (&vw, kv_dim, cfg.hidden_size),
-                            ],
-                            smooth_alpha,
-                        )
+                        let mut group: Vec<(&[f32], usize, usize)> = vec![
+                            (&qw, q_proj_dim, cfg.hidden_size),
+                            (&kw, kv_dim, cfg.hidden_size),
+                            (&vw, kv_dim, cfg.hidden_size),
+                        ];
+                        if let Some(AttnGateWeights::Elem { ref w, .. }) = attn_gate {
+                            group.push((w, q_dim, cfg.hidden_size));
+                        }
+                        compute_smooth_group(&xns_cal, &group, smooth_alpha)
                     });
                 let s_o = calib
                     .smooth_scales
@@ -3612,6 +4029,13 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                     format!("layer_{l:02}_v_proj"),
                     compute_per_channel_out_scales(&xns_cal, &vs, &s_qkv, kv_dim),
                 );
+                if let Some(ref ags) = ags_opt {
+                    merge_out_scales(
+                        &mut calib.out_scales,
+                        format!("layer_{l:02}_attn_gate_proj"),
+                        compute_per_channel_out_scales(&xns_cal, ags, &s_qkv, q_dim),
+                    );
+                }
                 merge_out_scales(
                     &mut calib.out_scales,
                     format!("layer_{l:02}_o_proj"),
@@ -3636,7 +4060,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
                 &mut h_states,
                 &ds,
                 post_ffn_norm.as_deref(),
-                cfg.rms_norm_eps,
+                cfg.effective_post_norm_eps(),
                 cfg.residual_multiplier,
             );
             add_input_stats(
@@ -3766,11 +4190,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
         }
     }
 
-    let (_, lm_head_w) = if cfg.tie_word_embeddings {
-        src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
-    } else {
-        src.read_tensor_f32("lm_head.weight")?
-    };
+    let (_, lm_head_w) = src.read_tensor_f32(&cfg.lm_head_key(src))?;
 
     let lm_xns: Vec<Vec<f32>> = h_states
         .iter()
@@ -3827,12 +4247,7 @@ pub fn calibrate_llama_smooth_fp32_chunks_rot(
             lm_gmax = lm_gmax.max(y_peak / sm_peak);
             if retain_logits {
                 let mut y_out = y;
-                if cfg.logits_scaling != 1.0 {
-                    let inv = cfg.logits_scaling.recip();
-                    for v in &mut y_out {
-                        *v *= inv;
-                    }
-                }
+                cfg.apply_logit_postproc(&mut y_out);
                 all_logits.push(y_out);
             }
         }
@@ -3932,6 +4347,9 @@ pub fn forward_llama_fp32_with_calib(
         token_ids.iter().copied(),
     )?;
     scale_rows_inplace(&mut h_states, cfg.embedding_multiplier);
+    if cfg.is_muse_glimmer() {
+        rms_norm_rows_no_weight_inplace(&mut h_states, cfg.rms_norm_eps);
+    }
     drop(embed);
 
     // Track per-projection homogeneous peak gain: max_t(max(|y_t|) / max(|x_t|)).
@@ -3952,7 +4370,7 @@ pub fn forward_llama_fp32_with_calib(
     let verbose = cfg.hidden_size >= 1024;
     let final_norm = adjust_zero_centered(
         src.read_tensor_f32(&cfg.final_norm_key(src))?.1,
-        cfg.zero_centered_norm,
+        cfg.final_norm_zero_centered(),
     );
     let num_loops = cfg.num_loops.max(1);
     for loop_idx in 0..num_loops {
@@ -3978,17 +4396,19 @@ pub fn forward_llama_fp32_with_calib(
                 src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
                 cfg.zero_centered_norm,
             );
-            let post_op_norm = src
-                .read_optional_tensor_f32(
-                    &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
-                )?
+            let post_op_norm = cfg
+                .post_op_ln_key(src, l)
+                .map(|k| src.read_tensor_f32(&k))
+                .transpose()?
                 .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
             let post_ln = adjust_zero_centered(
                 src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
                 cfg.zero_centered_norm,
             );
-            let post_ffn_norm = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
+            let post_ffn_norm = cfg
+                .post_ffn_ln_key(src, l)
+                .map(|k| src.read_tensor_f32(&k))
+                .transpose()?
                 .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
             let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
             let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
@@ -4020,7 +4440,7 @@ pub fn forward_llama_fp32_with_calib(
                     &mut h_states,
                     &os,
                     post_op_norm.as_deref(),
-                    cfg.rms_norm_eps,
+                    cfg.effective_post_norm_eps(),
                     cfg.residual_multiplier,
                 );
             } else if is_gdn {
@@ -4110,11 +4530,7 @@ pub fn forward_llama_fp32_with_calib(
                 let k_norm = src
                     .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
                     .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-                let head_gate = src
-                    .read_optional_tensor_f32(
-                        &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-                    )?
-                    .map(|(_, v)| v);
+                let attn_gate = read_attn_gate(src, cfg, l, q_dim)?;
                 let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
                 let sw = cfg.sliding_window_for_layer(l);
 
@@ -4141,9 +4557,13 @@ pub fn forward_llama_fp32_with_calib(
                     };
                     if let Some(ref qn) = q_norm {
                         rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                    } else if cfg.is_muse_glimmer() {
+                        rms_norm_heads_no_weight_inplace(&mut q, cfg.head_dim, cfg.rms_norm_eps);
                     }
                     if let Some(ref kn) = k_norm {
                         rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                    } else if cfg.is_muse_glimmer() {
+                        rms_norm_heads_no_weight_inplace(&mut k, cfg.head_dim, cfg.rms_norm_eps);
                     }
                     rope_inplace_for_layer(&mut q, cfg, l, pos);
                     rope_inplace_for_layer(&mut k, cfg, l, pos);
@@ -4160,10 +4580,15 @@ pub fn forward_llama_fp32_with_calib(
                         cfg.attn_scale(),
                         sw,
                     );
-                    if let Some(ref gate) = gate_opt {
+                    if let Some(AttnGateWeights::Elem { ref w, ref bias }) = attn_gate {
+                        let mut g_vec = matvec_f32(xn, w, q_dim, cfg.hidden_size);
+                        track(&format!("layer_{l:02}_attn_gate_proj"), xn, &g_vec);
+                        add_bias_inplace(&mut g_vec, bias.as_deref());
+                        apply_sigmoid_gate_inplace(&mut attn, &g_vec);
+                    } else if let Some(ref gate) = gate_opt {
                         apply_sigmoid_gate_inplace(&mut attn, gate);
                     }
-                    if let Some(ref hg) = head_gate {
+                    if let Some(AttnGateWeights::Head(ref hg)) = attn_gate {
                         apply_head_gate_inplace(
                             &mut attn,
                             xn,
@@ -4175,7 +4600,7 @@ pub fn forward_llama_fp32_with_calib(
                     let mut o_out = matvec_f32(&attn, &ow, cfg.hidden_size, q_dim);
                     track(&format!("layer_{l:02}_o_proj"), &attn, &o_out);
                     if let Some(ref pn) = post_op_norm {
-                        o_out = rms_norm_f32(&o_out, pn, cfg.rms_norm_eps);
+                        o_out = rms_norm_f32(&o_out, pn, cfg.effective_post_norm_eps());
                     }
                     for i in 0..cfg.hidden_size {
                         h_vec[i] += o_out[i] * cfg.residual_multiplier;
@@ -4194,7 +4619,7 @@ pub fn forward_llama_fp32_with_calib(
                 let mut down = matvec_f32(&sw, &dw, cfg.hidden_size, cfg.intermediate_size);
                 track(&format!("layer_{l:02}_down_proj"), &sw, &down);
                 if let Some(ref pn) = post_ffn_norm {
-                    down = rms_norm_f32(&down, pn, cfg.rms_norm_eps);
+                    down = rms_norm_f32(&down, pn, cfg.effective_post_norm_eps());
                 }
                 for i in 0..cfg.hidden_size {
                     h_vec[i] += down[i] * cfg.residual_multiplier;
@@ -4208,23 +4633,14 @@ pub fn forward_llama_fp32_with_calib(
         }
     }
 
-    let (_, lm_head_w) = if cfg.tie_word_embeddings {
-        src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
-    } else {
-        src.read_tensor_f32("lm_head.weight")?
-    };
+    let (_, lm_head_w) = src.read_tensor_f32(&cfg.lm_head_key(src))?;
 
     let mut all_logits = Vec::with_capacity(h_states.len());
     for h_vec in &h_states {
         let xn = rms_norm_f32(h_vec, &final_norm, cfg.rms_norm_eps);
         let mut logits = matvec_f32(&xn, &lm_head_w, cfg.vocab_size, cfg.hidden_size);
         track("lm_head", &xn, &logits);
-        if cfg.logits_scaling != 1.0 {
-            let inv = cfg.logits_scaling.recip();
-            for v in &mut logits {
-                *v *= inv;
-            }
-        }
+        cfg.apply_logit_postproc(&mut logits);
         all_logits.push(logits);
     }
 
@@ -4272,7 +4688,7 @@ pub(crate) fn proj_input_group(proj_name: &str, role: &str) -> Option<String> {
         return Some("lm_head".to_string());
     }
     let group = match role {
-        "q_proj" | "k_proj" | "v_proj" | "qkv_proj" | "qk_proj" => "qkv",
+        "q_proj" | "k_proj" | "v_proj" | "qkv_proj" | "qk_proj" | "attn_gate_proj" => "qkv",
         "o_proj" => "o",
         "gate_proj" | "up_proj" | "gate_up_proj" => "gu",
         "down_proj" => "down",
@@ -5357,29 +5773,63 @@ pub fn compile_llama_to_mxqpack_calibrated(
                     .map_err(|e| EmitError::Other(e.to_string()))?;
                 host_tensors_emitted += 1;
             }
-            // Optional LFM3 per-head attention output gate [num_attention_heads, hidden_size]
-            if let Some((_, mut hg_w)) = src.read_optional_tensor_f32(
-                &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-            )? {
-                if let Some(sv) = s_qkv
-                    && sv.len() == cfg.hidden_size
-                    && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
-                {
-                    for row in hg_w.chunks_exact_mut(cfg.hidden_size) {
-                        for (w, &s) in row.iter_mut().zip(sv.iter()) {
-                            *w *= s;
+            // Optional attention output gate:
+            // - `[num_attention_heads, hidden_size]` -> LFM3 per-head host gate (`attn_head_gate`)
+            // - `[q_dim, hidden_size]` -> Muse-Glimmer / element-wise NPU projection (`attn_gate_proj`)
+            if let Some(ag_key) = cfg.attn_gate_key(src, l) {
+                let (ag_shape, mut ag_w) = src.read_tensor_f32(&ag_key)?;
+                if ag_shape == [cfg.num_attention_heads, cfg.hidden_size] {
+                    if let Some(sv) = s_qkv
+                        && sv.len() == cfg.hidden_size
+                        && sv.iter().any(|&v| (v - 1.0).abs() > 1e-6)
+                    {
+                        for row in ag_w.chunks_exact_mut(cfg.hidden_size) {
+                            for (w, &s) in row.iter_mut().zip(sv.iter()) {
+                                *w *= s;
+                            }
                         }
                     }
+                    builder
+                        .add_host_tensor(
+                            format!("layer_{l:02}_attn_head_gate"),
+                            HostTensorDtype::Fp32,
+                            vec![cfg.num_attention_heads as u64, cfg.hidden_size as u64],
+                            &f32_slice_to_le_bytes(&ag_w),
+                        )
+                        .map_err(|e| EmitError::Other(e.to_string()))?;
+                    host_tensors_emitted += 1;
+                } else if ag_shape == [q_dim, cfg.hidden_size] {
+                    drop(ag_w);
+                    let _ag_rms = compile_proj(
+                        &mut builder,
+                        &format!("layer_{l:02}_attn_gate_proj"),
+                        "attn_gate_proj",
+                        ProjWeights::Tensor(&ag_key),
+                        q_dim,
+                        cfg.hidden_size,
+                        opts.effective_bits_for(Some(l), "attn_gate_proj"),
+                        in_ln_rms,
+                        s_qkv,
+                        acts_qkv,
+                    )?;
+                    if let Some(bk) = cfg.attn_gate_bias_key(src, l) {
+                        let (_, b) = src.read_tensor_f32(&bk)?;
+                        builder
+                            .add_host_tensor(
+                                format!("layer_{l:02}_attn_gate_bias"),
+                                HostTensorDtype::Fp32,
+                                vec![b.len() as u64],
+                                &f32_slice_to_le_bytes(&b),
+                            )
+                            .map_err(|e| EmitError::Other(e.to_string()))?;
+                        host_tensors_emitted += 1;
+                    }
+                } else {
+                    return Err(EmitError::Other(format!(
+                        "tensor '{ag_key}' unexpected shape {ag_shape:?} (expected [{}, {}] or [{q_dim}, {}])",
+                        cfg.num_attention_heads, cfg.hidden_size, cfg.hidden_size
+                    )));
                 }
-                builder
-                    .add_host_tensor(
-                        format!("layer_{l:02}_attn_head_gate"),
-                        HostTensorDtype::Fp32,
-                        vec![cfg.num_attention_heads as u64, cfg.hidden_size as u64],
-                        &f32_slice_to_le_bytes(&hg_w),
-                    )
-                    .map_err(|e| EmitError::Other(e.to_string()))?;
-                host_tensors_emitted += 1;
             }
 
             if let Some(sv) = s_o
@@ -5411,9 +5861,8 @@ pub fn compile_llama_to_mxqpack_calibrated(
             )?;
         }
 
-        if let Some((_, pn_raw)) = src
-            .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")))?
-        {
+        if let Some(key) = cfg.post_op_ln_key(src, l) {
+            let (_, pn_raw) = src.read_tensor_f32(&key)?;
             let pn = adjust_zero_centered(pn_raw, cfg.zero_centered_norm);
             builder
                 .add_host_tensor(
@@ -5543,9 +5992,8 @@ pub fn compile_llama_to_mxqpack_calibrated(
             s_down,
             acts_down,
         )?;
-        if let Some((_, pn_raw)) =
-            src.read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
-        {
+        if let Some(key) = cfg.post_ffn_ln_key(src, l) {
+            let (_, pn_raw) = src.read_tensor_f32(&key)?;
             let pn = adjust_zero_centered(pn_raw, cfg.zero_centered_norm);
             builder
                 .add_host_tensor(
@@ -5730,7 +6178,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         .map(Vec::as_slice);
     let raw_final_norm = adjust_zero_centered(
         src.read_tensor_f32(&cfg.final_norm_key(src))?.1,
-        cfg.zero_centered_norm,
+        cfg.final_norm_zero_centered(),
     );
     if cfg.num_loops > 1 && !cfg.skip_loop_final_norm {
         builder
@@ -5760,11 +6208,7 @@ pub fn compile_llama_to_mxqpack_calibrated(
         .map_err(|e| EmitError::Other(e.to_string()))?;
     host_tensors_emitted += 1;
 
-    let lm_tensor = if cfg.tie_word_embeddings {
-        cfg.tkey("embed_tokens.weight")
-    } else {
-        "lm_head.weight".to_string()
-    };
+    let lm_tensor = cfg.lm_head_key(src);
     let lm_eff_bits = opts.effective_bits_for(None, "lm_head");
     let _lm_rms = compile_proj(
         &mut builder,
@@ -5824,7 +6268,9 @@ pub fn compile_llama_to_mxqpack_calibrated(
             .map_err(|e| EmitError::Other(e.to_string()))?;
     }
 
-    let family = if cfg.is_qwen3_5() {
+    let family = if cfg.is_muse_glimmer() {
+        ArchFamily::MuseGlimmer
+    } else if cfg.is_qwen3_5() {
         ArchFamily::Qwen3_5
     } else if cfg.is_qwen3() {
         ArchFamily::Qwen3
@@ -6080,14 +6526,25 @@ pub fn eval_llm_mxqpack_chunks(
     let eps = arch.rms_norm_eps.unwrap_or(1e-5) as f32;
     let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
-    let pack_cfg: LlamaConfig = reader
+    let mut pack_cfg: LlamaConfig = reader
         .read_entry("config.json")
         .ok()
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
         .and_then(|txt| LlamaConfig::from_hf_config_str(&txt, &cfg.model_name).ok())
         .unwrap_or_else(|| cfg.clone());
+    if reader.manifest.entries.iter().any(|e| {
+        e.name == "layer_00_attn_gate_proj.mxq" || e.name == "layer_00_attn_gate_proj_s0.mxq"
+    }) {
+        pack_cfg.attn_output_gate = false;
+    }
     scale_rows_inplace(&mut h_fp32, cfg.embedding_multiplier);
+    if cfg.is_muse_glimmer() {
+        rms_norm_rows_no_weight_inplace(&mut h_fp32, cfg.rms_norm_eps);
+    }
     scale_rows_inplace(&mut h_sim, pack_cfg.embedding_multiplier);
+    if pack_cfg.is_muse_glimmer() {
+        rms_norm_rows_no_weight_inplace(&mut h_sim, eps);
+    }
     let q_proj_dim = cfg.q_proj_out_dim();
     let pack_q_proj_dim = pack_cfg.q_proj_out_dim();
     let verbose = h >= 1024;
@@ -6097,7 +6554,7 @@ pub fn eval_llm_mxqpack_chunks(
 
     let fp32_final_norm = adjust_zero_centered(
         src.read_tensor_f32(&cfg.final_norm_key(src))?.1,
-        cfg.zero_centered_norm,
+        cfg.final_norm_zero_centered(),
     );
     let fp32_num_loops = cfg.num_loops.max(1);
 
@@ -6124,17 +6581,19 @@ pub fn eval_llm_mxqpack_chunks(
                 src.read_tensor_f32(&cfg.in_ln_key(src, l))?.1,
                 cfg.zero_centered_norm,
             );
-            let post_op_norm = src
-                .read_optional_tensor_f32(
-                    &cfg.tkey(&format!("layers.{l}.post_operator_norm.weight")),
-                )?
+            let post_op_norm = cfg
+                .post_op_ln_key(src, l)
+                .map(|k| src.read_tensor_f32(&k))
+                .transpose()?
                 .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
             let post_ln = adjust_zero_centered(
                 src.read_tensor_f32(&cfg.post_ln_key(src, l))?.1,
                 cfg.zero_centered_norm,
             );
-            let post_ffn_norm = src
-                .read_optional_tensor_f32(&cfg.tkey(&format!("layers.{l}.post_ffn_norm.weight")))?
+            let post_ffn_norm = cfg
+                .post_ffn_ln_key(src, l)
+                .map(|k| src.read_tensor_f32(&k))
+                .transpose()?
                 .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
             let (_, gw) = src.read_tensor_f32(&cfg.mlp_gate_key(src, l))?;
             let (_, uw) = src.read_tensor_f32(&cfg.mlp_up_key(src, l))?;
@@ -6170,7 +6629,7 @@ pub fn eval_llm_mxqpack_chunks(
                     &mut h_fp32,
                     &os,
                     post_op_norm.as_deref(),
-                    cfg.rms_norm_eps,
+                    cfg.effective_post_norm_eps(),
                     cfg.residual_multiplier,
                 );
             } else if is_gdn {
@@ -6258,17 +6717,25 @@ pub fn eval_llm_mxqpack_chunks(
                 let k_norm = src
                     .read_optional_tensor_f32(&cfg.k_norm_key(src, l))?
                     .map(|(_, v)| adjust_zero_centered(v, cfg.zero_centered_norm));
-                let head_gate = src
-                    .read_optional_tensor_f32(
-                        &cfg.tkey(&format!("layers.{l}.self_attn.gate_proj.weight")),
-                    )?
-                    .map(|(_, v)| v);
+                let attn_gate = read_attn_gate(src, cfg, l, q_dim)?;
                 let (_, ow) = src.read_tensor_f32(&cfg.o_proj_key(src, l))?;
                 let sw = cfg.sliding_window_for_layer(l);
 
                 let qs = matmul_batch_f32(&xns, &qw, q_proj_dim, cfg.hidden_size);
                 let ks = matmul_batch_f32(&xns, &kw, kv_dim, cfg.hidden_size);
                 let vs = matmul_batch_f32(&xns, &vw, kv_dim, cfg.hidden_size);
+                let ags_opt: Option<Vec<Vec<f32>>> = match attn_gate {
+                    Some(AttnGateWeights::Elem { ref w, ref bias }) => {
+                        let mut ags = matmul_batch_f32(&xns, w, q_dim, cfg.hidden_size);
+                        if let Some(b) = bias {
+                            for row in &mut ags {
+                                add_bias_inplace(row, Some(b));
+                            }
+                        }
+                        Some(ags)
+                    }
+                    _ => None,
+                };
 
                 let mut attns = Vec::with_capacity(total_tok);
                 let mut cursor = 0usize;
@@ -6292,9 +6759,21 @@ pub fn eval_llm_mxqpack_chunks(
                         };
                         if let Some(ref qn) = q_norm {
                             rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+                        } else if cfg.is_muse_glimmer() {
+                            rms_norm_heads_no_weight_inplace(
+                                &mut q,
+                                cfg.head_dim,
+                                cfg.rms_norm_eps,
+                            );
                         }
                         if let Some(ref kn) = k_norm {
                             rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+                        } else if cfg.is_muse_glimmer() {
+                            rms_norm_heads_no_weight_inplace(
+                                &mut k,
+                                cfg.head_dim,
+                                cfg.rms_norm_eps,
+                            );
                         }
                         rope_inplace_for_layer(&mut q, cfg, l, pos);
                         rope_inplace_for_layer(&mut k, cfg, l, pos);
@@ -6310,10 +6789,12 @@ pub fn eval_llm_mxqpack_chunks(
                             cfg.attn_scale(),
                             sw,
                         );
-                        if let Some(ref gate) = gate_opt {
+                        if let Some(ref ags) = ags_opt {
+                            apply_sigmoid_gate_inplace(&mut attn, &ags[idx]);
+                        } else if let Some(ref gate) = gate_opt {
                             apply_sigmoid_gate_inplace(&mut attn, gate);
                         }
-                        if let Some(ref hg) = head_gate {
+                        if let Some(AttnGateWeights::Head(ref hg)) = attn_gate {
                             apply_head_gate_inplace(
                                 &mut attn,
                                 &xns[idx],
@@ -6331,7 +6812,7 @@ pub fn eval_llm_mxqpack_chunks(
                     &mut h_fp32,
                     &os,
                     post_op_norm.as_deref(),
-                    cfg.rms_norm_eps,
+                    cfg.effective_post_norm_eps(),
                     cfg.residual_multiplier,
                 );
             }
@@ -6351,7 +6832,7 @@ pub fn eval_llm_mxqpack_chunks(
                 &mut h_fp32,
                 &ds,
                 post_ffn_norm.as_deref(),
-                cfg.rms_norm_eps,
+                cfg.effective_post_norm_eps(),
                 cfg.residual_multiplier,
             );
         }
@@ -6462,7 +6943,7 @@ pub fn eval_llm_mxqpack_chunks(
                     &mut h_sim,
                     &os,
                     post_op_norm.as_deref(),
-                    eps,
+                    pack_cfg.effective_post_norm_eps(),
                     pack_cfg.residual_multiplier,
                 );
             } else if is_gdn {
@@ -6543,6 +7024,19 @@ pub fn eval_llm_mxqpack_chunks(
                 let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
                 let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
                 let head_gate = load_host_opt(&format!("layer_{l:02}_attn_head_gate"))?;
+                let attn_gate_bias = load_host_opt(&format!("layer_{l:02}_attn_gate_bias"))?;
+                let attn_gates_opt: Option<Vec<Vec<f32>>> =
+                    if let Ok(ag_s) = load_proj_shards(&format!("layer_{l:02}_attn_gate_proj")) {
+                        let mut ags = run_shards_batch(&ag_s, &xns)?;
+                        if let Some(ref b) = attn_gate_bias {
+                            for row in &mut ags {
+                                add_bias_inplace(row, Some(b));
+                            }
+                        }
+                        Some(ags)
+                    } else {
+                        None
+                    };
                 let sw = pack_cfg.sliding_window_for_layer(l);
                 let (qs, ks, vs) = if let Ok(qkv_s) =
                     load_proj_shards(&format!("layer_{l:02}_qkv_proj"))
@@ -6591,9 +7085,13 @@ pub fn eval_llm_mxqpack_chunks(
                         };
                         if let Some(ref qn) = q_norm {
                             rms_norm_heads_inplace(&mut q, qn, eps);
+                        } else if pack_cfg.is_muse_glimmer() {
+                            rms_norm_heads_no_weight_inplace(&mut q, head_dim, eps);
                         }
                         if let Some(ref kn) = k_norm {
                             rms_norm_heads_inplace(&mut k, kn, eps);
+                        } else if pack_cfg.is_muse_glimmer() {
+                            rms_norm_heads_no_weight_inplace(&mut k, head_dim, eps);
                         }
                         rope_inplace_for_layer(&mut q, &pack_cfg, l, pos);
                         rope_inplace_for_layer(&mut k, &pack_cfg, l, pos);
@@ -6609,7 +7107,9 @@ pub fn eval_llm_mxqpack_chunks(
                             pack_cfg.attn_scale(),
                             sw,
                         );
-                        if let Some(ref gate) = gate_opt {
+                        if let Some(ref ags) = attn_gates_opt {
+                            apply_sigmoid_gate_inplace(&mut attn, &ags[idx]);
+                        } else if let Some(ref gate) = gate_opt {
                             apply_sigmoid_gate_inplace(&mut attn, gate);
                         }
                         if let Some(ref hg) = head_gate {
@@ -6639,7 +7139,7 @@ pub fn eval_llm_mxqpack_chunks(
                     &mut h_sim,
                     &os,
                     post_op_norm.as_deref(),
-                    eps,
+                    pack_cfg.effective_post_norm_eps(),
                     pack_cfg.residual_multiplier,
                 );
             }
@@ -6695,7 +7195,7 @@ pub fn eval_llm_mxqpack_chunks(
                 &mut h_sim,
                 &ds,
                 post_ffn_norm.as_deref(),
-                eps,
+                pack_cfg.effective_post_norm_eps(),
                 pack_cfg.residual_multiplier,
             );
         }
@@ -6708,11 +7208,7 @@ pub fn eval_llm_mxqpack_chunks(
     }
 
     // Final norm + streamed <=64-token lm_head scoring (FP32 vs packed ARIES hardware-sim)
-    let (_, fp32_lm_w) = if cfg.tie_word_embeddings {
-        src.read_tensor_f32(&cfg.tkey("embed_tokens.weight"))?
-    } else {
-        src.read_tensor_f32("lm_head.weight")?
-    };
+    let (_, fp32_lm_w) = src.read_tensor_f32(&cfg.lm_head_key(src))?;
     let sim_lm_s = load_proj_shards("lm_head")?;
 
     let mut kl_sum = 0.0f64;
@@ -6745,9 +7241,13 @@ pub fn eval_llm_mxqpack_chunks(
             }
             let mut fp32_logits =
                 matmul_batch_f32(&fp32_xns, &fp32_lm_w, cfg.vocab_size, cfg.hidden_size);
-            scale_rows_inplace(&mut fp32_logits, cfg.logits_scaling.recip());
+            for row in &mut fp32_logits {
+                cfg.apply_logit_postproc(row);
+            }
             let mut sim_logits = run_shards_batch(&sim_lm_s, &sim_xns)?;
-            scale_rows_inplace(&mut sim_logits, pack_cfg.logits_scaling.recip());
+            for row in &mut sim_logits {
+                pack_cfg.apply_logit_postproc(row);
+            }
             for (local_i, (ref_l, sim_l)) in fp32_logits.iter().zip(sim_logits.iter()).enumerate() {
                 let p_idx = pos + local_i;
                 let cos = cosine_f32(ref_l, sim_l);
@@ -6910,13 +7410,21 @@ pub fn verify_llama_mxqpack(
         Ok(combined)
     };
 
-    let pack_cfg: LlamaConfig = reader
+    let mut pack_cfg: LlamaConfig = reader
         .read_entry("config.json")
         .ok()
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
         .and_then(|txt| LlamaConfig::from_hf_config_str(&txt, &src.config().model_name).ok())
         .unwrap_or_else(|| src.config().clone());
+    if reader.manifest.entries.iter().any(|e| {
+        e.name == "layer_00_attn_gate_proj.mxq" || e.name == "layer_00_attn_gate_proj_s0.mxq"
+    }) {
+        pack_cfg.attn_output_gate = false;
+    }
     scale_rows_inplace(&mut h_states, pack_cfg.embedding_multiplier);
+    if pack_cfg.is_muse_glimmer() {
+        rms_norm_rows_no_weight_inplace(&mut h_states, eps);
+    }
     let q_proj_dim = pack_cfg.q_proj_out_dim();
     let kv_dim = n_kv_heads * head_dim;
     let final_norm = load_host("final_norm")?;
@@ -6958,7 +7466,7 @@ pub fn verify_llama_mxqpack(
                     }
                     let mut o_out = run_proj_dynamic(&out_mxq, &attn)?;
                     if let Some(ref pn) = post_op_norm {
-                        o_out = rms_norm_f32(&o_out, pn, eps);
+                        o_out = rms_norm_f32(&o_out, pn, pack_cfg.effective_post_norm_eps());
                     }
                     for i in 0..h {
                         h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
@@ -7043,6 +7551,8 @@ pub fn verify_llama_mxqpack(
                 let q_norm = load_host_opt(&format!("layer_{l:02}_q_norm"))?;
                 let k_norm = load_host_opt(&format!("layer_{l:02}_k_norm"))?;
                 let head_gate = load_host_opt(&format!("layer_{l:02}_attn_head_gate"))?;
+                let attn_gate_mxq = load_proj_shards(&format!("layer_{l:02}_attn_gate_proj")).ok();
+                let attn_gate_bias = load_host_opt(&format!("layer_{l:02}_attn_gate_bias"))?;
                 let sw = pack_cfg.sliding_window_for_layer(l);
                 let qkv_mxq = load_proj_shards(&format!("layer_{l:02}_qkv_proj")).ok();
                 let (q_mxq, k_mxq, v_mxq) = if qkv_mxq.is_some() {
@@ -7090,9 +7600,13 @@ pub fn verify_llama_mxqpack(
                     };
                     if let Some(ref qn) = q_norm {
                         rms_norm_heads_inplace(&mut q, qn, eps);
+                    } else if pack_cfg.is_muse_glimmer() {
+                        rms_norm_heads_no_weight_inplace(&mut q, head_dim, eps);
                     }
                     if let Some(ref kn) = k_norm {
                         rms_norm_heads_inplace(&mut k, kn, eps);
+                    } else if pack_cfg.is_muse_glimmer() {
+                        rms_norm_heads_no_weight_inplace(&mut k, head_dim, eps);
                     }
                     rope_inplace_for_layer(&mut q, &pack_cfg, l, pos);
                     rope_inplace_for_layer(&mut k, &pack_cfg, l, pos);
@@ -7109,7 +7623,11 @@ pub fn verify_llama_mxqpack(
                         pack_cfg.attn_scale(),
                         sw,
                     );
-                    if let Some(ref gate) = gate_opt {
+                    if let Some(ref ag_s) = attn_gate_mxq {
+                        let mut g_vec = run_proj_dynamic(ag_s, &xn)?;
+                        add_bias_inplace(&mut g_vec, attn_gate_bias.as_deref());
+                        apply_sigmoid_gate_inplace(&mut attn, &g_vec);
+                    } else if let Some(ref gate) = gate_opt {
                         apply_sigmoid_gate_inplace(&mut attn, gate);
                     }
                     if let Some(ref hg) = head_gate {
@@ -7125,7 +7643,7 @@ pub fn verify_llama_mxqpack(
                     }
                     let mut o_out = run_proj_dynamic(&o_mxq, &attn)?;
                     if let Some(ref pn) = post_op_norm {
-                        o_out = rms_norm_f32(&o_out, pn, eps);
+                        o_out = rms_norm_f32(&o_out, pn, pack_cfg.effective_post_norm_eps());
                     }
                     for i in 0..h {
                         h_vec[i] += o_out[i] * pack_cfg.residual_multiplier;
@@ -7169,7 +7687,7 @@ pub fn verify_llama_mxqpack(
                 }
                 let mut down = run_proj_dynamic(&d_mxq, &sw)?;
                 if let Some(ref pn) = post_ffn_norm {
-                    down = rms_norm_f32(&down, pn, eps);
+                    down = rms_norm_f32(&down, pn, pack_cfg.effective_post_norm_eps());
                 }
                 for i in 0..h {
                     h_vec[i] += down[i] * pack_cfg.residual_multiplier;
@@ -7197,12 +7715,7 @@ pub fn verify_llama_mxqpack(
             fwht_blocks_inplace(&mut xn, hadamard_blk);
         }
         let mut sim_logits = run_proj_dynamic(&lm_mxq, &xn)?;
-        if pack_cfg.logits_scaling != 1.0 {
-            let inv = pack_cfg.logits_scaling.recip();
-            for v in &mut sim_logits {
-                *v *= inv;
-            }
-        }
+        pack_cfg.apply_logit_postproc(&mut sim_logits);
         let ref_l = &ref_logits[tok_i];
         cosines.push(cosine_f32(ref_l, &sim_logits));
         kls.push(kl_divergence_logits(ref_l, &sim_logits));
@@ -7252,6 +7765,9 @@ pub fn export_layer0_silicon_probes(
         token_ids.iter().copied(),
     )?;
     scale_rows_inplace(&mut h_states, cfg.embedding_multiplier);
+    if cfg.is_muse_glimmer() {
+        rms_norm_rows_no_weight_inplace(&mut h_states, cfg.rms_norm_eps);
+    }
     drop(embed);
 
     let in_ln = adjust_zero_centered(
@@ -7306,9 +7822,13 @@ pub fn export_layer0_silicon_probes(
         let mut k = k_raw.clone();
         if let Some(ref qn) = q_norm0 {
             rms_norm_heads_inplace(&mut q, qn, cfg.rms_norm_eps);
+        } else if cfg.is_muse_glimmer() {
+            rms_norm_heads_no_weight_inplace(&mut q, cfg.head_dim, cfg.rms_norm_eps);
         }
         if let Some(ref kn) = k_norm0 {
             rms_norm_heads_inplace(&mut k, kn, cfg.rms_norm_eps);
+        } else if cfg.is_muse_glimmer() {
+            rms_norm_heads_no_weight_inplace(&mut k, cfg.head_dim, cfg.rms_norm_eps);
         }
         rope_inplace(&mut q, cfg.head_dim, pos, cfg.rope_theta, scaling);
         rope_inplace(&mut k, cfg.head_dim, pos, cfg.rope_theta, scaling);
@@ -9793,6 +10313,122 @@ mod tests {
         assert!(
             eval.mean_kl_div < 0.01,
             "LFM3 eval KL too high: {:.6}",
+            eval.mean_kl_div
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_swa_nope_sandwich_compile_and_verify() {
+        let cfg_json = r#"{
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 512,
+                "max_position_embeddings": 1048576,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0,
+                "sliding_window": 4,
+                "tie_word_embeddings": false,
+                "bos_token_id": 1,
+                "eos_token_id": 2,
+                "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0],
+                "layer_types": [
+                    "sliding_attention",
+                    "sliding_attention",
+                    "sliding_attention",
+                    "full_attention"
+                ],
+                "rope_parameters": {
+                    "rope_theta": 500000.0,
+                    "rope_type": "default"
+                }
+            }
+        }"#;
+        let cfg = LlamaConfig::from_hf_config_str(cfg_json, "muse-glimmer-synth").unwrap();
+        assert!(cfg.is_muse_glimmer());
+        assert!(cfg.zero_centered_norm);
+        assert_eq!(cfg.tensor_prefix, "model.language_model");
+        assert!(cfg.is_sliding_attn_layer(0));
+        assert!(!cfg.is_nope_layer(0));
+        assert!(!cfg.is_sliding_attn_layer(3));
+        assert!(cfg.is_nope_layer(3));
+        assert_eq!(cfg.layer_rope_params(0), (500_000.0, 1.0, 64));
+        assert_eq!(cfg.layer_rope_params(3), (0.0, 0.0, 0));
+        assert_eq!(cfg.effective_post_norm_eps(), 1e-8);
+        assert!((cfg.output_multiplier - 0.196_116_14).abs() < 1e-6);
+        assert_eq!(cfg.final_logit_softcapping, Some(20.0));
+        assert!((cfg.attn_scale() - (3.87 / 8.0)).abs() < 1e-6);
+
+        let tokens = [1usize, 7, 23, 45, 99, 131];
+        let model = SyntheticLlamaModel::generate(cfg.clone(), 0x4615);
+        // Verify NoPE leaves layer-3 Q/K untouched while RoPE rotates layer-0.
+        let mut v_nope = vec![1.0f32; 64];
+        rope_inplace_for_layer(&mut v_nope, &cfg, 3, 5);
+        assert_eq!(v_nope, vec![1.0f32; 64]);
+        let mut v_rope = vec![1.0f32; 64];
+        rope_inplace_for_layer(&mut v_rope, &cfg, 0, 5);
+        assert_ne!(v_rope, vec![1.0f32; 64]);
+
+        let (ref_logits, calib) =
+            calibrate_llama_smooth_fp32(&model, &tokens, None, 0.0, 8).unwrap();
+        // Every logit must be bounded by final_logit_softcapping = 20.0.
+        for row in &ref_logits {
+            assert!(row.iter().all(|&x| x.abs() < 20.0));
+        }
+        let opts = CompileLlmOptions {
+            bits: 8,
+            lm_head_bits: 8,
+            core_mode: CoreMode::Global8,
+            oc_shards: 1,
+            fuse_qkv_mlp: true,
+            mxq_version: 8,
+            knobs: AriesGemmIsaKnobs::default().with_act_bits(16, 16),
+            prefill_batch: 32,
+            ..Default::default()
+        };
+        let (pack, summary) =
+            compile_llama_to_mxqpack_calibrated(&model, &opts, Some(&calib)).unwrap();
+        assert_eq!(summary.layers_compiled, 4);
+        let reader = MxqPackReader::parse(&pack).unwrap();
+        assert_eq!(
+            reader.manifest.xylo_ext.xylo_arch.as_ref().unwrap().family,
+            ArchFamily::MuseGlimmer
+        );
+        for req in [
+            "layer_00_input_layernorm",
+            "layer_00_attn_gate_proj.mxq",
+            "layer_00_post_operator_norm",
+            "layer_00_post_attention_layernorm",
+            "layer_00_post_ffn_norm",
+            "layer_03_attn_gate_proj.mxq",
+            "layer_03_post_operator_norm",
+            "layer_03_post_ffn_norm",
+        ] {
+            assert!(
+                reader.manifest.entries.iter().any(|e| e.name == req),
+                "missing expected Muse-Glimmer pack entry '{req}'"
+            );
+        }
+        let rep = verify_llama_mxqpack(&model, &pack, &tokens).unwrap();
+        assert!(
+            rep.mean_logit_cosine > 0.98,
+            "Muse-Glimmer verify cosine too low: {:.6}",
+            rep.mean_logit_cosine
+        );
+        let eval = eval_llm_mxqpack_chunks(&model, &pack, &[&tokens]).unwrap();
+        assert!(
+            eval.mean_kl_div < 0.05,
+            "Muse-Glimmer eval KL too high: {:.6}",
             eval.mean_kl_div
         );
     }

@@ -16,21 +16,29 @@ use mxcc_container::{BlobKind, MxqFile, TailSection};
 use mxcc_emit::{
     BitsSearchOptions, BitsSearchReport, CompileGemma4MmOptions, CompileLlmOptions,
     CompileOnnxPackOptions, ExternalSensitivity, Gemma4AudioConfig, Gemma4SafetensorsDir,
-    Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, ImatrixOptions, LlamaCalibData,
-    LlamaConfig, LlamaWeightSource, O16Headroom, Raon1NanoSafetensorsDir, Raon1NanoWeightSource,
-    SafetensorsDir, SyntheticLlamaModel, bits_map_meta, calib_to_imatrix,
-    calibrate_gemma4_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot,
-    calibrate_raon_fp32_chunks_rot, check_accuracy_multi, compile_file_multi,
-    compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
-    compile_llama_to_mxqpack_calibrated, compile_onnx_file_to_mxqpack,
-    compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks, eval_llm_mxqpack_chunks,
-    eval_onnx_pack_bytes, eval_raon_mxqpack_chunks, export_gemma4_layer0_probes,
-    export_layer0_silicon_probes, forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks,
-    forward_gemma4_unified_audio_fp32, forward_gemma4_unified_vision_fp32,
-    forward_gemma4_vision_fp32, is_gemma4_config_json, is_raon1_nano_config_json,
-    load_calibration_samples_multi, load_sim_plan, parse_a16_proj_spec, parse_bits_map,
-    parse_layer_spec, parse_proj_spec, runtime_order, search_llama_bits, simulate_outputs_multi,
-    verify_llama_mxqpack,
+    Gemma4UnifiedMmConfig, Gemma4VisionConfig, Gemma4WeightSource, ImatrixOptions,
+    Inkling2LoopSafetensorsDir, Inkling2LoopWeightSource, LlamaCalibData, LlamaConfig,
+    LlamaWeightSource, MiniCpm5MoESafetensorsDir, MiniCpm5MoEWeightSource, NemotronHSafetensorsDir,
+    NemotronHWeightSource, O16Headroom, Qwen4MoESafetensorsDir, Qwen4MoEWeightSource,
+    Raon1NanoSafetensorsDir, Raon1NanoWeightSource, SafetensorsDir, SyntheticLlamaModel,
+    bits_map_meta, calib_to_imatrix, calibrate_gemma4_fp32_chunks_rot,
+    calibrate_inkling2_loop_fp32_chunks_rot, calibrate_llama_smooth_fp32_chunks_rot,
+    calibrate_minicpm5_moe_fp32_chunks_rot, calibrate_nemotron_h_fp32_chunks_rot,
+    calibrate_qwen4_moe_fp32_chunks_rot, calibrate_raon_fp32_chunks_rot, check_accuracy_multi,
+    compile_file_multi, compile_gemma4_mm_dir, compile_gemma4_to_mxqpack_calibrated,
+    compile_inkling2_loop_to_mxqpack_calibrated, compile_llama_to_mxqpack_calibrated,
+    compile_minicpm5_moe_to_mxqpack_calibrated, compile_nemotron_h_to_mxqpack_calibrated,
+    compile_onnx_file_to_mxqpack, compile_qwen4_moe_to_mxqpack_calibrated,
+    compile_raon_to_mxqpack_calibrated, eval_gemma4_mxqpack_chunks,
+    eval_inkling2_loop_mxqpack_chunks, eval_llm_mxqpack_chunks, eval_minicpm5_moe_mxqpack_chunks,
+    eval_nemotron_h_mxqpack_chunks, eval_onnx_pack_bytes, eval_qwen4_moe_mxqpack_chunks,
+    eval_raon_mxqpack_chunks, export_gemma4_layer0_probes, export_layer0_silicon_probes,
+    forward_gemma4_audio_fp32, forward_gemma4_fp32_with_hooks, forward_gemma4_unified_audio_fp32,
+    forward_gemma4_unified_vision_fp32, forward_gemma4_vision_fp32, is_gemma4_config_json,
+    is_inkling2_loop_config_json, is_minicpm5_moe_config_json, is_nemotron_h_config_json,
+    is_qwen4_moe_config_json, is_raon1_nano_config_json, load_calibration_samples_multi,
+    load_sim_plan, parse_a16_proj_spec, parse_bits_map, parse_layer_spec, parse_proj_spec,
+    runtime_order, search_llama_bits, simulate_outputs_multi, verify_llama_mxqpack,
 };
 
 /// Parse `--o16-out-headroom` (1, 2 or 4).
@@ -608,6 +616,9 @@ enum Command {
         /// is unchanged.
         #[arg(long)]
         npu_offload: bool,
+        /// Optional external Host PLE INT2-b32 sidecar output path for `qwen4_moe` models.
+        #[arg(long)]
+        ple_out: Option<PathBuf>,
     },
 
     /// Evaluate host-simulated WikiText/held-out KL and PPL of a .mxqpack LLM vs FP32 safetensors
@@ -631,6 +642,9 @@ enum Command {
         /// Maximum number of chunks to evaluate (default 4 -> 2048 tokens).
         #[arg(long, default_value_t = 4)]
         max_chunks: usize,
+        /// Optional external Host PLE INT2-b32 sidecar file for `qwen4_moe` packs.
+        #[arg(long)]
+        ple_file: Option<PathBuf>,
         /// Optional JSON summary output path.
         #[arg(long)]
         json_out: Option<PathBuf>,
@@ -2591,6 +2605,7 @@ fn main() -> Result<()> {
             export_layer0_probes,
             verify,
             npu_offload,
+            ple_out,
         } => {
             if npu_offload && let Some(refusal) = mxcc_target::offload::npu_offload_refusal() {
                 bail!("{refusal}");
@@ -3111,6 +3126,248 @@ fn main() -> Result<()> {
                         None
                     };
                     (bytes, sum, vrep, None)
+                } else if is_minicpm5_moe_config_json(&dir.join("config.json")) {
+                    opts.calib_prior_lambda = None;
+                    let src = MiniCpm5MoESafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.bits_map_meta = Some(bits_map_meta(
+                            json,
+                            n_layers_eff,
+                            hex_encode(&sha256_bytes(json.as_bytes())),
+                        )?);
+                        opts.validate_bits_map(n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_minicpm5_moe_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) = compile_minicpm5_moe_to_mxqpack_calibrated(
+                        &src,
+                        &opts,
+                        calib_data.as_ref(),
+                    )?;
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[0, 7, 19, 43]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        let er = eval_minicpm5_moe_mxqpack_chunks(&src, &bytes, &[check_slice])?;
+                        Some(mxcc_emit::LlmVerifyReport {
+                            tokens_checked: er.tokens_checked,
+                            mean_logit_cosine: er.mean_logit_cosine,
+                            min_logit_cosine: er.min_logit_cosine,
+                            mean_kl_div: er.mean_kl_div,
+                            top1_matches: er.top1_matches,
+                            rmse: er.rmse,
+                        })
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, None)
+                } else if is_nemotron_h_config_json(&dir.join("config.json")) {
+                    opts.calib_prior_lambda = None;
+                    let src = NemotronHSafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.bits_map_meta = Some(bits_map_meta(
+                            json,
+                            n_layers_eff,
+                            hex_encode(&sha256_bytes(json.as_bytes())),
+                        )?);
+                        opts.validate_bits_map(n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_nemotron_h_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) = compile_nemotron_h_to_mxqpack_calibrated(
+                        &src,
+                        &opts,
+                        calib_data.as_ref(),
+                    )?;
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 7, 19, 43]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        let er = eval_nemotron_h_mxqpack_chunks(&src, &bytes, &[check_slice])?;
+                        Some(mxcc_emit::LlmVerifyReport {
+                            tokens_checked: er.tokens_checked,
+                            mean_logit_cosine: er.mean_logit_cosine,
+                            min_logit_cosine: er.min_logit_cosine,
+                            mean_kl_div: er.mean_kl_div,
+                            top1_matches: er.top1_matches,
+                            rmse: er.rmse,
+                        })
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, None)
+                } else if is_qwen4_moe_config_json(&dir.join("config.json")) {
+                    opts.calib_prior_lambda = None;
+                    let src = Qwen4MoESafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.bits_map_meta = Some(bits_map_meta(
+                            json,
+                            n_layers_eff,
+                            hex_encode(&sha256_bytes(json.as_bytes())),
+                        )?);
+                        opts.validate_bits_map(n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_qwen4_moe_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) = compile_qwen4_moe_to_mxqpack_calibrated(
+                        &src,
+                        &opts,
+                        calib_data.as_ref(),
+                        ple_out.as_deref(),
+                    )?;
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 7, 19, 43]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        let er = eval_qwen4_moe_mxqpack_chunks(
+                            &src,
+                            &bytes,
+                            &[check_slice],
+                            ple_out.as_deref(),
+                        )?;
+                        Some(mxcc_emit::LlmVerifyReport {
+                            tokens_checked: er.tokens_checked,
+                            mean_logit_cosine: er.mean_logit_cosine,
+                            min_logit_cosine: er.min_logit_cosine,
+                            mean_kl_div: er.mean_kl_div,
+                            top1_matches: er.top1_matches,
+                            rmse: er.rmse,
+                        })
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, None)
+                } else if is_inkling2_loop_config_json(&dir.join("config.json")) {
+                    opts.calib_prior_lambda = None;
+                    let src = Inkling2LoopSafetensorsDir::open(&dir)?;
+                    let pack_uses_a16 = src.config().emits_any_a16(&opts);
+                    if pack_uses_a16 && parsed_calib_tokens.is_none() && !allow_uncalibrated_a16 {
+                        bail!(
+                            "A16/O16 LLM compilation requires calibration tokens (`--calib-tokens-file <path>` or `--calib-tokens <ids>`); pass `--allow-uncalibrated-a16` to explicitly allow synthetic weight-RMS fallback scales"
+                        );
+                    }
+                    let n_layers_eff = max_layers
+                        .unwrap_or(src.config().num_hidden_layers)
+                        .min(src.config().num_hidden_layers);
+                    if let Some(ref spec) = mixed_w8_layers {
+                        opts.mixed_w8_layers = parse_layer_spec(spec, n_layers_eff)?;
+                    }
+                    if let Some(ref json) = bits_map_json {
+                        opts.bits_map = parse_bits_map(json, n_layers_eff)?;
+                        opts.bits_map_meta = Some(bits_map_meta(
+                            json,
+                            n_layers_eff,
+                            hex_encode(&sha256_bytes(json.as_bytes())),
+                        )?);
+                        opts.validate_bits_map(n_layers_eff)?;
+                    }
+                    let calib_toks_ref = parsed_calib_tokens.clone();
+                    let calib_data = if let Some(ref toks) = calib_toks_ref {
+                        let chunk_slices: Vec<&[usize]> = toks.chunks(calib_chunk_len).collect();
+                        let (_, cd) = calibrate_inkling2_loop_fp32_chunks_rot(
+                            &src,
+                            &chunk_slices,
+                            max_layers,
+                            collect_gptq_inputs,
+                            opts.hadamard_max_block,
+                        )?;
+                        Some(cd)
+                    } else {
+                        None
+                    };
+                    let (bytes, sum) = compile_inkling2_loop_to_mxqpack_calibrated(
+                        &src,
+                        &opts,
+                        calib_data.as_ref(),
+                    )?;
+                    let vrep = if verify {
+                        let vtoks = calib_toks_ref.as_deref().unwrap_or(&[1, 7, 19, 43]);
+                        let check_slice = &vtoks[..vtoks.len().min(4)];
+                        let er = eval_inkling2_loop_mxqpack_chunks(&src, &bytes, &[check_slice])?;
+                        Some(mxcc_emit::LlmVerifyReport {
+                            tokens_checked: er.tokens_checked,
+                            mean_logit_cosine: er.mean_logit_cosine,
+                            min_logit_cosine: er.min_logit_cosine,
+                            mean_kl_div: er.mean_kl_div,
+                            top1_matches: er.top1_matches,
+                            rmse: er.rmse,
+                        })
+                    } else {
+                        None
+                    };
+                    (bytes, sum, vrep, None)
                 } else {
                     let src = SafetensorsDir::open(&dir)?;
                     let pack_uses_a16 = src.config().emits_any_a16(&opts);
@@ -3278,6 +3535,7 @@ fn main() -> Result<()> {
             tokens_file,
             seq_len,
             max_chunks,
+            ple_file,
             json_out,
         } => {
             let dir = if let Some(d) = model_dir {
@@ -3318,6 +3576,31 @@ fn main() -> Result<()> {
                 let src = Raon1NanoSafetensorsDir::open(&dir)?;
                 let mname = src.config().model_name.clone();
                 let r = eval_raon_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+                (mname, r)
+            } else if is_minicpm5_moe_config_json(&dir.join("config.json")) {
+                let src = MiniCpm5MoESafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_minicpm5_moe_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+                (mname, r)
+            } else if is_nemotron_h_config_json(&dir.join("config.json")) {
+                let src = NemotronHSafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_nemotron_h_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
+                (mname, r)
+            } else if is_qwen4_moe_config_json(&dir.join("config.json")) {
+                let src = Qwen4MoESafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_qwen4_moe_mxqpack_chunks(
+                    &src,
+                    &pack_bytes,
+                    &chunks_owned,
+                    ple_file.as_deref(),
+                )?;
+                (mname, r)
+            } else if is_inkling2_loop_config_json(&dir.join("config.json")) {
+                let src = Inkling2LoopSafetensorsDir::open(&dir)?;
+                let mname = src.config().model_name.clone();
+                let r = eval_inkling2_loop_mxqpack_chunks(&src, &pack_bytes, &chunks_owned)?;
                 (mname, r)
             } else {
                 let src = SafetensorsDir::open(&dir)?;

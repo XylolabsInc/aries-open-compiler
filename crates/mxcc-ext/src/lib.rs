@@ -757,6 +757,7 @@ mod tests {
             (json!({"model_type": "qwen3"}), ArchFamily::Qwen3),
             (json!({"model_type": "qwen3_5"}), ArchFamily::Qwen3_5),
             (json!({"model_type": "qwen4_moe"}), ArchFamily::Qwen4MoE),
+            (json!({"model_type": "inkling2_loop"}), ArchFamily::Inkling2Loop),
             (json!({"model_type": "llama"}), ArchFamily::Llama3),
             (json!({"model_type": "gemma4"}), ArchFamily::Gemma4),
             (json!({"model_type": "mistral"}), ArchFamily::Mistral),
