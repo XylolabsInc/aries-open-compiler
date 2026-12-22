@@ -12,6 +12,7 @@
 //!   [3840, 6912]` + `embed_vision [3840, 3840]`) and unified audio embedder (`embed_audio
 //!   [3840, 640]`).
 
+use mxcc_quant::PortableMath;
 use std::path::Path;
 
 use mxcc_container::MxqFile;
@@ -439,12 +440,16 @@ fn layer_norm_f32(x: &[f32], weight: &[f32], bias: Option<&[f32]>, eps: f32) -> 
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + (-x).p_exp())
 }
 
 #[inline]
 fn softplus_f32(x: f32) -> f32 {
-    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
+    if x > 20.0 {
+        x
+    } else {
+        (1.0 + x.p_exp()).p_ln()
+    }
 }
 
 /// Axial 2D RoPE matching `Gemma4VisionRotaryEmbedding` + `apply_multidimensional_rope`.
@@ -461,11 +466,11 @@ pub(crate) fn gemma4_vision_2d_rope_inplace(
     let pos_x = px.max(0) as f64;
     let pos_y = py.max(0) as f64;
     for d in 0..rot_pairs {
-        let freq = 1.0 / rope_theta.powf((2 * d) as f64 / (spatial_dim as f64));
+        let freq = 1.0 / rope_theta.p_powf((2 * d) as f64 / (spatial_dim as f64));
         let ax = pos_x * freq;
         let ay = pos_y * freq;
-        let (sx, cx) = (ax.sin() as f32, ax.cos() as f32);
-        let (sy, cy) = (ay.sin() as f32, ay.cos() as f32);
+        let (sx, cx) = (ax.p_sin() as f32, ax.p_cos() as f32);
+        let (sy, cy) = (ay.p_sin() as f32, ay.p_cos() as f32);
         for h in 0..n_heads {
             let base = h * head_dim;
             let a0 = x[base + d];
@@ -824,7 +829,7 @@ pub fn forward_gemma4_vision_fp32(
                 let mut sum = 0.0f64;
                 for j in 0..n_patch {
                     if valid_mask[j] {
-                        let e = f64::from(scores[j] - max_s).exp();
+                        let e = f64::from(scores[j] - max_s).p_exp();
                         scores[j] = e as f32;
                         sum += e;
                     } else {
@@ -1271,7 +1276,7 @@ pub fn compile_gemma4_vision_to_mxqpack(
                     }
                     let mut sum = 0.0f64;
                     for s in &mut scores {
-                        let e = f64::from(*s - max_s).exp();
+                        let e = f64::from(*s - max_s).p_exp();
                         *s = e as f32;
                         sum += e;
                     }
@@ -1544,16 +1549,16 @@ pub(crate) fn audio_rel_pos_encoding(cfg: &Gemma4AudioConfig) -> Vec<Vec<f32>> {
     let half = h / 2;
     let ctx_half = cfg.context_size() / 2;
     let max_ts = 10000.0f64;
-    let log_inc = max_ts.ln() / ((half.saturating_sub(1)).max(1) as f64);
-    let inv_ts: Vec<f64> = (0..half).map(|j| (-(j as f64) * log_inc).exp()).collect();
+    let log_inc = max_ts.p_ln() / ((half.saturating_sub(1)).max(1) as f64);
+    let inv_ts: Vec<f64> = (0..half).map(|j| (-(j as f64) * log_inc).p_exp()).collect();
     let mut out = Vec::with_capacity(ctx_half + 1);
     for p in (0..=ctx_half).rev() {
         let pf = p as f64;
         let mut row = vec![0.0f32; h];
         for j in 0..half {
             let ang = pf * inv_ts[j];
-            row[j] = ang.sin() as f32;
-            row[half + j] = ang.cos() as f32;
+            row[j] = ang.p_sin() as f32;
+            row[half + j] = ang.p_cos() as f32;
         }
         out.push(row);
     }
@@ -1653,8 +1658,8 @@ fn audio_chunked_attention_f32(
     let max_future = cfg.attention_context_right;
     let ctx_size = cfg.context_size();
     let pos_len = rel_k.len(); // context_size / 2 + 1
-    let q_scale = (hd as f32).powf(-0.5) / std::f32::consts::LN_2;
-    let k_scale = (1.0f32 + std::f32::consts::E).ln() / std::f32::consts::LN_2;
+    let q_scale = (hd as f32).p_powf(-0.5) / std::f32::consts::LN_2;
+    let k_scale = (1.0f32 + std::f32::consts::E).p_ln() / std::f32::consts::LN_2;
     let softcap = cfg.attention_logit_cap;
     let inv_logit = cfg.attention_invalid_logits_value;
 
@@ -1722,7 +1727,7 @@ fn audio_chunked_attention_f32(
                         }
                     }
                     let bd = bd_pad[i * ctx_size + c];
-                    let mut w = softcap * ((ac + bd) / softcap).tanh();
+                    let mut w = softcap * ((ac + bd) / softcap).p_tanh();
                     let rel = (tq as isize) - tk_signed;
                     let left_ok = rel >= 0 && rel < (max_past as isize);
                     let right_ok = rel < 0 && (-rel) < (max_future as isize);
@@ -1740,7 +1745,7 @@ fn audio_chunked_attention_f32(
                 }
                 let mut sum = 0.0f64;
                 for s in &mut scores {
-                    let e = f64::from(*s - max_s).exp();
+                    let e = f64::from(*s - max_s).p_exp();
                     *s = e as f32;
                     sum += e;
                 }
@@ -1789,7 +1794,7 @@ fn glu_vecs(xs: &[Vec<f32>]) -> Vec<Vec<f32>> {
             let half = row.len() / 2;
             let mut o = Vec::with_capacity(half);
             for i in 0..half {
-                let sig = 1.0 / (1.0 + (-row[half + i]).exp());
+                let sig = 1.0 / (1.0 + (-row[half + i]).p_exp());
                 o.push(row[i] * sig);
             }
             o
@@ -1809,7 +1814,7 @@ pub fn synthetic_audio_calib_mel(t_frames: usize) -> (Vec<f32>, Vec<bool>) {
             st ^= st >> 7;
             st ^= st << 17;
             let u = (((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
-            let formant = (tf + (f as f32) * 0.15).sin() * 2.0 - 3.5;
+            let formant = (tf + (f as f32) * 0.15).p_sin() * 2.0 - 3.5;
             mel.push(formant + 0.6 * u);
         }
     }
@@ -3230,7 +3235,7 @@ pub fn compile_gemma4_unified_mm_to_mxqpack(
                 st ^= st >> 7;
                 st ^= st << 17;
                 let u = (((st >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0;
-                fr.push(0.4 * ((t * 17 + s) as f32 * 0.05).sin() + 0.2 * u);
+                fr.push(0.4 * ((t * 17 + s) as f32 * 0.05).p_sin() + 0.2 * u);
             }
             raw_frames.push(rms_norm_no_scale_f32(&fr, cfg.rms_norm_eps));
         }
@@ -3523,7 +3528,7 @@ pub(crate) fn build_unified_mm_calib_chunks(
                 let fy = (((idx / 3) % 4) + 1) as f32 * 0.25;
                 for y in 0..ps {
                     for x in 0..ps {
-                        let s = 0.5 + 0.35 * (x as f32 * fx + y as f32 * fy).sin();
+                        let s = 0.5 + 0.35 * (x as f32 * fx + y as f32 * fy).p_sin();
                         let n = (next_u() - 0.5) * 0.25;
                         p.push((s + n).clamp(0.0, 1.0));
                         p.push((1.0 - s * 0.7 + n).clamp(0.0, 1.0));
@@ -3555,8 +3560,8 @@ pub(crate) fn build_unified_mm_calib_chunks(
             for s in 0..audio_samples {
                 let tm = (s as f32) / 16_000.0;
                 let sig = amp
-                    * (0.6 * (2.0 * std::f32::consts::PI * freq * tm).sin()
-                        + 0.25 * (2.0 * std::f32::consts::PI * freq * 2.0 * tm).sin()
+                    * (0.6 * (2.0 * std::f32::consts::PI * freq * tm).p_sin()
+                        + 0.25 * (2.0 * std::f32::consts::PI * freq * 2.0 * tm).p_sin()
                         + 0.15 * (next_u() * 2.0 - 1.0));
                 fr.push(sig);
             }

@@ -13,13 +13,8 @@ use mxcc_ext::{MxqPackReader, hex_encode, sha256_bytes};
 use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
 
 /// SHA-256 of the pack [`pinned_imatrix_build_keeps_its_bytes`] builds.
-/// Calibration uses `expf` and `powf`, whose rounding differs on Apple silicon.
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const IMATRIX_PACK_SHA256: &str =
-    "d4e71e3fc78031e3bc7880b43abb66e8f52bdfcf78a8cdd37298434468df7cf1";
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const IMATRIX_PACK_SHA256: &str =
-    "b38e7d5ae8ac6e7e7540441244c955a7bffc9ed3934beee8465500f5185e2d1d";
+    "4757df9438dcc363f4a49689da52a2ba2c3fc139650b7202590c06bbaea2d498";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -38,12 +33,9 @@ fn printing() -> bool {
 }
 
 /// SHA-256 of the default W4 GPTQ build [`gptq_w4_uses_the_full_range_by_default`] makes: the
-/// [`PACK_ARGS`] build without `--no-w4-full-range`. Not yet taken on Apple silicon.
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-const FULL_RANGE_PACK_SHA256: Option<&str> =
-    Some("dff0f91fa6eef0d0f913b2444d38b4328bb475b12eff67c9b9d2ad612fbe9d52");
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const FULL_RANGE_PACK_SHA256: Option<&str> = None;
+/// [`PACK_ARGS`] build without `--no-w4-full-range`.
+const FULL_RANGE_PACK_SHA256: &str =
+    "763992da1dfc455aabb578a9c843a8cec47eaa502ead7def28055c1586ea876d";
 
 /// Synthetic Llama W4 (W8 head) GPTQ build on Global8 with 64-column rotation blocks, with W4
 /// on `[-7, 7]` (`--no-w4-full-range`), the range [`IMATRIX_PACK_SHA256`] was taken with.
@@ -262,8 +254,11 @@ fn gptq_w4_uses_the_full_range_by_default() {
     let hash = hex_encode(&sha256_bytes(&default));
     if printing() {
         println!("FULL_RANGE_PACK_SHA256 = {hash}");
-    } else if let Some(want) = FULL_RANGE_PACK_SHA256 {
-        assert_eq!(hash, want, "the default W4 GPTQ build changed bytes");
+    } else {
+        assert_eq!(
+            hash, FULL_RANGE_PACK_SHA256,
+            "the default W4 GPTQ build changed bytes"
+        );
     }
     // --w4-full-range restates the default; --no-w4-full-range gives the [-7, 7] codes.
     let explicit = build_with("explicit.mxqpack", &gptq, &["--w4-full-range"]);

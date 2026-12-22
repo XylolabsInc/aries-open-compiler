@@ -13,6 +13,7 @@
 //! `Global8` LLM and Qwen3.5 GDN `.mxqpack` bundles are host-simulated and currently untested on
 //! MLA100 silicon.
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -2208,7 +2209,7 @@ pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
 fn llama3_inv_freq(rope_theta: f64, exponent: f64, scaling: &Llama3RopeScaling) -> f32 {
     // Match PyTorch's FP32 rounding of the power and its scalar-over-tensor divisions.
     let theta = f64::from(rope_theta as f32);
-    let base_inv = (theta.powf(f64::from(exponent as f32)) as f32).recip();
+    let base_inv = (theta.p_powf(f64::from(exponent as f32)) as f32).recip();
     let wavelen = std::f32::consts::TAU * base_inv.recip();
     let low_wavelen = (scaling.original_max_position_embeddings / scaling.low_freq_factor) as f32;
     let high_wavelen = (scaling.original_max_position_embeddings / scaling.high_freq_factor) as f32;
@@ -2245,10 +2246,10 @@ fn rope_inplace_partial(
         let angle = if let Some(scaling) = scaling {
             f64::from(pos as f32 * llama3_inv_freq(rope_theta, exponent, scaling))
         } else {
-            (pos as f64) * rope_theta.powf(-exponent)
+            (pos as f64) * rope_theta.p_powf(-exponent)
         };
-        cos.push(angle.cos() as f32);
-        sin.push(angle.sin() as f32);
+        cos.push(angle.p_cos() as f32);
+        sin.push(angle.p_sin() as f32);
     }
     for head in x.chunks_exact_mut(head_dim) {
         for i in 0..half {
@@ -2277,10 +2278,10 @@ fn rope_inplace_zero_tail(
     for i in 0..rope_angles {
         let exponent = (2 * i) as f64 / head_dim as f64;
         let inv_freq =
-            (f64::from(rope_theta as f32).powf(f64::from(exponent as f32)) as f32).recip();
+            (f64::from(rope_theta as f32).p_powf(f64::from(exponent as f32)) as f32).recip();
         let angle = f64::from(pos as f32 * inv_freq);
-        cos.push(angle.cos() as f32);
-        sin.push(angle.sin() as f32);
+        cos.push(angle.p_cos() as f32);
+        sin.push(angle.p_sin() as f32);
     }
     for head in x.chunks_exact_mut(head_dim) {
         for i in 0..rope_angles {
@@ -2350,7 +2351,7 @@ fn split_q_gate_f32(qg: &[f32], n_heads: usize, head_dim: usize) -> (Vec<f32>, V
 #[inline]
 fn apply_sigmoid_gate_inplace(x: &mut [f32], gate: &[f32]) {
     for (xi, &gi) in x.iter_mut().zip(gate.iter()) {
-        let sig = 1.0 / (1.0 + (-gi).exp());
+        let sig = 1.0 / (1.0 + (-gi).p_exp());
         *xi *= sig;
     }
 }
@@ -2370,7 +2371,7 @@ fn apply_head_gate_inplace(
         for i in 0..h {
             dot += row[i] * xn[i];
         }
-        let g = 1.0 / (1.0 + (-dot).exp());
+        let g = 1.0 / (1.0 + (-dot).p_exp());
         for v in &mut attn[head * head_dim..(head + 1) * head_dim] {
             *v *= g;
         }
@@ -2418,15 +2419,15 @@ fn softplus_f32(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        x.p_exp()
     } else {
-        (1.0 + x.exp()).ln()
+        (1.0 + x.p_exp()).p_ln()
     }
 }
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + (-x).p_exp())
 }
 
 /// Exact float32 causal Gated DeltaNet chunk evaluation matching Hugging Face `Qwen3_5GatedDeltaNet`.
@@ -2509,9 +2510,9 @@ fn gdn_chunk_f32(
                     k_normed[i] = k_raw[i] * k_inv;
                 }
 
-                let beta = 1.0 / (1.0 + (-b_vals[t][h]).exp());
-                let g = -a_log[h].exp() * softplus_f32(a_vals[t][h] + dt_bias[h]);
-                let decay = g.exp();
+                let beta = 1.0 / (1.0 + (-b_vals[t][h]).p_exp());
+                let g = -a_log[h].p_exp() * softplus_f32(a_vals[t][h] + dt_bias[h]);
+                let decay = g.p_exp();
 
                 for s in &mut state {
                     *s *= decay;
@@ -2571,7 +2572,7 @@ fn swiglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
     gate.iter()
         .zip(up.iter())
         .map(|(&g, &u)| {
-            let sig = 1.0 / (1.0 + (-g).exp());
+            let sig = 1.0 / (1.0 + (-g).p_exp());
             (g * sig) * u
         })
         .collect()
@@ -2725,7 +2726,7 @@ fn attention_step_f32_scaled(
         let mut exps = Vec::with_capacity(seq_len);
         let mut sum = 0.0f64;
         for s in scores {
-            let e = (s - max_s).exp();
+            let e = (s - max_s).p_exp();
             sum += e;
             exps.push(e);
         }
@@ -2982,7 +2983,7 @@ pub(crate) fn compute_smooth_group(
         }
     }
     (0..ic)
-        .map(|c| (xmax[c].powf(alpha) / wmax[c].powf(1.0 - alpha)).clamp(1e-3, 1e3))
+        .map(|c| (xmax[c].p_powf(alpha) / wmax[c].p_powf(1.0 - alpha)).clamp(1e-3, 1e3))
         .collect()
 }
 
@@ -5956,15 +5957,21 @@ pub(crate) fn kl_divergence_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
-    let sum_p: f64 = p_logits.iter().map(|&v| (f64::from(v) - max_p).exp()).sum();
-    let sum_q: f64 = q_logits.iter().map(|&v| (f64::from(v) - max_q).exp()).sum();
-    let log_zp = max_p + sum_p.ln();
-    let log_zq = max_q + sum_q.ln();
+    let sum_p: f64 = p_logits
+        .iter()
+        .map(|&v| (f64::from(v) - max_p).p_exp())
+        .sum();
+    let sum_q: f64 = q_logits
+        .iter()
+        .map(|&v| (f64::from(v) - max_q).p_exp())
+        .sum();
+    let log_zp = max_p + sum_p.p_ln();
+    let log_zq = max_q + sum_q.p_ln();
     let mut kl = 0.0f64;
     for (&pl, &ql) in p_logits.iter().zip(q_logits.iter()) {
         let lp = f64::from(pl) - log_zp;
         let lq = f64::from(ql) - log_zq;
-        let p = lp.exp();
+        let p = lp.p_exp();
         if p > 1e-18 {
             kl += p * (lp - lq);
         }
@@ -6026,8 +6033,8 @@ pub(crate) fn nll_for_target(logits: &[f32], target_id: usize) -> f64 {
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, |a, b| a.max(f64::from(b)));
-    let sum_e: f64 = logits.iter().map(|&v| (f64::from(v) - max_v).exp()).sum();
-    let log_z = max_v + sum_e.ln();
+    let sum_e: f64 = logits.iter().map(|&v| (f64::from(v) - max_v).p_exp()).sum();
+    let log_z = max_v + sum_e.p_ln();
     (log_z - f64::from(logits[target_id])).max(0.0)
 }
 
@@ -6771,12 +6778,12 @@ pub fn eval_llm_mxqpack_chunks(
 
     let denom = total_tok.max(1) as f64;
     let fp32_ppl = if nll_positions > 0 {
-        (fp32_nll_sum / nll_positions as f64).exp()
+        (fp32_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
     let quant_ppl = if nll_positions > 0 {
-        (sim_nll_sum / nll_positions as f64).exp()
+        (sim_nll_sum / nll_positions as f64).p_exp()
     } else {
         0.0
     };
@@ -8367,9 +8374,9 @@ mod tests {
 
         // 4. Weight-activation invariance: (x H^T) (W H^T)^T == x W^T
         let (oc, k) = (32usize, 384usize);
-        let x: Vec<f32> = (0..k).map(|i| ((i as f32 * 0.13).sin()) * 2.5).collect();
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32 * 0.13).p_sin()) * 2.5).collect();
         let w: Vec<f32> = (0..oc * k)
-            .map(|i| ((i as f32 * 0.07 + 0.3).cos()) * 0.5)
+            .map(|i| ((i as f32 * 0.07 + 0.3).p_cos()) * 0.5)
             .collect();
         let mut x_rot = x.clone();
         fwht_blocks_inplace(&mut x_rot, 2048);
@@ -8560,18 +8567,11 @@ mod tests {
     #[test]
     fn o16_default_headroom_keeps_packs_byte_identical() {
         mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
-        // Both calibrated references come from 784be93. The platform expf used
-        // in SwiGLU can round differently before the output scales are set.
-        let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
         let golden = [
             (
                 "qwen3_a16o16_calibrated",
                 1_680_064,
-                if apple {
-                    "828dc720d3343e60fbbec8bb54e46e75761699656a67b5ee38f3bf9658947b17"
-                } else {
-                    "5557af9783af0c1d0955d47a408fe61d158f0d8e0404ae322498cd41e64b4385"
-                },
+                "4aff5aee1325dfb2e28afde9db702ed23be9b98bdddca7e2fd282840aaf375ae",
             ),
             (
                 "qwen3_a16o16_uncalibrated",
@@ -8581,11 +8581,7 @@ mod tests {
             (
                 "qwen3_a16o16_calibrated_g8_m32",
                 1_716_928,
-                if apple {
-                    "d740750f40bc5c6380f55031ac95bd13690abf6df45125dec3c434c28bef5bbf"
-                } else {
-                    "8e3b6104fdb1c31e4afbc9d363d171467ff8085974e51875816267770028ed06"
-                },
+                "f05ea990a2205ca3cd0e742b95d9d137cafa0f5c0ada9e06467d4b7913c094c8",
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",

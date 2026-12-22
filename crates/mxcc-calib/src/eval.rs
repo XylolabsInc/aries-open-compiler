@@ -3,6 +3,7 @@
 
 //! Pure-Rust FP32 reference graph evaluator and calibration observer.
 
+use mxcc_quant::PortableMath;
 use std::collections::HashMap;
 
 use mxcc_ir::{FusedAct, Graph, Op, PadMode, ValueId};
@@ -23,9 +24,9 @@ pub fn apply_fused_act(x: f32, act: FusedAct) -> f32 {
         FusedAct::Clip { min, max } => x.clamp(min, max),
         FusedAct::Gelu => {
             let c = (2.0f32 / std::f32::consts::PI).sqrt();
-            0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+            0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).p_tanh())
         }
-        FusedAct::Silu => x / (1.0 + (-x).exp()),
+        FusedAct::Silu => x / (1.0 + (-x).p_exp()),
     }
 }
 
@@ -355,8 +356,8 @@ pub fn eval_graph_f32(
                 for (row_idx, row) in data.chunks_exact_mut(*head_dim).enumerate() {
                     let pos = (row_idx % seq) as f32;
                     for i in 0..half {
-                        let freq = pos / theta.powf((2 * i) as f32 / *head_dim as f32);
-                        let (s, c) = freq.sin_cos();
+                        let freq = pos / theta.p_powf((2 * i) as f32 / *head_dim as f32);
+                        let (s, c) = (freq.p_sin(), freq.p_cos());
                         let x0 = row[i];
                         let x1 = row[i + half];
                         row[i] = x0 * c - x1 * s;
@@ -447,7 +448,7 @@ pub fn eval_graph_f32(
                             if v >= 0.0 {
                                 v
                             } else {
-                                *alpha * (v.exp() - 1.0)
+                                *alpha * (v.p_exp() - 1.0)
                             }
                         })
                         .collect(),
@@ -457,14 +458,14 @@ pub fn eval_graph_f32(
                 let x = get(0)?;
                 TensorF32 {
                     shape: x.shape.clone(),
-                    data: x.data.iter().map(|&v| v.tanh()).collect(),
+                    data: x.data.iter().map(|&v| v.p_tanh()).collect(),
                 }
             }
             Op::Sigmoid => {
                 let x = get(0)?;
                 TensorF32 {
                     shape: x.shape.clone(),
-                    data: x.data.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
+                    data: x.data.iter().map(|&v| 1.0 / (1.0 + (-v).p_exp())).collect(),
                 }
             }
             Op::Softmax { axis } => eval_softmax_axis(get(0)?, *axis),
@@ -571,7 +572,7 @@ pub fn eval_graph_f32(
             Op::Sub => eval_broadcast_binop(get(0)?, get(1)?, |a, b| a - b),
             Op::Mul => eval_broadcast_binop(get(0)?, get(1)?, |a, b| a * b),
             Op::Div => eval_broadcast_binop(get(0)?, get(1)?, |a, b| a / b),
-            Op::Pow => eval_broadcast_binop(get(0)?, get(1)?, |a, b| a.powf(b)),
+            Op::Pow => eval_broadcast_binop(get(0)?, get(1)?, |a, b| a.p_powf(b)),
             Op::Sqrt => {
                 let x = get(0)?;
                 TensorF32 {
@@ -662,7 +663,7 @@ fn eval_softmax_axis(x: &TensorF32, axis: i32) -> TensorF32 {
             }
             let mut sum = 0.0f32;
             for k in 0..d {
-                let e = (x.data[(o * d + k) * inner + i] - m).exp();
+                let e = (x.data[(o * d + k) * inner + i] - m).p_exp();
                 data[(o * d + k) * inner + i] = e;
                 sum += e;
             }

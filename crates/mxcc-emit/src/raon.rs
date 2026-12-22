@@ -16,6 +16,7 @@
 //! `HostTensorDtype::Q8` with per-row / per-(token, layer) `Fp32` scales so bundles never embed
 //! uncompressed BF16 base weights.
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -410,12 +411,12 @@ pub fn is_raon1_nano_config_json(path: &Path) -> bool {
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + (-x).p_exp())
 }
 
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + (-x).p_exp())
 }
 
 #[inline]
@@ -423,9 +424,9 @@ fn softplus_f32(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        x.p_exp()
     } else {
-        (1.0 + x.exp()).ln()
+        (1.0 + x.p_exp()).p_ln()
     }
 }
 
@@ -438,7 +439,7 @@ fn logsigmoid_f32(x: f32) -> f32 {
 fn gelu_tanh_f32(x: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     const COEFF: f32 = 0.044_715;
-    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + COEFF * x * x * x)).tanh())
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + COEFF * x * x * x)).p_tanh())
 }
 
 fn helmert_basis(n: usize) -> Vec<f32> {
@@ -1423,7 +1424,7 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
                             k_u[j] = kh[j] / kn;
                         }
 
-                        let a_exp = a_log[head].exp();
+                        let a_exp = a_log[head].p_exp();
                         let mut alpha = vec![0.0f32; hd];
                         for j in 0..hd {
                             let scaled = a_exp * (decay_raw[t][off + j] + dt_bias[off + j]);
@@ -1431,12 +1432,12 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
                                 Some(lb) => lb * sigmoid_f32(scaled),
                                 None => -softplus_f32(scaled),
                             };
-                            alpha[j] = la.exp();
+                            alpha[j] = la.p_exp();
                         }
                         let br = beta_raw[t][head];
                         let beta = sigmoid_f32(br);
                         let ratio =
-                            (logsigmoid_f32(br + rda_delta[t][head]) - logsigmoid_f32(br)).exp();
+                            (logsigmoid_f32(br + rda_delta[t][head]) - logsigmoid_f32(br)).p_exp();
 
                         let st_h = &mut state[head * hd * hd..(head + 1) * hd * hd];
                         let mut out_h = vec![0.0f32; hd];
@@ -1599,7 +1600,7 @@ pub fn forward_raon_fp32_chunks<S: Raon1NanoWeightSource>(
                         }
                         let mut denom = 0.0f32;
                         for sc in &mut scores {
-                            *sc = (*sc - max_s).exp();
+                            *sc = (*sc - max_s).p_exp();
                             denom += *sc;
                         }
                         let inv_d = 1.0 / denom;
@@ -2912,7 +2913,7 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
                             q_u[j] = (qh[j] / qn) * q_scale;
                             k_u[j] = kh[j] / kn;
                         }
-                        let a_exp = a_log[head].exp();
+                        let a_exp = a_log[head].p_exp();
                         let mut alpha = vec![0.0f32; hd];
                         for j in 0..hd {
                             let scaled = a_exp * (decay_raw[t][off + j] + dt_bias[off + j]);
@@ -2920,12 +2921,12 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
                                 Some(lb) => lb * sigmoid_f32(scaled),
                                 None => -softplus_f32(scaled),
                             };
-                            alpha[j] = la.exp();
+                            alpha[j] = la.p_exp();
                         }
                         let br = beta_raw[t][head];
                         let beta = sigmoid_f32(br);
                         let ratio =
-                            (logsigmoid_f32(br + rda_delta[t][head]) - logsigmoid_f32(br)).exp();
+                            (logsigmoid_f32(br + rda_delta[t][head]) - logsigmoid_f32(br)).p_exp();
                         let st_h = &mut state[head * hd * hd..(head + 1) * hd * hd];
                         let mut out_h = vec![0.0f32; hd];
                         for vi in 0..hd {
@@ -3026,7 +3027,7 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
                         }
                         let mut denom = 0.0f32;
                         for sc in &mut scores {
-                            *sc = (*sc - max_s).exp();
+                            *sc = (*sc - max_s).p_exp();
                             denom += *sc;
                         }
                         let inv_d = 1.0 / denom;
@@ -3195,12 +3196,12 @@ pub fn eval_raon_mxqpack_chunks<S: Raon1NanoWeightSource>(
 
     let n_toks = ref_logits.len().max(1);
     let fp32_ppl = if nll_toks > 0 {
-        (ref_nll_sum / nll_toks as f64).exp()
+        (ref_nll_sum / nll_toks as f64).p_exp()
     } else {
         1.0
     };
     let quant_ppl = if nll_toks > 0 {
-        (sim_nll_sum / nll_toks as f64).exp()
+        (sim_nll_sum / nll_toks as f64).p_exp()
     } else {
         1.0
     };

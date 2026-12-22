@@ -21,6 +21,7 @@ pub use gemm::{
     packed_resident_bank_budget, packed_weight_bank_budget, reset_o16_tile_stats,
     unpack_batched_output_planar_per_oc_tile,
 };
+use mxcc_quant::PortableMath;
 pub use mxcc_sim::plan::{SimOp, SimOpKind, SimPlan};
 pub use probes::{
     GeneratedProbe, ProbeManifestEntry, build_compile_gemm_probe, emit_ax31_shape_probes,
@@ -769,7 +770,7 @@ impl Target for AriesMla100 {
                     let byte_offset = lut_buf.len();
                     lut_buf.extend((0..=255u8).map(|v| {
                         let x = f32::from(v as i8) * in_scale;
-                        (1.0 / (1.0 + (-x).exp()) / out_scale)
+                        (1.0 / (1.0 + (-x).p_exp()) / out_scale)
                             .round()
                             .clamp(0., 127.) as u8
                     }));

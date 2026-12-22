@@ -5,6 +5,7 @@
 
 use mxcc_calib::TensorF32;
 use mxcc_container::{MxqFile, TensorDesc};
+use mxcc_quant::PortableMath;
 
 fn value(desc: &TensorDesc, q: u8, c: usize) -> f32 {
     let zero = i32::from(desc.zero_points.first().copied().unwrap_or(0));
@@ -20,7 +21,7 @@ fn distances(desc: &TensorDesc, logits: &[u8]) -> [f32; 4] {
         let peak = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let (mut total, mut sum) = (0., 0.);
         for (bin, v) in values.iter().enumerate() {
-            let exp = (v - peak).exp();
+            let exp = (v - peak).p_exp();
             total += exp;
             sum += bin as f32 * exp;
         }
@@ -75,7 +76,7 @@ pub fn decode_yolo(file: &MxqFile, raw: &[u8]) -> Result<TensorF32, String> {
             }
             for k in 0..80 {
                 let logit = value(scores, raw[classes + j * 80 + k], k);
-                data[(4 + k) * n + anchor] = 1. / (1. + (-logit).exp());
+                data[(4 + k) * n + anchor] = 1. / (1. + (-logit).p_exp());
             }
         }
         first += cells;

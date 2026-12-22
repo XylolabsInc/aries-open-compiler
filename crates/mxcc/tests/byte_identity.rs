@@ -21,75 +21,75 @@ use mxcc_target::{
 const GOLDEN: &[(&str, &str)] = &[
     (
         "pack/g8a16fm64/w2",
-        "b46ac6ce2f0ef5a7ca5d13354a3111a5471454e1e4b15fd3c95169eb82663419",
+        "31338e86711f882264ae8c84efe67e724245e16e4a916b45c6f1b6d9776706e2",
     ),
     (
         "pack/g8a16fm64/w4",
-        "95f9ed789b859cccb7e40cedcd2e5b4406d1b5407da4f66377f3fa0ddbdd8324",
+        "a8b1bfcd303402e5401ae9fbf26f5b0606fa2d6452344972b715c2b085ec11d3",
     ),
     (
         "pack/g8a16fm64/w8",
-        "7751d16ad448b9595b4a18b9aa48dc3fbeb6d7a8b31681594fac006fc7721768",
+        "6c57eccfd6f39a9e88716ebf1d6645aecf2fcebf320363ad5847c6cc50113f9e",
     ),
     (
         "pack/g8a16m32/w2",
-        "1d60bd64145ab055f8aa3d857ae5e861bb416c57e8a4efc9287ad48304b87793",
+        "6d9f7548aaaddc129e340257d2d007d4d85501bc43e4af09235bb911ce79c368",
     ),
     (
         "pack/g8a16m32/w4",
-        "5b4ba498c4e4ea855bd2180524cd72a400f1b251419613f0efc6bb412904fe89",
+        "85a1109c6bc4bb60995f6f30de9a81b4e73f90fa4fd0f3f91a9547b759902490",
     ),
     (
         "pack/g8a16m32/w8",
-        "7a7d6e936c682c34c0802e36322d9f8291318a22b11d1cd5d19314583ae38274",
+        "9f737253eec0474f2de10ffbef0c0b50901cb95ec764f723b81e2b6f65a66672",
     ),
     (
         "pack/g8a16/w2",
-        "5e1580fa6816d8cc649bd036c4bdc17c23a934a6ec6804cc648cf554f7d5f2c9",
+        "338eecee6f589a28a7c58e95727fe499d690b0fd0bf610d9a7c7cd61ff451ec5",
     ),
     (
         "pack/g8a16/w4",
-        "b2726e39eacc56750b57cc619d2de0172cdfc8883b966da90e64c6bda55d69b6",
+        "9d145b8bfdce4cbfb1c204cb1ad6d3891eed8881cd0728cabeca9031f11f4000",
     ),
     (
         "pack/g8a16/w8",
-        "89baa3dd31595d4fe6d43283007ccc214556ee34c8c7f4b9d250bb37200ddc32",
+        "f70dd779a1e43b112fb0c7179f8530835542064450bd16e299ffae88522cdd99",
     ),
     (
         "pack/g8a8/w2",
-        "6f7c27ab0a8d5e105e10bc443953d8efae5de7a469189daff0545432c9c7f6cd",
+        "4c295f06353e2d72b922ab7c88712a2d5efc8a26ffe54d6b5659731725f291fc",
     ),
     (
         "pack/g8a8/w4",
-        "c07859f61560f5a66755a20d1b8442d54e77229e55375768b950cf0168e306e5",
+        "9488f6edb3f9bab48aa0865a54a4142e43e20cb3eb9d7b2b0e7011b389fe9c74",
     ),
     (
         "pack/g8a8/w8",
-        "3538c375b1d4785aa85a1d17811cd1a692286404ef4dabd88c2260bfe3d5dcc4",
+        "b47661b21cb1773afac019c368b4330b4026880b6ce1de7bd17263df9a6afc93",
     ),
     (
         "pack/s4a16/w2",
-        "b328d7a864e5a81fb8ac112a1b5e10c4455c861f5f1fd4fd895f613774f6f7c2",
+        "f04d675c0405c5323b7f4f7ccce7e910005f6f1984389d32872ab5cea3a352e7",
     ),
     (
         "pack/s4a16/w4",
-        "712c2db36f67a7ec2298513ae422489cb75f4464aaadd720546705d339bf7d2e",
+        "efdd55abeadf15499292a41dc1e74975aa793a4862f751bce7a244c10ab31de7",
     ),
     (
         "pack/s4a16/w8",
-        "1ae7a61ac677c9c0efad7e6c6404c465ddd08a3f42b7b472770b476df9a6e59f",
+        "2f907033a3e1ece1df7843b8444d36915e1fde6f1c836642740eb36712d0689c",
     ),
     (
         "pack/s4a8/w2",
-        "110d0da2f2c180434abae909b20e8033f2c14b9090bec8b77078a5a54833ba24",
+        "672c323282841d2ec6fefa444a2a9f74a9632157561f5f0d3a8b7117770ad92d",
     ),
     (
         "pack/s4a8/w4",
-        "d55551d344546cd817c94b5943abb8a06c5f4f17bd6db08794e679b0555888e4",
+        "c1753aadc581818bee1d8054e1f07fd7bbf786f1938d5873c8c4cfa9cdc0876e",
     ),
     (
         "pack/s4a8/w8",
-        "a7f17d84dafe5a60923ac7cf7f6758ad9f546c63fed36b77eabf62ca72357708",
+        "faed015e7ad9a3abcf063088d639e73ed5f87d06f2734cc1b99fe96261f63997",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w2",
@@ -129,84 +129,6 @@ const GOLDEN: &[(&str, &str)] = &[
     ),
 ];
 
-// The same f60f173 builds on Apple silicon. Calibration uses expf and powf,
-// whose rounding depends on the platform. Projection-only hashes are shared.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const APPLE_PACKS: &[(&str, &str)] = &[
-    (
-        "pack/g8a16/w2",
-        "53862f2cd4e94dac6461828a023b8f2240aef9c132ec3d3f24da37b49895f59d",
-    ),
-    (
-        "pack/g8a16/w4",
-        "e5ea12ef20ec5dd1ae05b2594b3450363d7b3dd1a10a657a9fa3538f0269608b",
-    ),
-    (
-        "pack/g8a16/w8",
-        "7e239fccb60330fad36a90c16966d306914923fca863a0016bc023d7af8bc787",
-    ),
-    (
-        "pack/g8a16fm64/w2",
-        "165ef0ca0084fd95c0bd8cdc25b8c74227e36c8c34d7bc8145205e8b3f521a3b",
-    ),
-    (
-        "pack/g8a16fm64/w4",
-        "4feb27708a4c6c7fb76468fa162ef347bf51f05fb54fb89e0f585ef87aad9685",
-    ),
-    (
-        "pack/g8a16fm64/w8",
-        "2654856d0d9310244e5587ae3da5bc272657957bdf95931b651383556784c53a",
-    ),
-    (
-        "pack/g8a16m32/w2",
-        "131e7b96dfa4293e84435a4cb029c2e1dd8828b57f9c17c93b1ed6be28f37ccb",
-    ),
-    (
-        "pack/g8a16m32/w4",
-        "3a1c46df9ac64e00fb71f9e1e3076143d54c86c21dc5b6329c52fe12d1fbe9bf",
-    ),
-    (
-        "pack/g8a16m32/w8",
-        "d5572ffa781c6462e9b8a1ddcbb9215aa6b687c546ce216725030e306519aedd",
-    ),
-    (
-        "pack/g8a8/w2",
-        "086c57f540ffdc32dc7d786d099140dcbc59162af8c162b4d610a809b15d9804",
-    ),
-    (
-        "pack/g8a8/w4",
-        "cf183f210ec3e5ee27d3fab458224475383857331badc17cec74400dc08de833",
-    ),
-    (
-        "pack/g8a8/w8",
-        "9ccb0be0376926f234519615e210b7c7d9fccef747671f746d86279c037707c3",
-    ),
-    (
-        "pack/s4a16/w2",
-        "ab82b41ed4abe1dd14a2bbb9fef0b2e727bacc601fa6c7e287c0bb7d520ea4c3",
-    ),
-    (
-        "pack/s4a16/w4",
-        "c0380079f813394f25fe85dce3370bb2579555a0185c35b6aa3ba85a8284dce0",
-    ),
-    (
-        "pack/s4a16/w8",
-        "a33c094ff996ef9812ff31e066d9cb1bcdbcd6a60b56e2b3833b426353927e61",
-    ),
-    (
-        "pack/s4a8/w2",
-        "e13fbb88f8bb99f31a3a4f7ff74e3b9f1540f57535b48ae24e331d732ea32eb7",
-    ),
-    (
-        "pack/s4a8/w4",
-        "2d64231de28de26b5bdeb739dbd586946529f603e4c84b5a1cbfd1bebbdaa604",
-    ),
-    (
-        "pack/s4a8/w8",
-        "010b93ab9d9265c6da77e466764b671ccc9ec49b67852406fe4616d5c8fdff16",
-    ),
-];
-
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn printing() -> bool {
@@ -219,14 +141,7 @@ fn check(name: &str, bytes: &[u8]) {
         println!("    (\"{name}\", \"{hash}\"),");
         return;
     }
-    let golden = GOLDEN;
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let golden = if name.starts_with("pack/") {
-        APPLE_PACKS
-    } else {
-        golden
-    };
-    let want = golden
+    let want = GOLDEN
         .iter()
         .find(|(n, _)| *n == name)
         .unwrap_or_else(|| panic!("no golden hash for {name}"))

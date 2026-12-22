@@ -454,6 +454,7 @@ mod tests {
     use super::*;
     use mxcc_onnx::generate_synthetic_onnx;
     use mxcc_quant::ActQuantMethod;
+    use mxcc_quant::PortableMath;
     use mxcc_target::CoreMode;
 
     #[test]
@@ -1249,7 +1250,7 @@ mod tests {
         assert!(eval_2ch.quant_ppl.is_finite() && eval_2ch.quant_ppl > 1.0);
 
         // Verify orthonormal Hadamard involution (H^2 = I) and Hadamard+GPTQ Qwen3 end-to-end
-        let mut hv: Vec<f32> = (0..384).map(|i| (i as f32 * 0.13).sin()).collect();
+        let mut hv: Vec<f32> = (0..384).map(|i| (i as f32 * 0.13).p_sin()).collect();
         let orig = hv.clone();
         assert_eq!(hadamard_block_for_dim(384, 2048), 128);
         assert_eq!(hadamard_block_for_dim(2048, 2048), 2048);
@@ -1669,7 +1670,7 @@ mod tests {
             let in_scale = mxq.bundles[0].inputs[0].scales[0];
             let x_f32: Vec<f32> = (0..k)
                 .map(|i| {
-                    let base = ((i as f32 * 0.37).sin()) * 0.8;
+                    let base = ((i as f32 * 0.37).p_sin()) * 0.8;
                     if i == 7 { base * 12.0 } else { base }
                 })
                 .collect();

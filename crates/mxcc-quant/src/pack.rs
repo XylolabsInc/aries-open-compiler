@@ -3,6 +3,7 @@
 
 //! ARIES MLA100 native weight packing (`0xFF4C`), post-MAC parameters (`0xFF44`), and LUTs (`0xFF48`).
 
+use crate::math::PortableMath;
 use mxcc_ir::FusedAct;
 
 pub const ARIES_TILE_OC: usize = 64;
@@ -661,9 +662,9 @@ pub fn build_activation_lut_i8(act: FusedAct, in_scale: f32, out_scale: f32) -> 
             FusedAct::Gelu => {
                 // Standard tanh approximation
                 let c = (2.0f32 / std::f32::consts::PI).sqrt();
-                0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).tanh())
+                0.5 * x * (1.0 + (c * (x + 0.044715 * x * x * x)).p_tanh())
             }
-            FusedAct::Silu => x / (1.0 + (-x).exp()),
+            FusedAct::Silu => x / (1.0 + (-x).p_exp()),
         };
         let q = (y * inv_out).round().clamp(-128.0, 127.0) as i8;
         lut[raw as usize] = q as u8;

@@ -15,6 +15,7 @@
 //! quantized as `HostTensorDtype::Q8` with per-row / per-(token, layer) `Fp32` scales so bundles
 //! never embed uncompressed BF16 base weights.
 
+use mxcc_quant::PortableMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -1074,9 +1075,9 @@ pub(crate) fn gemma4_rope_inplace(
     };
     let n_heads = x.len() / head_dim;
     for d in 0..rot_pairs {
-        let freq = 1.0 / rope_theta.powf((2 * d) as f64 / (head_dim as f64));
+        let freq = 1.0 / rope_theta.p_powf((2 * d) as f64 / (head_dim as f64));
         let angle = (pos as f64) * freq;
-        let (sin_a, cos_a) = (angle.sin() as f32, angle.cos() as f32);
+        let (sin_a, cos_a) = (angle.p_sin() as f32, angle.p_cos() as f32);
         for h in 0..n_heads {
             let base = h * head_dim;
             let a = x[base + d];
@@ -1127,7 +1128,7 @@ pub(crate) fn gemma4_attention_step_f32(
         let mut sum = 0.0f64;
         let mut exps = vec![0.0f64; win_len];
         for (wi, &sc) in scores.iter().enumerate() {
-            let e = f64::from(sc - max_s).exp();
+            let e = f64::from(sc - max_s).p_exp();
             exps[wi] = e;
             sum += e;
         }
@@ -1147,7 +1148,7 @@ pub(crate) fn gemma4_attention_step_f32(
 #[inline]
 pub(crate) fn gelu_pytorch_tanh_f32(x: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).tanh())
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)).p_tanh())
 }
 
 pub(crate) fn geglu_f32(gate: &[f32], up: &[f32]) -> Vec<f32> {
@@ -1161,7 +1162,7 @@ pub(crate) fn softcap_logits_inplace(logits: &mut [f32], cap: f32) {
     if cap > 0.0 {
         let inv = 1.0 / cap;
         for v in logits.iter_mut() {
-            *v = cap * (*v * inv).tanh();
+            *v = cap * (*v * inv).p_tanh();
         }
     }
 }
@@ -4097,12 +4098,12 @@ pub fn eval_gemma4_mxqpack_chunks(
 
     let n = total_tok.max(1) as f64;
     let fp32_ppl = if nll_positions > 0 {
-        (fp32_nll_sum / (nll_positions as f64)).exp()
+        (fp32_nll_sum / (nll_positions as f64)).p_exp()
     } else {
         0.0
     };
     let quant_ppl = if nll_positions > 0 {
-        (quant_nll_sum / (nll_positions as f64)).exp()
+        (quant_nll_sum / (nll_positions as f64)).p_exp()
     } else {
         0.0
     };
@@ -4605,7 +4606,7 @@ mod tests {
         // Proportional RoPE preserves per-head L2 norm and leaves unrotated tail intact.
         let mut q = vec![0.0f32; 256];
         for (i, slot) in q.iter_mut().enumerate() {
-            *slot = ((i as f32 * 0.17).sin()) * 1.5;
+            *slot = ((i as f32 * 0.17).p_sin()) * 1.5;
         }
         let orig = q.clone();
         let norm_before: f64 = orig.iter().map(|&v| f64::from(v) * f64::from(v)).sum();

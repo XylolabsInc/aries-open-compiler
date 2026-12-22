@@ -538,6 +538,7 @@ pub(crate) fn run_shards_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mxcc_quant::PortableMath;
     use mxcc_quant::{
         ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_HW_Q7_OFFSET, ARIES_POST_MAC_SHIFT_OFFSET,
     };
@@ -787,7 +788,7 @@ mod tests {
         let xs: Vec<Vec<f32>> = (0..rows)
             .map(|r| {
                 (0..k)
-                    .map(|i| ((r * 7 + i * 3) as f32 * 0.37).sin() * (1.0 + r as f32))
+                    .map(|i| ((r * 7 + i * 3) as f32 * 0.37).p_sin() * (1.0 + r as f32))
                     .collect()
             })
             .collect();

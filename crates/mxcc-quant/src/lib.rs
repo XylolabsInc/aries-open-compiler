@@ -5,10 +5,12 @@
 //! importance matrices.
 
 pub mod imatrix;
+pub mod math;
 pub mod pack;
 pub mod quantize;
 mod w4_hessian;
 
+pub use math::PortableMath;
 pub use pack::*;
 pub use quantize::*;
 

@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Per-channel INT8/INT4 quantizers (MinMax, MSE, SmoothQuant, GPTQ) and ARIES native packers"
 
 [dependencies]
+libm.workspace = true
 mxcc-ir.workspace = true
 faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "linalg"] }
 rayon.workspace = true

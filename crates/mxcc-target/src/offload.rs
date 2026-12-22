@@ -17,6 +17,7 @@
 //! the 17-line FF48 record for the in-tree P2-14 carrier. A table edit is a
 //! data-only change of a stream that already ran clean.
 
+use mxcc_quant::PortableMath;
 use mxcc_quant::{ARIES_A16_MAX, ARIES_A16_MIN};
 
 /// Bytes in the 128-entry PWL table (three bytes per segment).
@@ -184,12 +185,12 @@ impl F3Function {
         let (lo, hi) = self.domain();
         let x = x.clamp(lo, hi);
         match self {
-            Self::Silu => x / (1.0 + (-x).exp()),
+            Self::Silu => x / (1.0 + (-x).p_exp()),
             Self::GeluTanh => {
                 let c = (2.0 / std::f64::consts::PI).sqrt();
-                0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).tanh())
+                0.5 * x * (1.0 + (c * (x + 0.044_715 * x * x * x)).p_tanh())
             }
-            Self::Exp => x.exp(),
+            Self::Exp => x.p_exp(),
             Self::Rsqrt => 1.0 / x.sqrt(),
             Self::Reciprocal => 1.0 / x,
             Self::Square => x * x,

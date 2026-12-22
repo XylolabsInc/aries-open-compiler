@@ -45,6 +45,7 @@ crc32fast = "1.5"
 lz4_flex = "0.14"
 sha2 = "0.11"
 zstd = "0.14"
+libm = "0.2"
 
 [profile.release]
 debug = 1

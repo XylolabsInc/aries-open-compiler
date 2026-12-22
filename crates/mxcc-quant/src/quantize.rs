@@ -3,6 +3,7 @@
 
 //! Per-channel INT8, INT4, and INT2 weight quantization (MinMax, MSE clip, SmoothQuant, GPTQ).
 
+use crate::math::PortableMath;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -294,7 +295,7 @@ pub fn compute_smoothquant_scales(
             wmax = wmax.max(weights[c * ic + j].abs());
         }
         let amax = act_absmax.get(j).copied().unwrap_or(1.0).max(1e-6);
-        let val = amax.powf(alpha) / wmax.powf(1.0 - alpha);
+        let val = amax.p_powf(alpha) / wmax.p_powf(1.0 - alpha);
         s[j] = val.clamp(1e-3, 1e3);
     }
     s

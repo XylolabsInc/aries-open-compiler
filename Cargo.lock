@@ -856,6 +856,7 @@ name = "mxcc-quant"
 version = "0.1.2"
 dependencies = [
  "faer",
+ "libm",
  "mxcc-ir",
  "rayon",
  "serde",

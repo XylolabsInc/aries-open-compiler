@@ -6,6 +6,7 @@
 //! Used for `host-reference-only` vision/ONNX containers whose 64-bit vector/depthwise ISA streams
 //! are not yet lowered, and as a cross-check oracle for `AriesVm`.
 
+use mxcc_quant::PortableMath;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -851,7 +852,7 @@ pub fn simulate_outputs_multi(
                         }
                         let mut sum = 0.0f32;
                         for s in &mut scores {
-                            *s = (*s - m).exp();
+                            *s = (*s - m).p_exp();
                             sum += *s;
                         }
                         for j in 0..seq {
@@ -939,8 +940,8 @@ pub fn simulate_outputs_multi(
                     .map(|&v| match op.kind {
                         SimOpKind::Gelu => apply_fused_act(v, FusedAct::Gelu),
                         SimOpKind::Silu => apply_fused_act(v, FusedAct::Silu),
-                        SimOpKind::Tanh => v.tanh(),
-                        _ => 1.0 / (1.0 + (-v).exp()),
+                        SimOpKind::Tanh => v.p_tanh(),
+                        _ => 1.0 / (1.0 + (-v).p_exp()),
                     })
                     .collect();
                 SimTensor::from_f32(
@@ -960,7 +961,7 @@ pub fn simulate_outputs_multi(
                         if v >= 0.0 {
                             v
                         } else {
-                            *alpha * (v.exp() - 1.0)
+                            *alpha * (v.p_exp() - 1.0)
                         }
                     })
                     .collect();
@@ -985,7 +986,7 @@ pub fn simulate_outputs_multi(
                     .map(|i| {
                         let x = a.data[broadcast_index(i, &a.shape, &op.out_shape)];
                         let y = b_data[broadcast_index(i, b_shape, &op.out_shape)];
-                        x.powf(y)
+                        x.p_powf(y)
                     })
                     .collect();
                 SimTensor::from_f32(
@@ -1336,7 +1337,7 @@ pub fn simulate_outputs_multi(
                 let mut data = vec![0.0f32; xf.data.len()];
                 for (r, row) in xf.data.chunks_exact(d).enumerate() {
                     let m = row.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
-                    let exps: Vec<f32> = row.iter().map(|&v| (v - m).exp()).collect();
+                    let exps: Vec<f32> = row.iter().map(|&v| (v - m).p_exp()).collect();
                     let s: f32 = exps.iter().sum::<f32>().max(1e-12);
                     for j in 0..d {
                         data[r * d + j] = exps[j] / s;
@@ -1377,7 +1378,7 @@ pub fn simulate_outputs_multi(
                         }
                         let mut s = 0.0f32;
                         for k in 0..d {
-                            let e = (xf.data[(o * d + k) * inner + i] - m).exp();
+                            let e = (xf.data[(o * d + k) * inner + i] - m).p_exp();
                             data[(o * d + k) * inner + i] = e;
                             s += e;
                         }
@@ -1406,8 +1407,8 @@ pub fn simulate_outputs_multi(
                 for (ri, row) in xf.data.chunks_exact_mut(*head_dim).enumerate() {
                     let pos = (ri % seq) as f32;
                     for i in 0..half {
-                        let freq = pos / theta.powf((2 * i) as f32 / *head_dim as f32);
-                        let (s, c) = freq.sin_cos();
+                        let freq = pos / theta.p_powf((2 * i) as f32 / *head_dim as f32);
+                        let (s, c) = (freq.p_sin(), freq.p_cos());
                         let x0 = row[i];
                         let x1 = row[i + half];
                         row[i] = x0 * c - x1 * s;
