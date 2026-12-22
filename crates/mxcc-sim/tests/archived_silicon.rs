@@ -396,7 +396,7 @@ fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
 /// FF44 bytes and a regs[0] half that do nothing, the 64-byte shift table of regs[0] bit 14, and
 /// the regs[9] shift of one A16 tile. The two grid windows hold 92 replayed GEMMs, with the same
 /// canary first in each.
-const EXACT_WINDOWS: [(&str, usize); 14] = [
+const EXACT_WINDOWS: [(&str, usize); 16] = [
     ("gs-fsb", 12),
     ("gs-b14s", 14),
     ("gs-acc", 12),
@@ -409,6 +409,8 @@ const EXACT_WINDOWS: [(&str, usize); 14] = [
     ("gs-dwh", 9),
     ("gs-gbp", 7),
     ("gs-gbt", 34),
+    ("start3", 2),
+    ("start8", 9),
     ("grid2", 82),
     ("grid2-long", 12),
 ];
@@ -795,6 +797,7 @@ fn w4_uses_archived_instruction_shapes() -> Result<()> {
                 "N1" | "N2" | "N3" | "N4" | "N5" | "N6"
             )
         })
+        .chain(collect(&root, &["start3", "start8"])?)
         .map(|job| job.entry.mxq.clone())
         .collect();
     let mut known = BTreeSet::new();

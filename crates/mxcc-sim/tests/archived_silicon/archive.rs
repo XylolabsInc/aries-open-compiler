@@ -341,6 +341,24 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
             },
         ],
     ),
+    // Our own start-up words (2026-12-22). start3 is the form that also starts VEC and SFU, in
+    // programs that keep the older completion, loader and controller: one Single, one Global8,
+    // 1,001 calls each. start8 is the plain form with its own completion, loader and controller
+    // next to the older one, in all three core modes, 201 calls each.
+    (
+        "start3",
+        &[Run {
+            calls: 2 * 1001,
+            ..run("_a", 2, 1)
+        }],
+    ),
+    (
+        "start8",
+        &[Run {
+            calls: 9 * 201,
+            ..run("_a", 9, 1)
+        }],
+    ),
     // Replayed GEMMs in the core modes, widths, rows and K that models use (2026-12-22), one
     // window per hold.
     (
