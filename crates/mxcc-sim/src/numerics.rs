@@ -400,6 +400,53 @@ pub fn mac_accumulate_tile_64x64(
     }
 }
 
+/// The 64-byte table `MAC_EXEC` reads when `regs[0]` bit 14 is set.
+///
+/// Byte `16q` carries the shift of the 16-input chunk `q` in its high nibble. The low two bits
+/// of every byte shift that input before the multiply. The other bits change nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChunkShifts {
+    chunk: [u32; 4],
+    input: [u32; 64],
+}
+
+impl ChunkShifts {
+    pub(crate) fn decode(line: &[u8; 64]) -> Self {
+        Self {
+            chunk: std::array::from_fn(|q| u32::from(line[16 * q] >> 4)),
+            input: line.map(|b| u32::from(b & 3)),
+        }
+    }
+
+    /// First input whose high plane has bits below the input shift. Every card run with
+    /// nonzero input shifts had a zero high plane, so how such a value rounds is not known.
+    pub(crate) fn unmeasured_high_input(&self, high: &[u8; 64]) -> Option<usize> {
+        (0..64).find(|&i| u32::from(high[i]) & ((1 << self.input[i]) - 1) != 0)
+    }
+}
+
+/// Accumulate one input plane of a tile under [`ChunkShifts`]: floor each input by its own
+/// shift, then floor each 16-input partial dot product by its chunk's shift.
+pub(crate) fn mac_accumulate_shifted_64x64(
+    act_64: &[u8; 64],
+    tile_bytes: &[u8],
+    fmt: MacWeightFormat,
+    shifts: &ChunkShifts,
+    acc: &mut [i64; 64],
+) {
+    for (q, &shift) in shifts.chunk.iter().enumerate() {
+        let mut chunk = [0; 64];
+        for i in 16 * q..16 * (q + 1) {
+            chunk[i] = ((act_64[i] as i8) >> shifts.input[i]) as u8;
+        }
+        let mut partial = [0; 64];
+        mac_accumulate_tile_64x64(&chunk, tile_bytes, fmt, &mut partial);
+        for (sum, dot) in acc.iter_mut().zip(partial) {
+            *sum += dot >> shift;
+        }
+    }
+}
+
 /// Reduce a whole A16 tile before saturating the running sum. W3a2 N3 k384
 /// row 0 OC3 cancels to zero even though product 130 crosses the positive rail.
 /// Both planes use signed bytes, including the low plane (N6 a16_pairs).
@@ -409,15 +456,40 @@ pub fn mac_accumulate_tile_a16_64x64(
     w_fmt: MacWeightFormat,
     acc: &mut [i64; 64],
 ) {
+    accumulate_tile_a16(act_128, tile_bytes, w_fmt, None, 0, acc).expect("no slot shift");
+}
+
+/// [`mac_accumulate_tile_a16_64x64`] with the two input-side shifts. `shifts` applies to each
+/// plane on its own. `slot_shift` floors the dot product of the whole tile.
+///
+/// Returns the first lane whose high-plane dot product has bits below `slot_shift`, without
+/// accumulating anything. Every tile the card shifted had none, so whether it floors the
+/// combined value or each plane is not known there.
+pub(crate) fn accumulate_tile_a16(
+    act_128: &[u8; 128],
+    tile_bytes: &[u8],
+    w_fmt: MacWeightFormat,
+    shifts: Option<&ChunkShifts>,
+    slot_shift: u32,
+    acc: &mut [i64; 64],
+) -> Result<(), usize> {
     let mut hi = [0; 64];
     let mut lo = [0; 64];
     let planes = act_128.as_chunks::<64>().0;
-    mac_accumulate_tile_64x64(&planes[0], tile_bytes, w_fmt, &mut hi);
-    mac_accumulate_tile_64x64(&planes[1], tile_bytes, w_fmt, &mut lo);
+    for (plane, sum) in planes.iter().zip([&mut hi, &mut lo]) {
+        match shifts {
+            Some(shifts) => mac_accumulate_shifted_64x64(plane, tile_bytes, w_fmt, shifts, sum),
+            None => mac_accumulate_tile_64x64(plane, tile_bytes, w_fmt, sum),
+        }
+    }
+    if let Some(lane) = hi.iter().position(|h| h & ((1 << slot_shift) - 1) != 0) {
+        return Err(lane);
+    }
     for lane in 0..64 {
-        let dot = 256 * hi[lane] + lo[lane];
+        let dot = (256 * hi[lane] + lo[lane]) >> slot_shift;
         acc[lane] = (acc[lane] + dot).clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
     }
+    Ok(())
 }
 
 /// Apply bias addition and O16 post-MAC requantization (`d_out = +8`, `PL_HL_S8S8`), returning

@@ -310,6 +310,25 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
     ("off-v10", &[run("_c", 3, 1), run("_a", 5, 1)]),
     ("off-v12", &[run("_c", 3, 1), run("_a", 3, 1)]),
     ("off-v38", &[run("_c", 2, 1), run("_a", 4, 1)]),
+    // aries-gscale windows (2026-12-22): record fields that do nothing, the regs[0] bit 14 chunk
+    // shift and the regs[9] tile shift.
+    ("gs-fsb", &[run("_c", 3, 1), run("_a", 9, 1)]),
+    (
+        "gs-b14s",
+        &[
+            run("_c", 3, 1),
+            run("_h1", 4, 1),
+            run("_b14", 4, 1),
+            run("_m9", 3, 1),
+        ],
+    ),
+    ("gs-acc", &[run("_c", 5, 1), run("_a", 7, 1)]),
+    ("gs-b14x", &[run("_c", 2, 1), run("_a", 7, 1)]),
+    ("gs-b14p", &[run("_c", 2, 1), run("_a", 3, 1)]),
+    ("gs-pp", &[run("_c", 3, 1), run("_a", 6, 1)]),
+    ("gs-pp2", &[run("_c", 2, 1), run("_a", 3, 1)]),
+    ("gs-a8s", &[run("_c", 2, 1), run("_a", 4, 1)]),
+    ("gs-dw", &[run("_c", 3, 1), run("_a", 7, 1)]),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

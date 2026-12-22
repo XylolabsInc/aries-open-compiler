@@ -392,6 +392,38 @@ fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
     Ok(())
 }
 
+/// aries-gscale windows (2026-12-22, firmware 1.2.8, stock open driver) and their record counts:
+/// FF44 bytes and a regs[0] half that do nothing, the 64-byte shift table of regs[0] bit 14, and
+/// the regs[9] shift of one A16 tile.
+const GSCALE: [(&str, usize); 9] = [
+    ("gs-fsb", 12),
+    ("gs-b14s", 14),
+    ("gs-acc", 12),
+    ("gs-b14x", 9),
+    ("gs-b14p", 5),
+    ("gs-pp", 9),
+    ("gs-pp2", 5),
+    ("gs-a8s", 6),
+    ("gs-dw", 10),
+];
+
+fn replay_gscale(
+    root: &Path,
+    windows: &[(&str, Vec<Replay>)],
+    threads: &rayon::ThreadPool,
+) -> Result<()> {
+    let mut total = 0;
+    for ((window, jobs), (_, expected)) in windows.iter().zip(GSCALE) {
+        let replay = replay_independent(root, window, jobs, threads)?;
+        if (replay.exact, replay.diff, jobs.len()) != (expected, 0, expected) {
+            return Err(format!("{window}: expected {expected} records, all exact").into());
+        }
+        total += replay.exact;
+    }
+    println!("GSCALE TOTAL {total} EXACT={total}");
+    Ok(())
+}
+
 /// Raw FF44 base bytes above 63 and post-MAC lane shifts above 48 in a
 /// record's parameter tiles. The compiler refuses both in O8 and O16 tiles,
 /// and the cached evaluator refuses O16 tiles outside them. The VM must
@@ -529,6 +561,10 @@ fn archived_silicon() -> Result<()> {
         .iter()
         .map(|&(w, e8, _, skip)| collect(&root, &[w]).map(|jobs| (w, e8, skip, jobs)))
         .collect::<Result<_>>()?;
+    let gscale: Vec<_> = GSCALE
+        .iter()
+        .map(|&(w, _)| collect(&root, &[w]).map(|jobs| (w, jobs)))
+        .collect::<Result<_>>()?;
 
     let mut repeatability = BTreeMap::<(String, String), Repeatability>::new();
     for job in &w5 {
@@ -587,6 +623,7 @@ fn archived_silicon() -> Result<()> {
         return Err("archived replay did not match the required exact coverage".into());
     }
     replay_offload(&offload)?;
+    replay_gscale(&root, &gscale, &threads)?;
     Ok(())
 }
 

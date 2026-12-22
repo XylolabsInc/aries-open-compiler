@@ -113,7 +113,7 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 
 | Slot | Bits | Register Contents |
 | --- | --- | --- |
-| `regs[0]` | `[57:53]` | `0xFF44` Param SRAM 64 B-line pointer: `(layer_base_line << 16) \| cur_oc_tile_line` |
+| `regs[0]` | `[57:53]` | Bits 11:0 point to the `0xFF44` record in 64 B Param SRAM lines. Bits 12 and 13 select O16 output and A16 input. Bit 14 reads a [shift table](#input-shifts) from the line after the one in bits 31:16; without it those bits do nothing |
 | `regs[1]` | `[52:48]` | `H_out` (`M` for 1-D linear; `W_in` on stride-2 Conv2D, confirmed by `p2_05a`) |
 | `regs[2]` | `[47:43]` | `W_out * K_tiles_this_pass` (`K_tiles_this_pass` for 1-D linear; `H_in` on stride-2 Conv2D, divided by `stride_h` in hardware) |
 | `regs[3]` | `[42:38]` | K-accumulation progress (`0` on Pass 1 / single-pass; `total_K_tiles - 1` on final pass) |
@@ -122,7 +122,25 @@ All three compute engines (`MAC_EXEC = 0x10..0x13`, `VEC_EXEC = 0x14..0x17`, `SF
 | `regs[6]` | `[27:23]` | Bits 15:14 select precision. W8 = `byte_off << 10`, W4 = `(byte_off << 11) \| 0x4000` and W2 = `(byte_off << 12) \| 0x8000`. Bit 13 has no effect on the W5W pairs. `0xC000` and `0xE000` on the P2-03e geometry use [resident lines 96 to 127](char-suite/w5-format.md#mac-r26). |
 | `regs[7]` | `[22:18]` | Conv2D padding config `(pad_top << 24) \| (pad_bottom << 16) \| (pad_left << 8) \| pad_right` (`0x0101_0101` silicon-confirmed by `p2_04` 1024/1024 exact; `r0 = 0` for 1x1 / linear) |
 | `regs[8]` | `[17:13]` | Linear: `((K_tiles_this_pass - 1) << 16)`. Conv2D: `((KH-1)<<24) \| ((KW-1)<<16) \| ((SH-1)<<8) \| (SW-1)` (`0x0202_0000` silicon-confirmed for 3x3 s=1 by `p2_04` 1024/1024 exact) |
-| `regs[9]` | `[12:8]` | Activation config (`r0 = 0` for INT8; `0x0080` bit-7 alone keeps INT8 behavior per `p2_03d`; full A16 requires dual-bank activation pass) |
+| `regs[9]` | `[12:8]` | Activation config (`r0 = 0` for INT8; `0x0080` bit-7 alone keeps INT8 behavior per `p2_03d`; full A16 requires dual-bank activation pass). Bits 15:11 are a [shift](#input-shifts) |
+
+#### Input shifts
+
+Card probes on 2026-12-22 (`fw 1.2.8`) measured two shifts that act before the post-MAC record. `AriesVm` reproduces every readback.
+
+- With bit 14 of `regs[0]` set, a pass reads 64 bytes. The low two bits of byte `i` shift input `i` right before the multiply. The high nibble of byte `16q` shifts the dot product of inputs `16q` to `16q + 15` right before it joins the accumulator. Both round down. The four chunk shifts hold for all K tiles and all 64 outputs of the pass, and each pass can read its own table. On A16 input the chunk shift acts on the high and the low plane separately.
+- Bits 15:11 of `regs[9]` hold a shift of 1, 2, 4 or 8 in the probes. On A8 input the second pass of a two-pass chain shifts the sum it receives before it adds its own tiles. On A16 input only the first tile to enter a cleared accumulator is shifted, which is slot `floor((n - 1) / 2)` of the first pass. Chains of two, four and ten passes with the same value on every pass agree on that.
+
+The VM accepts only the forms that ran, all with `flags = 0`, and refuses the rest:
+
+| Shift | Forms that ran |
+| --- | --- |
+| Table, A8 input | W4, O16 output, 8 rows, one K tile in one pass |
+| Table, A16 input | W8, O16 output, one row, dual-bank passes of 8 K tiles. An input shift that would drop bits of a nonzero high plane is refused |
+| `regs[9]`, A8 input | W2, O8 output, one row, on the second and last pass |
+| `regs[9]`, A16 input | W8 or W4, O16 output, 1, 2 or 4 rows, the same shift on every pass of a chain of two or more. A shift that would drop bits of the high plane's dot product is refused |
+
+The two A8 forms also ran on replayed MACs (`r51 = 0`) on a single core, the table at K = 64 and `regs[9]` at K = 256. Rule 5b refuses every other replay with a shift.
 
 Two card probes (`fw 1.2.8`, 2026-12-21) measured what the width field does:
 

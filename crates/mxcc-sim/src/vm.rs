@@ -28,8 +28,9 @@ use crate::latency::{
     finalize_latency_estimate,
 };
 use crate::numerics::{
-    MacWeightFormat, accumulate_resident_weights, decode_param_tile_64, mac_accumulate_tile_64x64,
-    mac_accumulate_tile_a16_64x64, mac_finalize_64, mac_finalize_o16_64,
+    ChunkShifts, MacWeightFormat, accumulate_resident_weights, accumulate_tile_a16,
+    decode_param_tile_64, mac_accumulate_shifted_64x64, mac_accumulate_tile_64x64, mac_finalize_64,
+    mac_finalize_o16_64,
 };
 use crate::sram::{ClusterSram, LOCAL_PARAM_END, LocalSram};
 use crate::timing::decode::{Control, branch_taken, decode_10_regs};
@@ -266,6 +267,10 @@ struct CoreExecState {
     extrapolated_e8: bool,
     /// Wide `i64` MAC accumulator across multi-pass K-accumulation (`[pixel][64_oc]`).
     mac_acc: Vec<[i64; 64]>,
+    /// `regs[9]` shift of the current A16 chain's first pass.
+    mac_slot_shift: u32,
+    /// Index of the current pass in its K chain.
+    mac_pass: u32,
     rule5: rule5::State,
     rule5_contexts: rule5::ImemContexts,
     timeline: CoreTimeline,
@@ -285,6 +290,8 @@ impl CoreExecState {
             doorbell_rung: false,
             extrapolated_e8: false,
             mac_acc: Vec::new(),
+            mac_slot_shift: 0,
+            mac_pass: 0,
             rule5: rule5::State::default(),
             rule5_contexts: rule5::ImemContexts::default(),
         }
@@ -299,6 +306,8 @@ impl CoreExecState {
         self.doorbell_rung = false;
         self.extrapolated_e8 = false;
         self.mac_acc.clear();
+        self.mac_slot_shift = 0;
+        self.mac_pass = 0;
         self.rule5.reset();
         self.timeline = CoreTimeline::new(self.timeline.pid, self.name.clone());
     }
@@ -2161,7 +2170,8 @@ fn execute_mac_exec(
     let out_is_16 = out_lo_tiles != 0;
     let expected_reg0_width =
         (if out_is_16 { 0x1000u32 } else { 0 }) | (if in_is_16 { 0x2000u32 } else { 0 });
-    let actual_reg0_width = r[ridx[0]] & 0xf000;
+    let reg0 = r[ridx[0]];
+    let actual_reg0_width = reg0 & 0xb000;
     if actual_reg0_width != expected_reg0_width {
         return Err(SimError::MalformedDescriptor {
             core: core.name.clone(),
@@ -2172,11 +2182,19 @@ fn execute_mac_exec(
             ),
         });
     }
+    // Bits 15:11 are a right shift. On A8 input a continuation pass floors the sum it receives
+    // before it adds its own tiles (aries-gscale a8s). On A16 input only the first tile that
+    // enters a cleared accumulator is floored, which is the slot `gemm_tile_order` moves to the
+    // front of the first pass; later passes ignore the field (acc, and the ten-pass N12 chains of
+    // b14s, which fit no other reading). Bit 8 does nothing on A16. Shifts 1, 2, 4 and 8 ran.
     let reg9 = r[ridx[9]];
+    let slot_shift = (reg9 >> 11) & 0x1f;
+    let ran = matches!(slot_shift, 1 | 2 | 4 | 8);
     let valid_reg9 = if in_is_16 {
-        reg9 == 0x0000_0080 || reg9 == 0x0001_0080
+        matches!(reg9 & !0x0100, 0x0000_0080 | 0x0001_0080)
+            || (reg9 & !0xf900 == 0x0001_0080 && ran)
     } else {
-        reg9 == 0 || reg9 == 0x0000_0080
+        matches!(reg9, 0 | 0x0000_0080) || (reg9 & !0xf800 == 0 && ran)
     };
     if !valid_reg9 {
         return Err(SimError::UnsupportedSubOp {
@@ -2214,7 +2232,7 @@ fn execute_mac_exec(
         });
     };
 
-    let param_line = r[ridx[0]] & 0x0fff;
+    let param_line = reg0 & 0x0fff;
     let reg1 = r[ridx[1]];
     let reg2 = r[ridx[2]];
     let k_acc = r[ridx[3]];
@@ -2244,6 +2262,16 @@ fn execute_mac_exec(
     let tile_bytes = w_fmt.tile_bytes();
 
     let is_conv2d = reg7 != 0 || (reg8 >> 24) != 0 || (reg8 & 0xffff) != 0;
+    if is_conv2d && slot_shift != 0 {
+        return Err(SimError::UnsupportedSubOp {
+            core: core.name.clone(),
+            pc,
+            unit: "MAC_EXEC",
+            detail: format!("regs[9]=0x{reg9:08x} shift never ran on a Conv2D"),
+            raw_hi: hi,
+            raw_lo: lo,
+        });
+    }
     if is_conv2d && (in_is_16 || out_is_16) {
         return Err(SimError::UnsupportedSubOp {
             core: core.name.clone(),
@@ -2255,12 +2283,49 @@ fn execute_mac_exec(
         });
     }
 
+    // Bit 14 of regs[0] reads a 64-byte shift table from the line after the high-half line. Each
+    // pass reads its own table (aries-gscale b14s, b14x, b14p and pp).
+    let chunk_shifts = if reg0 & 0x4000 != 0 {
+        // (weights, A16, rows, K tiles per pass, a pass that is first and last)
+        let form = (
+            w_fmt,
+            in_is_16,
+            reg1,
+            ((reg8 >> 16) & 0xff) + 1,
+            is_first_pass && is_final_pass,
+        );
+        let measured = out_is_16
+            && match form {
+                (MacWeightFormat::W4, false, 8, 1, true) => true,
+                (MacWeightFormat::W8, true, 1, 8, false) => reg9 & 0x0001_0000 != 0,
+                _ => false,
+            };
+        if !measured || resident || is_conv2d || flags != 0 || slot_shift != 0 {
+            return Err(SimError::UnsupportedSubOp {
+                core: core.name.clone(),
+                pc,
+                unit: "MAC_EXEC",
+                detail: format!(
+                    "regs[0] bit 14 never ran in this form (O16 output, flags 0 and no regs[9] shift: 8 rows of W4 A8 with one K tile in one pass, or one row of W8 A16 with 8 K tiles per pass; got {form:?}, conv={is_conv2d}, flags=0x{flags:02x}, regs[9]=0x{reg9:08x})"
+                ),
+                raw_hi: hi,
+                raw_lo: lo,
+            });
+        }
+        let line = SRAM_PARAM_BASE.wrapping_add(((reg0 >> 16) + 1) * 64);
+        let mut table = [0; 64];
+        sram.read(&core.name, line, &mut table)?;
+        Some(ChunkShifts::decode(&table))
+    } else {
+        None
+    };
+
     if !is_conv2d {
         // Linear / 1x1 GEMM tiling
         let k_tiles_pass = ((reg8 >> 16) & 0xff) + 1;
         let m_rows = reg1 as usize;
         let w_out = if in_is_16 {
-            let expect_reg2 = if reg9 == 0x0000_0080 {
+            let expect_reg2 = if reg9 & 0x0001_0000 == 0 {
                 1
             } else {
                 2 * k_tiles_pass - 1
@@ -2318,6 +2383,47 @@ fn execute_mac_exec(
         };
         let in_lo_off = in_lo_tiles.saturating_mul(64);
         let out_lo_off = out_lo_tiles.saturating_mul(64);
+        // What ran, with flags 0. A8: one row of W2 with O8 output, on the second and last pass.
+        // A16: 1, 2 or 4 rows of W8 or W4 with O16 output, the same shift on every pass of a chain
+        // of two or more.
+        core.mac_pass = if is_first_pass { 0 } else { core.mac_pass + 1 };
+        let unmeasured = if in_is_16 {
+            if is_first_pass {
+                core.mac_slot_shift = slot_shift;
+            }
+            slot_shift != core.mac_slot_shift
+                || (slot_shift != 0
+                    && (is_first_pass && is_final_pass
+                        || !out_is_16
+                        || w_fmt == MacWeightFormat::W2
+                        || !matches!(num_vecs, 1 | 2 | 4)
+                        || flags != 0))
+        } else {
+            slot_shift != 0
+                && (core.mac_pass != 1
+                    || !is_final_pass
+                    || out_is_16
+                    || w_fmt != MacWeightFormat::W2
+                    || num_vecs != 1
+                    || flags != 0)
+        };
+        if unmeasured {
+            return Err(SimError::UnsupportedSubOp {
+                core: core.name.clone(),
+                pc,
+                unit: "MAC_EXEC",
+                detail: format!("regs[9]=0x{reg9:08x} shift never ran in this form"),
+                raw_hi: hi,
+                raw_lo: lo,
+            });
+        }
+        if !in_is_16 && slot_shift != 0 {
+            for sum in core.mac_acc.as_flattened_mut() {
+                *sum >>= slot_shift;
+            }
+        }
+        let shifted_slot = (in_is_16 && slot_shift != 0 && is_first_pass)
+            .then_some((k_tiles_pass as usize - 1) / 2);
         for kt in gemm_tile_order(k_tiles_pass as usize, in_is_16, is_final_pass) {
             let w_addr = w_sram_base.wrapping_add((kt * tile_bytes) as u32);
             if resident {
@@ -2335,10 +2441,51 @@ fn execute_mac_exec(
                     sram.read(&core.name, x_addr, &mut act_128[0..64])?;
                     let lo_addr = x_addr.wrapping_add(in_lo_off as u32);
                     sram.read(&core.name, lo_addr, &mut act_128[64..128])?;
-                    mac_accumulate_tile_a16_64x64(&act_128, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                    if let Some(i) = chunk_shifts.and_then(|s| {
+                        s.unmeasured_high_input(act_128.first_chunk().expect("high plane"))
+                    }) {
+                        return Err(SimError::UnsupportedSubOp {
+                            core: core.name.clone(),
+                            pc,
+                            unit: "MAC_EXEC",
+                            detail: format!(
+                                "input {i} of K tile {kt} has high-plane bits below its regs[0] bit 14 input shift; that rounding was never measured"
+                            ),
+                            raw_hi: hi,
+                            raw_lo: lo,
+                        });
+                    }
+                    accumulate_tile_a16(
+                        &act_128,
+                        &w_tile,
+                        w_fmt,
+                        chunk_shifts.as_ref(),
+                        if shifted_slot == Some(kt) {
+                            slot_shift
+                        } else {
+                            0
+                        },
+                        &mut core.mac_acc[row],
+                    )
+                    .map_err(|lane| SimError::UnsupportedSubOp {
+                        core: core.name.clone(),
+                        pc,
+                        unit: "MAC_EXEC",
+                        detail: format!(
+                            "K tile {kt} lane {lane} has a high-plane dot product with bits below the regs[9] shift {slot_shift}; that rounding was never measured"
+                        ),
+                        raw_hi: hi,
+                        raw_lo: lo,
+                    })?;
                 } else {
                     sram.read(&core.name, x_addr, &mut act_64)?;
-                    mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, &mut core.mac_acc[row]);
+                    let acc = &mut core.mac_acc[row];
+                    match &chunk_shifts {
+                        Some(shifts) => {
+                            mac_accumulate_shifted_64x64(&act_64, &w_tile, w_fmt, shifts, acc);
+                        }
+                        None => mac_accumulate_tile_64x64(&act_64, &w_tile, w_fmt, acc),
+                    }
                 }
             }
         }
@@ -2718,7 +2865,33 @@ fn execute_vec_exec(
         }
         // 0x18: 2D Depthwise Conv2D / AvgPool reading 0xFF48 (silicon-confirmed p2_09, p2_10)
         0x18 => {
-            let rec_addr = SRAM_LUT_BASE.wrapping_add(lut_line * 64);
+            // Bit 13 of the record word selects 16-bit pixels: the high plane at the source and the
+            // low plane `r63 & 0xffff` lines later. The card ran it on one 1 x KW window with an
+            // 8-bit output (aries-gscale dw).
+            let low_plane = r[63] & 0xffff;
+            let wide = match lut_line >> 12 {
+                0 => false,
+                2 if (h_in, kh, h_out, w_out, pad_cfg) == (1, 1, 1, 1, 0)
+                    && r[63] == low_plane
+                    && low_plane as usize >= w_in =>
+                {
+                    true
+                }
+                _ => {
+                    return Err(SimError::UnsupportedSubOp {
+                        core: core.name.clone(),
+                        pc,
+                        unit: "VEC_EXEC",
+                        detail: format!(
+                            "0x18 with record word 0x{lut_line:04x}, W={w_in} H={h_in} KW={kw} KH={kh} pad=0x{pad_cfg:08x} r63=0x{:08x} never ran",
+                            r[63]
+                        ),
+                        raw_hi: hi,
+                        raw_lo: lo,
+                    });
+                }
+            };
+            let rec_addr = SRAM_LUT_BASE.wrapping_add((lut_line & 0x0fff) * 64);
             let mut hdr_buf = [0u8; 640];
             sram.sram.read(&core.name, rec_addr, &mut hdr_buf)?;
             let params =
@@ -2739,6 +2912,7 @@ fn execute_vec_exec(
                 0x00
             };
             let mut pix = [0u8; 64];
+            let mut low = [0u8; 64];
             for oy in 0..h_out {
                 for ox in 0..w_out {
                     let mut acc = [0i64; 64];
@@ -2757,8 +2931,18 @@ fn execute_vec_exec(
                             );
                             sram.sample(&core.name, s_addr, &mut pix)?;
                             let w_row = &taps[(ky * kw + kx) * 64..(ky * kw + kx + 1) * 64];
+                            if wide {
+                                let addr = s_addr.wrapping_add(low_plane * 64);
+                                sram.sample(&core.name, addr, &mut low)?;
+                            }
                             for c in 0..64 {
-                                acc[c] += i64::from(pix[c] as i8) * i64::from(w_row[c] as i8);
+                                let x = i64::from(pix[c] as i8);
+                                let x = if wide {
+                                    256 * x + i64::from(low[c] as i8)
+                                } else {
+                                    x
+                                };
+                                acc[c] += x * i64::from(w_row[c] as i8);
                             }
                         }
                     }
