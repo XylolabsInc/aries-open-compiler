@@ -3529,6 +3529,13 @@ fn main() -> Result<()> {
             for (name, cos) in &summary.calib_cosines {
                 println!("  {name}: cached-sim vs FP32 cosine on calibration rows {cos:.6}");
             }
+            let unchecked = summary.projections - summary.calib_cosines.len();
+            if unchecked > 0 {
+                eprintln!(
+                    "warning: {unchecked} of {} projections have no calibration rows (calib), so their gains and outputs were not checked",
+                    summary.projections
+                );
+            }
             println!(
                 "Compiled linears -> {} ({} bytes, projections={}, subgraphs={}, host_tensors={}, npu_weights={:.2} MiB)",
                 output.display(),

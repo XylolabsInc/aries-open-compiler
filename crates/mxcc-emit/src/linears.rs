@@ -33,7 +33,9 @@ use crate::sim::CachedAriesLinear;
 use crate::{EmitError, Result};
 
 /// One projection of a [`LinearsManifest`]. Paths are relative to the manifest's directory.
+/// An unknown key is an error: a misspelled `bias` must not build a pack without one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinearEntry {
     /// Subgraph base name (`<name>.mxq`, or `<name>_s<i>.mxq` when sharded).
     pub name: String,
@@ -78,10 +80,18 @@ pub fn padded_k(k: usize) -> usize {
 
 /// `compile-linears` manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LinearsManifest {
     pub model_name: String,
     pub projections: Vec<LinearEntry>,
 }
+
+/// Calibration rows run through the simulator for the cosine.
+const COSINE_ROWS: usize = 64;
+/// The gain file must cover the gains the calibration rows show, up to rounding.
+const GAIN_SLACK: f32 = 1.05;
+/// Lowest cosine of the simulator against FP32 a pack may have. SmolVLA's layers are over 0.999.
+const MIN_COSINE: f64 = 0.95;
 
 /// Options of [`compile_linears_to_mxqpack`].
 #[derive(Debug, Clone)]
@@ -159,6 +169,38 @@ fn read_f32_file(path: &Path, expect: Option<usize>) -> Result<Vec<f32>> {
     Ok(v)
 }
 
+/// Read a layer's gains. A single zero is allowed: an output that is always zero has no gain.
+fn read_gain(base: &Path, e: &LinearEntry) -> Result<Vec<f32>> {
+    let gain = read_f32_file(&base.join(&e.gain), Some(e.n))
+        .map_err(|error| EmitError::Other(format!("{}: {error}", e.name)))?;
+    if gain.iter().any(|&g| g < 0.0) || gain.iter().all(|&g| g == 0.0) {
+        return Err(EmitError::Other(format!(
+            "{}: the gains must not be negative or all zero",
+            e.name
+        )));
+    }
+    Ok(gain)
+}
+
+/// Refuse gains that cannot belong to these weights. `fp` holds the FP32 outputs of `rows`. Gains
+/// from another layer, in other units or for transposed weights are smaller than what the rows
+/// show in at least one channel, and their outputs would be cut off.
+fn check_gains(name: &str, gain: &[f32], rows: &[Vec<f32>], fp: &[Vec<f32>]) -> Result<()> {
+    for (x, y) in rows.iter().zip(fp) {
+        let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let over = |(y, g): (&f32, &f32)| y.abs() > GAIN_SLACK * g.max(1e-6) * peak;
+        if let Some(c) = y.iter().zip(gain).position(over) {
+            return Err(EmitError::Other(format!(
+                "{name}: output {c} reaches a gain of {} on the calibration rows, the gain file says {}; \
+                 check that weight, gain and calib belong together and that the weight is [n, k]",
+                y[c].abs() / peak,
+                gain[c]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The per-channel output scales `compile-llm` derives from peak gains: every channel of a
 /// 64-channel tile at least 1/256 of the tile's largest gain, times `1.85 / 127`.
 pub fn out_scales_from_gains(gain: &[f32]) -> Vec<f32> {
@@ -207,14 +249,32 @@ pub fn compile_linears_manifest(
             "activation and output widths must be 8 or 16".into(),
         ));
     }
+    if manifest.projections.is_empty() {
+        return Err(EmitError::Other("the manifest has no projections".into()));
+    }
     let mut seen = std::collections::BTreeSet::new();
     for e in &manifest.projections {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        if e.name.is_empty() || e.name.starts_with('.') || !e.name.chars().all(plain) {
+            return Err(EmitError::Other(format!(
+                "{:?} is not a projection name: use letters, digits, '_', '-' and '.'",
+                e.name
+            )));
+        }
+        if matches!(opts.weight_method, WeightQuantMethod::Gptq { .. }) && e.calib.is_none() {
+            return Err(EmitError::Other(format!(
+                "{}: gptq needs calibration rows (calib)",
+                e.name
+            )));
+        }
         if !seen.insert(e.name.as_str()) {
             return Err(EmitError::Other(format!("duplicate projection {}", e.name)));
         }
         if e.n == 0 || e.k == 0 {
             return Err(EmitError::Other(format!("{}: empty shape", e.name)));
         }
+        // For every projection before the first one is compiled, which takes much longer.
+        read_gain(base, e)?;
     }
 
     let mut builder = MxqPackBuilder::new(manifest.model_name.clone());
@@ -244,7 +304,7 @@ pub fn compile_linears_manifest(
                 .collect();
         }
         stored.projections[ei].k_pad = Some(ic);
-        let gain = read_f32_file(&base.join(&e.gain), Some(oc))?;
+        let gain = read_gain(base, e)?;
         let calib_rows: Option<Vec<Vec<f32>>> = match &e.calib {
             Some(p) => {
                 let flat = read_f32_file(&base.join(p), None)?;
@@ -266,6 +326,11 @@ pub fn compile_linears_manifest(
             }
             None => None,
         };
+        let rows: &[Vec<f32>] = calib_rows.as_deref().unwrap_or_default();
+        let mut fp = matmul_batch_f32(rows, &w, oc, ic);
+        // Every row counts here: a transposed layer can pass on the first few.
+        check_gains(&e.name, &gain, rows, &fp)?;
+        fp.truncate(COSINE_ROWS);
         if let Some(bp) = &e.bias {
             let b = read_f32_file(&base.join(bp), Some(oc))?;
             builder
@@ -400,20 +465,24 @@ pub fn compile_linears_manifest(
             });
         }
 
-        if let Some(rows) = &calib_rows {
-            let take: Vec<Vec<f32>> = rows.iter().take(64).cloned().collect();
-            let fp = matmul_batch_f32(&take, &w, oc, ic);
-            let mut sim = vec![Vec::with_capacity(oc); take.len()];
+        if calib_rows.is_some() {
+            let mut sim = vec![Vec::with_capacity(oc); fp.len()];
             for s in &sims {
-                for (dst, y) in sim.iter_mut().zip(s.run_batch_dynamic(&take)) {
+                for (dst, y) in sim.iter_mut().zip(s.run_batch_dynamic(&rows[..fp.len()])) {
                     dst.extend_from_slice(&y);
                 }
             }
             let a: Vec<f32> = fp.into_iter().flatten().collect();
             let b: Vec<f32> = sim.into_iter().flatten().collect();
-            summary
-                .calib_cosines
-                .push((e.name.clone(), cosine_f32(&a, &b)));
+            let cosine = cosine_f32(&a, &b);
+            if cosine.is_nan() || cosine < MIN_COSINE {
+                return Err(EmitError::Other(format!(
+                    "{}: the simulator's outputs have a cosine of only {cosine:.4} to FP32 on the \
+                     calibration rows, expected at least {MIN_COSINE}",
+                    e.name
+                )));
+            }
+            summary.calib_cosines.push((e.name.clone(), cosine));
         }
 
         quant_layers.push(LayerQuantMeta {
@@ -488,6 +557,7 @@ pub fn compile_linears_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn write_f32(path: &Path, v: &[f32]) {
         std::fs::write(path, f32_slice_to_le_bytes(v)).unwrap();
@@ -513,6 +583,136 @@ mod tests {
         assert_eq!(padded_k(960), 1024);
         assert_eq!(padded_k(1440), 1536);
         assert_eq!(padded_k(12_288), 12_288);
+    }
+
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One square projection with calibration rows and matching gains.
+    fn fixture(name: &str) -> (Dir, LinearsManifest, Vec<f32>, Vec<f32>) {
+        let dir =
+            Dir(std::env::temp_dir().join(format!("mxcc-linears-{name}-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let (n, k, r) = (256usize, 256usize, 80usize);
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 7919 % 263) as f32 / 263.0 - 0.5) * 0.2 * (1.0 + (i / k) as f32 / 32.0))
+            .collect();
+        let xs: Vec<f32> = (0..r * k)
+            .map(|i| ((i * 104_729 % 211) as f32 / 211.0 - 0.5) * 3.0)
+            .collect();
+        let rows: Vec<Vec<f32>> = xs.chunks_exact(k).map(<[f32]>::to_vec).collect();
+        let mut gain = vec![0.0f32; n];
+        for (x, y) in rows.iter().zip(matmul_batch_f32(&rows, &w, n, k)) {
+            let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+            for (g, v) in gain.iter_mut().zip(y) {
+                *g = g.max(v.abs() / peak);
+            }
+        }
+        write_f32(&dir.0.join("w.f32"), &w);
+        write_f32(&dir.0.join("g.f32"), &gain);
+        write_f32(&dir.0.join("c.f32"), &xs);
+        let entry = json!({"name": "p0", "role": "t", "n": n, "k": k, "weight": "w.f32", "gain": "g.f32", "calib": "c.f32", "prefill_rows": 64});
+        let manifest = json!({"model_name": "test", "projections": [entry]});
+        (dir, serde_json::from_value(manifest).unwrap(), w, gain)
+    }
+
+    #[test]
+    fn a_misspelled_key_is_an_error() {
+        let entry = json!({"name": "p", "role": "t", "n": 1, "k": 1, "weight": "w", "gain": "g"});
+        let read = |entry: serde_json::Value, top: &str| {
+            let mut m = json!({"model_name": "test", "projections": [entry]});
+            m[top] = m["model_name"].clone();
+            serde_json::from_value::<LinearsManifest>(m).map_err(|e| e.to_string())
+        };
+        read(entry.clone(), "model_name").unwrap();
+        assert!(
+            read(entry.clone(), "modelname")
+                .unwrap_err()
+                .contains("`modelname`")
+        );
+        let mut wrong = entry;
+        wrong["biass"] = json!("b.f32");
+        assert!(read(wrong, "model_name").unwrap_err().contains("`biass`"));
+    }
+
+    #[test]
+    fn inputs_that_do_not_belong_together_are_refused() {
+        let (dir, manifest, w, gain) = fixture("wrong");
+        let options = CompileLinearsOptions::default;
+        let build = |m: &LinearsManifest, o: CompileLinearsOptions| {
+            compile_linears_manifest(m, &dir.0, &o)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        build(&manifest, options()).unwrap();
+
+        let scaled = |f: f32| gain.iter().map(|g| g * f).collect::<Vec<_>>();
+        let mut one_low = gain.clone();
+        one_low[200] *= 0.9;
+        let mut one_negative = gain.clone();
+        one_negative[3] = -1e-3;
+        for (bad, want) in [
+            (scaled(0.0), "negative or all zero"),
+            (scaled(-1.0), "negative or all zero"),
+            (one_negative, "negative or all zero"),
+            (scaled(f32::NAN), "non-finite"),
+            (scaled(0.01), "belong together"),
+            (one_low, "output 200 reaches"),
+            (scaled(1e6), "cosine of only"),
+        ] {
+            write_f32(&dir.0.join("g.f32"), &bad);
+            let error = build(&manifest, options()).unwrap_err();
+            assert!(
+                error.contains("p0") && error.contains(want),
+                "{want}: {error}"
+            );
+        }
+        write_f32(&dir.0.join("g.f32"), &gain);
+
+        let turned: Vec<f32> = (0..256 * 256).map(|i| w[i % 256 * 256 + i / 256]).collect();
+        write_f32(&dir.0.join("w.f32"), &turned);
+        assert!(
+            build(&manifest, options())
+                .unwrap_err()
+                .contains("belong together")
+        );
+        write_f32(&dir.0.join("w.f32"), &w);
+
+        let mut none = manifest.clone();
+        none.projections.clear();
+        assert!(
+            build(&none, options())
+                .unwrap_err()
+                .contains("no projections")
+        );
+        for name in ["", "../x", "a/b", ".hidden", "a b"] {
+            let mut m = manifest.clone();
+            m.projections[0].name = name.into();
+            assert!(
+                build(&m, options())
+                    .unwrap_err()
+                    .contains("projection name"),
+                "{name}"
+            );
+        }
+        let mut no_rows = manifest.clone();
+        no_rows.projections[0].calib = None;
+        build(&no_rows, options()).unwrap();
+        let gptq = CompileLinearsOptions {
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 256,
+            },
+            ..options()
+        };
+        assert!(build(&no_rows, gptq).unwrap_err().contains("gptq needs"));
+        build(&manifest, options()).unwrap();
     }
 
     #[test]
