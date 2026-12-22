@@ -1662,9 +1662,6 @@ fn quantize_matrix(
     opts: &CompileLlmOptions,
     calib: Option<&LlamaCalibData>,
 ) -> mxcc_quant::QuantizedWeight {
-    let acts = calib
-        .and_then(|c| c.calib_inputs.get(calib_key))
-        .map(Vec::as_slice);
     match opts.weight_method {
         WeightQuantMethod::MinMax => quantize_per_channel_minmax(w_f32, oc, ic, bits),
         WeightQuantMethod::Gptq {
@@ -1672,26 +1669,23 @@ fn quantize_matrix(
             actorder,
             block_size,
         } => {
-            if let Some(xs) = acts
-                && !xs.is_empty()
-                && xs[0].len() == ic
-            {
-                let w4_opts = opts.w4_gptq_options(ic, xs.len());
-                quantize_gptq_from_activations_with_options(
-                    w_f32,
-                    oc,
-                    ic,
-                    xs,
-                    bits,
-                    damp_percent,
-                    actorder,
-                    block_size,
-                    w4_opts,
-                    None,
-                )
-            } else {
-                quantize_per_channel_mse(w_f32, oc, ic, bits)
-            }
+            let acts = calib
+                .and_then(|c| c.calib_inputs.get(calib_key))
+                .map_or(&[][..], Vec::as_slice);
+            // Experts that receive no calibration tokens use GPTQ's MSE fallback.
+            // That fallback preserves the requested W4 grid.
+            quantize_gptq_from_activations_with_options(
+                w_f32,
+                oc,
+                ic,
+                acts,
+                bits,
+                damp_percent,
+                actorder,
+                block_size,
+                opts.w4_gptq_options(ic, acts.len()),
+                None,
+            )
         }
         _ => quantize_per_channel_mse(w_f32, oc, ic, bits),
     }
@@ -3347,6 +3341,28 @@ mod tests {
     use super::*;
     use crate::llm::parse_bits_map;
     use mxcc_target::AriesGemmIsaKnobs;
+
+    #[test]
+    fn uncalibrated_expert_keeps_full_w4_range() {
+        let mut opts = CompileLlmOptions {
+            w4_full_range: true,
+            weight_method: WeightQuantMethod::Gptq {
+                damp_percent: 0.01,
+                actorder: true,
+                block_size: 32,
+            },
+            ..CompileLlmOptions::default()
+        };
+        let weights = [-8.0, 7.0];
+        let expert = "layer_01_moe_e127_up";
+        let calibration = LlamaCalibData::default();
+        let result = quantize_matrix(&weights, 1, 2, 4, expert, &opts, Some(&calibration));
+        assert_eq!(result.qdata, [-8, 7]);
+
+        opts.w4_full_range = false;
+        let result = quantize_matrix(&weights, 1, 2, 4, expert, &opts, Some(&calibration));
+        assert!(result.qdata.iter().all(|code| (-7..=7).contains(code)));
+    }
 
     #[test]
     fn parses_real_cascade3_30b_config_fields() {
