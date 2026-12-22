@@ -48,6 +48,12 @@ pub fn detect_arch_family(cfg: &Value) -> ArchFamily {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let text_model_type = cfg
+        .get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let arch_joined = cfg
         .get("architectures")
         .and_then(Value::as_array)
@@ -59,7 +65,7 @@ pub fn detect_arch_family(cfg: &Value) -> ArchFamily {
                 .to_ascii_lowercase()
         })
         .unwrap_or_default();
-    let combined = format!("{model_type} {arch_joined}");
+    let combined = format!("{model_type} {text_model_type} {arch_joined}");
 
     if combined.contains("qwen4")
         || combined.contains("qwen3_moe")
@@ -85,6 +91,14 @@ pub fn detect_arch_family(cfg: &Value) -> ArchFamily {
         ArchFamily::Gemma4
     } else if combined.contains("raon1_nano") || combined.contains("raon1nano") {
         ArchFamily::Raon1Nano
+    } else if combined.contains("muse_glimmer") || combined.contains("museglimmer") {
+        ArchFamily::MuseGlimmer
+    } else if combined.contains("minicpm5_moe") || combined.contains("minicpm5moe") {
+        ArchFamily::MiniCpm5MoE
+    } else if combined.contains("nemotron_h") || combined.contains("nemotronh") {
+        ArchFamily::NemotronH
+    } else if combined.contains("inkling2_loop") || combined.contains("inkling2loop") {
+        ArchFamily::Inkling2Loop
     } else if combined.contains("mistral") {
         ArchFamily::Mistral
     } else if combined.contains("whisper") {
