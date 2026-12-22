@@ -331,6 +331,16 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
     ("gs-dw", &[run("_c", 3, 1), run("_a", 7, 1)]),
     ("gs-dwh", &[run("_c", 2, 1), run("_a", 7, 1)]),
     ("gs-gbp", &[run("_c", 2, 1), run("_a", 5, 1)]),
+    (
+        "gs-gbt",
+        &[
+            run("_c", 6, 1),
+            Run {
+                calls: 28 * 301,
+                ..run("_a", 4, 7)
+            },
+        ],
+    ),
     // Replayed GEMMs in the core modes, widths, rows and K that models use (2026-12-22), one
     // window per hold.
     (
