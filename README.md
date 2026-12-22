@@ -31,9 +31,9 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/aries-open-compiler for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Install the release its quickstart names.
+3. Follow "Quickstart (for agents)" in the README with the release it names.
 4. Run the smoke test. It should end with:
    mxcc quickstart PASS (linear)
 5. Show me the real output, say whether it matches, and list what you installed and where.
@@ -45,7 +45,7 @@ Then ask for what you need, for example:
 - "Compile my model.onnx to INT8 and report how close the simulated output is to FP32."
 - "Build a pack of a small Llama or Qwen3 model and tell me its size and which weights are 4-, 6- or 8-bit."
 
-The compiler and its simulator never open a card. Running the result needs an MLA100 and aries-open-runtime, and the agent asks before it does that. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+The compiler and its simulator never open a card. Running the result needs an MLA100 and aries-open-runtime, and the agent asks before it does that. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Quickstart (for agents)
 
