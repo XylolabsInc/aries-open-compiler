@@ -329,6 +329,7 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
     ("gs-pp2", &[run("_c", 2, 1), run("_a", 3, 1)]),
     ("gs-a8s", &[run("_c", 2, 1), run("_a", 4, 1)]),
     ("gs-dw", &[run("_c", 3, 1), run("_a", 7, 1)]),
+    ("gs-dwh", &[run("_c", 2, 1), run("_a", 7, 1)]),
     // The census also includes the completed prefixes of the two W3c runs.
     (
         "w3c",

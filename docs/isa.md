@@ -208,7 +208,7 @@ Identity check (`eff_scale = 1.0`): `mult_u16 = 32768`, `nib = 0`, `byte[496] = 
 
 Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 
-- P2-09 depthwise Conv2D (`VEC fl=0x18`, 256/256 exact) uses 512 bytes of post-MAC parameters followed by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights. Inline PWL adds 128 bytes before the taps.
+- P2-09 depthwise Conv2D (`VEC fl=0x18`, 256/256 exact) uses 512 bytes of post-MAC parameters followed by `KH * KW` tap-major 64-byte rows of signed INT8 channel weights. Inline PWL adds 128 bytes before the taps. Two mode bits of `regs[0]` widen the pixels: `0x2000` reads 16-bit input, `256 * high + low` with both planes signed and the low plane `r63 & 0xffff` lines after the high one, and `0x1000` adds O16 output, with its low plane `r63 >> 16` lines on. The forms that ran are one 1 x 8 window with O8 output, and one window down a column of rows 64 lines apart, with 8 taps and O8 or 8, 16 or 32 taps and O16.
 - SFU headers start at H (`regs[0]`). Byte 48 gives the base shift. F3 uses H+11…H+16 for 128 packed 24-bit PWL entries. The P2-11 VEC `0x30` load covers four lines. Its general transfer function remains open.
 - Binary SFU offsets follow H, followed by bias and two little-endian gains. A one-plane bias is a signed byte; a two-plane bias is the unsigned low byte plus 256 times the signed high byte, so bytes (0xff, 2) give +767 (aries-offload E0 and E8 windows, 2026-12-21). For `0x68` with H=7, line 16 supplies the resident high byte of the Y gain. See the [FF48 plane map](char-suite/w5-format.md#ff48-planes).
 

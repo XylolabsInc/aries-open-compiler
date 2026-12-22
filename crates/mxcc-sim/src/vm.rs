@@ -2296,7 +2296,7 @@ fn execute_mac_exec(
         );
         let measured = out_is_16
             && match form {
-                (MacWeightFormat::W4, false, 8, 1, true) => true,
+                (MacWeightFormat::W4, false, 8, 1, true) => r[ridx[2]] == 1,
                 (MacWeightFormat::W8, true, 1, 8, false) => reg9 & 0x0001_0000 != 0,
                 _ => false,
             };
@@ -2866,17 +2866,22 @@ fn execute_vec_exec(
         // 0x18: 2D Depthwise Conv2D / AvgPool reading 0xFF48 (silicon-confirmed p2_09, p2_10)
         0x18 => {
             // Bit 13 of the record word selects 16-bit pixels: the high plane at the source and the
-            // low plane `r63 & 0xffff` lines later. The card ran it on one 1 x KW window with an
-            // 8-bit output (aries-gscale dw).
-            let low_plane = r[63] & 0xffff;
-            let wide = match lut_line >> 12 {
-                0 => false,
-                2 if (h_in, kh, h_out, w_out, pad_cfg) == (1, 1, 1, 1, 0)
-                    && r[63] == low_plane
-                    && low_plane as usize >= w_in =>
-                {
-                    true
-                }
+            // low plane `r63 & 0xffff` lines later. Bit 12 selects O16 output, its low plane
+            // `r63 >> 16` lines after the high one. The card ran one 1 x 8 window with the low plane
+            // eight lines on and O8 output (aries-gscale dw), and one KH x 1 window over rows 64
+            // lines apart with the low plane on the next line, for 8 taps with O8 and 8, 16 or 32
+            // taps with O16 (aries-gscale dwh). None of them had an inline table in the record.
+            let row = (w_in, h_in, pad_cfg, kcfg) == (8, 1, 0, 7 << 24);
+            let column = |taps: &[usize]| {
+                (w_in, in_stride, out_stride, pad_cfg) == (1, 64, 1, 0)
+                    && taps.contains(&h_in)
+                    && kcfg as usize == (h_in - 1) << 16
+            };
+            let (wide, o16) = match (lut_line >> 12, r[63]) {
+                (0, _) => (false, false),
+                (2, 8) if row => (true, false),
+                (2, 1) if column(&[8]) => (true, false),
+                (3, 0x0001_0001) if column(&[8, 16, 32]) => (true, true),
                 _ => {
                     return Err(SimError::UnsupportedSubOp {
                         core: core.name.clone(),
@@ -2900,6 +2905,16 @@ fn execute_vec_exec(
                     pc,
                     message: format!("invalid 0xFF48 DWConv/AvgPool header at 0x{rec_addr:08x}"),
                 })?;
+            if wide && params.inline_lut_enabled {
+                return Err(SimError::UnsupportedSubOp {
+                    core: core.name.clone(),
+                    pc,
+                    unit: "VEC_EXEC",
+                    detail: "0x18 over 16-bit pixels never ran with an inline table".into(),
+                    raw_hi: hi,
+                    raw_lo: lo,
+                });
+            }
             sram.parameter(rec_addr, params.inline_lut_enabled, Access::Read);
             let w_off: u32 = if params.inline_lut_enabled { 640 } else { 512 };
             let taps_bytes = kh * kw * 64;
@@ -2932,7 +2947,7 @@ fn execute_vec_exec(
                             sram.sample(&core.name, s_addr, &mut pix)?;
                             let w_row = &taps[(ky * kw + kx) * 64..(ky * kw + kx + 1) * 64];
                             if wide {
-                                let addr = s_addr.wrapping_add(low_plane * 64);
+                                let addr = s_addr.wrapping_add((r[63] & 0xffff) * 64);
                                 sram.sample(&core.name, addr, &mut low)?;
                             }
                             for c in 0..64 {
@@ -2946,18 +2961,27 @@ fn execute_vec_exec(
                             }
                         }
                     }
-                    let out_bytes = mac_finalize_64(&acc, &params, post_fl).map_err(|msg| {
-                        SimError::UnsupportedSubOp {
-                            core: core.name.clone(),
-                            pc,
-                            unit: "VEC_EXEC",
-                            detail: msg,
-                            raw_hi: hi,
-                            raw_lo: lo,
-                        }
-                    })?;
+                    let unsupported = |detail| SimError::UnsupportedSubOp {
+                        core: core.name.clone(),
+                        pc,
+                        unit: "VEC_EXEC",
+                        detail,
+                        raw_hi: hi,
+                        raw_lo: lo,
+                    };
                     let d_addr = dst_base.wrapping_add(((oy * out_stride + ox) * 64) as u32);
-                    sram.write(&core.name, d_addr, &out_bytes)?;
+                    if o16 {
+                        let planes =
+                            mac_finalize_o16_64(&acc, &params, post_fl).map_err(unsupported)?;
+                        let (high, low) = planes.split_at(64);
+                        sram.write(&core.name, d_addr, high)?;
+                        let low_addr = d_addr.wrapping_add((r[63] >> 16) * 64);
+                        sram.write(&core.name, low_addr, low)?;
+                    } else {
+                        let out_bytes =
+                            mac_finalize_64(&acc, &params, post_fl).map_err(unsupported)?;
+                        sram.write(&core.name, d_addr, &out_bytes)?;
+                    }
                 }
             }
             if let Some(trace) = &mut sram.trace {

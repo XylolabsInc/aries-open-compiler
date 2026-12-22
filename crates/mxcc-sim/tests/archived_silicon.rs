@@ -395,7 +395,7 @@ fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
 /// aries-gscale windows (2026-12-22, firmware 1.2.8, stock open driver) and their record counts:
 /// FF44 bytes and a regs[0] half that do nothing, the 64-byte shift table of regs[0] bit 14, and
 /// the regs[9] shift of one A16 tile.
-const GSCALE: [(&str, usize); 9] = [
+const GSCALE: [(&str, usize); 10] = [
     ("gs-fsb", 12),
     ("gs-b14s", 14),
     ("gs-acc", 12),
@@ -405,6 +405,7 @@ const GSCALE: [(&str, usize); 9] = [
     ("gs-pp2", 5),
     ("gs-a8s", 6),
     ("gs-dw", 10),
+    ("gs-dwh", 9),
 ];
 
 fn replay_gscale(
