@@ -14,7 +14,7 @@ use mxcc_quant::imatrix::{Imatrix, ImatrixFormat};
 
 /// SHA-256 of the pack [`pinned_imatrix_build_keeps_its_bytes`] builds.
 const IMATRIX_PACK_SHA256: &str =
-    "4757df9438dcc363f4a49689da52a2ba2c3fc139650b7202590c06bbaea2d498";
+    "1f18ae44316979184e8594bddcaa632e3a25535017cb81c635a370625fba9912";
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,7 +35,7 @@ fn printing() -> bool {
 /// SHA-256 of the default W4 GPTQ build [`gptq_w4_uses_the_full_range_by_default`] makes: the
 /// [`PACK_ARGS`] build without `--no-w4-full-range`.
 const FULL_RANGE_PACK_SHA256: &str =
-    "763992da1dfc455aabb578a9c843a8cec47eaa502ead7def28055c1586ea876d";
+    "af2bf7487f687b77fb6aeb4a92b4ebd172f1e4382c8b918a2af26b411e331b48";
 
 /// Synthetic Llama W4 (W8 head) GPTQ build on Global8 with 64-column rotation blocks, with W4
 /// on `[-7, 7]` (`--no-w4-full-range`), the range [`IMATRIX_PACK_SHA256`] was taken with.

@@ -24,7 +24,10 @@ use mxcc_quant::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::gemm::{emit_global_local_epilogue, launch_cluster};
+use crate::gemm::{
+    StartUp, emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
+    own_credit, single_entry,
+};
 use crate::probes::{
     GeneratedProbe, PatchBuilder, ProbeArena, build_probe_mxq, cpu_ref_gemm_i8,
     emit_multitile_gemm_m1_body_bits, emit_probe_epilogue, emit_probe_prologue, identity_sim_plan,
@@ -121,14 +124,9 @@ pub(crate) fn emit_probe_prologue_with_lut(
         return;
     }
 
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    let reentry_branch_idx = insts.len();
-    insts.push(Instruction::branch(0, 0x40));
-    insts.push(Instruction::fence());
+    insts.extend(single_entry());
 
-    // Word 8 (0x40): cold-start one-time init
+    // Word 8: both entries.
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     insts.push(Instruction::movi(23, SRAM_LUT_BASE));
@@ -174,31 +172,14 @@ pub(crate) fn emit_probe_prologue_with_lut(
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi_pair(62, 6, 0, 0));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-    let skip_reentry_idx = insts.len();
-    insts.push(Instruction::branch(0, 0));
-
-    let reentry_pc = (insts.len() * 8) as u32;
-    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-
-    let body_pc = (insts.len() * 8) as u32;
-    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
-
+    insts.extend(own_credit(5, DEP_DMA_STORE));
     if with_engine_init {
         insts.extend(start_all_engines(false));
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));
         insts.push(Instruction::movi(5, 0));
+    } else {
+        insts.extend(own_credit(0, DEP_DMA_ACT_LOAD));
     }
 }
 
@@ -2937,14 +2918,9 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         let mut insts = Vec::new();
         let mut patches = PatchBuilder::default();
 
-        // Warm entry (words 0..7): one bank sync, then on to word 8
-        insts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
-        insts.push(Instruction::nop_stall());
-        insts.push(Instruction::dma_sync(0));
-        insts.push(Instruction::nop_stall());
-        insts.push(Instruction::nop_stall());
-        insts.push(Instruction::nop_stall());
-        insts.push(Instruction::branch(0, 0x40)); // re-entry jumps to word 8
+        // Word 0, a later call: the loader's sync is missing here, so give `u=0` its credit.
+        insts.extend(own_credit(0, 0x0001));
+        insts.extend([Instruction::branch(0, 0x40); 5]);
         insts.push(Instruction::fence());
 
         // Word 8 (0x40): Global Core u=0 DMA: DDR (bs=8) -> Global SRAM 0x08c0_0000 (bd=1)
@@ -3026,32 +3002,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             let mut linsts = Vec::new();
             let mut lpatches = PatchBuilder::default();
 
-            for _ in 0..6 {
-                linsts.push(Instruction::nop_stall());
-            }
-            linsts.push(Instruction::branch(0, 0x40)); // both cold & re-entry execute word 8
-            linsts.push(Instruction::fence());
-
-            // Word 8 (0x40): sync local units (no cold u=1 needed; Global Core loaded IMEM)
-            linsts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-            linsts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-            linsts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-            linsts.push(Instruction::dma_sync(1));
-            linsts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-            linsts.push(Instruction::dma_sync(5));
-            linsts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-            linsts.push(Instruction::dma_sync(0));
-
-            // Tell the global core this core runs, and wait until all four do
-            linsts.push(Instruction::global_barrier(0, 0x1800, 0x0000));
-            linsts.push(Instruction::global_barrier(0, 0x0820, 0x1800));
-            linsts.push(Instruction::dep_first(
-                0x0,
-                0,
-                DEP_DMA_ACT_LOAD,
-                0x0800 | DEP_DMA_ACT_LOAD,
-            ));
-            linsts.push(Instruction::dma_sync(0));
+            emit_global_local_prologue(&mut linsts, StartUp::None);
 
             // Copy 64B slice [core_idx*64 .. (core_idx+1)*64) via u=0 -> ActSRAM -> u=5
             let in_movi = linsts.len();
@@ -3104,43 +3055,9 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         }
 
         // Global core: load the local programs on the first call, then launch on every call
-        let mut ginsts = Vec::new();
-        let mut gpatches = PatchBuilder::default();
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
-        ginsts.push(Instruction::nop_stall());
-        ginsts.push(Instruction::dma_sync(0));
-        ginsts.push(Instruction::nop_stall());
-        ginsts.push(Instruction::nop_stall());
-        ginsts.push(Instruction::nop_stall());
-        let warm_branch_idx = ginsts.len();
-        ginsts.push(Instruction::branch(0, 0x40));
-        ginsts.push(Instruction::fence());
-
-        // Word 8 (0x40): cold-start load of all 4 Local Core IMEMs in 4 KiB pages (r5 = 0x1000)
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-        ginsts.push(Instruction::movi(5, 0x1000));
-        ginsts.push(Instruction::movi(
-            4,
-            (local_blobs_info[0].1.len() / 4096) as u32,
-        ));
-        for (c, (laddr, _, _)) in local_blobs_info.iter().enumerate() {
-            let m_idx = ginsts.len();
-            ginsts.push(Instruction::movi(2, (*laddr - ARIES_DRAM_BASE_ADDR) as u32));
-            ginsts.push(Instruction::movi(3, 0x0080_0000 + ((c as u32) << 24)));
-            ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-            let d_idx = ginsts.len();
-            ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
-            gpatches.movi(*laddr, m_idx);
-            gpatches.dma_load(*laddr, d_idx);
-        }
-
-        // Every call starts here
-        let warm_pc = (ginsts.len() * 8) as u32;
-        ginsts[warm_branch_idx] = Instruction::branch(0, warm_pc);
-        ginsts.extend(launch_cluster(None));
-        while !(ginsts.len() * 8).is_multiple_of(64) {
-            ginsts.push(Instruction::zero_pad());
-        }
+        let local_addrs = std::array::from_fn(|c| local_blobs_info[c].0);
+        let local_len = local_blobs_info[0].1.len();
+        let (ginsts, gpatches) = emit_global_controller_stream(&local_addrs, local_len, false, 0);
 
         let g_bytes = encode_stream(&ginsts);
         let g_len = g_bytes.len();
@@ -3170,7 +3087,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         ));
         rlc_groups.push(RlcGroup {
             regions: arena.regions.clone(),
-            patches: gpatches.finish(),
+            patches: gpatches,
             target_blobs: vec![RlcTargetBlob {
                 blob_addr: g_addr,
                 blob_slot: 0x03,
@@ -4004,34 +3921,19 @@ pub fn verify_global_cluster_contract(mxq: &MxqFile) -> std::result::Result<(), 
     }
 
     // 5. Inspect every Global controller stream.
-    let has_params = bundle.blobs.iter().any(|b| b.kind == BlobKind::Params);
     let mut peer_ops: Vec<Vec<(u16, u16)>> = Vec::new();
     for (ci, (addr, ginsts)) in gctrl_streams.iter().enumerate() {
-        if ginsts.len() <= 8 || ginsts[8] != Instruction::dep_first(0x0, 0, 0x0001, 0x0001) {
+        let first_wait = Instruction::dep_first(0x0, 0, 0x0001, 0x0001);
+        if !ginsts.iter().skip(8).take(2).any(|w| *w == first_wait) {
             return Err(format!(
-                "GCTRL[{ci}] (0x{addr:x}) missing word-8 DEP(0x0001, 0x0001)"
+                "GCTRL[{ci}] (0x{addr:x}) missing DEP(0x0001, 0x0001) at word 8 or 9"
             ));
         }
         if has_locals {
-            let has_page_r5 = ginsts.iter().any(|&w| w == Instruction::movi(5, 0x1000));
-            if !has_page_r5 {
+            let pages = |w: &Instruction| w.hi == Instruction::movi_pair(4, 5, 0, 0).hi;
+            if !ginsts.iter().any(|w| pages(w) && w.lo >> 16 == 0x1000) {
                 return Err(format!(
-                    "GCTRL[{ci}] (0x{addr:x}) does not load local IMEMs in 4 KiB pages (r5=0x1000)"
-                ));
-            }
-            if has_params
-                && !ginsts
-                    .iter()
-                    .any(|w| w.major_opcode() == 0x20 && w.lo == 0x0b90_0000)
-            {
-                return Err(format!(
-                    "GCTRL[{ci}] (0x{addr:x}) missing cold Param SRAM broadcast to 0x0b90_0000"
-                ));
-            }
-            let has_bcast_4k = ginsts.iter().any(|&w| w == Instruction::movi(4, 0x1000));
-            if !has_bcast_4k {
-                return Err(format!(
-                    "GCTRL[{ci}] (0x{addr:x}) missing 4 KiB warm broadcast scratch sync (r4=0x1000)"
+                    "GCTRL[{ci}] (0x{addr:x}) does not load local IMEMs in 4 KiB pages (r4=0x1000)"
                 ));
             }
         }
@@ -4552,10 +4454,10 @@ mod tests {
         assert!(verify_global_cluster_contract(&bad_p_wait).is_err());
         assert!(!validate_container(&bad_p_wait).is_ok());
 
-        // Defect 12: GCTRL missing cold Param SRAM broadcast to 0x0b90_0000.
-        let mut bad_bcast = p19.clone();
-        let mut replaced_bcast = false;
-        for blob in &mut bad_bcast.bundles[0].blobs {
+        // Defect 12: GCTRL does not load the local programs in 4 KiB pages.
+        let mut bad_pages = p19.clone();
+        let mut replaced_pages = false;
+        for blob in &mut bad_pages.bundles[0].blobs {
             if blob.kind != BlobKind::Instructions {
                 continue;
             }
@@ -4565,19 +4467,15 @@ mod tests {
                 .any(|w| w.major_opcode() == 0x0c && w.lo == 0x0101_0801)
             {
                 for w in &mut ws12 {
-                    if *w == Instruction::movi(3, 0x0b90_0000) {
-                        *w = Instruction::movi(3, 0x0080_0000);
-                        replaced_bcast = true;
+                    if w.major_opcode() == 0x24 && w.lo >> 16 == 0x1000 {
+                        w.lo = (w.lo & 0xffff) | (0x0040 << 16);
+                        replaced_pages = true;
                     }
                 }
                 blob.data = encode_stream(&ws12);
             }
         }
-        assert!(
-            replaced_bcast,
-            "expected GCTRL 0x0b90_0000 broadcast in p2_19"
-        );
-        assert!(verify_global_cluster_contract(&bad_bcast).is_err());
-        assert!(!validate_container(&bad_bcast).is_ok());
+        assert!(replaced_pages, "expected 4 KiB pages in p2_19");
+        assert!(verify_global_cluster_contract(&bad_pages).is_err());
     }
 }

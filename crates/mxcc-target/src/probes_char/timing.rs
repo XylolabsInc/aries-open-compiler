@@ -543,7 +543,6 @@ fn global_carrier(
         let (mut controller, patches) = emit_global_controller_stream(
             &local_addrs,
             common_len,
-            None,
             mode == CharMode::Global8,
             cluster,
         );
@@ -606,28 +605,22 @@ fn insert_broadcast_loop(
 ) -> Result<(), String> {
     let copy = Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1);
     let dep = Instruction::dep_first(0, 0, 0x0001, 0x0001);
+    // The copies go in front of the sync that the first core start waits for.
     let index = insts
-        .windows(2)
-        .position(|pair| pair == [dep, copy])
-        .ok_or("missing GCTRL broadcast scratch copy")?
-        + 2;
-    // Arch-spm: retarget the warm-path copy (source r2, destination r3, length and stride r4) by
-    // changing only the three MOVI immediates in front of it.
-    if let Some((src, dst, len)) = regs {
-        let movis = [
-            Instruction::movi(2, SRAM_GLOBAL_SCRATCH),
-            Instruction::movi(3, SRAM_BCAST_SCRATCH),
-            Instruction::movi(4, 0x1000),
-        ];
-        if index < 5 || insts[index - 5..index - 2] != movis {
-            return Err("unexpected GCTRL broadcast scratch registers".into());
-        }
-        insts[index - 5] = Instruction::movi(2, src);
-        insts[index - 4] = Instruction::movi(3, dst);
-        insts[index - 3] = Instruction::movi(4, len);
-    }
+        .iter()
+        .position(|w| *w == Instruction::dep_first(0, 0, 0x0009, 0x0001))
+        .ok_or("missing GCTRL sync before the core starts")?;
+    // Source r2, destination r3, length and stride r4.
+    let (src, dst, len) = regs.unwrap_or((SRAM_GLOBAL_SCRATCH, SRAM_BCAST_SCRATCH, 0x1000));
     // The controller's relocations and cold/warm branch targets are all before this point.
     let suffix = insts.split_off(index);
+    insts.extend([
+        Instruction::movi(2, src),
+        Instruction::movi(3, dst),
+        Instruction::movi(4, len),
+        dep,
+        copy,
+    ]);
     let skip = begin_loop(insts, count);
     insts.extend([dep, copy]);
     end_loop(insts, skip);

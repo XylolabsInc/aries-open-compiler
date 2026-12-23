@@ -21,7 +21,7 @@ use mxcc_quant::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm};
+use crate::gemm::{AriesGemmIsaKnobs, AriesGemmSpec, compile_aries_gemm, own_credit, single_entry};
 use crate::{CoreMode, SimOp, SimOpKind, SimPlan};
 
 /// One self-verifying silicon micro-probe artifact (`.mxq` + exact raw INT8 / FP32 vectors).
@@ -159,14 +159,9 @@ pub(crate) fn emit_probe_prologue(
     params_ref: Option<(u64, usize)>,
     with_engine_init: bool,
 ) {
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    let reentry_branch_idx = insts.len();
-    insts.push(Instruction::branch(0, 0x40));
-    insts.push(Instruction::fence());
+    insts.extend(single_entry());
 
-    // Word 8 (0x40): cold-start one-time init
+    // Word 8: both entries.
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     if let Some((p_addr, p_len)) = params_ref {
@@ -192,32 +187,14 @@ pub(crate) fn emit_probe_prologue(
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi_pair(62, 6, 0, 0));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-    let skip_reentry_idx = insts.len();
-    insts.push(Instruction::branch(0, 0));
-
-    // Re-entry preamble (2nd+ run when 0xFF40 is already in IMEM)
-    let reentry_pc = (insts.len() * 8) as u32;
-    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-
-    let body_pc = (insts.len() * 8) as u32;
-    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
-
+    insts.extend(own_credit(5, DEP_DMA_STORE));
     if with_engine_init {
         insts.extend(start_all_engines(false));
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));
         insts.push(Instruction::movi(5, 0));
+    } else {
+        insts.extend(own_credit(0, DEP_DMA_ACT_LOAD));
     }
 }
 

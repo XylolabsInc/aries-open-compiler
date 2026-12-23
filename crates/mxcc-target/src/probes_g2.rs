@@ -14,7 +14,6 @@ use mxcc_isa::{
     DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_SRAM_REGION, Instruction, SRAM_ACT_0A,
     SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B, SRAM_ACT_2A, SRAM_ACT_2B, SRAM_DUMMY_SCRATCH,
     SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, encode_stream, finish_single, program_loader,
-    start_all_engines,
 };
 use mxcc_quant::align_up;
 use serde::{Deserialize, Serialize};
@@ -461,39 +460,7 @@ pub(crate) fn build_sram_capacity_probe(
     let mut p_movi_sites = Vec::new();
     let mut p_dma_sites = Vec::new();
 
-    // Standard cold/warm Single prologue (identical to `build_dma128_loopback`)
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    let reentry_branch_idx = insts.len();
-    insts.push(Instruction::branch(0, 0x40));
-    insts.push(Instruction::fence());
-
-    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-    let skip_reentry_idx = insts.len();
-    insts.push(Instruction::branch(0, 0));
-
-    let reentry_pc = (insts.len() * 8) as u32;
-    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-
-    let body_pc = (insts.len() * 8) as u32;
-    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
-
-    insts.extend(start_all_engines(false));
-    insts.push(Instruction::ctrl_77(45, 0));
-    insts.push(Instruction::ctrl_77(44, 1));
-    insts.push(Instruction::movi(5, 0));
+    emit_prologue(&mut insts, StartUp::All);
 
     // Cold 4 KiB Param SRAM load
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
@@ -1435,8 +1402,7 @@ fn build_dram_bw_global8_probe(
             exec_entries.push((lp, laddr, isa_slot));
         }
 
-        let (ginsts, gpatches) =
-            emit_global_controller_stream(&local_addrs, common_len, None, true, cl);
+        let (ginsts, gpatches) = emit_global_controller_stream(&local_addrs, common_len, true, cl);
         let gbytes = encode_stream(&ginsts);
         let glen = gbytes.len();
         let gpad = align_up(glen, 4096);

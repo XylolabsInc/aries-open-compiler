@@ -146,12 +146,7 @@ fn open_gate(in_cluster: bool, also: u16) -> [Instruction; 4] {
 /// cluster program every core has reached the start barrier.
 pub const fn starts_first_load(in_cluster: bool) -> Instruction {
     let barrier = if in_cluster { DEP_CLUSTER_BARRIER } else { 0 };
-    Instruction::dep_first(
-        0,
-        0,
-        DEP_DMA_ACT_LOAD,
-        DEP_DMA_ACT_LOAD | DEP_SYNC_MAC_OUT | barrier,
-    )
+    Instruction::dep_first(0, 0, DEP_DMA_ACT_LOAD, DEP_SYNC_MAC_OUT | barrier)
 }
 
 /// Whether `w` is the gate of [`start_engines`]. A start-up that also starts VEC or SFU adds their
@@ -266,9 +261,9 @@ mod tests {
     /// Credits `(holder, source) -> count` once `words` has run, counting every step of a no-op
     /// MAC on its feed, weight and output side. Panics if a unit is left waiting.
     fn credits(words: &[Instruction], in_cluster: bool) -> BTreeMap<(usize, usize), i32> {
-        // What the code before the start-up hands over: the DMA units' own credits.
-        let mut have: BTreeMap<(usize, usize), i32> =
-            [((5, 5), 1), ((6, 6), 1), ((10, 10), 1)].into();
+        // What the opening hands over: the own credits of `u=1` and `u=5`. The start-up gives
+        // `u=0` its own.
+        let mut have: BTreeMap<(usize, usize), i32> = [((6, 6), 1), ((10, 10), 1)].into();
         if in_cluster {
             have.extend([((5, 11), 1), ((11, 11), 1)]);
         }

@@ -8563,7 +8563,8 @@ mod tests {
         ]
     }
 
-    /// The default headroom keeps O16 packs byte-identical to `784be93`, before the option.
+    /// The default headroom keeps O16 packs byte-identical. The hashes hold for the program openings
+    /// of 2026-12-23.
     #[test]
     fn o16_default_headroom_keeps_packs_byte_identical() {
         mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
@@ -8571,22 +8572,22 @@ mod tests {
             (
                 "qwen3_a16o16_calibrated",
                 1_680_064,
-                "4aff5aee1325dfb2e28afde9db702ed23be9b98bdddca7e2fd282840aaf375ae",
+                "81c265e9fe59c14e08ae62e1b2d7d4f1d95d1fc9f0ad17806becba0f86418100",
             ),
             (
                 "qwen3_a16o16_uncalibrated",
                 1_680_064,
-                "c1dbcacb17e18a870a9568b9a683e9468bb59f768b7b2fd6afca9ff4424aa7d5",
+                "606ef53e46fd05f4961260fd949302e5587a2d719a91da7e90108295929cdda5",
             ),
             (
                 "qwen3_a16o16_calibrated_g8_m32",
-                1_716_928,
-                "f05ea990a2205ca3cd0e742b95d9d137cafa0f5c0ada9e06467d4b7913c094c8",
+                1_712_832,
+                "e6c109ab658d25d90e902be989ce0116eebc71d6ec2aa49992fc62be073a37a5",
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",
-                4_293_559,
-                "8d714d4dece1d5309b41883c7e0c82d91029c3867533a5e9b6a1b4e93648051a",
+                4_285_367,
+                "69022fab543f62f148ec9c8a2cb79fdc0ec045386eb35a41cbaed68c35986f29",
             ),
         ];
         for ((name, pack), (want_name, want_len, want_sha)) in
@@ -8597,7 +8598,7 @@ mod tests {
             assert_eq!(
                 mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&pack)),
                 want_sha,
-                "{name} must stay byte-identical to 784be93 at the default headroom"
+                "{name} must stay byte-identical at the default headroom"
             );
         }
     }
@@ -8941,8 +8942,8 @@ mod tests {
         assert_eq!(pack.len(), 1_680_064);
         assert_eq!(
             mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&pack)),
-            "0c91ecc9659a0fcd54ff6181bbf41c07005134db88ac0e16f0f9d225f85a54e7",
-            "Single unfused Qwen3 pack must stay byte-identical to main"
+            "7f0692fb2dc6ca170bd95941fe6ccbad77505affb2604e612a73a22904ba0993",
+            "Single unfused Qwen3 pack must stay byte-identical"
         );
         let reader = MxqPackReader::parse(&pack).expect("parse single unfused qwen3 pack");
         let manifest = &reader.manifest;

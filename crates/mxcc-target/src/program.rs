@@ -49,10 +49,9 @@ impl Program {
     fn table(&mut self, blob: &BinBlob) {
         let base = blob.locs[0].npu_addr;
         let (reg, word) = if blob.kind == BlobKind::Params {
-            (26, Instruction::dma_xfer(0x2d_0c30, 0xeb0c_0800))
+            (26, Instruction::dma_load_1d(26, 22, 7, 6))
         } else {
-            // Public MobileNet_V2 and ResNet50 single streams, words 15..18.
-            (27, Instruction::dma_xfer(0x2d_8c30, 0xeb8c_0800))
+            (27, Instruction::dma_load_1d(27, 23, 7, 6))
         };
         self.address(reg, base, 0);
         self.words.extend([
@@ -117,9 +116,8 @@ pub(super) fn emit(
     core: CoreConfig,
 ) -> (Vec<u8>, Vec<RlcPatch>) {
     let mut p = Program::default();
-    p.words.extend([Instruction::nop_stall(); 6]);
-    p.words
-        .extend([Instruction::branch(0, 0x40), Instruction::fence()]);
+    p.words.extend([Instruction::branch(0, 0x40); 7]);
+    p.words.push(Instruction::fence());
     if core.core_id > 0 {
         p.words.extend([
             Instruction::movi(54, 0x0060_0040),

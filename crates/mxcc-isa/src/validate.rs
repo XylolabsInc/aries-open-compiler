@@ -518,7 +518,6 @@ fn check_npu_addr(addr: u64, size: u64, loc: &str, report: &mut ValidationReport
 fn validate_isa_blob(
     blob: &BinBlob,
     patches: Option<&[RlcPatch]>,
-    has_params_blob: bool,
     loc_label: &str,
     report: &mut ValidationReport,
 ) {
@@ -607,8 +606,7 @@ fn validate_isa_blob(
     //   3. Streams with a start-up emit adjacent CTRL_77 r45=0 and r44=1 immediately after it, and streams emitting standalone movi(r5, 0) before the first
     //      MAC_EXEC zero r5 immediately after that CTRL_77 pair.
     // Global (is_gctrl / is_glocal):
-    //   4. GCTRL in containers with 0xFF44 Params broadcasts cold Param SRAM to 0x0b90_0000.
-    //   5. GLOCAL rejects Single-only 0x0042_0042 / 0x0020_0278 / 0x0040_0440, enforces
+    //   4. GLOCAL rejects Single-only 0x0042_0042 / 0x0020_0278 / 0x0040_0440, enforces
     //      r54 == 0x0060_0040 and u=4+u=1 barrier (0x0240) on body Param SRAM loads, rejects
     //      direct 0x0140 DEP on DMA_2D, and requires complete CTRL_70 weight fences.
     if !is_bootstrap {
@@ -790,18 +788,6 @@ fn validate_isa_blob(
                         );
                     }
                 }
-            }
-        }
-
-        if is_gctrl && has_params_blob {
-            let has_param_bcast = insts
-                .iter()
-                .any(|w| w.major_opcode() == 0x20 && w.lo == 0x0b90_0000);
-            if !has_param_bcast {
-                report.err(
-                    loc_label,
-                    "GCTRL stream in container with 0xFF44 Params blob is missing cold Param SRAM broadcast to 0x0b90_0000",
-                );
             }
         }
 
@@ -1627,7 +1613,6 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
 
         // Collect ISA/bootstrap blobs in order (MXQv7 @RLC groups correspond 1:1 to them even when
         // distinct core modes reuse the same DDR offset).
-        let has_params_blob = b.blobs.iter().any(|blob| blob.kind == BlobKind::Params);
         let mut isa_blob_indices: Vec<usize> = Vec::new();
         for (idx, blob) in b.blobs.iter().enumerate() {
             check_locs(
@@ -1679,7 +1664,6 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                             validate_isa_blob(
                                 &b.blobs[bidx],
                                 Some(&g.patches),
-                                has_params_blob,
                                 &format!("{btag}.@BIN[{bidx}]"),
                                 &mut report,
                             );
@@ -1691,7 +1675,6 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                         validate_isa_blob(
                             &b.blobs[idx],
                             None,
-                            has_params_blob,
                             &format!("{btag}.@BIN[{idx}]"),
                             &mut report,
                         );
@@ -1703,7 +1686,6 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                     validate_isa_blob(
                         &b.blobs[idx],
                         None,
-                        has_params_blob,
                         &format!("{btag}.@BIN[{idx}]"),
                         &mut report,
                     );
@@ -1732,7 +1714,6 @@ pub fn validate_container(file: &MxqFile) -> ValidationReport {
                         validate_isa_blob(
                             &entry.blob,
                             Some(&entry.patches),
-                            has_params_blob,
                             &format!("{btag}.@INB[{ii}]"),
                             &mut report,
                         );
@@ -1946,28 +1927,32 @@ mod tests {
         ]
     }
 
+    /// Words 0 to 7 of a Single program.
+    fn single_entry() -> Vec<Instruction> {
+        let mut v = vec![
+            Instruction::dep_first(0, 0, DEP_DMA_SYS_LOAD, 0),
+            Instruction::dma_sync(1),
+        ];
+        v.extend([Instruction::branch(0, 0x40); 5]);
+        v.push(Instruction::fence());
+        v
+    }
+
     fn compliant_single_insts(
         param_line_bytes: u16,
         include_ctrl77: bool,
         init_r5: bool,
         chd_before_ch9: bool,
     ) -> Vec<Instruction> {
-        let mut insts = vec![
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::branch(0, 0x40),
-            Instruction::fence(),
+        let mut insts = single_entry();
+        insts.extend([
             Instruction::movi(54, SRAM_DUMMY_SCRATCH),
             Instruction::movi(22, SRAM_PARAM_BASE),
             Instruction::movi(26, (P_ADDR - ARIES_DRAM_BASE_ADDR) as u32),
             Instruction::movi_pair(7, 6, 1, param_line_bytes),
             Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD),
             Instruction::dma_load_1d(26, 22, 7, 6),
-        ];
+        ]);
         insts.extend(start_engines(false));
         if include_ctrl77 {
             insts.push(Instruction::ctrl_77(45, 0));
@@ -2136,16 +2121,7 @@ mod tests {
     #[test]
     fn validate_rejects_single_post_init_sub4k_param_load() {
         // Reproduces pre-fix compile_aries_gemm single-tile stream (post-init 1x512B param load).
-        let mut insts = vec![
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::nop_stall(),
-            Instruction::branch(0, 0x40),
-            Instruction::fence(),
-        ];
+        let mut insts = single_entry();
         insts.extend(start_engines(false));
         insts.push(Instruction::ctrl_77(45, 0));
         insts.push(Instruction::ctrl_77(44, 1));

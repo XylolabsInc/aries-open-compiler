@@ -175,17 +175,23 @@ fn global_loc(mode_mask: u32, addr: u64) -> TargetLoc {
     }
 }
 
+/// The own credit of one DMA unit.
+fn own_credit(unit: u8, bit: u16) -> [Instruction; 2] {
+    [
+        Instruction::dep_first(0, 0, bit, 0),
+        Instruction::dma_sync(unit),
+    ]
+}
+
 fn emit_prologue(
     insts: &mut Vec<Instruction>,
     params_ref: Option<(u64, usize)>,
     lut_ref: Option<(u64, usize)>,
     with_engine_init: bool,
 ) {
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    let reentry_branch_idx = insts.len();
-    insts.push(Instruction::branch(0, 0x40));
+    // Word 0, a later call: `u=1` gets its credit, then both calls run from word 8.
+    insts.extend(own_credit(1, DEP_DMA_SYS_LOAD));
+    insts.extend([Instruction::branch(0, 0x40); 5]);
     insts.push(Instruction::fence());
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
@@ -224,28 +230,11 @@ fn emit_prologue(
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
     insts.push(Instruction::movi_pair(62, 6, 0, 0));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-    let skip_reentry_idx = insts.len();
-    insts.push(Instruction::branch(0, 0));
-
-    let reentry_pc = (insts.len() * 8) as u32;
-    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-
-    let body_pc = (insts.len() * 8) as u32;
-    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
-
+    insts.extend(own_credit(5, DEP_DMA_STORE));
     if with_engine_init {
         insts.extend(start_all_engines(false));
+    } else {
+        insts.extend(own_credit(0, DEP_DMA_ACT_LOAD));
     }
 }
 
@@ -1727,7 +1716,7 @@ fn emit_global_controller(
     is_global8: bool,
     cluster_idx: usize,
 ) -> Vec<Instruction> {
-    emit_global_controller_stream(local_addrs, local_padded_len, None, is_global8, cluster_idx).0
+    emit_global_controller_stream(local_addrs, local_padded_len, is_global8, cluster_idx).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2671,10 +2660,7 @@ fn strict_loud_failures_never_guess_or_noop() {
         let mut local_addrs = [0u64; 4];
         for slot in &mut local_addrs {
             let mut linsts = Vec::new();
-            for _ in 0..6 {
-                linsts.push(Instruction::nop_stall());
-            }
-            linsts.push(Instruction::branch(0, 0x40));
+            linsts.extend([Instruction::branch(0, 0x40); 7]);
             linsts.push(Instruction::fence());
             // Deliberately halt immediately without reaching 0x70 start barrier
             for _ in 0..7 {

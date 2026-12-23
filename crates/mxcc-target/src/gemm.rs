@@ -19,9 +19,9 @@ use mxcc_isa::{
     DEP_CH3_COMMIT_FLAG, DEP_DMA_ACT_LOAD, DEP_DMA_STORE, DEP_DMA_SYS_LOAD, DEP_MAC_ENG,
     DEP_MAC_OUT, DEP_MAC1, DEP_SRAM_REGION, DEP_SYNC_ACT_MAC, DEP_SYNC_MAC_OUT, Instruction,
     MAC_WEIGHT_W2_FLAG, MAC_WEIGHT_W4_FLAG, SRAM_ACT_0A, SRAM_ACT_0B, SRAM_ACT_1A, SRAM_ACT_1B,
-    SRAM_ACT_2A, SRAM_ACT_2B, SRAM_BCAST_SCRATCH, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE,
-    SRAM_GLOBAL_SCRATCH, SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, encode_stream,
-    finish_local, finish_single, program_loader, start_all_engines, start_engines,
+    SRAM_ACT_2A, SRAM_ACT_2B, SRAM_DUMMY_SCRATCH, SRAM_GLOBAL_IMEM_BASE, SRAM_GLOBAL_SCRATCH,
+    SRAM_PARAM_BASE, SRAM_WEIGHT_B0, SRAM_WEIGHT_B1, encode_stream, finish_local, finish_single,
+    program_loader, start_all_engines, start_engines,
 };
 use mxcc_quant::{
     ARIES_O16_HEADROOM_LOG2_MAX, ARIES_O16_SHIFT_DELTA, ARIES_POST_MAC_SHIFT_OFFSET, align_up,
@@ -834,24 +834,17 @@ fn partition_oc_tiles(oc_tiles: usize, n_slices: usize) -> Vec<(usize, usize)> {
 /// Local core prologue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
 #[doc(hidden)]
 pub fn emit_global_local_prologue(insts: &mut Vec<Instruction>, start: StartUp) {
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    insts.push(Instruction::branch(0, 0x40));
+    // Both entries run the same words: a later call starts at word 0, a first call at word 8.
+    insts.extend([Instruction::branch(0, 0x40); 7]);
     insts.push(Instruction::fence());
-
-    // Word 8 (0x40): prime u=1, u=5, u=0 (Global Core loaded Local IMEM directly)
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-
-    // Cluster start barrier (0x70) synchronized with Global Core before first ActLoad
+    // Tell the global core that this core runs, then wait for its release.
     insts.push(Instruction::global_barrier(0, 0x1800, 0x0000));
+    insts.extend(own_credit(1, DEP_DMA_SYS_LOAD));
+    insts.extend(own_credit(5, DEP_DMA_STORE));
+    if start == StartUp::None {
+        insts.extend(own_credit(0, DEP_DMA_ACT_LOAD));
+    }
     insts.push(Instruction::global_barrier(0, 0x0820, 0x1800));
     if let Some(words) = start.words(true) {
         // The first load waits for the engines and for the cluster barrier in one step.
@@ -879,9 +872,6 @@ pub fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, after_mac: bool)
 
 /// Start the four local cores of a cluster, wait for them and ring the completion doorbell.
 /// `cluster` is this cluster's index in a Global8 program, or `None` for Global4.
-///
-/// Scoreboard bits on the global core: `u=0` 0x1, `u=3` 0x8, the barrier 0x10, the start token
-/// 0x20, the local cores 0x40 to 0x200 and the other cluster 0x400.
 pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
     const R_BELL: u8 = 2;
     const R_START: u8 = 10;
@@ -890,7 +880,7 @@ pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
     const START_REGISTERS: u32 = (0x10 << 24) | (0x30 << 16) | 0x08;
     let wait_for = |signal, wait| Instruction::global_barrier(0, signal, wait);
     let dep = |signal, wait| Instruction::dep_first(0, 0, signal, wait);
-    // A `u=0` sync that names bank 1, where the parameters and the local programs go.
+    // A `u=0` sync that names bank 1, where the local programs go.
     let bank1_sync = Instruction::dma_xfer(0, 0x0001_0001);
 
     // Start registers of the four cores, and the first of the three values written to each.
@@ -898,18 +888,9 @@ pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
         .map(|c| Instruction::movi(R_CORE + c, START_REGISTERS + (u32::from(c) << 8)))
         .collect();
     v.push(Instruction::movi(R_START, 8));
-    // Copy the 4 KiB of run parameters to all local cores.
-    v.extend([
-        Instruction::movi(2, SRAM_GLOBAL_SCRATCH),
-        Instruction::movi(3, SRAM_BCAST_SCRATCH),
-        Instruction::movi(4, 0x1000),
-        dep(0x0001, 0x0001),
-        Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1),
-        dep(0x0009, 0x0001),
-        bank1_sync,
-    ]);
+    v.extend([dep(0x0009, 0x0001), bank1_sync]);
     // Write 8, 1 and 0 to each core's start register. The first write waits for the sync above,
-    // so no core starts before its parameters and its program are in place.
+    // so no core starts before its program is in place.
     for core in 0..4 {
         for (step, value) in [R_START, 1, 0].into_iter().enumerate() {
             match (core, step) {
@@ -930,6 +911,8 @@ pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
             ));
         }
     }
+    // The transfer after the start barrier names r2 in two fields.
+    v.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
     v.extend([
         dep(0x0018, 0x0008),
         Instruction::dma_sync(3),
@@ -977,52 +960,32 @@ pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
 pub fn emit_global_controller_stream(
     local_addrs: &[u64; 4],
     local_padded_len: usize,
-    param_bcast: Option<(u64, usize)>,
     is_global8: bool,
     cluster_idx: usize,
 ) -> (Vec<Instruction>, Vec<RlcPatch>) {
     let mut ginsts = Vec::new();
     let mut gpatches = GemmPatches::default();
 
+    // Word 0, a later call: the local cores hold their programs, so give `u=0` its credit and go to
+    // the launch.
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0000));
-    ginsts.push(Instruction::nop_stall());
     ginsts.push(Instruction::dma_sync(0));
-    ginsts.push(Instruction::nop_stall());
-    ginsts.push(Instruction::nop_stall());
-    ginsts.push(Instruction::nop_stall());
     let warm_branch_idx = ginsts.len();
-    ginsts.push(Instruction::branch(0, 0x40));
+    ginsts.extend([Instruction::branch(0, 0x40); 5]);
     ginsts.push(Instruction::fence());
 
-    // Word 8 (0x40): cold-start broadcast of Param SRAM (0x0b90_0000) and load of all 4 Local
-    // Core IMEMs in 4 KiB pages (r5 = 0x1000).
+    // Word 8, a first call: load the four local programs in 4 KiB pages. Each core loads its own
+    // parameters.
     debug_assert!(local_padded_len.is_multiple_of(4096) && local_padded_len >= 4096);
-    let n_pages = (local_padded_len / 4096) as u32;
+    let n_pages = u16::try_from(local_padded_len / 4096).expect("local program fits IMEM");
+    ginsts.push(Instruction::movi_pair(4, 5, 4096, n_pages));
     ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-    ginsts.push(Instruction::movi(5, 0x1000));
-    if let Some((p_addr, p_padded_len)) = param_bcast {
-        debug_assert!(p_padded_len.is_multiple_of(4096) && p_padded_len >= 4096);
-        // Broadcast one 4 KiB cold page to 0x0b90_0000 to prime cluster Param SRAM while keeping
-        // cold GCTRL entry minimal; each local core loads its exact OC-slice Param chunks via u=1.
-        let p_pages = 1u32;
-        let pm_idx = ginsts.len();
-        ginsts.push(Instruction::movi(2, (p_addr & 0xffff_ffff) as u32));
-        ginsts.push(Instruction::movi(3, 0x0b90_0000));
-        ginsts.push(Instruction::movi(4, p_pages));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-        let pd_idx = ginsts.len();
-        ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
-        gpatches.movi(p_addr, pm_idx);
-        gpatches.dma_load(p_addr, pd_idx);
-    }
-    ginsts.push(Instruction::movi(4, n_pages));
     for (c, &laddr) in local_addrs.iter().enumerate() {
         let m_idx = ginsts.len();
         ginsts.push(Instruction::movi(2, (laddr - ARIES_DRAM_BASE_ADDR) as u32));
         ginsts.push(Instruction::movi(3, 0x0080_0000 + ((c as u32) << 24)));
-        ginsts.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
         let d_idx = ginsts.len();
-        ginsts.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
+        ginsts.push(Instruction::dma_2d(0, 2, 4, 4, 5, 3, 4, 8, 1));
         gpatches.movi(laddr, m_idx);
         gpatches.dma_load(laddr, d_idx);
     }
@@ -1070,37 +1033,31 @@ impl AriesGemmIsaKnobs {
     }
 }
 
+/// Give load or store unit `unit` the credit its first real transfer waits for.
+pub(crate) fn own_credit(unit: u8, bit: u16) -> [Instruction; 2] {
+    [
+        Instruction::dep_first(0, 0, bit, 0),
+        Instruction::dma_sync(unit),
+    ]
+}
+
+/// Words 0 to 7 of a Single program, where a later call starts. The loader's sync is missing on
+/// that path, so give the load unit its credit and join the first call at word 8.
+pub(crate) fn single_entry() -> Vec<Instruction> {
+    let mut v = own_credit(1, DEP_DMA_SYS_LOAD).to_vec();
+    v.extend([Instruction::branch(0, 0x40); 5]);
+    v.push(Instruction::fence());
+    v
+}
+
+/// Opening of a Single program.
 pub(crate) fn emit_prologue(insts: &mut Vec<Instruction>, start: StartUp) {
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    let reentry_branch_idx = insts.len();
-    insts.push(Instruction::branch(0, 0x40));
-    insts.push(Instruction::fence());
-
-    // Word 8 (0x40): cold-start drain (leaves u=1 with bootstrap 0x40, primes u=5 and u=0)
+    insts.extend(single_entry());
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-    let skip_reentry_idx = insts.len();
-    insts.push(Instruction::branch(0, 0));
-
-    // Re-entry preamble (runs on 2nd+ invocation when 0xFF40 is already in IMEM)
-    let reentry_pc = (insts.len() * 8) as u32;
-    insts[reentry_branch_idx] = Instruction::branch(0, reentry_pc);
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, 0));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_STORE, 0));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_ACT_LOAD, 0));
-    insts.push(Instruction::dma_sync(0));
-
-    let body_pc = (insts.len() * 8) as u32;
-    insts[skip_reentry_idx] = Instruction::branch(0, body_pc);
-
+    insts.extend(own_credit(5, DEP_DMA_STORE));
+    if start == StartUp::None {
+        insts.extend(own_credit(0, DEP_DMA_ACT_LOAD));
+    }
     if let Some(words) = start.words(false) {
         insts.extend(words);
         insts.push(Instruction::ctrl_77(45, 0));
@@ -2328,13 +2285,8 @@ pub fn compile_aries_gemm(spec: &AriesGemmSpec<'_>) -> crate::Result<MxqFile> {
                         });
                     }
 
-                    let (ginsts, gpatches) = emit_global_controller_stream(
-                        &local_addrs,
-                        common_len,
-                        Some((p_addr, p_bytes.len())),
-                        is_global8,
-                        cl,
-                    );
+                    let (ginsts, gpatches) =
+                        emit_global_controller_stream(&local_addrs, common_len, is_global8, cl);
                     let gbytes = encode_stream(&ginsts);
                     let glen = gbytes.len();
                     let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6, spec.name)?;
@@ -4779,13 +4731,8 @@ pub fn compile_aries_gemm_batched(
                         });
                     }
 
-                    let (ginsts, gpatches) = emit_global_controller_stream(
-                        &local_addrs,
-                        common_len,
-                        Some((p_addr, p_bytes.len())),
-                        is_global8,
-                        cl,
-                    );
+                    let (ginsts, gpatches) =
+                        emit_global_controller_stream(&local_addrs, common_len, is_global8, cl);
                     let gbytes = encode_stream(&ginsts);
                     let glen = gbytes.len();
                     let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6, spec.name)?;
@@ -5546,13 +5493,8 @@ pub fn compile_aries_gemm_variants(
                         ));
                     }
 
-                    let (ginsts, gpatches) = emit_global_controller_stream(
-                        &local_addrs,
-                        common_len,
-                        Some((p_addr, p_bytes.len())),
-                        var_is_global8,
-                        cl,
-                    );
+                    let (ginsts, gpatches) =
+                        emit_global_controller_stream(&local_addrs, common_len, var_is_global8, cl);
                     let gbytes = encode_stream(&ginsts);
                     let glen = gbytes.len();
                     let gaddr = arena.alloc(align_up(glen, 4096), 4096, 6, spec.name)?;
@@ -6449,9 +6391,8 @@ mod tests {
                 .filter(|&i| words[i].lo & 0x0001_0000 == 0)
                 .collect();
             assert_eq!(starts.len(), 12, "three writes for each of four cores");
-            // The copy, its bank 1 sync, then the first start write, which waits for that sync.
-            let copy = at(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
-            assert!(copy < at(sync) && at(sync) < starts[0]);
+            // The bank 1 sync, then the first start write, which waits for it.
+            assert!(at(sync) < starts[0]);
             assert_eq!(
                 words[starts[0] - 1],
                 Instruction::dep_first(0, 0, 0x0008, 0x0001)

@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Byte identity of every build without W6 planes. The synthetic Llama packs and real-shaped
-//! W8/W4/W2 projections must hash exactly as the compiler before per-projection widths and W6
-//! planes built them (`f60f173`, the same bytes as `1538462`, `ce5b43b` and `deb5722`), and a
+//! W8/W4/W2 projections must keep their hashes, and a
 //! `--bits-map` that restates the default widths must change nothing but the
 //! `xylo_quant.bits_map` record of that map. Regenerate the table with
 //! `MXCC_BYTE_IDENTITY_PRINT=1` on the reference commit (the `--bits-map` cases are skipped there).
@@ -17,115 +16,115 @@ use mxcc_target::{
     compile_aries_gemm_batched, compile_aries_gemm_variants,
 };
 
-/// SHA-256 of each build at `f60f173` (also `1538462`, `ce5b43b` and `deb5722`).
+/// SHA-256 of each build with the program openings of 2026-12-23.
 const GOLDEN: &[(&str, &str)] = &[
     (
         "pack/g8a16fm64/w2",
-        "31338e86711f882264ae8c84efe67e724245e16e4a916b45c6f1b6d9776706e2",
+        "9cc1207efb15f1380541bb54249103719e2bc0874d9dc8c93d8acdc4ea2e49b5",
     ),
     (
         "pack/g8a16fm64/w4",
-        "a8b1bfcd303402e5401ae9fbf26f5b0606fa2d6452344972b715c2b085ec11d3",
+        "b78272bdf86d8aad7c2380b8206822ef051a95c1193ead8ceb75ffee04fca795",
     ),
     (
         "pack/g8a16fm64/w8",
-        "6c57eccfd6f39a9e88716ebf1d6645aecf2fcebf320363ad5847c6cc50113f9e",
+        "badb8f68a3f8ed0e7f7ab3c7314c5c03b4a62f52d6f65d5353fc4b6d9407fd45",
     ),
     (
         "pack/g8a16m32/w2",
-        "6d9f7548aaaddc129e340257d2d007d4d85501bc43e4af09235bb911ce79c368",
+        "2c8d832a94f522e4760d2d1ffdd97734d7145c2862e147da185529f85a0d020b",
     ),
     (
         "pack/g8a16m32/w4",
-        "85a1109c6bc4bb60995f6f30de9a81b4e73f90fa4fd0f3f91a9547b759902490",
+        "c74d15921b5000ff0e045c81cc0ff15a382d8f6600a5053c08d3da77b64f5226",
     ),
     (
         "pack/g8a16m32/w8",
-        "9f737253eec0474f2de10ffbef0c0b50901cb95ec764f723b81e2b6f65a66672",
+        "a225460e6f111bc5351c5d7bd33827fccbef809392ced5493fe9d06eb51a0377",
     ),
     (
         "pack/g8a16/w2",
-        "338eecee6f589a28a7c58e95727fe499d690b0fd0bf610d9a7c7cd61ff451ec5",
+        "1d934a857c097a897826556ef0c7054688f0e99f1993369c6e18106e027226b1",
     ),
     (
         "pack/g8a16/w4",
-        "9d145b8bfdce4cbfb1c204cb1ad6d3891eed8881cd0728cabeca9031f11f4000",
+        "600918c61ebc322c1917f8a76da1a934632879dd7b554e99e9d36078046a8388",
     ),
     (
         "pack/g8a16/w8",
-        "f70dd779a1e43b112fb0c7179f8530835542064450bd16e299ffae88522cdd99",
+        "d9f86b97219ffb2f79371c0f11d33f33f81a91ce8983eb963e1fb28f16bd8893",
     ),
     (
         "pack/g8a8/w2",
-        "4c295f06353e2d72b922ab7c88712a2d5efc8a26ffe54d6b5659731725f291fc",
+        "0e167e2f94f6959f15d7b019e2a645740115df5738b9783d1342a6cda82637fd",
     ),
     (
         "pack/g8a8/w4",
-        "9488f6edb3f9bab48aa0865a54a4142e43e20cb3eb9d7b2b0e7011b389fe9c74",
+        "11f662dd8ed066d039e43107af54af80283112be03b06ab541b13e7cd0758bb4",
     ),
     (
         "pack/g8a8/w8",
-        "b47661b21cb1773afac019c368b4330b4026880b6ce1de7bd17263df9a6afc93",
+        "954ddc7382109b3328c2127532748b99839da90ecac9f48ad269456dd3bf78f6",
     ),
     (
         "pack/s4a16/w2",
-        "f04d675c0405c5323b7f4f7ccce7e910005f6f1984389d32872ab5cea3a352e7",
+        "30cfefc45c2fa059dc2832ab8032a3110b19036fbe0269b8a1bac749fc4e4085",
     ),
     (
         "pack/s4a16/w4",
-        "efdd55abeadf15499292a41dc1e74975aa793a4862f751bce7a244c10ab31de7",
+        "0fea131d016a7e37fdaae160593f9a38fd25273c06900ced4799aa8b4bbf64ff",
     ),
     (
         "pack/s4a16/w8",
-        "2f907033a3e1ece1df7843b8444d36915e1fde6f1c836642740eb36712d0689c",
+        "4267051c65051a3e571dabcb4e175a458f31026285011ba72229810cf644206e",
     ),
     (
         "pack/s4a8/w2",
-        "672c323282841d2ec6fefa444a2a9f74a9632157561f5f0d3a8b7117770ad92d",
+        "1d0a7eacc20f47a1fed4d33ebb6b3b765bf140820c8d02a35c6ff4557b4bce58",
     ),
     (
         "pack/s4a8/w4",
-        "c1753aadc581818bee1d8054e1f07fd7bbf786f1938d5873c8c4cfa9cdc0876e",
+        "9cf6e3bcccea5013fd7c38c54e7d1a3c7ccf84695c178ec36fc19a25c31c58a0",
     ),
     (
         "pack/s4a8/w8",
-        "faed015e7ad9a3abcf063088d639e73ed5f87d06f2734cc1b99fe96261f63997",
+        "8f6ffb6df064da32458f33535f413291d57659c21a41e928d12622e3fdc9b39c",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w2",
-        "9de7a66fa94976f64a71e68db83f46f143ca79f39fd487e2705fb11af4c396d0",
+        "780429c668dc60a5b50eb1fe6a9eb09960bc3147cfada3d9e511f8da0baef309",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w4",
-        "9944623cd50ea70515474b78839271bddc16d506b24218bdbd7d5b96c3d7a97d",
+        "1bcefa08e2a64d0eae69cb2929e8b57efeb3e08b50fc8c5d5200a9d7ab78c3d4",
     ),
     (
         "proj/g8_a16o16_k2048_n3072_m64/w8",
-        "0b28f0f50871647e4bb2e8139818631859a374a6dbb97403e406be68252dc522",
+        "5d0e918c418e26600a430686db279841dd8282f7578cb462472ea2bc1ab854c3",
     ),
     (
         "proj/single_a16o16_k2048_n128_m128/w2",
-        "2cee92fdbd57a33bdad411910e00d75099e5d5a98827d3d3a78b7b287f811a75",
+        "4b799d76b3936ed76c22c520215d1777eba22706ecaee9758143839f5ce6dc5d",
     ),
     (
         "proj/single_a16o16_k2048_n128_m128/w4",
-        "3c0a06a0a89beca7f33865258db03cfc20b0a8fb0e7afd44e1748e0eb96cef11",
+        "af9aa6b233c4b9f32eb7ad2a311efb5e20d7d4fc528d298542bf0b3e2916dd57",
     ),
     (
         "proj/single_a16o16_k2048_n128_m128/w8",
-        "7579150570c9c0dc98cbdfec45d745b8f64b0f5b75d5e2f16f18c6c23938e48e",
+        "2809b5e466a93613b111d6b9325a6a599e62f7c3f1d187d76350f026b42093de",
     ),
     (
         "proj/single_a8_k6144_n2048/w2",
-        "843004c8563bdf6ab5025e0b9e66e3285be598d5a37230d9a6126fd1a8408ace",
+        "a45f6c29a374f100e37d0cc8024f6550788eac956387dc29f8ff981056205b47",
     ),
     (
         "proj/single_a8_k6144_n2048/w4",
-        "2a5caa4f154fc7d2939d0d4fddfd06197efbc887cca62bf0260de90d90e1307d",
+        "f193eacc0dca69944b847f1933cd4b277e05dcc9b03dba93903f829670fd7e4e",
     ),
     (
         "proj/single_a8_k6144_n2048/w8",
-        "6cf53981c991584a6ce5f8729874e097cf654f4f3881085300c6df973667bdcd",
+        "ccde97f407d55bf76b2733fd567ac3f72cf17f58ec59c3be244609c998b15b60",
     ),
 ];
 
