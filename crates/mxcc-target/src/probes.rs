@@ -2003,6 +2003,7 @@ mod tests {
     fn silicon_probe_suite_passes_single_mxqv7_compliance_validation() {
         let probes = generate_silicon_probe_suite();
         assert!(!probes.is_empty());
+        let mut started = 0;
         for p in &probes {
             let rep = validate_container(&p.mxq);
             assert!(
@@ -2029,9 +2030,11 @@ mod tests {
                     let insts = mxcc_isa::decode_stream(&blob.data).expect("decode_stream");
                     if let Some(ei_idx) = insts
                         .iter()
-                        .position(|w| w.hi == 0x0400_0000 && w.lo == 0x0020_0278)
+                        .position(|w| mxcc_isa::is_first_load_gate(*w, false))
                     {
-                        let ei_end = ei_idx + 2;
+                        started += 1;
+                        // The gate, then the load unit's sync.
+                        let ei_end = ei_idx + 1;
                         assert_eq!(
                             insts.get(ei_end + 1),
                             Some(&Instruction::ctrl_77(45, 0)),
@@ -2057,5 +2060,6 @@ mod tests {
                 }
             }
         }
+        assert!(started > 0, "no probe starts the engines");
     }
 }

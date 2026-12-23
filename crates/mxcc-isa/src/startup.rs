@@ -150,10 +150,11 @@ pub const fn starts_first_load(in_cluster: bool) -> Instruction {
 }
 
 /// Whether `w` is the gate of [`start_engines`]. A start-up that also starts VEC or SFU adds their
-/// bits to the wait.
+/// bits to the wait, and one built before 2026-12-23 also waits for the load unit's own credit.
 pub fn is_first_load_gate(w: Instruction, in_cluster: bool) -> bool {
     let gate = starts_first_load(in_cluster);
-    w.hi == gate.hi && w.lo & !u32::from(DEP_VEC | DEP_SFU) == gate.lo
+    let extra = u32::from(DEP_VEC | DEP_SFU | DEP_DMA_ACT_LOAD);
+    w.hi == gate.hi && w.lo & !extra == gate.lo
 }
 
 /// Zero-length system-unit transfer to the address in `r`: a doorbell write.

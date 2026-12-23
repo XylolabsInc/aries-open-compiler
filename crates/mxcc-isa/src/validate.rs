@@ -2118,6 +2118,41 @@ mod tests {
         );
     }
 
+    /// The page rule for parameters holds before the start-up only, so the validator has to find the
+    /// start-up in today's programs and in those built before the gate changed.
+    #[test]
+    fn validate_finds_the_start_up_by_either_gate() {
+        let today = crate::startup::starts_first_load(false);
+        let mut earlier = today;
+        earlier.lo |= u32::from(crate::DEP_DMA_ACT_LOAD);
+        let program = |gate: Option<Instruction>| {
+            let mut insts = single_entry();
+            insts.extend(start_engines(false));
+            let at = insts.iter().position(|w| *w == today).unwrap();
+            // Without a gate the load below counts as a cold one.
+            insts[at] = gate.unwrap_or(Instruction::dep_first(0, 0, 0, 0));
+            insts.extend([
+                Instruction::ctrl_77(45, 0),
+                Instruction::ctrl_77(44, 1),
+                Instruction::movi(5, 0),
+                Instruction::movi(54, SRAM_DUMMY_SCRATCH),
+                Instruction::movi(22, SRAM_PARAM_BASE),
+                Instruction::movi(26, (P_ADDR - ARIES_DRAM_BASE_ADDR) as u32),
+                Instruction::movi_pair(7, 6, 2, 512),
+                Instruction::dep_first(0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD),
+                Instruction::dma_load_1d(26, 22, 7, 6),
+                Instruction::halt(),
+            ]);
+            let report = validate_container(&build_single_mxq(insts, compliant_regions()));
+            report
+                .errors()
+                .any(|f| f.message.contains("cold Param SRAM"))
+        };
+        assert!(!program(Some(today)));
+        assert!(!program(Some(earlier)));
+        assert!(program(None));
+    }
+
     #[test]
     fn validate_rejects_single_post_init_sub4k_param_load() {
         // Reproduces pre-fix compile_aries_gemm single-tile stream (post-init 1x512B param load).
