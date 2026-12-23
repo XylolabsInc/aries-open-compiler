@@ -6,11 +6,10 @@ Binary format spec for `.MXQ` v7/v8 containers, native weight and quantization p
 
 ## 1. Encryption, compression, and integrity
 
-Across all six inspected public `.mxq` files (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, `DeiT_Tiny_Patch16_224`, `bert-base-uncased`, `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq`):
+In a plain `.mxq` file:
 
 - Header `flags` (`0x10..0x14`) is `0x0000_0000`.
-- Payload blocks are unencrypted and uncompressed (observed Shannon entropy 4.7 to 7.3 bits/byte).
-- `cryptopp-cmake` appears in the compiler component table, but public `.mxq` files carry no encryption and no cryptographic MAC.
+- Payload blocks are unencrypted and uncompressed.
 - Every integrity field is a wrapping 32-bit unsigned byte sum (`sum(bytes) & 0xFFFF_FFFF`).
 - Records and sections end with sentinel `0x7856_3412` (wire bytes `12 34 56 78`). All container integers are little-endian except the big-endian MsgPack payload in `@MMA`.
 
@@ -44,7 +43,7 @@ Top-level sections follow in fixed order:
 
 ```text
 tag:          "@MMA"
-entry_count:  u32 (0 in legacy v7 such as bert-base-uncased, 1 in current v7/v8)
+entry_count:  u32 (0 in legacy v7, 1 in current v7/v8)
 entries[entry_count]:
   schema_flags: u32 (0x1fe0)
   payload_len:  u32
@@ -102,9 +101,9 @@ section_sent: u32                   // 0x78563412
 ### 5.1 Weight tiling (`0xFF4C`)
 
 - Native MAC tile geometry: `64` output channels x `64` input channels.
-- Standard INT8 conv/linear layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 OCs for one IC; confirmed on `mobilint/AlexNet` Conv4 and bit-exact on MLA100 silicon `03_gemm_64x64_i8_known`, `05_gemm_256x256_tiled`, `08_gemm_4096x4096_i8_ax31`).
+- Standard INT8 conv/linear layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 OCs for one IC; bit-exact on MLA100 silicon `03_gemm_64x64_i8_known`, `05_gemm_256x256_tiled`, `08_gemm_4096x4096_i8_ax31`).
 - Native W4 (`0xFF4C`) layout (`2048` bytes per `64 x 64` tile, bit-exact on MLA100 silicon `04`, `06`, `07`, `09`..`11`): within each `ic` row (`0..64`), adjacent OC pairs pack into `byte[ic * 32 + c]` (`c = 0..32`) with `oc = 2*c` in `[3:0]` and `oc = 2*c + 1` in `[7:4]` (signed 4-bit two's complement `-8..=7`).
-- Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving per 32-block (2048-IC) super-tile (confirmed on `mobilint/AlexNet` FC1, `MobileNetV2` FC, and MLA100 silicon).
+- Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving per 32-block (2048-IC) super-tile (confirmed on MLA100 silicon).
 
 ### 5.2 Per-channel post-MAC parameters (`0xFF44`)
 
@@ -122,10 +121,10 @@ Stores 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GEL
 | Vision field | Observations and compiler convention |
 | --- | --- |
 | Image I/O | NCHW at import; logical HWC at `@IPT`/`@OPT`. Width-padded input rows scatter to 64-pixel multiples. Classifier logits gather 1000 of 1024 bytes. |
-| YOLOv8n `@OPT` | In `mobilint/YOLOv8n`, `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by logical channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
-| Classifier `0xFF4C` | `mobilint/MobileNet_V2.tv2_in1k` and `mobilint/EfficientNet_B0` use 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`; `mobilint/ResNet50.tv2_in1k` uses the same order over 32 blocks (`IC >= 128` linear interleaving; Conv tiling stays sequential). |
-| Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`), matching `ResNet50` and `MobileNetV2` to sub-LSB precision. New plans set `paired_shifts=true`. |
-| Depthwise `0xFF48` | Each 64-ch group stores 512 parameter bytes then `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). EfficientNet-B0 SiLU adds 128 reserved bytes before weights (`1216` B 3x3, `2240` B 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
+| Detection `@OPT` | `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by logical channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
+| Classifier `0xFF4C` | 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`, and the same order over 32 blocks for 2,048 inputs (`IC >= 128` linear interleaving; Conv tiling stays sequential). |
+| Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`). New plans set `paired_shifts=true`. |
+| Depthwise `0xFF48` | Each 64-ch group stores 512 parameter bytes then `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). SiLU adds 128 reserved bytes before weights (`1216` B 3x3, `2240` B 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
 | Weight and activation scales | Symmetric per-OC INT8 (or W4 `OC_pair_B32`) weights via MinMax, MSE clip, SmoothQuant, or GPTQ. Activations use scalar symmetric INT8 (`zp=0`, `[-128,127]`, `max(threshold/127, 1e-6)`) from MinMax or sampled percentile/MSE. Unfused terminal convs in multi-output graphs use per-channel MinMax. |
 | Host arithmetic | Wide MAC accumulator with `i24` bias and sign-selected Q0.16 multipliers. Pool, residual, and SE products use fixed 32-fractional-bit scale ratios. Host sim executes `@MMA.mxcc_sim` from packed DDR blobs and tracks live DDR slot lifetimes. |
 | Programs and modes | `--mode all` emits Single, Multi, Global4, and Global8 with shared DDR payload addresses and per-mode locations (`@RLC` in v7; `@INB` + `@IVG` IDs `0x80/0x81/0x83/0x84` in v8). |
@@ -137,7 +136,7 @@ Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi
 
 | Opcode (`hi[31:24]`) | Mnemonic | Status | Semantics |
 | --- | --- | --- | --- |
-| `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target; 371K+ exact matches) |
+| `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
 | `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
 | `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Hardware scoreboard dependency descriptor (`lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`), plus `DMA_SYNC` (`lo = 0x0001_0000`) |
@@ -167,4 +166,4 @@ Completed milestones on physical MLA100 silicon (`fw 1.2.8`, via `aries-open-dri
 Open milestones (not yet lowered on `main`):
 
 5. Multi-core (`Global4` / `Global8`) coordinator sync emission (`0x70` `GLOBAL_70` cluster barriers): open on `main` (gang-dispatch probes confirmed on unmerged branch `feat/isa-truth-global4-mixed-v2`).
-6. MXQv8 LLM `@CAD` + `@IVG` multi-variant KV-cache lowering: open in `mxcc` (precompiled `mobilint/*` MXQv8 bundles already run through `aries-open-runtime`).
+6. MXQv8 LLM `@CAD` + `@IVG` multi-variant KV-cache lowering: open in `mxcc`.

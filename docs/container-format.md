@@ -7,7 +7,7 @@ Reference for `.mxq` v7/v8 containers, `@MMA xylo_ext` metadata, and `.mxqpack` 
 
 ## `.mxq` header, endianness, and checksums
 
-Every inspected public `.mxq` file (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, `DeiT_Tiny_Patch16_224`, `bert-base-uncased`, `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq`) is unencrypted and uncompressed (`flags == 0`), little-endian except big-endian MessagePack in `@MMA`, and delimited by sentinel `0x7856_3412` (`12 34 56 78` on disk).
+A plain `.mxq` file is unencrypted and uncompressed (`flags == 0`), little-endian except big-endian MessagePack in `@MMA`, and delimited by sentinel `0x7856_3412` (`12 34 56 78` on disk).
 
 | Offset | Size | Type | Field |
 | --- | ---: | --- | --- |
@@ -22,7 +22,7 @@ Every inspected public `.mxq` file (`MobileNet_V2`, `AlexNet`, `ConvNeXt_Tiny`, 
 | `0x14` | 4 | `u32` | `file_checksum` = `(sum(file[0x00..0x14]) + sum(file[0x18..EOF])) & 0xFFFF_FFFF` |
 | `0x18` | 4 | `u32` | `component_count`, followed by `(name_len: u32, name, git_rev[8])` entries |
 
-All internal `.mxq` checksums (header `file_checksum`, `@MMA` payload, `@IPT`/`@OPT` scale/zero-point/scatter-gather, `@BIN` blobs) use wrapping 32-bit unsigned byte sums (`sum(bytes) & 0xFFFF_FFFF`). `mxcc roundtrip` confirms byte-identical parse/serialize across all 6 reference public `.mxq` files (`525.9 MB` total).
+All internal `.mxq` checksums (header `file_checksum`, `@MMA` payload, `@IPT`/`@OPT` scale/zero-point/scatter-gather, `@BIN` blobs) use wrapping 32-bit unsigned byte sums (`sum(bytes) & 0xFFFF_FFFF`). `mxcc roundtrip` checks that a file parses and serializes to the same bytes.
 
 ## Top-level and `@BDY` sections
 
@@ -30,7 +30,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 
 | Tag | Version | Structure and Role |
 | --- | --- | --- |
-| `@MMA` | v7, v8 | Model metadata: `entry_count` (`0` on legacy v7 like `bert-base-uncased`, `1` on current v7/v8), `schema_flags` (`0x1fe0`), big-endian MsgPack (`info`, `provenance`, `sg1`, optional `xylo_ext`), checksum, sentinels |
+| `@MMA` | v7, v8 | Model metadata: `entry_count` (`0` on legacy v7, `1` on current v7/v8), `schema_flags` (`0x1fe0`), big-endian MsgPack (`info`, `provenance`, `sg1`, optional `xylo_ext`), checksum, sentinels |
 | `@GCX` | v8 | 20-byte header + sentinel before `@BDY` |
 | `@MTA` | v7, v8 | Bundle metadata: two `u32` tags + sentinel |
 | `@CRE` | v7, v8 | Core-slot list: `(core_id: i16, cluster_id: u16, mode_mask: u32)`. `core_id` is `1..=4` (local) or `-2` (`0xFFFE`, global); `cluster_id` is `1` (cl0) or `2` (cl1); `mode_mask & 0xF` is `0=Single, 1=Multi, 3=Global4, 4=Global8` |
@@ -54,8 +54,7 @@ Top-level order: `@MMA` -> `@GCX` (MXQv8 only, 20 bytes + sentinel) -> `@BDY` (`
 | `tensor_flags & 0x0008` | Set | 64-channel tiled output layout (`tiled64`) for multi-token dynamic outputs |
 | `tensor_flags & 0x2000` | Set | 1 signed `i8` zero-point byte present; clear = symmetric (`zp = 0`) |
 
-- `tensor_flags` combinations observed in `.mxq` containers: `0x0002` (`ConvNeXt_Tiny` output, scatter-gather only), `0x0003` (`MobileNet_V2` input, per-channel + scatter-gather), `0x2002` (`MobileNet_V2` output, scatter-gather + `i8` zero-point), and `0x0089` / `0x0088` (`bert-base-uncased` dynamic sequence I/O).
-- Reference `.mxq` scale examples: `MobileNet_V2` uses 26 `@RLC` groups; `DeiT_Tiny_Patch16_224` contains 506K 64-bit ISA words; `Qwen2.5-0.5B-Instruct-aries-rb/decoder.mxq` carries 48 `@CAD` KV descriptors, 180 `@INB` inline-relocated variant blobs, and a 3-mode x 8-variant `@IVG`.
+- `tensor_flags` combinations: `0x0002` (scatter-gather only), `0x0003` (per-channel + scatter-gather), `0x2002` (scatter-gather + `i8` zero-point), and `0x0089` / `0x0088` (dynamic sequence I/O).
 
 ## Backward-compatible `@MMA xylo_ext` namespace
 

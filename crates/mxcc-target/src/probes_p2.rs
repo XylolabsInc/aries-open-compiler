@@ -108,7 +108,7 @@ fn global4_loc(npu_addr: u64) -> TargetLoc {
 }
 
 /// Emit standard single-core prologue with optional `0xFF44` param load AND optional `0xFF48` LUT
-/// load into `SRAM_LUT_BASE` (`0x00a0_0000`), matching `YOLOv10s`/`Qwen2.5` cold-start order.
+/// load into `SRAM_LUT_BASE` (`0x00a0_0000`).
 pub(crate) fn emit_probe_prologue_with_lut(
     insts: &mut Vec<Instruction>,
     patches: &mut PatchBuilder,
@@ -1169,9 +1169,9 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             });
         }
 
-        // Note: `MAC_EXEC` with `r63=0x0001_0001` requires dual-bank activation loads (observed in
-        // Qwen2.5 w419); sending it on a single-bank ActSRAM load stalls `core_st=0x001b0000`, so
-        // it is omitted from the default zero-hang micro-probe suite.
+        // Note: `MAC_EXEC` with `r63=0x0001_0001` requires dual-bank activation loads; sending it on
+        // a single-bank ActSRAM load stalls `core_st=0x001b0000`, so it is omitted from the default
+        // zero-hang micro-probe suite.
         let _ = id_w_i8_blob;
     }
 
@@ -1310,7 +1310,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         }));
     }
 
-    // P2-05b: MAC_EXEC fl=0x08 2x upsample/transposed conv diagnostic (YOLOv10s w656/w6929: 2x2->4x4)
+    // P2-05b: MAC_EXEC fl=0x08 2x upsample/transposed conv diagnostic (2x2->4x4)
     {
         let mut w_oihw = vec![0i8; 64 * 64 * 4];
         for c in 0..64 {
@@ -1340,8 +1340,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         }
         probes.push(build_mac_probe(MacProbeCfg {
             name: "p2_05b_mac_upsample_fl08",
-            description:
-                "MAC_EXEC fl=0x08 2x upsample/transposed conv diag (2x2->4x4, YOLOv10s w6929)",
+            description: "MAC_EXEC fl=0x08 2x upsample/transposed conv diag (2x2->4x4)",
             diagnostic: true,
             in_hwc: [2, 2, 64],
             out_hwc: [4, 4, 64],
@@ -1673,7 +1672,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-08b: VEC_EXEC fl=0x00 vertical 3x1 stride-2 MaxPool (exact AlexNet w291..w303/w401 contract)
+    // P2-08b: VEC_EXEC fl=0x00 vertical 3x1 stride-2 MaxPool
     // regs[1]=W_in=2, regs[2]=H_in=5 (NOT H_out=2!), regs[5]=W_in=2, regs[6]=W_out=2, regs[8]=0x0002_0001
     {
         let in_bytes = 5 * 2 * 64usize; // H_in=5, W_in=2, C=64 -> 640B
@@ -1813,7 +1812,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-09: VEC_EXEC fl=0x18 Depthwise Conv2D 3x3 (4x4x64 -> 2x2x64, MobileNetV2 w1372/w3049)
+    // P2-09: VEC_EXEC fl=0x18 Depthwise Conv2D 3x3 (4x4x64 -> 2x2x64)
     {
         let in_bytes = 4 * 4 * 64usize;
         let out_bytes = 2 * 2 * 64usize;
@@ -1971,11 +1970,11 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-10: VEC_EXEC fl=0x18 1D AvgPool 4x1 -> 1x1 (exact MobileNetV2 w3061 0x7f4 contract)
+    // P2-10: VEC_EXEC fl=0x18 1D AvgPool 4x1 -> 1x1
     {
         let in_bytes = 4 * 64usize;
         let out_bytes = 64usize;
-        // Exact MobileNetV2 0x7f4 formula: mult=1, base_shift=9 -> 1 * 2^-(9-7) = 1/4, 4 taps of +1
+        // Average of four: mult=1, base_shift=9 -> 1 * 2^-(9-7) = 1/4, 4 taps of +1
         let mut lut_blob =
             encode_post_mac_params_direct(&[0i32; 64], &[1u16; 64], &[1u16; 64], &[0u8; 64], 9);
         for _ in 0..4 {
@@ -2026,7 +2025,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         patches.movi(in_addr, in_movi);
         patches.dma_load(in_addr, in_dma);
 
-        // Exact MobileNetV2 w3061: VEC_EXEC fl=0x18 regs=[29, 28, 1, 18, 21, 28, 1, 0, 25, 0]
+        // VEC_EXEC fl=0x18 regs=[29, 28, 1, 18, 21, 28, 1, 0, 25, 0]
         insts.push(Instruction::movi(18, SRAM_ACT_2A));
         insts.push(Instruction::movi(21, SRAM_ACT_1A));
         insts.push(Instruction::movi(42, out_bytes as u32));
@@ -2104,9 +2103,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_10_vec_avgpool_1d_fl18".to_string(),
-                description:
-                    "VEC_EXEC fl=0x18 4x1->1x1 AvgPool (mult=1, shift=9, MobileNetV2 w3061 contract)"
-                        .to_string(),
+                description: "VEC_EXEC fl=0x18 4x1->1x1 AvgPool (mult=1, shift=9)".to_string(),
                 mxq,
                 input_i8,
                 expected_i8,
@@ -2117,7 +2114,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-11: VEC_EXEC fl=0x30 elementwise scale/requant (Qwen2.5 w4855..w4874: 128B matching r63=0x0001_0001)
+    // P2-11: VEC_EXEC fl=0x30 elementwise scale/requant (128B matching r63=0x0001_0001)
     {
         let mut lut_blob = vec![0u8; 4 * 64]; // lines 0..3: bias=0, mult=0x8000, scale=0x1010
         lut_blob[64..128].fill(0x80);
@@ -2168,7 +2165,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         patches.movi(in_addr, in_movi);
         patches.dma_load(in_addr, in_dma);
 
-        // Exact Qwen2.5 w4855..w4874 VEC_EXEC fl=0x30 contract (r56=r57=0x80, r63=0x0001_0001)
+        // VEC_EXEC fl=0x30 operands (r56=r57=0x80, r63=0x0001_0001)
         insts.push(Instruction::movi(41, u32::from(DEP_VEC)));
         insts.push(Instruction::sram_region(0x0, 0, 0, 0, 26, 31));
         insts.push(Instruction::movi(54, SRAM_ACT_2A));
@@ -2179,7 +2176,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         insts.push(Instruction::movi(62, 0));
         insts.push(Instruction::movi(63, 0x0001_0001));
         insts.push(Instruction::movi(29, 0x3000)); // 0x3000 flags + line 0
-        insts.push(Instruction::movi(30, 0x0a00_0001)); // Qwen2.5 w4854 mode word
+        insts.push(Instruction::movi(30, 0x0a00_0001)); // mode word
         insts.push(Instruction::dep_first(
             0x0,
             0,
@@ -2234,9 +2231,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_11_vec_elem_fl30".to_string(),
-                description:
-                    "VEC_EXEC fl=0x30 elementwise/requant (128B, r63=0x10001, Qwen2.5 w4874)"
-                        .to_string(),
+                description: "VEC_EXEC fl=0x30 elementwise/requant (128B, r63=0x10001)".to_string(),
                 mxq,
                 input_i8: ramp128.clone(),
                 expected_i8: ramp128,
@@ -2247,7 +2242,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-12: VEC_EXEC fl=0x00 2D strided row-scatter copy (2x2x64 -> 2x4x64, Whisper w43655 contract)
+    // P2-12: VEC_EXEC fl=0x00 2D strided row-scatter copy (2x2x64 -> 2x4x64)
     {
         let in_bytes = 2 * 2 * 64usize; // H=2, W_in=2 -> 256B
         let out_bytes = 2 * 4 * 64usize; // H=2, out_stride=4 -> 512B
@@ -2281,7 +2276,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         patches.movi(in_addr, in_movi);
         patches.dma_load(in_addr, in_dma);
 
-        // Whisper w43655 strided copy: W_in=2 (r29), H_in=2 (r31), in_stride=2 (r29), out_stride=4 (r30)
+        // Strided copy: W_in=2 (r29), H_in=2 (r31), in_stride=2 (r29), out_stride=4 (r30)
         insts.push(Instruction::movi(46, u32::from(DEP_VEC)));
         insts.push(Instruction::movi(47, out_bytes as u32));
         insts.push(Instruction::sram_region(0x0, 0, 0, 0, 28, 37));
@@ -2350,9 +2345,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_12_vec_strided_copy_fl00".to_string(),
-                description:
-                    "VEC_EXEC fl=0x00 2D strided scatter copy (2x2->2x4, Whisper w43655 contract)"
-                        .to_string(),
+                description: "VEC_EXEC fl=0x00 2D strided scatter copy (2x2->2x4)".to_string(),
                 mxq,
                 input_i8,
                 expected_i8,
@@ -2364,7 +2357,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
     }
 
     // =========================================================================
-    // BATCH C: SFU_EXEC Fill/Clear Primitives (exact Qwen2.5 w88..w100 contract)
+    // BATCH C: SFU_EXEC Fill/Clear Primitives
     // =========================================================================
 
     // P2-13: SFU_EXEC fl=0x12 fill/clear on SRAM_ACT_1A
@@ -2395,7 +2388,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         patches.movi(in_addr, in_movi);
         patches.dma_load(in_addr, in_dma);
 
-        // Exact Qwen2.5 w91..w100 SFU fl=0x12 sequence
+        // SFU fl=0x12 fill
         insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
         insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
         insts.push(Instruction::movi(29, SRAM_ACT_2B));
@@ -2451,8 +2444,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_13_sfu_fill_fl12".to_string(),
-                description: "SFU_EXEC fl=0x12 (Qwen2.5 w98 fill/clear on pre-seeded 0x55 ActSRAM)"
-                    .to_string(),
+                description: "SFU_EXEC fl=0x12 (fill/clear on pre-seeded 0x55 ActSRAM)".to_string(),
                 mxq,
                 input_i8: vec![0x55i8; 64],
                 expected_i8: vec![0i8; 64],
@@ -2463,9 +2455,9 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-14: SFU_EXEC fl=0xf3 standalone LUT/nonlinear eval (Qwen2.5 w4855..w4866: 128B matching r63=0x0001_0001)
+    // P2-14: SFU_EXEC fl=0xf3 standalone LUT/nonlinear eval (128B matching r63=0x0001_0001)
     {
-        // 17-line (1088B) synthetic coefficient record matching Qwen2.5 0x51b..0x52b layout
+        // 17-line (1088B) synthetic coefficient record
         let mut lut_blob = vec![0u8; 17 * 64];
         lut_blob[64..128].fill(0x80); // +1: midpoint/scale marker
         lut_blob[14 * 64..15 * 64].fill(0x00); // +14: mult_lo
@@ -2516,7 +2508,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         patches.movi(in_addr, in_movi);
         patches.dma_load(in_addr, in_dma);
 
-        // Exact Qwen2.5 w4855..w4866 SFU_EXEC fl=0xf3 sequence (r56=r57=0x80, r63=0x0001_0001)
+        // SFU_EXEC fl=0xf3 operands (r56=r57=0x80, r63=0x0001_0001)
         insts.push(Instruction::movi(39, u32::from(DEP_SFU)));
         insts.push(Instruction::sram_region(0x7, 0, 0, 0, 26, 31));
         insts.push(Instruction::sram_region(0x4, 0, 39, 0, 28, 31));
@@ -2581,9 +2573,8 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_14_sfu_lut_flf3".to_string(),
-                description:
-                    "SFU_EXEC fl=0xf3 standalone LUT/nonlinear op (128B, r63=0x10001, Qwen2.5 w4866)"
-                        .to_string(),
+                description: "SFU_EXEC fl=0xf3 standalone LUT/nonlinear op (128B, r63=0x10001)"
+                    .to_string(),
                 mxq,
                 input_i8: ramp128.clone(),
                 expected_i8: ramp128,
@@ -2594,9 +2585,9 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-15: SFU fl=0xe0 -> VEC fl=0x30 -> SFU fl=0xe8 Norm/Softmax pipeline (Qwen2.5 w1814..w1937)
+    // P2-15: SFU fl=0xe0 -> VEC fl=0x30 -> SFU fl=0xe8 Norm/Softmax pipeline
     {
-        // 32-line (2048B) synthetic table matching Qwen2.5 0x194..0x1b0 relative spacing:
+        // 32-line (2048B) synthetic table:
         //   line 0x00 (+0..+10): SFU 0xe0 (byte[48]=22, +7..+10 = +/-32768 pair)
         //   line 0x0b (+11..+26): VEC 0x30 (r29 = 0x300b)
         //   line 0x1b (+27): SFU 0xe8 tail (byte[48]=22, preceded by unity mult at +25..+26)
@@ -2686,7 +2677,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         insts.push(Instruction::movi(54, SRAM_ACT_1A));
         insts.push(Instruction::movi(55, SRAM_ACT_2A));
         insts.push(Instruction::movi(29, 0x300b)); // line 0x0b
-        insts.push(Instruction::movi(30, 0x0a60_0001)); // Qwen2.5 w1796 mode word
+        insts.push(Instruction::movi(30, 0x0a60_0001)); // mode word
         insts.push(Instruction::dep_first(
             0x0,
             0,
@@ -2757,9 +2748,8 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
             timeout_ms: 1500,
             probe: GeneratedProbe {
                 name: "p2_15_sfu_norm_fle0_vec30_fle8".to_string(),
-                description:
-                    "On-NPU Norm/Softmax chain: SFU fl=0xe0 -> VEC fl=0x30 -> SFU fl=0xe8 (Qwen2.5)"
-                        .to_string(),
+                description: "On-NPU Norm/Softmax chain: SFU fl=0xe0 -> VEC fl=0x30 -> SFU fl=0xe8"
+                    .to_string(),
                 mxq,
                 input_i8: signed_ramp.clone(),
                 expected_i8: signed_ramp.clone(),
@@ -2770,25 +2760,25 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         });
     }
 
-    // P2-16a/b/c: Qwen2.5-exclusive SFU ops (fl=0x08, fl=0x48, fl=0x68) isolated individually
+    // P2-16a/b/c: SFU ops (fl=0x08, fl=0x48, fl=0x68) isolated individually
     for (name, desc, sfu_fl, r63_val, param_line) in [
         (
             "p2_16a_sfu_llm_fl08",
-            "Qwen2.5-exclusive SFU_EXEC fl=0x08 diagnostic (w776 contract, r63=0)",
+            "SFU_EXEC fl=0x08 diagnostic (r63=0)",
             0x08u8,
             0x0000_0000u32,
             7u32,
         ),
         (
             "p2_16b_sfu_llm_fl48",
-            "Qwen2.5-exclusive SFU_EXEC fl=0x48 diagnostic (w471 contract, r63=1)",
+            "SFU_EXEC fl=0x48 diagnostic (r63=1)",
             0x48u8,
             0x0000_0001u32,
             7u32,
         ),
         (
             "p2_16c_sfu_llm_fl68",
-            "Qwen2.5-exclusive SFU_EXEC fl=0x68 diagnostic (w2308 contract, r63=0x10001)",
+            "SFU_EXEC fl=0x68 diagnostic (r63=0x10001)",
             0x68u8,
             0x0001_0001u32,
             7u32,
@@ -2798,7 +2788,7 @@ pub fn generate_phase2_wave1_probes() -> Vec<Phase2Probe> {
         // Stripe-7 at +0 (mult at -2..-1) and valid unity params forward as well.
         let mut lut_blob = unity_params_64();
         lut_blob.extend_from_slice(&unity_params_64());
-        // Match Qwen2.5 r56/r57 byte sizes to r63 tile-width bits (bit 0 = 128B in, bit 16 = 128B out)
+        // Match r56/r57 byte sizes to r63 tile-width bits (bit 0 = 128B in, bit 16 = 128B out)
         let in_bytes = if (r63_val & 0xffff) != 0 {
             128usize
         } else {

@@ -288,7 +288,7 @@ pub fn unpack_weights_aries_int2(
 /// Encode a 640-byte (10-line) `0xFF44` post-MAC parameter record with an inline 128-byte
 /// piecewise-linear activation LUT (`MAC_EXEC fl=0x03`).
 ///
-/// Layout observed in public `YOLOv10s` (SiLU) and `ConvNeXt-Tiny` (GELU) `0xFF44` blobs:
+/// Layout:
 /// - Lines `0..7` (512B): standard post-MAC bias/mult/shift header, with:
 ///   - `byte[480..496]` (16B): per-channel 2-bit LUT table selector (`0..3`) for 64 channels.
 ///   - `byte[496]`: `0x80 | base_shift_hw` (bit 7 enables the inline activation LUT).
@@ -452,7 +452,7 @@ fn decompose_multiplier(eff_scale: f64) -> (u16, i32) {
 
 /// Encode explicit integer post-MAC parameters directly into ARIES `0xFF44` 512-byte tiles.
 ///
-/// Stripe 7 layout (verified against public `AlexNet`, `MobileNetV2`, `ResNet50`, `Qwen2.5`):
+/// Stripe 7 layout:
 /// - `bytes[448 + lane/2]`: even lane `2k` in low nibble `[3:0]`, odd lane `2k+1` in high nibble `[7:4]`
 /// - `bytes[480..496]`: zero
 /// - `bytes[496]`: per-tile hardware `base_shift_hw` (`eff_scale = mult * 2^-(base_shift_hw + nib - 7)`)

@@ -27,16 +27,15 @@ use mxcc_sim::{
     encode_param_tile_64_with_lut, pack_weights_aries_int2,
     pack_weights_aries_int2_with_interleave, simulate_mxq, write_chrome_trace,
 };
+use mxcc_target::gemm::{
+    StartUp, emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
+};
 use mxcc_target::{
     AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm, emit_ax31_shape_probes,
     generate_silicon_probe_suite,
 };
 
 const MAC_WEIGHT_W2_FLAG: u32 = 0x8000;
-const SRAM_GLOBAL_IMEM_BASE: u32 = 0x0880_0000;
-const SRAM_GLOBAL_SCRATCH: u32 = 0x08c0_0000;
-const SRAM_BCAST_SCRATCH: u32 = 0x0bc0_0000;
-const LOCAL_CORE_KICK_MMIO_BASE: u32 = (0x10u32 << 24) | (0x30u32 << 16) | 0x08;
 
 // --- Raw Phase-2 ISA word constructors (keep mxcc-isa untouched on origin/main) ---
 
@@ -117,13 +116,6 @@ const fn alu_reg_4d(sub: u8, rd: u8, rs1: u8, rs2: u8) -> Instruction {
             | (((rs1 as u32) & 0x3f) << 6)
             | ((rd as u32) & 0x3f),
         0,
-    )
-}
-
-const fn global_barrier(sub: u32, sig: u16, wait: u16) -> Instruction {
-    Instruction::new(
-        0x7000_0000 | (sub & 0x00ff_ffff),
-        ((sig as u32) << 16) | (wait as u32),
     )
 }
 
@@ -923,7 +915,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
     );
     assert_eq!(run_single_numerics_i8(&mxq_03d, &x_a16), x_a16);
 
-    // p2_03f: full 64x64 W2xA8 GEMM (verbatim MLA100 silicon output!)
+    // p2_03f: full 64x64 W2xA8 GEMM (output recorded on our MLA100)
     let codes = [-2i8, -1, 0, 1];
     let mut w_mat = vec![0i8; 64 * 64];
     for oc in 0..64 {
@@ -982,7 +974,7 @@ fn phase2_w2a8_single_and_multitile_bit_exact_against_silicon() {
         ]
     );
 
-    // p2_03g: Multi-tile 256x128 W2xA8 GEMM (Bank A/B K-accum + 2 OC tiles, verbatim silicon!)
+    // p2_03g: Multi-tile 256x128 W2xA8 GEMM (Bank A/B K-accum + 2 OC tiles, output recorded on our MLA100)
     let (k_dim, n_dim) = (256usize, 128usize);
     let mut w256 = vec![0i8; n_dim * k_dim];
     for oc in 0..n_dim {
@@ -1728,122 +1720,14 @@ fn phase2_vec_and_sfu_ops_bit_exact_against_silicon() {
 // 7. GLOBAL4 (4-CORE) & GLOBAL8 (8-CORE DUAL-CLUSTER) GANG-DISPATCH + 0x70 BARRIERS
 // =============================================================================
 
+/// The compiler's own cluster launch for programs whose local streams are `local_padded_len` bytes.
 fn emit_global_controller(
     local_addrs: &[u64; 4],
     local_padded_len: usize,
     is_global8: bool,
     cluster_idx: usize,
 ) -> Vec<Instruction> {
-    let mut g = vec![
-        Instruction::dep_first(0x0, 0, 0x0001, 0x0000),
-        Instruction::nop_stall(),
-        Instruction::dma_sync(0),
-        Instruction::nop_stall(),
-        Instruction::nop_stall(),
-        Instruction::nop_stall(),
-    ];
-    let warm_idx = g.len();
-    g.push(Instruction::branch(0, 0x40));
-    g.push(Instruction::fence());
-
-    let n_pages = (local_padded_len / 4096) as u32;
-    g.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-    g.push(Instruction::movi(5, 0x1000));
-    g.push(Instruction::movi(4, n_pages));
-    for (c, &laddr) in local_addrs.iter().enumerate() {
-        g.push(Instruction::movi(2, (laddr - ARIES_DRAM_BASE_ADDR) as u32));
-        g.push(Instruction::movi(3, 0x0080_0000 + ((c as u32) << 24)));
-        g.push(Instruction::dep_first(0x0, 0, 0x0001, 0x0001));
-        g.push(Instruction::dma_2d(0, 2, 5, 5, 4, 3, 5, 8, 1));
-    }
-
-    let warm_pc = (g.len() * 8) as u32;
-    g[warm_idx] = Instruction::branch(0, warm_pc);
-    g.push(Instruction::movi(2, SRAM_GLOBAL_SCRATCH));
-    g.push(Instruction::movi(3, SRAM_BCAST_SCRATCH));
-    g.push(Instruction::movi(4, 0x1000));
-    g.push(Instruction::dma_2d(0, 2, 4, 4, 1, 3, 4, 1, 1));
-    g.push(Instruction::dma_sync(2));
-    g.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-    g.push(Instruction::dma_sync(3));
-    g.push(Instruction::movi(10, 0x0000_0008));
-    for c in 0u32..4 {
-        g.push(Instruction::movi(11, LOCAL_CORE_KICK_MMIO_BASE + (c << 8)));
-        g.push(Instruction::dma_xfer(0x60_0050, 0x0580_0000));
-        g.push(Instruction::dma_xfer(0x60_0008, 0x0580_0000));
-        g.push(Instruction::dma_xfer(0x60_0000, 0x0580_0000));
-    }
-    g.push(Instruction::dma_sync(3));
-    g.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-
-    g.push(global_barrier(2, 0x0021, 0x0000));
-    g.push(global_barrier(0, 0x0010, 0x03c8));
-    if is_global8 {
-        if cluster_idx == 0 {
-            g.push(global_barrier(0, 0x0010, 0x0410));
-            g.push(global_barrier(0, 0x0410, 0x0010));
-        } else {
-            g.push(global_barrier(0, 0x0410, 0x0010));
-            g.push(global_barrier(0, 0x0010, 0x0410));
-        }
-    }
-    g.push(global_barrier(0, 0x0011, 0x0010));
-    g.push(Instruction::dma_xfer(0x00_0410, 0x2005_0001));
-    g.push(global_barrier(0, 0x03d0, 0x0011));
-    if is_global8 {
-        g.push(global_barrier(0, 0x0410, 0x03d0));
-        g.push(global_barrier(0, 0x0011, 0x0410));
-    } else {
-        g.push(global_barrier(0, 0x0011, 0x03d0));
-    }
-    g.push(Instruction::movi(2, SRAM_GLOBAL_IMEM_BASE));
-    g.push(Instruction::dma_xfer(0x0000_0000, 0x0001_0001));
-    g.push(Instruction::dma_xfer(0x0000_0000, 0x0101_0801));
-    g.push(Instruction::fence());
-    for _ in 0..9 {
-        g.push(Instruction::halt());
-    }
-    while !(g.len() * 8).is_multiple_of(64) {
-        g.push(Instruction::zero_pad());
-    }
-    g
-}
-
-fn emit_global_local_prologue(insts: &mut Vec<Instruction>, use_engine_init: bool) {
-    for _ in 0..6 {
-        insts.push(Instruction::nop_stall());
-    }
-    insts.push(Instruction::branch(0, 0x40));
-    insts.push(Instruction::fence());
-    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::dma_sync(0));
-    insts.push(global_barrier(0, 0x1800, 0x0000));
-    insts.push(global_barrier(0, 0x0820, 0x1800));
-    if use_engine_init {
-        insts.extend(start_all_engines(false));
-    } else {
-        insts.push(Instruction::dma_sync(0));
-    }
-}
-
-fn emit_global_local_epilogue(insts: &mut Vec<Instruction>) {
-    insts.push(Instruction::dma_sync(4));
-    insts.push(Instruction::dma_sync(1));
-    insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::dma_sync(5));
-    insts.push(Instruction::movi(7, 0x0081_ffc0));
-    insts.push(Instruction::dma_xfer(0x20_0000, 0x0381_0800));
-    insts.push(Instruction::fence());
-    insts.push(global_barrier(0, 0x1840, 0x0840));
-    insts.push(Instruction::movi(47, 0x0081_ffc0));
-    insts.push(Instruction::dma_xfer(0x20_0000, 0x1781_0800));
-    insts.push(Instruction::fence());
-    for _ in 0..7 {
-        insts.push(Instruction::halt());
-    }
+    emit_global_controller_stream(local_addrs, local_padded_len, None, is_global8, cluster_idx).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1907,7 +1791,7 @@ fn build_global_gemm_mxq(
         for (c, local_slot) in local_addrs.iter_mut().enumerate() {
             let slice_idx = cl * 4 + c;
             let mut linsts = Vec::new();
-            emit_global_local_prologue(&mut linsts, true);
+            emit_global_local_prologue(&mut linsts, StartUp::All);
             // Load this core's 512B params, 64B input, 1 weight tile -> MAC -> store 64B slice
             linsts.push(Instruction::movi(22, SRAM_PARAM_BASE));
             linsts.push(Instruction::movi(
@@ -1954,7 +1838,7 @@ fn build_global_gemm_mxq(
                 (out_addr - ARIES_DRAM_BASE_ADDR) as u32 + (slice_idx * 64) as u32,
             ));
             linsts.push(Instruction::dma_store_1d_contig(36, 29, 47));
-            emit_global_local_epilogue(&mut linsts);
+            emit_global_local_epilogue(&mut linsts, true);
             while linsts.len() * 8 < 4096 {
                 linsts.push(Instruction::zero_pad());
             }
@@ -2079,7 +1963,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
         let mut local_addrs = [0u64; 4];
         for (core_idx, local_slot) in local_addrs.iter_mut().enumerate() {
             let mut linsts = Vec::new();
-            emit_global_local_prologue(&mut linsts, false);
+            emit_global_local_prologue(&mut linsts, StartUp::None);
             linsts.push(Instruction::movi(
                 46,
                 (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
@@ -2098,7 +1982,7 @@ fn phase2_global4_and_global8_multicluster_barriers_bit_exact_against_silicon() 
                 linsts.push(Instruction::alu_add_imm(47, 47, (core_idx as u32) * 64));
             }
             linsts.push(Instruction::dma_store_1d_contig(43, 38, 47));
-            emit_global_local_epilogue(&mut linsts);
+            emit_global_local_epilogue(&mut linsts, false);
             let mut lbytes = encode_stream(&linsts);
             let padded_len = align_up(lbytes.len(), 4096);
             lbytes.resize(padded_len, 0);

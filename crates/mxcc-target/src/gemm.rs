@@ -832,7 +832,8 @@ fn partition_oc_tiles(oc_tiles: usize, n_slices: usize) -> Vec<(usize, usize)> {
 }
 
 /// Local core prologue for `Global4` / `Global8` gang-dispatch (silicon-confirmed by `p2_18`).
-pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, start: StartUp) {
+#[doc(hidden)]
+pub fn emit_global_local_prologue(insts: &mut Vec<Instruction>, start: StartUp) {
     for _ in 0..6 {
         insts.push(Instruction::nop_stall());
     }
@@ -868,7 +869,8 @@ pub(crate) fn emit_global_local_prologue(insts: &mut Vec<Instruction>, start: St
 
 /// Finish a local core of a `Global4` / `Global8` program. `after_mac` also collects the last MAC
 /// output before the doorbell.
-pub(crate) fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, after_mac: bool) {
+#[doc(hidden)]
+pub fn emit_global_local_epilogue(insts: &mut Vec<Instruction>, after_mac: bool) {
     insts.extend(finish_local(after_mac));
     for _ in 0..7 {
         insts.push(Instruction::halt());
@@ -971,7 +973,8 @@ pub(crate) fn launch_cluster(cluster: Option<usize>) -> Vec<Instruction> {
 /// IMEMs (`0x0080_0000..0x0380_0000`) in 4 KiB pages, kicks all 4 Local Cores via per-core MMIO
 /// registers, runs start/end `0x70` intra-cluster (and `0x0410` inter-cluster for `Global8`)
 /// barriers, and rings a single completion doorbell.
-pub(crate) fn emit_global_controller_stream(
+#[doc(hidden)]
+pub fn emit_global_controller_stream(
     local_addrs: &[u64; 4],
     local_padded_len: usize,
     param_bcast: Option<(u64, usize)>,
@@ -1036,8 +1039,9 @@ pub(crate) fn emit_global_controller_stream(
 }
 
 /// Which engines a program starts before its body.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StartUp {
+pub enum StartUp {
     /// None: the body only moves data or runs scalar work.
     None,
     /// MAC and sync units.
@@ -1244,7 +1248,7 @@ fn emit_one_oc_tile_step(
             insts.push(Instruction::dma_sync(3));
         }
         if is_last_global {
-            // Release this K-chunk's even ActSRAM slice (exact match to AlexNet FC2 [0x04ce..0x04d0])
+            // Release this K-chunk's even ActSRAM slice after its last use
             insts.push(Instruction::movi(51, 1));
             insts.push(Instruction::movi(48, act_bank_a + act_half_off));
             insts.push(Instruction::movi(52, even_tiles * in_tile_bytes));
@@ -1267,7 +1271,7 @@ fn emit_one_oc_tile_step(
         } else {
             DEP_MAC_ENG
         };
-        // Consume SRAM_08 ch=0xd (0xc000) on the final K-chunk Pass A (matches AlexNet FC2 [0x0519..0x0526])
+        // Consume SRAM_08 ch=0xd (0xc000) on the final K-chunk Pass A
         // and wait on u=3 (DEP_SYNC_ACT_MAC) when entering oct=0 or right after a mid-stream Param SRAM reload.
         let mut ch3_wait_a = DEP_MAC_OUT;
         if wait_u3_a || (wait_param_reload && is_first_chunk) {
@@ -1345,7 +1349,7 @@ fn emit_one_oc_tile_step(
             insts.push(Instruction::dma_sync(3));
         }
         if is_last_global {
-            // Release this K-chunk's odd ActSRAM slice (exact match to AlexNet FC2 [0x054b..0x054d])
+            // Release this K-chunk's odd ActSRAM slice after its last use
             insts.push(Instruction::movi(51, 1));
             insts.push(Instruction::movi(48, act_bank_b + act_half_off));
             insts.push(Instruction::movi(52, odd_tiles * in_tile_bytes));
@@ -1394,7 +1398,7 @@ fn emit_one_oc_tile_step(
         insts.push(Instruction::dep_last(0x3, ch3_fl, ch3_sig, DEP_MAC_OUT));
 
         let w_reg6_b = ((w_bank_off + even_w_bytes) << reg6_shift) | reg6_flag;
-        // Exact match to AlexNet FC2 [0x0542]: chunk end index - 1 (= k_tiles - 1 on last chunk)
+        // Accumulation index of Pass B: chunk end index - 1 (= k_tiles - 1 on last chunk)
         let k_acc_b = k_acc_start + chunk_tiles - 1;
         if odd_tiles != even_tiles {
             let mac_v2_b = if in_is_16 && k_tiles >= 2 {

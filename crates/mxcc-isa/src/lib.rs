@@ -65,21 +65,16 @@ mod tests {
     }
 
     #[test]
-    fn dma_2d_matches_public_mxq_streams() {
-        // AlexNet IMEM bootstrap word 6: DDR[r8] -> IMEM[r9], lines=r7, chunk=r6
+    fn dma_load_and_store_encode_their_fields() {
+        // DDR[r2] -> r3, lines=r5, chunk=r4
         assert_eq!(
-            Instruction::dma_load_1d(8, 9, 7, 6),
-            Instruction::new(0x0c24_0c30, 0xe48c_0800)
+            Instruction::dma_load_1d(2, 3, 5, 4),
+            Instruction::new(0x0c21_0820, 0xa188_0800)
         );
-        // AlexNet BIN[1] word 14: DDR[r26] -> SRAM[r22], lines=r7, chunk=r6
+        // DDR[r40] -> r33, lines=r12, chunk=r9: register numbers above 31
         assert_eq!(
-            Instruction::dma_load_1d(26, 22, 7, 6),
-            Instruction::new(0x0c2d_0c30, 0xeb0c_0800)
-        );
-        // MobileNetV2 BIN[2] word 18: DDR[r27] -> SRAM[r23], lines=r7, chunk=r6
-        assert_eq!(
-            Instruction::dma_load_1d(27, 23, 7, 6),
-            Instruction::new(0x0c2d_8c30, 0xeb8c_0800)
+            Instruction::dma_load_1d(40, 33, 12, 9),
+            Instruction::new(0x0c34_1249, 0x9092_0800)
         );
         // DMA_STORE has unit=5 (0xa0_0000), b_src=0, b_dst=8
         let st = Instruction::dma_store_1d(22, 27, 7, 6);
@@ -90,58 +85,55 @@ mod tests {
     }
 
     #[test]
-    fn mac_exec_10_and_sram_region_match_public_streams() {
-        // MobileNetV2 [0x00d6] single-tile 1x1 MAC (r0, r29, r26, r0, r0, r30, r31, r0, r0, r0)
-        let mob_mac = Instruction::mac_exec_10([0, 29, 26, 0, 0, 30, 31, 0, 0, 0], 0x00);
+    fn mac_exec_10_and_sram_region_encode_their_fields() {
+        // One operand register per 5-bit field
+        let mac = Instruction::mac_exec_10([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0x00);
+        assert_eq!(mac, Instruction::new(0x1022_190a, 0x63a1_2a00));
         assert_eq!(
-            mob_mac,
-            Instruction::new((0x10u32 << 24) | 0x001d_d001, 0xef80_0000)
-        );
-        assert_eq!(
-            mob_mac.decode(),
+            mac.decode(),
             DecodedOp::MacExec {
-                regs: [0, 29, 26, 0, 0, 30, 31, 0, 0, 0],
+                regs: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
                 flags: 0x00,
-                raw_hi: 0x001d_d001,
-                raw_lo: 0xef80_0000,
+                raw_hi: mac.hi & 0x03ff_ffff,
+                raw_lo: mac.lo,
             }
         );
 
-        // Qwen2.5 [0x02c0] W4 k_proj MAC_13 (r31, r1, r23, r0, r5, r24, r26, r0, r25, r0)
-        let qwen_w4 = Instruction::mac_exec_10([31, 1, 23, 0, 5, 24, 26, 0, 25, 0], 0x00);
-        assert_eq!(qwen_w4, Instruction::new(0x13e1_b80b, 0x8d03_2000));
+        // A first register above 7 reaches into the opcode byte
+        let high = Instruction::mac_exec_10([31, 30, 29, 28, 27, 26, 25, 24, 23, 22], 0x00);
+        assert_eq!(high, Instruction::new(0x13fe_ef37, 0xace2_f600));
 
-        // Qwen2.5 [0x0264] SRAM_08 ch=0x9 slot=r38 umask=r35 zero=r0 sram=r46 len=r45
-        let s8 = Instruction::sram_region(0x9, 38, 35, 0, 46, 45);
-        assert_eq!(s8, Instruction::new(0x0899_a302, 0xeb40_0801));
+        // SRAM_08 ch=0x9 slot=r48 umask=r52 zero=r0 sram=r58 len=r60
+        let s8 = Instruction::sram_region(0x9, 48, 52, 0, 58, 60);
+        assert_eq!(s8, Instruction::new(0x089c_3403, 0xaf00_0801));
     }
 
     #[test]
-    fn phase2_isa_encoders_match_public_mxq_words() {
-        // Qwen2.5 w579: DYN_DEP_00 ch=0 sig=r46 wait=r45
+    fn phase2_isa_encoders_place_their_fields() {
+        // DYN_DEP_00 ch=0 sig=r50 wait=r51
         assert_eq!(
-            Instruction::dyn_dep(false, 0x0, 46, 45),
-            Instruction::new(0x0000_000b, 0xaeba_db6d)
+            Instruction::dyn_dep(false, 0x0, 50, 51),
+            Instruction::new(0x0000_000c, 0xb2cb_3cf3)
         );
-        // Qwen2.5 w98: SFU_EXEC fl=0x12 regs=[30, 27, 1, 29, 31, 27, 27, 0, 0, 0]
+        // SFU_EXEC fl=0x12, one operand register per field
         assert_eq!(
-            Instruction::sfu_exec_10([30, 27, 1, 29, 31, 27, 27, 0, 0, 0], 0x12),
-            Instruction::new(0x1bdb_0f7f, 0xbd80_0012)
+            Instruction::sfu_exec_10([31, 30, 29, 28, 27, 26, 25, 24, 23, 22], 0x12),
+            Instruction::new(0x1bfe_ef37, 0xace2_f612)
         );
-        // AlexNet: ALU_REG 0x4c mul (sub=0x20, rd=r37, rs1=r22, rs2=r23)
+        // ALU_REG 0x4c mul (sub=0x20, rd=r50, rs1=r51, rs2=r52)
         assert_eq!(
-            Instruction::alu_reg_4c(0x20, 37, 22, 23),
-            Instruction::new(0x4c81_75a5, 0x0000_0000)
+            Instruction::alu_reg_4c(0x20, 50, 51, 52),
+            Instruction::new(0x4c83_4cf2, 0x0000_0000)
         );
-        // Qwen2.5 w104: ALU_REG 0x4d sub (sub=0x00, rd=r47, rs1=r27, rs2=r47)
+        // ALU_REG 0x4d sub (sub=0x00, rd=r50, rs1=r51, rs2=r52)
         assert_eq!(
-            Instruction::alu_reg_4d(0x00, 47, 27, 47),
-            Instruction::new(0x4d02_f6ef, 0x0000_0000)
+            Instruction::alu_reg_4d(0x00, 50, 51, 52),
+            Instruction::new(0x4d03_4cf2, 0x0000_0000)
         );
-        // Qwen2.5 w80: CTRL 0x77 r45, mode=0
+        // CTRL 0x77 r50, mode=0
         assert_eq!(
-            Instruction::ctrl_77(45, 0),
-            Instruction::new(0x7700_002d, 0x0000_0000)
+            Instruction::ctrl_77(50, 0),
+            Instruction::new(0x7700_0032, 0x0000_0000)
         );
     }
 }

@@ -52,7 +52,7 @@ Batch-1 greedy measurements on MLA100 (`aries-open-driver` before v0.1.0 (2026-1
 
 These runs used older `mxcc` and `aries-rt` builds, and the row labels keep their `pack-llm` flags. Current `pack-llm` maps IMEM by default (`--no-mmap-imem` turns it off) and has no `--parallel-qkv` flag.
 
-Vendor `qbcompiler` v1.5 emits fused single-file MXQv8 graphs with on-chip attention/norms and `@IVG` prefill/decode splitting (executed by `aries-open-runtime`; see [aries-open-runtime LLM docs](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md)). Moving `mxcc` to fused on-chip MXQv8 graphs requires decoding `VEC_EXEC` (`0x14`), `SFU` (`0x18`), and multi-core coordinator barriers ([isa.md](isa.md#what-is-still-open)).
+Moving `mxcc` to fused on-chip MXQv8 graphs requires decoding `VEC_EXEC` (`0x14`), `SFU` (`0x18`), and multi-core coordinator barriers ([isa.md](isa.md#what-is-still-open)).
 
 ## 17-Probe silicon micro-suite (`mxcc probe-suite`)
 

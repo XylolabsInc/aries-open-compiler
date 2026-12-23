@@ -257,7 +257,7 @@ impl Instruction {
 
     /// Encode `SRAM_08` (`0x08`) region coherency/hazard tracker instruction.
     ///
-    /// Channels observed in public ARIES streams:
+    /// Channels:
     /// - `0x9`: `u=0` DDR->ActSRAM load (`umask=0x20`)
     /// - `0xa`/`0xb`: `u=3` ActSRAM->MAC reader (`umask=0x0` after `u=0`, `0x100` after VEC)
     /// - `0xd`: `ch=0x3` MAC post-processor output (`umask=0x4`)

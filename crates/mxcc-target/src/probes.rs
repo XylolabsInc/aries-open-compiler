@@ -523,7 +523,7 @@ pub(crate) fn emit_multitile_gemm_m1_body_bits(
         } else {
             SRAM_ACT_0B
         };
-        // Start on Bank B1 (0x00b2_0000) for oct=0 matching AlexNet/MobileNetV2/Qwen2.5 first MAC
+        // Start on Bank B1 (0x00b2_0000) for oct=0
         let w_bank_off: u32 = if oct % 2 == 0 { 0x0002_0000 } else { 0 };
         let w_sram_dst = if oct % 2 == 0 {
             SRAM_WEIGHT_B1
@@ -1135,7 +1135,7 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
     }
 
     // -------------------------------------------------------------------------
-    // 01b_dma_init_sram08: exact public Qwen2.5 [0x0264..0x026b] loopback (128B)
+    // 01b_dma_init_sram08: loopback (128B)
     // -------------------------------------------------------------------------
     {
         let mut arena = ProbeArena::new();
@@ -1449,8 +1449,8 @@ pub fn generate_silicon_probe_suite() -> Vec<GeneratedProbe> {
 
     // -------------------------------------------------------------------------
     // 02a/02b/02c: 1 x 64 x 64 INT8 Identity GEMM (X * I = X) surgical variants
-    //   02a: r5=0 + 4K-aligned + Weight Bank B1 (0x00b2_0000) + ch3=0x30 (AlexNet/MobileNetV2)
-    //   02b: r5=0 + 4K-aligned + Weight Bank B1 (0x00b2_0000) + ch3=0x34 (Qwen2.5)
+    //   02a: r5=0 + 4K-aligned + Weight Bank B1 (0x00b2_0000) + ch3=0x30
+    //   02b: r5=0 + 4K-aligned + Weight Bank B1 (0x00b2_0000) + ch3=0x34
     //   02c: r5=0 + 4K-aligned + Weight Bank B0 (0x00b0_0000) + ch3=0x30 (tests Bank B0 on 1st MAC)
     // -------------------------------------------------------------------------
     for &(probe_name, use_bank_b1, ch3_flags, desc) in &[
