@@ -233,7 +233,7 @@ Loaded into `SRAM_LUT_BASE` (`0x00A0_0000`):
 The code lives in `crates/mxcc-isa/src/startup.rs`, with tests that count the scoreboard credits it leaves.
 
 - Program loader (`program_loader`, 128 bytes in `0xFF14`): 9 words copy `0xFF40` from DDR to IMEM in 4 KiB lines and continue at word 8 of the new program. The copy overwrites the loader itself, so its fence sits at word 7 and word 8 holds a branch to itself until the new word 8 arrives. Relocation patches word 1 (the address) and word 6 (the transfer).
-- Older public models carry a loader of more than 128 B (320 B, for example). They leave no entry branch behind on `HALT`, so the runtime uploads the loader again before every call.
+- A loader of more than 128 B (320 B, for example) can leave no entry branch behind on `HALT`, so the runtime uploads the loader again before every call.
 - Start-up (`start_engines`): after reset no engine holds a credit, and a credit names the engine it comes from, so only a MAC can create the MAC credits. The start-up runs two no-op MACs (`flags = 0x20`, two rows, one step) under one set of rules each, starts the two sync units, and opens a gate that the first load waits for (`DEP(0x0020, 0x0220)`, plus `0x0800` in a cluster). Three properties matter:
   - The weights may run two steps ahead of the activation feed, and the feed holds no spare weight credit. With one spare credit there, every activation step used the weights of the step before, and all outputs were wrong.
   - Both weight banks are free at the end. A start-up with a single no-op MAC frees one, gives the same results, and takes 590 instead of 340 us on a 4096 x 4096 INT8 projection, because no weights load while the MAC works.

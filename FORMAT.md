@@ -76,7 +76,7 @@ section_sent: u32                   // 0x78563412
    - `0xFF44`: Per-channel post-MAC parameters (DDR)
    - `0xFF48`: activation / SFU lookup tables, depthwise conv records, and VEC/SFU coefficient records (DDR)
    - `0xFF40`: 64-bit ARIES instruction stream (DDR in MXQv7; moved to `@INB` in MXQv8)
-   - `0xFF14`: 128-byte program loader (older public models have one of more than 128 B, for example 320 B)
+   - `0xFF14`: 128-byte program loader (some files have a longer one, for example 320 B)
 6. `@RMI`: `"@RMI"` + `count: u32`, entries `(id: u32, index: u32, scale: f32, zero_point: u32, sentinel)`, `section_sentinel`.
 7. `@CAD`: `"@CAD"` + `count: u32` (KV cache buffer descriptors on LLMs), entries `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64, sentinel)`, `section_sentinel`.
 8. Tail section:
@@ -85,7 +85,7 @@ section_sent: u32                   // 0x78563412
 
 ## 4. NPU physical address map
 
-`TargetLoc.npu_addr` and `@RLC` region addresses encode NPU physical addresses (all observed ranges fit in 36 bits, `<= 0xF_FFFF_FFFF`; DMA bank nibbles carry bits `35:32`):
+`TargetLoc.npu_addr` and `@RLC` region addresses encode NPU physical addresses (36 bits, `<= 0xF_FFFF_FFFF`; DMA bank nibbles carry bits `35:32`):
 
 | Range | Purpose |
 | --- | --- |

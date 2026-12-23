@@ -626,8 +626,8 @@ impl Instruction {
 
 /// Structured view of a decoded 64-bit ARIES instruction.
 ///
-/// Operations marked `needs_silicon_confirmation() == true` have verified major opcodes
-/// from public `.mxq` streams, while their internal bit-fields await live MLA100 confirmation.
+/// Operations marked `needs_silicon_confirmation() == true` have verified major opcodes,
+/// while their internal bit-fields await live MLA100 confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodedOp {
     Movi {

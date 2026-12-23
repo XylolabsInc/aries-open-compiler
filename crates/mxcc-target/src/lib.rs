@@ -93,7 +93,7 @@ pub enum CoreMode {
     Multi,
     Global4,
     Global8,
-    /// Emit all 4 core modes (Single + Multi + Global4 + Global8) like public Mobilint vision `.mxq` files.
+    /// Emit all 4 core modes (Single + Multi + Global4 + Global8) in one file.
     All,
 }
 
