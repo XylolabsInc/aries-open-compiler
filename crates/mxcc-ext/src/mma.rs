@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use mxcc_container::{MXQ_MAGIC, MmaEntry, MxqFile, SENTINEL, SENTINEL_BYTES, wrapping_byte_sum};
+use mxcc_container::{
+    MXQ_MAGIC, MXQ_SIM_MAGIC, MmaEntry, MxqFile, SENTINEL, SENTINEL_BYTES, wrapping_byte_sum,
+};
 use serde_json::{Map, Value};
 
 use crate::error::{ExtError, Result};
@@ -28,7 +30,7 @@ fn find_mma_span(raw: &[u8]) -> Result<(usize, usize)> {
     if raw.len() < 0x1C {
         return Err(ExtError::MmaBoundaryNotFound);
     }
-    if raw[0..4] != MXQ_MAGIC {
+    if raw[0..4] != MXQ_MAGIC && raw[0..4] != MXQ_SIM_MAGIC {
         return Err(ExtError::Container(
             mxcc_container::ContainerError::InvalidMagic([raw[0], raw[1], raw[2], raw[3]]),
         ));

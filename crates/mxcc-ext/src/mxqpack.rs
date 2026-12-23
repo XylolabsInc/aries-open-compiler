@@ -770,7 +770,11 @@ impl MxqPackBuilder {
         Ok(self)
     }
 
+    /// Add a compiled subgraph. A pack runs on the card, so a file for the simulator is refused.
     pub fn add_mxq_subgraph(&mut self, name: impl Into<String>, raw: &[u8]) -> Result<&mut Self> {
+        if raw.starts_with(&mxcc_container::MXQ_SIM_MAGIC) {
+            return Err(ExtError::SimulatorFile);
+        }
         self.add_entry(
             name,
             EntryKind::MxqSubgraph,

@@ -14,8 +14,11 @@ pub enum ContainerError {
         remaining: usize,
     },
 
-    #[error("invalid magic bytes: expected \".MXQ\", got {0:02x?}")]
+    #[error("invalid magic bytes: expected \".MXQ\" or \".MXS\", got {0:02x?}")]
     InvalidMagic([u8; 4]),
+
+    #[error("file with the simulator magic \".MXS\" contains programs")]
+    ProgramsInSimFile,
 
     #[error("unsupported MXQ format version {0} (supported: 7, 8)")]
     UnsupportedVersion(u16),

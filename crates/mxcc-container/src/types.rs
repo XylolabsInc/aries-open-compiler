@@ -10,6 +10,8 @@ use crate::error::Result;
 use crate::msgpack;
 
 pub const MXQ_MAGIC: [u8; 4] = *b".MXQ";
+/// Magic of a file without any program, which only the host simulator can run. Runtimes refuse it.
+pub const MXQ_SIM_MAGIC: [u8; 4] = *b".MXS";
 pub const SENTINEL: u32 = 0x7856_3412;
 pub const SENTINEL_BYTES: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 

@@ -17,7 +17,7 @@ In a plain `.mxq` file:
 
 ```text
 Offset  Size  Type     Field
-0x00    4     [u8; 4]  magic = ".MXQ" (2e 4d 58 51)
+0x00    4     [u8; 4]  magic = ".MXQ" (2e 4d 58 51), or ".MXS" for a file without programs
 0x04    2     u16      reserved0 (0)
 0x06    2     u16      format_version (7 = MXQv7, 8 = MXQv8)
 0x08    4     u32      target_arch (3 = aries-rb / MLA100)

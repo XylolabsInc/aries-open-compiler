@@ -568,28 +568,18 @@ mod tests {
                 let (a, b_addr) = (plan.addresses[add.inputs[0]], plan.addresses[add.inputs[1]]);
                 assert_ne!(a, b_addr);
                 assert!(![a, b_addr].contains(&plan.addresses[add.output]));
+                // For the host simulator only: no programs, no loaders, no relocations.
+                assert_eq!(raw[..4], mxcc_container::MXQ_SIM_MAGIC);
+                assert!(
+                    !b.blobs
+                        .iter()
+                        .any(|x| matches!(x.kind, BlobKind::Instructions | BlobKind::Bootstrap))
+                );
                 match &b.tail {
-                    TailSection::V7Rlc(groups) => {
-                        let p = &groups[0].patches;
-                        for addr in [a, b_addr] {
-                            assert!(
-                                p.iter()
-                                    .any(|r| r.base_addr == addr && !r.dma_load_sites.is_empty())
-                            );
-                        }
-                        let mut boot_targets = std::collections::HashSet::new();
-                        for t in groups
-                            .iter()
-                            .flat_map(|g| &g.target_blobs)
-                            .filter(|t| t.blob_slot == 0x14)
-                        {
-                            assert!(boot_targets.insert(t.blob_addr), "duplicate relocation");
-                        }
+                    TailSection::V7Rlc(groups) => assert!(groups.is_empty()),
+                    TailSection::V8InbIvg { inb, ivg } => {
+                        assert!(inb.is_empty() && ivg.is_empty());
                     }
-                    TailSection::V8InbIvg { ivg, .. } => assert_eq!(
-                        ivg.iter().map(|v| v.mode_id).collect::<Vec<_>>(),
-                        [128, 129, 131, 132]
-                    ),
                 }
                 if kind == "inverted" {
                     let idx = plan.lut_blob_idx.unwrap();

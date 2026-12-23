@@ -63,8 +63,8 @@ the host. `check-onnx-pack` compares the simulated bundle with FP32, and
 `aries-rt pack-onnx --cpu-sim` runs it on the host CPU; drop `--cpu-sim` to
 run it on the card.
 
-`mxcc compile` writes a plain `.mxq` instead. Those files are marked
-host-reference-only and run in `mxcc sim` and `mxcc check`, not on the card.
+`mxcc compile` writes a single file for `mxcc sim` and `mxcc check` instead. It
+holds no card program, and `aries-rt` refuses it.
 
 ## Compile an LLM
 

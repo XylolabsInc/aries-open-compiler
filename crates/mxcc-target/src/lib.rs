@@ -11,7 +11,6 @@ pub mod probes_a16;
 pub mod probes_char;
 pub mod probes_g2;
 pub mod probes_p2;
-mod program;
 pub use gemm::{
     ARIES_DDR_ALLOC_ALIGN, AriesGemmIsaKnobs, AriesGemmSpec, BatchedActLayout, BatchedGemmKnobs,
     MAX_ACTSRAM_SLOT_BYTES, MAX_BANK_WEIGHT_BYTES, MAX_PARAM_OC_TILES_PER_CHUNK,
@@ -49,12 +48,10 @@ pub use probes_p2::{
     Phase2ManifestEntry, Phase2Probe, generate_phase2_wave1_probes, verify_global_cluster_contract,
     verify_probe_scoreboard,
 };
-use std::collections::BTreeMap;
 
 use mxcc_calib::CalibrationStats;
 use mxcc_container::*;
 use mxcc_ir::{FusedAct, Graph, Op, ValueId};
-use mxcc_isa::{Instruction, encode_stream, program_loader};
 use mxcc_quant::{
     DepthwiseLayout, QuantConfig, WeightQuantMethod, align_up, apply_smoothquant_to_weights,
     build_activation_lut_i8, compute_smoothquant_scales, encode_post_mac_params,
@@ -406,7 +403,6 @@ impl Target for AriesMla100 {
         let &out_vid = graph.outputs.first().ok_or(TargetError::EmptyBoundary)?;
 
         let cores = core_configs_for_mode(opts.core_mode);
-        // The current streams contain bank-8 DMA addresses. Reject offset wrap.
         let mut arena = DdrArena::new(self.ddr_base(), opts.max_ddr_bytes.min(1 << 32));
         let inp_info = graph.value(inp_vid);
         let out_info = graph.value(out_vid);
@@ -927,102 +923,6 @@ impl Target for AriesMla100 {
             ops: sim_ops,
         };
 
-        // Emit per-core 64-bit ARIES instruction streams (0xFF40) + IMEM bootstraps (0xFF14) + relocations
-        let mut rlc_groups: Vec<RlcGroup> = Vec::new();
-        let mut inb_entries: Vec<InbEntry> = Vec::new();
-
-        let mut entry_points = BTreeMap::new();
-        for &core in &cores {
-            let mode_nibble = core.mode_mask & 15;
-            let (isa_bytes, patches) = program::emit(&sim_plan, &blobs, core);
-            let isa_len = isa_bytes.len();
-            let isa_addr = arena.alloc(align_up(isa_len, 4096), 4096, 6)?;
-            if mode_nibble == 0 || core.core_id == -2 {
-                entry_points.insert((mode_nibble, core.cluster_id), (isa_addr, isa_len));
-            }
-            let blob = BinBlob::new(
-                BlobKind::Instructions,
-                vec![loc_for(core, isa_addr)],
-                isa_bytes,
-            );
-            if opts.mxq_version >= 8 {
-                inb_entries.push(InbEntry {
-                    blob,
-                    regions: arena.regions.clone(),
-                    patches,
-                    variant_id: 0,
-                });
-            } else {
-                blobs.push(blob);
-                rlc_groups.push(RlcGroup {
-                    regions: arena.regions.clone(),
-                    patches,
-                    target_blobs: vec![RlcTargetBlob {
-                        blob_addr: isa_addr,
-                        blob_slot: 0,
-                    }],
-                });
-            }
-        }
-
-        // Emit one 128-byte 0xFF14 IMEM bootstrap per (mode, cluster)
-        for ((mode_nibble, cluster_id), (prog_addr, prog_len)) in entry_points {
-            let is_global = mode_nibble != 0;
-            let imem_addr = match (is_global, cluster_id) {
-                (false, _) => ARIES_IMEM_C0_LOCAL0,
-                (true, 1) => ARIES_IMEM_C0_GLOBAL,
-                (true, _) => ARIES_IMEM_C1_GLOBAL,
-            };
-            let boot_core = CoreConfig {
-                core_id: if is_global { -2 } else { 1 },
-                cluster_id,
-                mode_mask: if is_global { mode_nibble } else { 0x20 },
-            };
-            let boot_bytes = program_loader(
-                (prog_addr - ARIES_DRAM_BASE_ADDR) as u32,
-                prog_len,
-                is_global,
-            )
-            .to_vec();
-            let boot_patch = RlcPatch {
-                base_addr: prog_addr,
-                movi_sites: vec![1],
-                dma_load_sites: vec![6],
-                dma_store_sites: vec![],
-            };
-            let blob = BinBlob::new(
-                BlobKind::Bootstrap,
-                vec![loc_for(boot_core, imem_addr)],
-                boot_bytes,
-            );
-            if opts.mxq_version >= 8 {
-                inb_entries.push(InbEntry {
-                    blob,
-                    regions: arena.regions.clone(),
-                    patches: vec![boot_patch],
-                    variant_id: 0,
-                });
-            } else {
-                blobs.push(blob);
-                // The runtime matches relocation groups by IMEM address only.
-                // All mode bootstraps have the same two patch sites.
-                if rlc_groups
-                    .iter()
-                    .any(|g| g.target_blobs.iter().any(|t| t.blob_addr == imem_addr))
-                {
-                    continue;
-                }
-                rlc_groups.push(RlcGroup {
-                    regions: arena.regions.clone(),
-                    patches: vec![boot_patch],
-                    target_blobs: vec![RlcTargetBlob {
-                        blob_addr: imem_addr,
-                        blob_slot: 0x14,
-                    }],
-                });
-            }
-        }
-
         let mut shape_map = serde_json::Map::new();
         for v in &graph.values {
             shape_map.insert(v.name.clone(), serde_json::json!(v.ty.shape));
@@ -1059,26 +959,15 @@ impl Target for AriesMla100 {
             "mxcc_sim": sim_plan,
         });
 
+        // The file holds weights, tables and the typed plan, but no programs: it runs in the host
+        // simulator only, as `programStatus` says.
         let tail = if opts.mxq_version >= 8 {
-            let ivg = inputs[0]
-                .locs
-                .iter()
-                .map(|loc| IvgMode {
-                    mode_id: 0x80 | (loc.mode_mask & 15),
-                    variants: vec![IvgVariant {
-                        name: "default".to_string(),
-                        variant_idx: 0,
-                        meta: [0, 0, 0, 0],
-                        conds: vec![],
-                    }],
-                })
-                .collect();
             TailSection::V8InbIvg {
-                inb: inb_entries,
-                ivg,
+                inb: Vec::new(),
+                ivg: Vec::new(),
             }
         } else {
-            TailSection::V7Rlc(rlc_groups)
+            TailSection::V7Rlc(Vec::new())
         };
 
         let mut file = MxqFile {

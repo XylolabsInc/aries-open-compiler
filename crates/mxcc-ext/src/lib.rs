@@ -106,6 +106,14 @@ mod tests {
             Vec::new()
         };
 
+        let loc = |offset| TargetLoc {
+            core_id: 1,
+            cluster_id: 1,
+            mode_mask: 0x20,
+            mem_flags: 0x3f,
+            reserved: 0,
+            npu_addr: ARIES_DRAM_BASE_ADDR + offset,
+        };
         let mut file = MxqFile {
             header: MxqHeader {
                 reserved0: 0,
@@ -133,18 +141,19 @@ mod tests {
                 inputs: vec![ipt],
                 outputs: vec![opt],
                 sql: vec![],
-                blobs: vec![BinBlob::new(
-                    BlobKind::Weights,
-                    vec![TargetLoc {
-                        core_id: 1,
-                        cluster_id: 1,
-                        mode_mask: 0x20,
-                        mem_flags: 0x3f,
-                        reserved: 0,
-                        npu_addr: ARIES_DRAM_BASE_ADDR + 0x2000,
-                    }],
-                    vec![1, 2, 3, 4, 5, 6, 7, 8],
-                )],
+                blobs: vec![
+                    BinBlob::new(
+                        BlobKind::Weights,
+                        vec![loc(0x2000)],
+                        vec![1, 2, 3, 4, 5, 6, 7, 8],
+                    ),
+                    // One HALT.
+                    BinBlob::new(
+                        BlobKind::Instructions,
+                        vec![loc(0x4000)],
+                        vec![0, 0, 0, 0, 0, 0, 0, 0x7c],
+                    ),
+                ],
                 rmi: vec![RmiEntry {
                     id: 16,
                     index: 0,

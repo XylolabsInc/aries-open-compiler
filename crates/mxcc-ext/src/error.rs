@@ -25,6 +25,9 @@ pub enum ExtError {
     #[error("internal integrity guard failed: @BDY tail changed during @MMA injection")]
     BodyPreservationFailed,
 
+    #[error("the file holds no program for the card; it runs in `mxcc sim` only")]
+    SimulatorFile,
+
     #[error("invalid MXQP magic: {0:?}")]
     InvalidMagic([u8; 4]),
 

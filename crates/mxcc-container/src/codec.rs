@@ -529,12 +529,23 @@ fn push_tensor_section(out: &mut Vec<u8>, tag: &[u8; 4], tensors: &[TensorDesc])
 }
 
 impl MxqFile {
-    /// Parse a complete `.MXQ` v7 or v8 file and verify all sentinels and checksums.
+    /// Whether any core gets a program. A file without one is written with [`MXQ_SIM_MAGIC`], so no
+    /// runtime can start a core that holds an old program.
+    pub fn has_programs(&self) -> bool {
+        let program = |b: &BinBlob| b.kind == BlobKind::Instructions;
+        self.bundles.iter().any(|b| {
+            b.blobs.iter().any(program)
+                || matches!(&b.tail, TailSection::V8InbIvg { inb, .. }
+                    if inb.iter().any(|e| program(&e.blob)))
+        })
+    }
+
+    /// Parse a complete v7 or v8 file and verify all sentinels and checksums.
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut r = Reader::new(data);
         let magic = r.take(4)?;
         let magic_arr = [magic[0], magic[1], magic[2], magic[3]];
-        if magic_arr != MXQ_MAGIC {
+        if magic_arr != MXQ_MAGIC && magic_arr != MXQ_SIM_MAGIC {
             return Err(ContainerError::InvalidMagic(magic_arr));
         }
 
@@ -810,12 +821,16 @@ impl MxqFile {
             return Err(ContainerError::TrailingBytes(r.remaining()));
         }
 
-        Ok(Self {
+        let file = Self {
             header,
             mma,
             gcx,
             bundles,
-        })
+        };
+        if magic_arr == MXQ_SIM_MAGIC && file.has_programs() {
+            return Err(ContainerError::ProgramsInSimFile);
+        }
+        Ok(file)
     }
 
     /// Recompute all nested per-blob / per-array checksums and the whole-file checksum.
@@ -854,7 +869,11 @@ impl MxqFile {
 
     fn to_bytes_unchecked(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4096);
-        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(if self.has_programs() {
+            &MXQ_MAGIC
+        } else {
+            &MXQ_SIM_MAGIC
+        });
         push_u16(&mut out, self.header.reserved0);
         push_u16(&mut out, self.header.format_version);
         push_u32(&mut out, self.header.target_arch);

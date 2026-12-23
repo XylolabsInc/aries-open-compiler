@@ -132,7 +132,8 @@ struct LlmQuantArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compile an ONNX model into a Mobilint ARIES .mxq container.
+    /// Compile an ONNX model for the host simulator (`mxcc sim`, `mxcc check`). The file holds no
+    /// card program, and aries-rt refuses it; use `compile-onnx-pack` for the card.
     Compile {
         /// Input ONNX model file.
         model: PathBuf,

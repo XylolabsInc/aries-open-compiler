@@ -82,7 +82,7 @@ All 17 micro-probes passed bit-exact against host simulation on MLA100 (`fw 1.2.
 
 ## Vision lowering status
 
-`mxcc` supports ONNX import, compact `0xFF48` depthwise packing, residual/SE/Split/Concat/Resize IR lowering, `--yolo-heads`, `decode-yolo` / `score-yolo`, and packed host sim for `ResNet-50`, `MobileNetV2`, `EfficientNet-B0`, and `YOLOv8n`. Because native `VEC_EXEC`, `SFU`, depthwise, and non-1x1 conv opcodes remain open, `mxcc compile` marks its `.mxq` output `programStatus = host-reference-only`: it runs in `mxcc sim` and `mxcc check`, not on the card. To run an ONNX model on the card, use `mxcc compile-onnx-pack`, which puts dense `Conv2d`, `Linear` and `Gemm` layers on the NPU and the remaining ops on the host, and run the bundle with `aries-rt pack-onnx`.
+`mxcc` supports ONNX import, compact `0xFF48` depthwise packing, residual/SE/Split/Concat/Resize IR lowering, `--yolo-heads`, `decode-yolo` / `score-yolo`, and packed host sim for `ResNet-50`, `MobileNetV2`, `EfficientNet-B0`, and `YOLOv8n`. Because native `VEC_EXEC`, `SFU`, depthwise, and non-1x1 conv opcodes remain open, `mxcc compile` marks its `.mxq` output `programStatus = host-reference-only`: it holds no card program, starts with the magic `.MXS`, and runs in `mxcc sim` and `mxcc check`; `aries-rt` refuses it. To run an ONNX model on the card, use `mxcc compile-onnx-pack`, which puts dense `Conv2d`, `Linear` and `Gemm` layers on the NPU and the remaining ops on the host, and run the bundle with `aries-rt pack-onnx`.
 
 ## Trademarks
 

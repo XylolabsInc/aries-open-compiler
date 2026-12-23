@@ -6,6 +6,7 @@
 use std::process::Command;
 
 use mxcc_ext::{ArchFamily, XyloArch, XyloDynParams, XyloExt};
+use mxcc_target::{AriesGemmIsaKnobs, AriesGemmSpec, CoreMode, compile_aries_gemm};
 
 fn mxcc_bin() -> &'static str {
     env!("CARGO_BIN_EXE_mxcc")
@@ -17,9 +18,10 @@ fn cli_ext_attach_inspect_bundle_and_pack_hf_roundtrip() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("mkdir");
 
-    // 1. Generate a synthetic ONNX model and compile to MXQv8.
+    // 1. Generate a synthetic ONNX model and compile it for the simulator, and one projection for
+    // the card.
     let onnx_path = base.join("linear.onnx");
-    let mxq_path = base.join("linear.mxq");
+    let sim_path = base.join("linear.mxq");
     let st = Command::new(mxcc_bin())
         .args(["testgen", "linear", "-o"])
         .arg(&onnx_path)
@@ -31,11 +33,35 @@ fn cli_ext_attach_inspect_bundle_and_pack_hf_roundtrip() {
         .args(["compile"])
         .arg(&onnx_path)
         .args(["-o"])
-        .arg(&mxq_path)
+        .arg(&sim_path)
         .args(["--mxq-version", "8", "--mode", "single"])
         .status()
         .expect("run compile");
     assert!(st.success(), "compile failed");
+    // It has no program, so it must not look like a card file.
+    assert!(std::fs::read(&sim_path).unwrap().starts_with(b".MXS"));
+
+    let mxq_path = base.join("card.mxq");
+    let card = compile_aries_gemm(&AriesGemmSpec {
+        name: "card",
+        m: 1,
+        k: 256,
+        n: 256,
+        bits: 8,
+        w_q: &vec![1i8; 256 * 256],
+        w_scales: &[0.01; 256],
+        bias: None,
+        in_scale: 0.05,
+        out_scale: 0.05,
+        out_scales: None,
+        mxq_version: 8,
+        core_mode: CoreMode::Single,
+        knobs: AriesGemmIsaKnobs::default(),
+    })
+    .unwrap()
+    .to_bytes();
+    assert!(card.starts_with(b".MXQ"));
+    std::fs::write(&mxq_path, card).unwrap();
 
     // 2. Attach xylo_ext JSON via `mxcc ext-attach` and verify via `mxcc ext-inspect` + `mxcc validate`.
     let ext = XyloExt {
@@ -81,6 +107,16 @@ fn cli_ext_attach_inspect_bundle_and_pack_hf_roundtrip() {
         .status()
         .expect("run roundtrip");
     assert!(st.success(), "roundtrip failed on enriched mxq");
+
+    // A pack runs on the card, so the simulator's file is refused.
+    let out = Command::new(mxcc_bin())
+        .args(["bundle", "--out"])
+        .arg(base.join("sim.mxqpack"))
+        .args(["--mxq", &format!("decoder.mxq={}", sim_path.display())])
+        .output()
+        .expect("run bundle");
+    assert!(!out.status.success(), "bundle took a file without programs");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("holds no program"));
 
     // 3. Build a `.mxqpack` via `mxcc bundle` and inspect with `--verify`.
     let arch_json_path = base.join("arch.json");
