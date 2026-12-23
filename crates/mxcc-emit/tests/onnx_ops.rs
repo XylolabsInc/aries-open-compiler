@@ -13,7 +13,7 @@ use mxcc_emit::{
     CompileOnnxPackOptions, ONNX_PACK_PLAN_ENTRY, OnnxPackPlan, compile_onnx_to_mxqpack,
     eval_onnx_pack_bytes,
 };
-use mxcc_ext::{FEATURE_ONNX_PLAN_V2, MxqPackReader};
+use mxcc_ext::{MxqPackReader, onnx_plan_feature};
 use serde_json::Value;
 
 fn unhex(v: &Value) -> Vec<u8> {
@@ -95,13 +95,13 @@ fn run(fixture: &str) {
 }
 
 #[test]
-fn corrected_operators_match_onnxruntime() {
+fn operators_match_onnxruntime() {
     run(include_str!("data/onnx_ops.json"));
 }
 
-/// Packs without new ops keep plan version 1 and need no feature, so released runtimes run them.
+/// A plan has the lowest version with all of its ops, so that older runtimes run what they can.
 #[test]
-fn only_packs_with_new_ops_need_a_new_runtime() {
+fn packs_need_the_oldest_runtime_that_has_their_ops() {
     let cases: Vec<Value> = serde_json::from_str(include_str!("data/onnx_ops.json")).unwrap();
     for (name, version) in [
         ("Gelu: approximate none", 2),
@@ -109,6 +109,11 @@ fn only_packs_with_new_ops_need_a_new_runtime() {
         ("Resize: defaults down", 1),
         ("ir:Cast: INT64 index to INT32", 1),
         ("Softmax: axis 1 opset 11 rank 3", 1),
+        ("DepthToSpace: DCR", 1),
+        ("MaxPool: ceil_mode", 1),
+        ("HardSwish: rank 4", 3),
+        ("ConvTranspose: plain", 3),
+        ("LSTM: forward", 3),
     ] {
         let case = cases.iter().find(|c| c["name"] == name).expect(name);
         let model = mxcc_onnx::load_bytes(&unhex(&case["onnx"])).unwrap();
@@ -118,11 +123,16 @@ fn only_packs_with_new_ops_need_a_new_runtime() {
         let plan: OnnxPackPlan =
             serde_json::from_slice(&reader.read_entry(ONNX_PACK_PLAN_ENTRY).unwrap()).unwrap();
         assert_eq!(plan.version, version, "{name}");
-        let declared = reader
+        let required: Vec<&str> = reader
             .manifest
             .required_features
             .iter()
-            .any(|f| f == FEATURE_ONNX_PLAN_V2);
-        assert_eq!(declared, version > 1, "{name}");
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            required,
+            Vec::from_iter(onnx_plan_feature(version)),
+            "{name}"
+        );
     }
 }

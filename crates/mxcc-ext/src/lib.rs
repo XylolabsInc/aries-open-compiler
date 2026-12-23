@@ -21,13 +21,14 @@ pub use mma::{
 pub use mxqpack::{
     BundleEntryMeta, CompressionKind, DEFAULT_HOT_EXPERT_DDR_BUDGET, EncodedStreamChunk, EntryKind,
     ExpertEntry, ExpertTable, ExpertTableBuilder, FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1,
-    FEATURE_HADAMARD_BLOCK_V1, FEATURE_ONNX_PLAN_V2, FEATURE_W6_PLANES_V1, FLAG_COMPRESSED_CHUNKS,
-    FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL, FLAG_HAS_EXPERT_TABLE,
-    FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype,
-    MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED,
-    MxqPackBuilder, MxqPackHeader, MxqPackManifest, MxqPackReader, MxqPackValidator, PAYLOAD_ALIGN,
-    StreamChunkDesc, StreamChunkSplitter, StreamChunkTable, TOC_ENTRY_SIZE, TocEntry,
-    ValidationReport, align_up, compress_bytes, decompress_bytes, hex_encode, sha256_bytes,
+    FEATURE_HADAMARD_BLOCK_V1, FEATURE_ONNX_PLAN_V2, FEATURE_ONNX_PLAN_V3, FEATURE_W6_PLANES_V1,
+    FLAG_COMPRESSED_CHUNKS, FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL,
+    FLAG_HAS_EXPERT_TABLE, FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT,
+    HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION,
+    MXQP_VERSION_EXTENDED, MxqPackBuilder, MxqPackHeader, MxqPackManifest, MxqPackReader,
+    MxqPackValidator, PAYLOAD_ALIGN, StreamChunkDesc, StreamChunkSplitter, StreamChunkTable,
+    TOC_ENTRY_SIZE, TocEntry, ValidationReport, align_up, compress_bytes, decompress_bytes,
+    hex_encode, onnx_plan_feature, sha256_bytes,
 };
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,

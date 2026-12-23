@@ -56,6 +56,17 @@ pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
 pub const FEATURE_W6_PLANES_V1: &str = "w6_planes_v1";
 /// `required_features` token for ONNX packs whose graph plan has version 2.
 pub const FEATURE_ONNX_PLAN_V2: &str = "onnx_plan_v2";
+/// `required_features` token for ONNX packs whose graph plan has version 3.
+pub const FEATURE_ONNX_PLAN_V3: &str = "onnx_plan_v3";
+
+/// The token that a pack with an ONNX graph plan of `version` requires. Version 1 needs none.
+pub fn onnx_plan_feature(version: u32) -> Option<&'static str> {
+    match version {
+        2 => Some(FEATURE_ONNX_PLAN_V2),
+        3 => Some(FEATURE_ONNX_PLAN_V3),
+        _ => None,
+    }
+}
 
 /// Per-chunk or per-entry compression algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1226,6 +1237,7 @@ impl<'a> MxqPackReader<'a> {
                     && feat != FEATURE_BATCHED_GEMM_V1
                     && feat != FEATURE_W6_PLANES_V1
                     && feat != FEATURE_ONNX_PLAN_V2
+                    && feat != FEATURE_ONNX_PLAN_V3
                 {
                     return Err(ExtError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"

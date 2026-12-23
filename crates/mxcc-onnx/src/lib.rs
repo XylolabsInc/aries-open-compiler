@@ -50,6 +50,7 @@ pub enum AttrValue {
     String(String),
     Floats(Vec<f32>),
     Ints(Vec<i64>),
+    Strings(Vec<String>),
     Tensor(OnnxTensor),
 }
 
@@ -285,6 +286,13 @@ pub fn decode_tensor(tp: &TensorProto) -> Result<OnnxTensor> {
 fn parse_value_info(v: &ValueInfoProto) -> OnnxValueInfo {
     let mut dims = Vec::new();
     let mut elem_type = DTYPE_FLOAT;
+    // Without a shape even the rank is unknown. An empty list would read as a scalar.
+    let known = (v.r#type.as_ref())
+        .and_then(|t| t.tensor_type.as_ref())
+        .is_some_and(|t| t.shape.is_some());
+    if !known {
+        dims.extend([-1, -1]);
+    }
     if let Some(ty) = &v.r#type
         && let Some(tt) = &ty.tensor_type
     {
@@ -347,6 +355,12 @@ pub fn load_bytes(bytes: &[u8]) -> Result<OnnxModel> {
                 }
                 6 => AttrValue::Floats(a.floats.clone()),
                 7 => AttrValue::Ints(a.ints.clone()),
+                8 => AttrValue::Strings(
+                    a.strings
+                        .iter()
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect(),
+                ),
                 _ => continue,
             };
             attrs.insert(a.name.clone(), val);

@@ -17,8 +17,9 @@ use mxcc_calib::{TensorF32, apply_fused_act, eval_graph_f32};
 use mxcc_container::MxqFile;
 use mxcc_ext::{
     ArchComponentRef, ArchFamily, CompressionKind, FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1,
-    FEATURE_ONNX_PLAN_V2, HostTensorDtype, MxqPackBuilder, MxqPackReader, XyloArch, XyloExt,
+    HostTensorDtype, MxqPackBuilder, MxqPackReader, XyloArch, XyloExt, onnx_plan_feature,
 };
+use mxcc_ir::onnx_kernels::{Binary, ConvTranspose, Recurrent};
 use mxcc_ir::{
     FusedAct, Graph, Op, PadMode, Spatial, Unary, ValueId, from_onnx, infer_shapes,
     passes::{eliminate_identities_and_dce, fuse_conv_bn},
@@ -42,12 +43,13 @@ use crate::{EmitError, Result, load_calibration_samples_multi};
 /// Host tensor name carrying the serialized [`OnnxPackPlan`] JSON inside `.mxqpack`.
 pub const ONNX_PACK_PLAN_ENTRY: &str = "onnx_pack_plan.json";
 
-/// Newest schema version for [`OnnxPackPlan`]. Version 2 adds [`OnnxPackOpKind::HostUnary`].
+/// Newest schema version for [`OnnxPackPlan`]. Version 2 adds [`OnnxPackOpKind::HostUnary`],
+/// version 3 more functions for it and the ops from [`OnnxPackOpKind::HostBinary`] on.
 ///
 /// A plan carries the lowest version that has its ops, so a model without new ones still runs on
-/// every released runtime. A version 2 pack also requires [`FEATURE_ONNX_PLAN_V2`], which older
-/// runtimes refuse when they open the file.
-pub const ONNX_PACK_PLAN_VERSION: u32 = 2;
+/// every released runtime. A pack of a later version also requires [`onnx_plan_feature`], which
+/// older runtimes refuse when they open the file.
+pub const ONNX_PACK_PLAN_VERSION: u32 = 3;
 
 /// Options for compiling a general ONNX model into a silicon-executable `.mxqpack`.
 #[derive(Debug, Clone)]
@@ -300,6 +302,42 @@ pub enum OnnxPackOpKind {
     HostUnary {
         func: Unary,
     },
+    /// Plan version 3, like the ops up to `HostRecurrent`.
+    HostBinary {
+        func: Binary,
+    },
+    HostReduceMin {
+        axes: Vec<i64>,
+        keepdims: bool,
+    },
+    HostGroupNorm {
+        groups: usize,
+        scale_tensor: String,
+        bias_tensor: String,
+        eps: f32,
+    },
+    HostConvTranspose2d {
+        weight_tensor: String,
+        bias_tensor: Option<String>,
+        geometry: ConvTranspose,
+    },
+    HostResample {
+        axis: usize,
+        taps: usize,
+        index_tensor: String,
+        weight_tensor: String,
+    },
+    /// Output `[states, seq, directions, batch, hidden]`. Inputs: the sequence, then the initial
+    /// hidden and cell states that are given.
+    HostRecurrent {
+        spec: Recurrent,
+        w_tensor: String,
+        r_tensor: String,
+        b_tensor: Option<String>,
+        peephole_tensor: Option<String>,
+        has_initial_h: bool,
+        has_initial_c: bool,
+    },
     HostElu {
         alpha: f32,
     },
@@ -357,9 +395,29 @@ impl OnnxPackOpKind {
     /// First plan version that has this op.
     fn plan_version(&self) -> u32 {
         match self {
-            Self::HostUnary { .. } => 2,
+            Self::HostUnary { func } => func.plan_version(),
+            Self::HostBinary { .. }
+            | Self::HostReduceMin { .. }
+            | Self::HostGroupNorm { .. }
+            | Self::HostConvTranspose2d { .. }
+            | Self::HostResample { .. }
+            | Self::HostRecurrent { .. } => 3,
             _ => 1,
         }
+    }
+}
+
+/// True for an op that becomes one of plan version 3 ([`OnnxPackOpKind::plan_version`]).
+fn needs_plan_v3(op: &Op) -> bool {
+    match op {
+        Op::Unary(f) => f.plan_version() == 3,
+        Op::Binary(_)
+        | Op::ReduceMin { .. }
+        | Op::GroupNorm { .. }
+        | Op::ConvTranspose2d { .. }
+        | Op::Resample { .. }
+        | Op::Recurrent(_) => true,
+        _ => false,
     }
 }
 
@@ -654,13 +712,20 @@ pub fn compile_onnx_to_mxqpack(
     let mut sim_projs: HashMap<String, CachedAriesLinear> = HashMap::new();
     let mut host_f32_map: HashMap<String, Vec<f32>> = HashMap::new();
 
+    // Packs that need plan version 3 keep infinite constants. The others hold +-1e30 for them, as
+    // released runtimes got them.
+    let exact = graph.nodes.iter().any(|n| needs_plan_v3(&n.op));
     let add_f32_tensor = |builder: &mut MxqPackBuilder,
                           host_map: &mut HashMap<String, Vec<f32>>,
                           name: String,
                           shape: Vec<usize>,
                           data: &[f32]|
      -> Result<String> {
-        let clean: Vec<f32> = data.iter().map(|&v| sanitize_f32_for_tensor(v)).collect();
+        let clean: Vec<f32> = if exact {
+            data.to_vec()
+        } else {
+            data.iter().map(|&v| sanitize_f32_for_tensor(v)).collect()
+        };
         let raw = f32_slice_to_le_bytes(&clean);
         let sh_u64: Vec<u64> = if shape.is_empty() {
             vec![clean.len() as u64]
@@ -1178,6 +1243,96 @@ pub fn compile_onnx_to_mxqpack(
                 host_ops += 1;
                 OnnxPackOpKind::HostUnary { func: *func }
             }
+            Op::Binary(func) => {
+                host_ops += 1;
+                OnnxPackOpKind::HostBinary { func: *func }
+            }
+            Op::ReduceMin { axes, keepdims } => {
+                host_ops += 1;
+                OnnxPackOpKind::HostReduceMin {
+                    axes: axes.clone(),
+                    keepdims: *keepdims,
+                }
+            }
+            Op::GroupNorm {
+                groups,
+                scale,
+                bias,
+                eps,
+            } => {
+                host_ops += 1;
+                let mut add = |tag: &str, v: &[f32]| {
+                    let name = format!("h_{ni:04}_{tag}");
+                    add_f32_tensor(&mut builder, &mut host_f32_map, name, vec![v.len()], v)
+                };
+                OnnxPackOpKind::HostGroupNorm {
+                    groups: *groups,
+                    scale_tensor: add("gn_s", scale)?,
+                    bias_tensor: add("gn_b", bias)?,
+                    eps: *eps,
+                }
+            }
+            Op::ConvTranspose2d {
+                weight,
+                bias,
+                geometry,
+                ..
+            } => {
+                host_ops += 1;
+                let sh = &graph.value(node.inputs[0]).ty.shape;
+                let per_pixel: usize = weight.dims[1..].iter().product();
+                total_macs += (sh.iter().product::<usize>() * per_pixel) as u64;
+                let mut add = |tag: &str, dims: Vec<usize>, v: &[f32]| {
+                    let name = format!("h_{ni:04}_{tag}");
+                    add_f32_tensor(&mut builder, &mut host_f32_map, name, dims, v)
+                };
+                OnnxPackOpKind::HostConvTranspose2d {
+                    weight_tensor: add("w", weight.dims.clone(), &weight.data)?,
+                    bias_tensor: (bias.as_ref())
+                        .map(|b| add("b", vec![b.len()], b))
+                        .transpose()?,
+                    geometry: *geometry,
+                }
+            }
+            Op::Resample {
+                axis,
+                taps,
+                index,
+                weight,
+            } => {
+                host_ops += 1;
+                let mut add = |tag: &str, v: &[f32]| {
+                    let name = format!("h_{ni:04}_{tag}");
+                    let dims = vec![v.len() / taps, *taps];
+                    add_f32_tensor(&mut builder, &mut host_f32_map, name, dims, v)
+                };
+                OnnxPackOpKind::HostResample {
+                    axis: *axis,
+                    taps: *taps,
+                    index_tensor: add("rs_i", index)?,
+                    weight_tensor: add("rs_w", weight)?,
+                }
+            }
+            Op::Recurrent(op) => {
+                host_ops += 1;
+                let sh = &graph.value(node.inputs[0]).ty.shape;
+                total_macs += (sh[0] * sh[1] * (op.w.len() + op.r.len())) as u64;
+                let mut add = |tag: &str, v: &[f32]| {
+                    let name = format!("h_{ni:04}_{tag}");
+                    add_f32_tensor(&mut builder, &mut host_f32_map, name, vec![v.len()], v)
+                };
+                OnnxPackOpKind::HostRecurrent {
+                    spec: op.spec.clone(),
+                    w_tensor: add("rnn_w", &op.w)?,
+                    r_tensor: add("rnn_r", &op.r)?,
+                    b_tensor: op.b.as_ref().map(|v| add("rnn_b", v)).transpose()?,
+                    peephole_tensor: (op.peephole.as_ref())
+                        .map(|v| add("rnn_p", v))
+                        .transpose()?,
+                    has_initial_h: op.has_initial_h,
+                    has_initial_c: op.has_initial_c,
+                }
+            }
             Op::Elu { alpha } => {
                 host_ops += 1;
                 OnnxPackOpKind::HostElu { alpha: *alpha }
@@ -1313,6 +1468,7 @@ pub fn compile_onnx_to_mxqpack(
         .map(|op| op.kind.plan_version())
         .max()
         .unwrap_or(1);
+    debug_assert_eq!(exact, version >= 3);
     let plan = OnnxPackPlan {
         version,
         model_name: graph.name.clone(),
@@ -1359,8 +1515,8 @@ pub fn compile_onnx_to_mxqpack(
         .add_config(ONNX_PACK_PLAN_ENTRY, &plan_bytes)
         .map_err(|e| EmitError::Other(e.to_string()))?;
 
-    if version > 1 {
-        builder.require_feature(FEATURE_ONNX_PLAN_V2);
+    if let Some(feature) = onnx_plan_feature(version) {
+        builder.require_feature(feature);
     }
     if used_batched {
         builder.require_feature(FEATURE_BATCHED_GEMM_V1);
@@ -1675,6 +1831,10 @@ fn eval_host_pack_op(
             .ok_or_else(|| EmitError::Other(format!("missing host tensor {k}")))
     };
 
+    let opt = |k: &Option<String>| -> Result<Option<Vec<f32>>> {
+        k.as_ref().map(|k| hvec(k).map(<[f32]>::to_vec)).transpose()
+    };
+
     // Reuse mxcc_calib's exact FP32 graph op semantics by constructing a 1-node synthetic graph
     // for all host ops so compiler-side verification matches FP32 reference 1:1.
     let mut g = Graph {
@@ -1840,6 +2000,63 @@ fn eval_host_pack_op(
         OnnxPackOpKind::HostGelu => Op::Gelu,
         OnnxPackOpKind::HostSilu => Op::Silu,
         OnnxPackOpKind::HostUnary { func } => Op::Unary(*func),
+        OnnxPackOpKind::HostBinary { func } => Op::Binary(*func),
+        OnnxPackOpKind::HostReduceMin { axes, keepdims } => Op::ReduceMin {
+            axes: axes.clone(),
+            keepdims: *keepdims,
+        },
+        OnnxPackOpKind::HostGroupNorm {
+            groups,
+            scale_tensor,
+            bias_tensor,
+            eps,
+        } => Op::GroupNorm {
+            groups: *groups,
+            scale: hvec(scale_tensor)?.to_vec(),
+            bias: hvec(bias_tensor)?.to_vec(),
+            eps: *eps,
+        },
+        OnnxPackOpKind::HostConvTranspose2d {
+            weight_tensor,
+            bias_tensor,
+            geometry,
+        } => Op::ConvTranspose2d {
+            weight: mxcc_ir::WeightTensor {
+                dims: vec![],
+                data: hvec(weight_tensor)?.to_vec(),
+            },
+            bias: opt(bias_tensor)?,
+            geometry: *geometry,
+            out: [op.out_shape[2], op.out_shape[3]],
+        },
+        OnnxPackOpKind::HostResample {
+            axis,
+            taps,
+            index_tensor,
+            weight_tensor,
+        } => Op::Resample {
+            axis: *axis,
+            taps: *taps,
+            index: hvec(index_tensor)?.to_vec(),
+            weight: hvec(weight_tensor)?.to_vec(),
+        },
+        OnnxPackOpKind::HostRecurrent {
+            spec,
+            w_tensor,
+            r_tensor,
+            b_tensor,
+            peephole_tensor,
+            has_initial_h,
+            has_initial_c,
+        } => Op::Recurrent(Box::new(mxcc_ir::RecurrentOp {
+            spec: spec.clone(),
+            w: hvec(w_tensor)?.to_vec(),
+            r: hvec(r_tensor)?.to_vec(),
+            b: opt(b_tensor)?,
+            peephole: opt(peephole_tensor)?,
+            has_initial_h: *has_initial_h,
+            has_initial_c: *has_initial_c,
+        })),
         OnnxPackOpKind::HostElu { alpha } => Op::Elu { alpha: *alpha },
         OnnxPackOpKind::HostTanh => Op::Tanh,
         OnnxPackOpKind::HostSigmoid => Op::Sigmoid,

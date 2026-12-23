@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::Unary;
 use crate::ir::*;
-use crate::resize::{self, Coord, NearestMode};
+use crate::onnx_lower::Lower;
 
 #[derive(Debug, Error)]
 pub enum IrError {
@@ -26,28 +26,28 @@ pub enum IrError {
 
 pub type Result<T> = std::result::Result<T, IrError>;
 
-fn attr_int(n: &OnnxNode, key: &str, default: i64) -> i64 {
+pub(crate) fn attr_int(n: &OnnxNode, key: &str, default: i64) -> i64 {
     match n.attrs.get(key) {
         Some(AttrValue::Int(v)) => *v,
         _ => default,
     }
 }
 
-fn attr_float(n: &OnnxNode, key: &str, default: f32) -> f32 {
+pub(crate) fn attr_float(n: &OnnxNode, key: &str, default: f32) -> f32 {
     match n.attrs.get(key) {
         Some(AttrValue::Float(v)) => *v,
         _ => default,
     }
 }
 
-fn attr_ints(n: &OnnxNode, key: &str) -> Option<Vec<i64>> {
+pub(crate) fn attr_ints(n: &OnnxNode, key: &str) -> Option<Vec<i64>> {
     match n.attrs.get(key) {
         Some(AttrValue::Ints(v)) => Some(v.clone()),
         _ => None,
     }
 }
 
-fn attr_str<'a>(n: &'a OnnxNode, key: &str) -> &'a str {
+pub(crate) fn attr_str<'a>(n: &'a OnnxNode, key: &str) -> &'a str {
     match n.attrs.get(key) {
         Some(AttrValue::String(s)) => s.as_str(),
         _ => "",
@@ -71,7 +71,7 @@ fn to_weight(t: &OnnxTensor) -> WeightTensor {
     }
 }
 
-fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
+pub(crate) fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
     let rank = a.len().max(b.len());
     let mut out = vec![1; rank];
     for i in 0..rank {
@@ -85,7 +85,7 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Option<Vec<usize>> {
     Some(out)
 }
 
-fn norm_axis(axis: i64, rank: usize) -> Option<usize> {
+pub(crate) fn norm_axis(axis: i64, rank: usize) -> Option<usize> {
     let r = rank as i64;
     let ax = if axis < 0 { axis + r } else { axis };
     if ax >= 0 && ax < r {
@@ -148,6 +148,7 @@ impl Whole {
         match n.op_type.as_str() {
             "Cast" => Self::of(attr_int(n, "to", 0)),
             "Shape" => Self::of(i64::from(mxcc_onnx::DTYPE_INT64)),
+            "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => Some(Self::Bool),
             "Constant" | "ConstantOfShape" => match n.attrs.get("value") {
                 Some(AttrValue::Tensor(t)) => Self::of(i64::from(t.dtype)),
                 _ => None,
@@ -158,8 +159,49 @@ impl Whole {
     }
 }
 
+/// The graph value of an ONNX name. An initializer becomes a constant node at its first use.
+pub(crate) fn graph_value(
+    model: &OnnxModel,
+    graph: &mut Graph,
+    values: &mut HashMap<String, ValueId>,
+    name: &str,
+    node_name: &str,
+) -> Result<ValueId> {
+    if let Some(&vid) = values.get(name) {
+        return Ok(vid);
+    }
+    let Some(init) = model.initializers.get(name) else {
+        return Err(IrError::MissingTensor {
+            name: name.to_string(),
+            node: node_name.to_string(),
+        });
+    };
+    let wt = to_weight(init);
+    let vid = graph.add_value(
+        name.to_string(),
+        TensorType {
+            shape: wt.dims.clone(),
+            dtype: DType::F32,
+            layout: Layout::RowMajor,
+        },
+    );
+    graph.nodes.push(Node {
+        name: format!("const_{name}"),
+        op: Op::Constant(wt),
+        inputs: vec![],
+        output: vid,
+    });
+    values.insert(name.to_string(), vid);
+    Ok(vid)
+}
+
 /// Append one node of a lowering that takes several, and return its output.
-fn push_node(graph: &mut Graph, name: String, op: Op, inputs: Vec<ValueId>) -> Result<ValueId> {
+pub(crate) fn push_node(
+    graph: &mut Graph,
+    name: String,
+    op: Op,
+    inputs: Vec<ValueId>,
+) -> Result<ValueId> {
     let output = graph.add_value(
         name.clone(),
         TensorType {
@@ -285,6 +327,96 @@ fn lower_flat_softmax(
     Ok((reshape(shape), vec![p]))
 }
 
+/// Before opset 7, `axis` says where the second operand starts. True if that is where today's
+/// broadcasting puts it, too.
+pub(crate) fn broadcasts_as_today(n: &OnnxNode, a: &[usize], b: &[usize]) -> bool {
+    let Some(AttrValue::Int(axis)) = n.attrs.get("axis") else {
+        return true;
+    };
+    let single = b.iter().all(|&d| d == 1) && b.len() <= a.len();
+    single || norm_axis(*axis, a.len()).is_some_and(|axis| axis + b.len() == a.len())
+}
+
+/// Integer arithmetic on constant scalars and vectors, as exporters write it for shapes. The
+/// operands' own nodes stay in the graph until nothing uses them. The caller applies the integer
+/// type of the result.
+fn fold_integers(
+    n: &OnnxNode,
+    known: &HashMap<String, Vec<i64>>,
+    shape: impl Fn(&str) -> Option<Vec<usize>>,
+) -> Option<Vec<i64>> {
+    let rank = |name: &str| shape(name).map(|s| s.len());
+    // `known` is flat, so only the ranks 0 and 1 broadcast and join as their lengths say.
+    let get = |i: usize| {
+        let name = n.inputs.get(i)?;
+        known
+            .get(name)
+            .filter(|_| rank(name).is_some_and(|r| r < 2))
+    };
+    let vector = |i: usize| get(i).filter(|_| rank(&n.inputs[i]) == Some(1));
+    let at = |i: i64, len: usize| usize::try_from(if i < 0 { i + len as i64 } else { i }).ok();
+    match n.op_type.as_str() {
+        "Gather" if matches!(attr_int(n, "axis", 0), 0 | -1) => {
+            let v = vector(0)?;
+            let pick = |&i: &i64| v.get(at(i, v.len())?).copied();
+            get(1)?.iter().map(pick).collect()
+        }
+        "Concat" => {
+            // Joining the flat values is right if all axes before `axis` have length 1.
+            let part = |name: &String| {
+                let shape = shape(name)?;
+                let axis = norm_axis(attr_int(n, "axis", 0), shape.len())?;
+                let outer = shape[..axis].iter().all(|&d| d == 1);
+                known.get(name).filter(|_| outer).cloned()
+            };
+            let parts: Option<Vec<_>> = n.inputs.iter().map(part).collect();
+            Some(parts?.concat())
+        }
+        "Slice" => {
+            let v = vector(0)?;
+            let list = |i: usize, key: &str, default: i64| match n.inputs.get(i) {
+                Some(k) if !k.is_empty() => known.get(k).cloned(),
+                _ => Some(attr_ints(n, key).unwrap_or_else(|| vec![default])),
+            };
+            let slice = crate::Spatial::Slice {
+                starts: list(1, "starts", 0)?,
+                ends: list(2, "ends", i64::MAX)?,
+                axes: list(3, "axes", 0)?,
+                steps: list(4, "steps", 1)?,
+            };
+            slice.apply(&[(&[v.len()], v.as_slice())], |_, v| v).ok()
+        }
+        "Add" | "Sub" | "Mul" | "Div" => {
+            let (a, b) = (get(0)?, get(1)?);
+            let len = a.len().max(b.len());
+            if [a, b].iter().any(|v| v.len() != len && v.len() != 1) {
+                return None;
+            }
+            let f = match n.op_type.as_str() {
+                "Add" => i64::checked_add,
+                "Sub" => i64::checked_sub,
+                "Mul" => i64::checked_mul,
+                _ => i64::checked_div,
+            };
+            let value = |v: &[i64], i: usize| v[if v.len() == 1 { 0 } else { i }];
+            (0..len).map(|i| f(value(a, i), value(b, i))).collect()
+        }
+        "Equal" => {
+            let (a, b) = (get(0)?, get(1)?);
+            (a.len() == b.len()).then(|| a.iter().zip(b).map(|(a, b)| i64::from(a == b)).collect())
+        }
+        "Where" => {
+            let (c, a, b) = (get(0)?, get(1)?, get(2)?);
+            if a.len() != c.len() || b.len() != c.len() {
+                return None;
+            }
+            let pick = |(i, &c): (usize, &i64)| if c != 0 { a[i] } else { b[i] };
+            Some(c.iter().enumerate().map(pick).collect())
+        }
+        _ => None,
+    }
+}
+
 /// Convert a parsed `OnnxModel` into an SSA `Graph` and run static shape inference.
 pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
     let mut graph = Graph {
@@ -303,7 +435,7 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
     let mut name_to_val: HashMap<String, ValueId> = HashMap::new();
     let mut const_ints: HashMap<String, Vec<i64>> = HashMap::new();
     for (k, t) in &model.initializers {
-        if !t.i64_data.is_empty() {
+        if !t.i64_data.is_empty() || (Whole::of(i64::from(t.dtype)).is_some() && t.dims == [0]) {
             const_ints.insert(k.clone(), t.i64_data.clone());
         }
     }
@@ -342,12 +474,12 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                 message: format!("unsupported input dtype {}", inp.elem_type),
             });
         }
-        if inp.dims.is_empty()
-            || inp
-                .dims
-                .iter()
-                .try_fold(1u64, |size, &dim| size.checked_mul(dim.max(1) as u64))
-                .is_none_or(|n| n > u32::MAX as u64)
+        // No dimensions mean a scalar: the importer gives an input without a shape unknown ones.
+        if inp
+            .dims
+            .iter()
+            .try_fold(1u64, |size, &dim| size.checked_mul(dim.max(1) as u64))
+            .is_none_or(|n| n > u32::MAX as u64)
         {
             return Err(IrError::ShapeError {
                 node: inp.name.clone(),
@@ -382,38 +514,12 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
         graph.inputs.push(vid);
     }
 
-    let get_val = |name: &str,
-                   node_name: &str,
-                   graph: &mut Graph,
-                   name_to_val: &mut HashMap<String, ValueId>|
-     -> Result<ValueId> {
-        if let Some(&vid) = name_to_val.get(name) {
-            return Ok(vid);
-        }
-        if let Some(init) = model.initializers.get(name) {
-            let wt = to_weight(init);
-            let vid = graph.add_value(
-                name.to_string(),
-                TensorType {
-                    shape: wt.dims.clone(),
-                    dtype: DType::F32,
-                    layout: Layout::RowMajor,
-                },
-            );
-            graph.nodes.push(Node {
-                name: format!("const_{name}"),
-                op: Op::Constant(wt),
-                inputs: vec![],
-                output: vid,
-            });
-            name_to_val.insert(name.to_string(), vid);
-            return Ok(vid);
-        }
-        Err(IrError::MissingTensor {
-            name: name.to_string(),
-            node: node_name.to_string(),
-        })
-    };
+    let get_val =
+        |name: &str,
+         node_name: &str,
+         graph: &mut Graph,
+         name_to_val: &mut HashMap<String, ValueId>|
+         -> Result<ValueId> { graph_value(model, graph, name_to_val, name, node_name) };
 
     for n in &model.nodes {
         let node_name = if n.name.is_empty() {
@@ -433,14 +539,46 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
         };
         let minimum = match n.op_type.as_str() {
             "BatchNormalization" => 5,
-            "Where" => 3,
+            "Where" | "GroupNormalization" | "InstanceNormalization" | "RNN" | "GRU" | "LSTM" => 3,
             "Conv" | "Gemm" | "MatMul" | "Reshape" | "Add" | "Mul" | "Sub" | "Div" | "Pow"
-            | "LayerNormalization" | "Expand" | "Gather" | "GatherND" | "Tile" => 2,
+            | "PRelu" | "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual"
+            | "ConvTranspose" | "LayerNormalization" | "Expand" | "Gather" | "GatherND"
+            | "Tile" => 2,
             "Constant" => 0,
             _ => 1,
         };
         if n.inputs.len() < minimum || n.outputs.is_empty() {
             return Err(invalid("missing required operator input or output"));
+        }
+        let result_type = Whole::result(n, &whole);
+        if let Some(w) = result_type {
+            whole.extend(n.outputs.iter().map(|s| (s.clone(), w)));
+        }
+        let shape = |name: &str| match name_to_val.get(name) {
+            Some(&v) => Some(graph.value(v).ty.shape.clone()),
+            None => model.initializers.get(name).map(|t| t.dims.clone()),
+        };
+        // A FLOAT constant never enters `const_ints`, so this is integer arithmetic only.
+        if let Some(v) = fold_integers(n, &const_ints, shape) {
+            let v = v.into_iter().map(|v| cast_integer(v, result_type));
+            const_ints.insert(out_name.clone(), v.collect());
+        }
+        let lowered = Lower {
+            graph: &mut graph,
+            values: &mut name_to_val,
+            ints: &const_ints,
+            model,
+            node: n,
+            name: &node_name,
+            whole: result_type.is_some(),
+            narrow: match result_type {
+                Some(Whole::Integer { bits, signed }) if bits < 32 => Some((bits, signed)),
+                _ => None,
+            },
+        }
+        .run()?;
+        if lowered {
+            continue;
         }
         if matches!(n.op_type.as_str(), "Conv" | "MaxPool" | "AveragePool") {
             if let Some(AttrValue::String(padding)) = n.attrs.get("auto_pad")
@@ -474,10 +612,6 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
             };
             model.initializers.get(name).ok_or_else(missing)
         };
-        let result_type = Whole::result(n, &whole);
-        if let Some(w) = result_type {
-            whole.extend(n.outputs.iter().map(|s| (s.clone(), w)));
-        }
         if n.op_type == "Split" {
             let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
             let axis = attr_int(n, "axis", 0);
@@ -546,17 +680,18 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
             }
             continue;
         }
+        if n.attrs.contains_key("axis")
+            && matches!(n.op_type.as_str(), "Add" | "Sub" | "Mul" | "Div" | "Pow")
+        {
+            let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
+            let b = get_val(&n.inputs[1], &node_name, &mut graph, &mut name_to_val)?;
+            if !broadcasts_as_today(n, &graph.value(a).ty.shape, &graph.value(b).ty.shape) {
+                return Err(invalid("this broadcast axis of opset 6 is unsupported"));
+            }
+        }
         let (op, inputs) = match n.op_type.as_str() {
             "Concat" => {
                 let axis = attr_int(n, "axis", 0);
-                // Fold integer shape concatenations for downstream Reshape/Expand/Slice.
-                if n.inputs.iter().all(|k| const_ints.contains_key(k)) {
-                    let mut merged = Vec::new();
-                    for k in &n.inputs {
-                        merged.extend_from_slice(&const_ints[k]);
-                    }
-                    const_ints.insert(out_name.clone(), merged);
-                }
                 let mut skipped_empty: Vec<&[usize]> = Vec::new();
                 let mut non_empty_names: Vec<&String> = Vec::with_capacity(n.inputs.len());
                 for name in &n.inputs {
@@ -649,13 +784,6 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                     }),
                     vec![x],
                 )
-            }
-            "Resize" => {
-                let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
-                if result_type.is_some() && !matches!(attr_str(n, "mode"), "" | "nearest") {
-                    return Err(invalid("integer Resize supports nearest only"));
-                }
-                lower_resize(&mut graph, model, &const_ints, n, &node_name, x)?
             }
             "Shape" => {
                 let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
@@ -933,7 +1061,9 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                     min
                 };
                 let max = if max == f32::INFINITY { f32::MAX } else { max };
-                if !min.is_finite() || !max.is_finite() || min > max {
+                // ONNX gives `max` everywhere if the bounds cross.
+                let min = min.min(max);
+                if !min.is_finite() || !max.is_finite() {
                     return Err(invalid("invalid Clip interval"));
                 }
                 (Op::Clip { min, max }, vec![x])
@@ -946,7 +1076,7 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                     _ => return Err(invalid("unknown Gelu approximation")),
                 }
             }
-            "Silu" | "Swish" => {
+            "Silu" | "Swish" | "swish" => {
                 let x = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
                 match attr_float(n, "alpha", 1.0) {
                     1.0 => (Op::Silu, vec![x]),
@@ -1091,7 +1221,7 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                 let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
                 (Op::Sqrt, vec![a])
             }
-            "ReduceMean" | "ReduceSum" | "ReduceMax" | "ReduceL2" => {
+            "ReduceMean" | "ReduceSum" | "ReduceMax" | "ReduceMin" | "ReduceL2" => {
                 let a = get_val(&n.inputs[0], &node_name, &mut graph, &mut name_to_val)?;
                 let axes = if let Some(ax) = attr_ints(n, "axes") {
                     ax
@@ -1111,6 +1241,7 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
                     "ReduceMean" => Op::ReduceMean { axes, keepdims },
                     "ReduceSum" => Op::ReduceSum { axes, keepdims },
                     "ReduceMax" => Op::ReduceMax { axes, keepdims },
+                    "ReduceMin" => Op::ReduceMin { axes, keepdims },
                     _ => Op::ReduceL2 { axes, keepdims },
                 };
                 match op {
@@ -1337,159 +1468,6 @@ pub fn from_onnx(model: &OnnxModel) -> Result<Graph> {
     Ok(graph)
 }
 
-/// Lower `Resize` to repeats, gathers with constant indices, or the FP32 linear resampler.
-/// Forms the resampler computes with other coordinates than ONNX are refused.
-fn lower_resize(
-    graph: &mut Graph,
-    model: &OnnxModel,
-    const_ints: &HashMap<String, Vec<i64>>,
-    n: &OnnxNode,
-    node_name: &str,
-    input: ValueId,
-) -> Result<(Op, Vec<ValueId>)> {
-    let invalid = |reason: String| IrError::ShapeError {
-        node: node_name.into(),
-        message: reason,
-    };
-    let constant = |i: usize| n.inputs.get(i).filter(|s| !s.is_empty());
-    let scales = constant(2)
-        .and_then(|k| model.initializers.get(k))
-        .map(|t| t.f32_data.clone())
-        .unwrap_or_default();
-    let sizes: Vec<usize> = constant(3)
-        .and_then(|k| const_ints.get(k))
-        .map(|v| v.iter().map(|&d| d.max(0) as usize).collect())
-        .unwrap_or_default();
-    if scales.is_empty() && sizes.is_empty() {
-        return Err(invalid("Resize requires constant scales or sizes".into()));
-    }
-    for (key, plain) in [
-        ("antialias", ""),
-        ("exclude_outside", ""),
-        ("keep_aspect_ratio_policy", "stretch"),
-    ] {
-        if attr_int(n, key, 0) != 0 || !matches!(attr_str(n, key), s if s.is_empty() || s == plain)
-        {
-            return Err(invalid(format!("Resize {key} is unsupported")));
-        }
-    }
-    let rank = graph.value(input).ty.shape.len();
-    if let Some(axes) = attr_ints(n, "axes")
-        && !axes
-            .iter()
-            .enumerate()
-            .all(|(d, &a)| norm_axis(a, rank) == Some(d))
-    {
-        return Err(invalid("Resize axes are unsupported".into()));
-    }
-    let coord = match attr_str(n, "coordinate_transformation_mode") {
-        "" | "half_pixel" => Coord::HalfPixel,
-        "pytorch_half_pixel" => Coord::PytorchHalfPixel,
-        "tf_half_pixel_for_nn" => Coord::TfHalfPixelForNn,
-        "asymmetric" => Coord::Asymmetric,
-        "align_corners" => Coord::AlignCorners,
-        other => return Err(invalid(format!("Resize coordinates {other:?} unsupported"))),
-    };
-    let shape = graph.value(input).ty.shape.clone();
-    let spec = crate::Spatial::Resize {
-        scales: scales.clone(),
-        sizes: sizes.clone(),
-        linear: true,
-        half_pixel: matches!(coord, Coord::HalfPixel | Coord::PytorchHalfPixel),
-        align_corners: coord == Coord::AlignCorners,
-    };
-    let out = spec
-        .shape(&[&shape])
-        .filter(|out| {
-            let size = out.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
-            size.is_some_and(|n| n <= u32::MAX as usize)
-        })
-        .ok_or_else(|| invalid("invalid Resize scales or sizes".into()))?;
-    // onnxruntime copies a tensor that keeps its shape, even with scales like 1.1.
-    if out == shape {
-        return Ok((Op::Identity, vec![input]));
-    }
-    let axes: Vec<resize::Axis> = (0..shape.len())
-        .map(|d| resize::Axis {
-            input: shape[d],
-            output: out[d],
-            scale: if sizes.is_empty() {
-                scales[d]
-            } else {
-                out[d] as f32 / shape[d] as f32
-            },
-        })
-        .collect();
-
-    match attr_str(n, "mode") {
-        "" | "nearest" => {}
-        "linear" => {
-            let same = shape.len() == 4 && axes[..2].iter().all(resize::Axis::is_unchanged);
-            let supported = same
-                && coord != Coord::TfHalfPixelForNn
-                && axes[2..].iter().all(|a| {
-                    // `align_corners` positions depend on the two lengths only.
-                    coord == Coord::AlignCorners
-                        || a.input == 1
-                        || (a.is_exact() || !sizes.is_empty()) && (a.output > 1 || a.is_unchanged())
-                });
-            if !supported {
-                return Err(invalid(
-                    "linear Resize supports H and W of a rank-4 tensor, with scales that give \
-                     whole output sizes above 1"
-                        .into(),
-                ));
-            }
-            return Ok((Op::Spatial(spec), vec![input]));
-        }
-        other => return Err(invalid(format!("Resize mode {other:?} is unsupported"))),
-    }
-
-    let mode = match attr_str(n, "nearest_mode") {
-        "" | "round_prefer_floor" => NearestMode::RoundPreferFloor,
-        "round_prefer_ceil" => NearestMode::RoundPreferCeil,
-        "floor" => NearestMode::Floor,
-        "ceil" => NearestMode::Ceil,
-        other => {
-            return Err(invalid(format!(
-                "Resize nearest_mode {other:?} unsupported"
-            )));
-        }
-    };
-    let indices: Vec<Vec<usize>> = axes
-        .iter()
-        .map(|a| resize::nearest_indices(coord, mode, a))
-        .collect();
-    let repeats: Vec<Option<usize>> = axes
-        .iter()
-        .zip(&indices)
-        .map(|(a, i)| resize::repeat_factor(a, i))
-        .collect();
-    if shape[0] == 1
-        && let [Some(1), Some(1), Some(y), Some(x)] = repeats[..]
-    {
-        return Ok((Op::Spatial(crate::Spatial::Nearest { y, x }), vec![input]));
-    }
-    let mut last = (Op::Identity, vec![input]);
-    for (d, index) in indices.iter().enumerate() {
-        if repeats[d] == Some(1) {
-            continue;
-        }
-        let value = match last {
-            (Op::Identity, v) => v[0],
-            (op, v) => push_node(graph, format!("{node_name}_axis{d}"), op, v)?,
-        };
-        let table = WeightTensor {
-            dims: vec![index.len()],
-            data: index.iter().map(|&i| i as f32).collect(),
-        };
-        let name = format!("{node_name}_index{d}");
-        let table = push_node(graph, name, Op::Constant(table), vec![])?;
-        last = (Op::Gather { axis: d as i64 }, vec![value, table]);
-    }
-    Ok(last)
-}
-
 fn infer_node_shape(graph: &mut Graph, idx: usize) -> Result<()> {
     let node = &graph.nodes[idx];
     let invalid = |message: &str| IrError::ShapeError {
@@ -1620,12 +1598,17 @@ fn infer_node_shape(graph: &mut Graph, idx: usize) -> Result<()> {
             }
         }
         Op::GqaAttention { .. } => graph.value(node.inputs[0]).ty.clone(),
-        Op::Pad { pads, .. } => {
+        Op::Pad { pads, mode, .. } => {
             let in_sh = &graph.value(node.inputs[0]).ty.shape;
             if pads.len() != 2 * in_sh.len() || pads.iter().any(|&p| p < 0) {
                 return Err(invalid("invalid Pad specification"));
             }
             let rank = in_sh.len();
+            if *mode == PadMode::Reflect
+                && (0..2 * rank).any(|k| pads[k] > 0 && pads[k] as usize >= in_sh[k % rank])
+            {
+                return Err(invalid("reflected padding must be shorter than the axis"));
+            }
             let mut out = Vec::with_capacity(rank);
             for d in 0..rank {
                 let dim = in_sh[d]
@@ -1775,6 +1758,7 @@ fn infer_node_shape(graph: &mut Graph, idx: usize) -> Result<()> {
         Op::ReduceMean { axes, keepdims }
         | Op::ReduceSum { axes, keepdims }
         | Op::ReduceMax { axes, keepdims }
+        | Op::ReduceMin { axes, keepdims }
         | Op::ReduceL2 { axes, keepdims } => {
             let in_sh = &graph.value(node.inputs[0]).ty.shape;
             let out = infer_reduce_shape(in_sh, axes, *keepdims)
@@ -1951,7 +1935,73 @@ fn infer_node_shape(graph: &mut Graph, idx: usize) -> Result<()> {
                 dtype: DType::F32,
             }
         }
-        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow => {
+        Op::GroupNorm { scale, bias, .. } => {
+            let ty = &graph.value(node.inputs[0]).ty;
+            if ty.shape.len() < 3 || [scale, bias].iter().any(|v| v.len() != ty.shape[1]) {
+                return Err(invalid("invalid GroupNorm parameters"));
+            }
+            ty.clone()
+        }
+        Op::ConvTranspose2d {
+            weight,
+            bias,
+            geometry: g,
+            out,
+        } => {
+            let sh = &graph.value(node.inputs[0]).ty.shape;
+            let &[n, ic, _, _] = sh.as_slice() else {
+                return Err(invalid("ConvTranspose requires NCHW input"));
+            };
+            if g.groups == 0
+                || !ic.is_multiple_of(g.groups)
+                || weight.dims.len() != 4
+                || weight.dims[0] != ic
+                || weight.dims[1] * g.groups != g.oc
+                || bias.as_ref().is_some_and(|b| b.len() != g.oc)
+            {
+                return Err(invalid("invalid ConvTranspose weight, bias or groups"));
+            }
+            TensorType {
+                shape: vec![n, g.oc, out[0], out[1]],
+                dtype: DType::F32,
+                layout: Layout::Nchw,
+            }
+        }
+        Op::Resample {
+            axis, taps, index, ..
+        } => {
+            let mut ty = graph.value(node.inputs[0]).ty.clone();
+            if *axis >= ty.shape.len() || *taps == 0 {
+                return Err(invalid("invalid resample axis"));
+            }
+            ty.shape[*axis] = index.len() / taps;
+            ty
+        }
+        Op::Recurrent(op) => {
+            let sh = &graph.value(node.inputs[0]).ty.shape;
+            let &[seq, batch, input] = sh.as_slice() else {
+                return Err(invalid("recurrent ops need a rank-3 input"));
+            };
+            let (s, dirs) = (&op.spec, op.spec.reverse.len());
+            let gates = dirs * s.cell.gates() * s.hidden;
+            if op.w.len() != gates * input
+                || op.r.len() != gates * s.hidden
+                || op.b.as_ref().is_some_and(|b| b.len() != 2 * gates)
+                || op
+                    .peephole
+                    .as_ref()
+                    .is_some_and(|p| p.len() != 3 * dirs * s.hidden)
+                || s.activations.len() != dirs * s.cell.activations()
+            {
+                return Err(invalid("recurrent weights or activations do not match"));
+            }
+            TensorType {
+                shape: vec![s.cell.states(), seq, dirs, batch, s.hidden],
+                dtype: DType::F32,
+                layout: Layout::RowMajor,
+            }
+        }
+        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Binary(_) => {
             let a = &graph.value(node.inputs[0]).ty;
             let b = &graph.value(node.inputs[1]).ty;
             let shape = broadcast_shape(&a.shape, &b.shape)

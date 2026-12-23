@@ -5,6 +5,8 @@
 
 pub mod from_onnx;
 pub mod ir;
+pub mod onnx_kernels;
+mod onnx_lower;
 mod resize;
 mod spatial;
 mod unary;

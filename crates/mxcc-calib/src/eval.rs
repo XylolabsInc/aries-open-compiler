@@ -6,7 +6,7 @@
 use mxcc_quant::PortableMath;
 use std::collections::HashMap;
 
-use mxcc_ir::{FusedAct, Graph, Op, PadMode, ValueId};
+use mxcc_ir::{FusedAct, Graph, Op, PadMode, ValueId, onnx_kernels};
 use mxcc_quant::{ActQuantMethod, compute_activation_scale};
 use rayon::prelude::*;
 
@@ -437,6 +437,63 @@ pub fn eval_graph_f32(
                         .collect(),
                 }
             }
+            Op::Binary(f) => eval_broadcast_binop(get(0)?, get(1)?, |a, b| f.apply(a, b)),
+            Op::GroupNorm {
+                groups,
+                scale,
+                bias,
+                eps,
+            } => {
+                let x = get(0)?;
+                TensorF32 {
+                    shape: x.shape.clone(),
+                    data: onnx_kernels::group_norm(&x.data, &x.shape, *groups, scale, bias, *eps)?,
+                }
+            }
+            Op::ConvTranspose2d {
+                weight,
+                bias,
+                geometry,
+                out,
+            } => {
+                let x = get(0)?;
+                let threads = rayon::current_num_threads();
+                let bias = bias.as_deref();
+                TensorF32 {
+                    shape: graph.value(node.output).ty.shape.clone(),
+                    data: geometry.run(&x.data, &x.shape, &weight.data, bias, *out, threads)?,
+                }
+            }
+            Op::Resample {
+                axis,
+                taps,
+                index,
+                weight,
+            } => {
+                let x = get(0)?;
+                TensorF32 {
+                    shape: graph.value(node.output).ty.shape.clone(),
+                    data: onnx_kernels::resample(&x.data, &x.shape, *axis, *taps, index, weight)?,
+                }
+            }
+            Op::Recurrent(op) => {
+                let x = get(0)?;
+                let h = op.has_initial_h.then(|| get(1)).transpose()?;
+                let c = usize::from(op.has_initial_h) + 1;
+                let c = op.has_initial_c.then(|| get(c)).transpose()?;
+                let tensors = onnx_kernels::RecurrentTensors {
+                    w: &op.w,
+                    r: &op.r,
+                    b: op.b.as_deref(),
+                    peephole: op.peephole.as_deref(),
+                    initial_h: h.map(|t| t.data.as_slice()),
+                    initial_c: c.map(|t| t.data.as_slice()),
+                };
+                TensorF32 {
+                    shape: graph.value(node.output).ty.shape.clone(),
+                    data: op.spec.run(&x.data, &x.shape, &tensors)?,
+                }
+            }
             Op::Unary(f) => {
                 let x = get(0)?;
                 TensorF32 {
@@ -596,6 +653,9 @@ pub fn eval_graph_f32(
             Op::ReduceMax { axes, keepdims } => {
                 eval_reduce(get(0)?, axes, *keepdims, ReduceKind::Max)
             }
+            Op::ReduceMin { axes, keepdims } => {
+                eval_reduce(get(0)?, axes, *keepdims, ReduceKind::Min)
+            }
             Op::ReduceL2 { axes, keepdims } => {
                 eval_reduce(get(0)?, axes, *keepdims, ReduceKind::L2)
             }
@@ -691,6 +751,7 @@ enum ReduceKind {
     Mean,
     Sum,
     Max,
+    Min,
     L2,
 }
 
@@ -733,6 +794,7 @@ fn eval_reduce(x: &TensorF32, axes: &[i64], keepdims: bool, kind: ReduceKind) ->
     let out_numel: usize = kept_shape.iter().product::<usize>().max(1);
     let init = match kind {
         ReduceKind::Max => f32::NEG_INFINITY,
+        ReduceKind::Min => f32::INFINITY,
         _ => 0.0f32,
     };
     let mut acc = vec![init; out_numel];
@@ -753,6 +815,7 @@ fn eval_reduce(x: &TensorF32, axes: &[i64], keepdims: bool, kind: ReduceKind) ->
         match kind {
             ReduceKind::Mean | ReduceKind::Sum => acc[out_idx] += v,
             ReduceKind::Max => acc[out_idx] = acc[out_idx].max(v),
+            ReduceKind::Min => acc[out_idx] = acc[out_idx].min(v),
             ReduceKind::L2 => acc[out_idx] += v * v,
         }
     }
@@ -768,7 +831,7 @@ fn eval_reduce(x: &TensorF32, axes: &[i64], keepdims: bool, kind: ReduceKind) ->
                 *v = v.sqrt();
             }
         }
-        ReduceKind::Sum | ReduceKind::Max => {}
+        ReduceKind::Sum | ReduceKind::Max | ReduceKind::Min => {}
     }
     TensorF32 {
         shape: out_shape,
@@ -806,6 +869,7 @@ fn eval_pad(x: &TensorF32, pads: &[i64], value: f32, mode: PadMode) -> TensorF32
                         0
                     }
                     PadMode::Edge => ic.clamp(0, dim - 1) as usize,
+                    PadMode::Reflect if dim == 1 => 0,
                     PadMode::Reflect => {
                         let mut r = ic;
                         let span = (dim - 1).max(1);

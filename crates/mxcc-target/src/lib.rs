@@ -760,9 +760,8 @@ impl Target for AriesMla100 {
                     lut_buf.extend(build_activation_lut_i8(FusedAct::Silu, in_scale, out_scale));
                     SimOpKind::Lut { byte_offset }
                 }
-                Op::Unary(f @ Unary::GeluErf) => SimOpKind::Unary(*f),
                 // INT8 codes are not exact integers, so these would be off by one.
-                Op::Unary(_) => {
+                Op::Unary(Unary::Trunc | Unary::NonZero | Unary::Wrap { .. }) => {
                     return Err(TargetError::Lowering {
                         node: node.name.clone(),
                         message: "casts to integer types or BOOL and integer division are \
@@ -770,6 +769,7 @@ impl Target for AriesMla100 {
                             .into(),
                     });
                 }
+                Op::Unary(f) => SimOpKind::Unary(*f),
                 Op::Elu { alpha } => SimOpKind::Elu { alpha: *alpha },
                 Op::Tanh => SimOpKind::Tanh,
                 Op::Sigmoid => {

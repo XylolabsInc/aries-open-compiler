@@ -62,6 +62,18 @@ pub enum PadMode {
     Edge,
 }
 
+/// Weights of a recurrent op. The initial states, where given, are inputs after the sequence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecurrentOp {
+    pub spec: crate::onnx_kernels::Recurrent,
+    pub w: Vec<f32>,
+    pub r: Vec<f32>,
+    pub b: Option<Vec<f32>>,
+    pub peephole: Option<Vec<f32>>,
+    pub has_initial_h: bool,
+    pub has_initial_c: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Op {
     Conv2d {
@@ -119,6 +131,28 @@ pub enum Op {
     Gelu,
     Silu,
     Unary(crate::Unary),
+    Binary(crate::onnx_kernels::Binary),
+    GroupNorm {
+        groups: usize,
+        scale: Vec<f32>,
+        bias: Vec<f32>,
+        eps: f32,
+    },
+    ConvTranspose2d {
+        weight: WeightTensor, // [IC, OC/groups, KH, KW]
+        bias: Option<Vec<f32>>,
+        geometry: crate::onnx_kernels::ConvTranspose,
+        out: [usize; 2],
+    },
+    /// Weighted sums of `taps` positions along `axis` for each output position.
+    Resample {
+        axis: usize,
+        taps: usize,
+        index: Vec<f32>,
+        weight: Vec<f32>,
+    },
+    /// All states of all steps, `[states, seq, directions, batch, hidden]`.
+    Recurrent(Box<RecurrentOp>),
     Elu {
         alpha: f32,
     },
@@ -159,6 +193,10 @@ pub enum Op {
         keepdims: bool,
     },
     ReduceMax {
+        axes: Vec<i64>,
+        keepdims: bool,
+    },
+    ReduceMin {
         axes: Vec<i64>,
         keepdims: bool,
     },
@@ -217,6 +255,11 @@ impl Op {
             Self::Gelu => "Gelu",
             Self::Silu => "Silu",
             Self::Unary(_) => "Unary",
+            Self::Binary(_) => "Binary",
+            Self::GroupNorm { .. } => "GroupNorm",
+            Self::ConvTranspose2d { .. } => "ConvTranspose2d",
+            Self::Resample { .. } => "Resample",
+            Self::Recurrent(_) => "Recurrent",
             Self::Elu { .. } => "Elu",
             Self::Tanh => "Tanh",
             Self::Sigmoid => "Sigmoid",
@@ -235,6 +278,7 @@ impl Op {
             Self::ReduceMean { .. } => "ReduceMean",
             Self::ReduceSum { .. } => "ReduceSum",
             Self::ReduceMax { .. } => "ReduceMax",
+            Self::ReduceMin { .. } => "ReduceMin",
             Self::ReduceL2 { .. } => "ReduceL2",
             Self::Squeeze { .. } => "Squeeze",
             Self::Unsqueeze { .. } => "Unsqueeze",
