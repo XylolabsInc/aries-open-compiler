@@ -5,7 +5,6 @@
 
 mod coco;
 mod probe_suite_char;
-mod probe_suite_w5;
 
 use std::path::{Path, PathBuf};
 
@@ -465,16 +464,6 @@ enum Command {
         /// Stop after at most this many qualified programs.
         #[arg(long)]
         max_programs: Option<usize>,
-    },
-
-    /// Generate MLA100 silicon diagnostics for VEC/SFU tables and MAC weight modes.
-    ProbeSuiteW5 {
-        /// Directory containing the three supported public MXQ files.
-        #[arg(long)]
-        vendor: PathBuf,
-        /// Directory outside the source checkout for carriers, inputs, and char_manifest.json.
-        #[arg(short, long)]
-        out: PathBuf,
     },
 
     /// Compile a Llama-family LLM (e.g., skt/A.X-3.1-Light) into a native ARIES .mxqpack bundle.
@@ -2583,8 +2572,6 @@ fn main() -> Result<()> {
                 probe_suite_char::run(&out, &family, w4b, w4c, arch, gap, max_programs)?;
             }
         }
-
-        Command::ProbeSuiteW5 { vendor, out } => probe_suite_w5::run(&vendor, &out)?,
 
         Command::CompileLlm {
             model_dir,
