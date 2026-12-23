@@ -25,27 +25,41 @@ on the card. It also reads, validates and diffs `.mxq` files, and includes a
 functional simulator of the NPU, so you can check compiled output against
 FP32 without a card.
 
-## Quickstart
+## Quickstart for humans
 
-`mxcc` runs on your own machine and writes the files that aries-open-runtime
-loads onto the card. You need Rust 1.98 or newer and a C compiler.
+On Linux x86-64 you need only curl and tar. This installs `mxcc` in `~/.local/bin`, makes a small convolution model, compiles it for the card and compares the result with the original on a simulated NPU:
 
 ```sh
-git clone --branch v0.3.0 --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
-cd aries-open-compiler
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/aries-open-compiler/main/scripts/install.sh | bash -s -- --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+mxcc testgen conv -o conv.onnx
+mxcc compile-onnx-pack conv.onnx -o conv.mxqpack
+mxcc check-onnx-pack conv.onnx conv.mxqpack
 ```
 
-1. `./scripts/install.sh` builds `mxcc` and copies it to `~/.local/bin`; add
-   that to `PATH`. `--prefix DIR` installs elsewhere, `--check` also runs the
-   tests, and `--prebuilt` downloads the Linux x86-64 release binary instead.
-2. `./scripts/quickstart.sh linear` compiles a generated test model and checks
-   it in the simulator. Other test models: `conv`, `conv-bn-relu`, `mlp`,
-   `transformer`, `residual`, `inverted`, `se`, `pyramid`.
+```text
+CheckOnnxPack (2 sample(s)): mean_cos=0.999991 min_cos=0.999987 mean_pcc=0.999988 min_pcc=0.999983
+```
 
-Then [compile your own ONNX model](#compile-an-onnx-model-for-the-card) or
-[an LLM](#compile-an-llm).
+A cosine near 1 means the 8-bit bundle gives almost the same output as the float model.
 
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
+Next, [compile your own ONNX model](#compile-an-onnx-model-for-the-card) or [an LLM](#compile-an-llm). To run the result on an MLA100 you need [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime).
+
+On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository and run `./scripts/install.sh`.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/aries-open-compiler for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+mxcc quickstart PASS (linear)
+Ask me before you use sudo, install a driver or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Compile an ONNX model for the card
 
