@@ -30,11 +30,15 @@ FP32 without a card.
 `mxcc` runs on your own machine and writes the files that aries-open-runtime
 loads onto the card. You need Rust 1.98 or newer and a C compiler.
 
-1. Clone the repository (`main`, or a release tag such as `v0.3.0`).
-2. `./scripts/install.sh` builds `mxcc` and copies it to `~/.local/bin`; add
+```sh
+git clone --branch v0.3.0 --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
+cd aries-open-compiler
+```
+
+1. `./scripts/install.sh` builds `mxcc` and copies it to `~/.local/bin`; add
    that to `PATH`. `--prefix DIR` installs elsewhere, `--check` also runs the
    tests, and `--prebuilt` downloads the Linux x86-64 release binary instead.
-3. `./scripts/quickstart.sh linear` compiles a generated test model and checks
+2. `./scripts/quickstart.sh linear` compiles a generated test model and checks
    it in the simulator. Other test models: `conv`, `conv-bn-relu`, `mlp`,
    `transformer`, `residual`, `inverted`, `se`, `pyramid`.
 
