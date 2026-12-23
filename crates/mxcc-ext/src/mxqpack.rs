@@ -54,6 +54,8 @@ pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
 /// `|q| <= 8159`. Each such subgraph marks itself in `@MMA.mxcc_sim.w6_planes_v1` and its
 /// projection in `xylo_quant.layers[].w6_planes`.
 pub const FEATURE_W6_PLANES_V1: &str = "w6_planes_v1";
+/// `required_features` token for ONNX packs whose graph plan has version 2.
+pub const FEATURE_ONNX_PLAN_V2: &str = "onnx_plan_v2";
 
 /// Per-chunk or per-entry compression algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1223,6 +1225,7 @@ impl<'a> MxqPackReader<'a> {
                     && feat != FEATURE_A16_S8S8_V1
                     && feat != FEATURE_BATCHED_GEMM_V1
                     && feat != FEATURE_W6_PLANES_V1
+                    && feat != FEATURE_ONNX_PLAN_V2
                 {
                     return Err(ExtError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"

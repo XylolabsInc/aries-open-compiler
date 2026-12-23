@@ -829,6 +829,7 @@ dependencies = [
 name = "mxcc-ir"
 version = "0.3.0"
 dependencies = [
+ "libm",
  "mxcc-onnx",
  "serde",
  "thiserror 2.0.21",

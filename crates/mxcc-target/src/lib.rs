@@ -51,7 +51,7 @@ pub use probes_p2::{
 
 use mxcc_calib::CalibrationStats;
 use mxcc_container::*;
-use mxcc_ir::{FusedAct, Graph, Op, ValueId};
+use mxcc_ir::{FusedAct, Graph, Op, Unary, ValueId};
 use mxcc_quant::{
     DepthwiseLayout, QuantConfig, WeightQuantMethod, align_up, apply_smoothquant_to_weights,
     build_activation_lut_i8, compute_smoothquant_scales, encode_post_mac_params,
@@ -759,6 +759,16 @@ impl Target for AriesMla100 {
                     let byte_offset = lut_buf.len();
                     lut_buf.extend(build_activation_lut_i8(FusedAct::Silu, in_scale, out_scale));
                     SimOpKind::Lut { byte_offset }
+                }
+                Op::Unary(f @ Unary::GeluErf) => SimOpKind::Unary(*f),
+                // INT8 codes are not exact integers, so these would be off by one.
+                Op::Unary(_) => {
+                    return Err(TargetError::Lowering {
+                        node: node.name.clone(),
+                        message: "casts to integer types or BOOL and integer division are \
+                                  unsupported here; use compile-onnx-pack"
+                            .into(),
+                    });
                 }
                 Op::Elu { alpha } => SimOpKind::Elu { alpha: *alpha },
                 Op::Tanh => SimOpKind::Tanh,

@@ -9,6 +9,7 @@ repository.workspace = true
 description = "SSA graph IR, shape inference, and fusion passes for Mobilint ARIES"
 
 [dependencies]
+libm.workspace = true
 mxcc-onnx.workspace = true
 serde.workspace = true
 thiserror.workspace = true

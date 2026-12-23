@@ -952,6 +952,17 @@ pub fn simulate_outputs_multi(
                     op.out_scale,
                 )
             }
+            SimOpKind::Unary(f) => {
+                let xf = get(0)?.to_f32();
+                let data = xf.data.iter().map(|&v| f.apply(v)).collect();
+                SimTensor::from_f32(
+                    &TensorF32 {
+                        shape: xf.shape,
+                        data,
+                    },
+                    op.out_scale,
+                )
+            }
             SimOpKind::Elu { alpha } => {
                 let xf = get(0)?.to_f32();
                 let data = xf
@@ -1633,6 +1644,7 @@ pub enum SimOpKind {
     },
     Gelu,
     Silu,
+    Unary(mxcc_ir::Unary),
     Elu {
         alpha: f32,
     },

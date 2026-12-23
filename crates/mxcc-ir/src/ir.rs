@@ -115,8 +115,10 @@ pub enum Op {
         min: f32,
         max: f32,
     },
+    /// Gelu with the tanh approximation. The exact one is [`crate::Unary::GeluErf`].
     Gelu,
     Silu,
+    Unary(crate::Unary),
     Elu {
         alpha: f32,
     },
@@ -214,6 +216,7 @@ impl Op {
             Self::Clip { .. } => "Clip",
             Self::Gelu => "Gelu",
             Self::Silu => "Silu",
+            Self::Unary(_) => "Unary",
             Self::Elu { .. } => "Elu",
             Self::Tanh => "Tanh",
             Self::Sigmoid => "Sigmoid",

@@ -15,6 +15,8 @@ pub const DTYPE_INT64: i32 = 7;
 pub const DTYPE_BOOL: i32 = 9;
 pub const DTYPE_FLOAT16: i32 = 10;
 pub const DTYPE_DOUBLE: i32 = 11;
+pub const DTYPE_UINT32: i32 = 12;
+pub const DTYPE_UINT64: i32 = 13;
 pub const DTYPE_BFLOAT16: i32 = 16;
 
 #[derive(Clone, PartialEq, Message)]

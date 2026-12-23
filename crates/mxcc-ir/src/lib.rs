@@ -5,8 +5,11 @@
 
 pub mod from_onnx;
 pub mod ir;
+mod resize;
 mod spatial;
+mod unary;
 pub use spatial::Spatial;
+pub use unary::Unary;
 pub mod passes;
 
 pub use from_onnx::{IrError, Result, from_onnx, infer_shapes};

@@ -437,6 +437,13 @@ pub fn eval_graph_f32(
                         .collect(),
                 }
             }
+            Op::Unary(f) => {
+                let x = get(0)?;
+                TensorF32 {
+                    shape: x.shape.clone(),
+                    data: x.data.iter().map(|&v| f.apply(v)).collect(),
+                }
+            }
             Op::Elu { alpha } => {
                 let x = get(0)?;
                 TensorF32 {

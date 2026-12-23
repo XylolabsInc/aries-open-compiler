@@ -17,10 +17,10 @@ use mxcc_calib::{TensorF32, apply_fused_act, eval_graph_f32};
 use mxcc_container::MxqFile;
 use mxcc_ext::{
     ArchComponentRef, ArchFamily, CompressionKind, FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1,
-    HostTensorDtype, MxqPackBuilder, MxqPackReader, XyloArch, XyloExt,
+    FEATURE_ONNX_PLAN_V2, HostTensorDtype, MxqPackBuilder, MxqPackReader, XyloArch, XyloExt,
 };
 use mxcc_ir::{
-    FusedAct, Graph, Op, PadMode, Spatial, ValueId, from_onnx, infer_shapes,
+    FusedAct, Graph, Op, PadMode, Spatial, Unary, ValueId, from_onnx, infer_shapes,
     passes::{eliminate_identities_and_dce, fuse_conv_bn},
 };
 use mxcc_onnx::{OnnxModel, load_file};
@@ -42,8 +42,12 @@ use crate::{EmitError, Result, load_calibration_samples_multi};
 /// Host tensor name carrying the serialized [`OnnxPackPlan`] JSON inside `.mxqpack`.
 pub const ONNX_PACK_PLAN_ENTRY: &str = "onnx_pack_plan.json";
 
-/// Schema version for [`OnnxPackPlan`].
-pub const ONNX_PACK_PLAN_VERSION: u32 = 1;
+/// Newest schema version for [`OnnxPackPlan`]. Version 2 adds [`OnnxPackOpKind::HostUnary`].
+///
+/// A plan carries the lowest version that has its ops, so a model without new ones still runs on
+/// every released runtime. A version 2 pack also requires [`FEATURE_ONNX_PLAN_V2`], which older
+/// runtimes refuse when they open the file.
+pub const ONNX_PACK_PLAN_VERSION: u32 = 2;
 
 /// Options for compiling a general ONNX model into a silicon-executable `.mxqpack`.
 #[derive(Debug, Clone)]
@@ -292,6 +296,10 @@ pub enum OnnxPackOpKind {
     },
     HostGelu,
     HostSilu,
+    /// Plan version 2.
+    HostUnary {
+        func: Unary,
+    },
     HostElu {
         alpha: f32,
     },
@@ -343,6 +351,16 @@ pub enum OnnxPackOpKind {
         repeats: Vec<i64>,
     },
     HostIdentity,
+}
+
+impl OnnxPackOpKind {
+    /// First plan version that has this op.
+    fn plan_version(&self) -> u32 {
+        match self {
+            Self::HostUnary { .. } => 2,
+            _ => 1,
+        }
+    }
 }
 
 fn sanitize_f32_for_tensor(v: f32) -> f32 {
@@ -1156,6 +1174,10 @@ pub fn compile_onnx_to_mxqpack(
                 host_ops += 1;
                 OnnxPackOpKind::HostSilu
             }
+            Op::Unary(func) => {
+                host_ops += 1;
+                OnnxPackOpKind::HostUnary { func: *func }
+            }
             Op::Elu { alpha } => {
                 host_ops += 1;
                 OnnxPackOpKind::HostElu { alpha: *alpha }
@@ -1286,8 +1308,13 @@ pub fn compile_onnx_to_mxqpack(
         });
     }
 
+    let version = plan_ops
+        .iter()
+        .map(|op| op.kind.plan_version())
+        .max()
+        .unwrap_or(1);
     let plan = OnnxPackPlan {
-        version: ONNX_PACK_PLAN_VERSION,
+        version,
         model_name: graph.name.clone(),
         inputs: graph
             .inputs
@@ -1332,6 +1359,9 @@ pub fn compile_onnx_to_mxqpack(
         .add_config(ONNX_PACK_PLAN_ENTRY, &plan_bytes)
         .map_err(|e| EmitError::Other(e.to_string()))?;
 
+    if version > 1 {
+        builder.require_feature(FEATURE_ONNX_PLAN_V2);
+    }
     if used_batched {
         builder.require_feature(FEATURE_BATCHED_GEMM_V1);
     }
@@ -1413,6 +1443,12 @@ pub fn eval_onnx_pack_bytes(pack_bytes: &[u8], inputs: &[TensorF32]) -> Result<V
         .map_err(|e| EmitError::Other(e.to_string()))?;
     let plan: OnnxPackPlan = serde_json::from_slice(&plan_raw)
         .map_err(|e| EmitError::Other(format!("parsing onnx_pack_plan.json: {e}")))?;
+    if !(1..=ONNX_PACK_PLAN_VERSION).contains(&plan.version) {
+        return Err(EmitError::Other(format!(
+            "unsupported onnx_pack_plan version {} (newest known {ONNX_PACK_PLAN_VERSION})",
+            plan.version
+        )));
+    }
 
     let mut sim_projs = HashMap::new();
     let mut host_f32_map = HashMap::new();
@@ -1803,6 +1839,7 @@ fn eval_host_pack_op(
         },
         OnnxPackOpKind::HostGelu => Op::Gelu,
         OnnxPackOpKind::HostSilu => Op::Silu,
+        OnnxPackOpKind::HostUnary { func } => Op::Unary(*func),
         OnnxPackOpKind::HostElu { alpha } => Op::Elu { alpha: *alpha },
         OnnxPackOpKind::HostTanh => Op::Tanh,
         OnnxPackOpKind::HostSigmoid => Op::Sigmoid,
