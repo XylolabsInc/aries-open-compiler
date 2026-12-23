@@ -3,25 +3,31 @@
 
 # Set up aries-open-compiler with a coding agent
 
-Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/aries-open-compiler for me.
-1. Read its README.md, AGENTS.md and docs/agent-quickstart.md on GitHub first; the quickstart clones the repository itself.
-2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the steps in docs/agent-quickstart.md with the release they name.
-4. Run the smoke test. It should end with:
-   mxcc quickstart PASS (linear)
-5. Show me the real output, say whether it matches, and list what you installed and where.
-Ask me before you use sudo, install or load a driver, or open a card.
+```sh
+claude "Set up https://github.com/XylolabsInc/aries-open-compiler by following its docs/agent-quickstart.md"
 ```
 
-Then ask for what you need, for example:
+Start it in an empty folder. Codex and other coding agents take the same text.
+
+## For the agent
+
+- Ask the user before you use sudo, install or load a driver, or open a card.
+- Read [README.md](../README.md) and [AGENTS.md](../AGENTS.md) first. The steps below clone the repository themselves; git may warn that the release tag "is not a commit", which is harmless.
+- Run the prerequisite checks. If something is missing, tell the user and ask before you install it. If not, carry on without asking. Skip everything marked "needs the device" unless the user wants to use a card.
+- Follow [Steps](#steps) with the release they name, as far as the smoke test. Stop there; the rest of the page is for later requests. The last output line should be:
+
+  ```text
+  mxcc quickstart PASS (linear)
+  ```
+
+- Show the user the real output, say whether it matches, and list what you installed and where.
+
+## What to ask for next
 
 - "Compile my model.onnx to INT8 and report how close the simulated output is to FP32."
 - "Build a pack of a small Llama or Qwen3 model and tell me its size and which weights are 4-, 6- or 8-bit."
 
-The compiler and its simulator never open a card. Running the result needs an MLA100 and aries-open-runtime, and the agent asks before it does that. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](../AGENTS.md) has the rules for working on the code.
+The compiler and its simulator never open a card. Running the result needs an MLA100 and aries-open-runtime.
 
 ## Steps
 
@@ -31,7 +37,7 @@ device or model download. Check the host:
 ```sh
 uname -s              # Linux or Darwin
 rustc --version       # rustc 1.98.0 or newer (rust-version in Cargo.toml)
-command -v cc         # a path such as /usr/bin/cc (the bundled zstd is C)
+command -v git cc     # two paths (the bundled zstd is C)
 df -Pk . | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'   # disk-ok
 ```
 
@@ -39,7 +45,7 @@ Build release `v0.3.0` into a fresh prefix. `install.sh` runs
 `cargo build --locked`, so the crates come from the committed `Cargo.lock`.
 
 ```sh
-export CARGO_HOME="$(mktemp -d)"   # shared or NFS hosts: one crate cache per job
+# export CARGO_HOME="$(mktemp -d)"   # only on shared or NFS hosts: one crate cache per job
 git clone --branch v0.3.0 --depth 1 https://github.com/XylolabsInc/aries-open-compiler.git
 cd aries-open-compiler
 prefix=$(mktemp -d "${TMPDIR:-/tmp}/mxcc.XXXXXX")

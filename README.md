@@ -25,7 +25,15 @@ on the card. It also reads, validates and diffs `.mxq` files, and includes a
 functional simulator of the NPU, so you can check compiled output against
 FP32 without a card.
 
-## Quickstart for humans
+## Quickstart with agents
+
+```sh
+claude "Set up https://github.com/XylolabsInc/aries-open-compiler by following its docs/agent-quickstart.md"
+```
+
+Codex and other coding agents take the same text.
+
+## Slowstart for humans
 
 On Linux x86-64 you need only curl and tar. This installs `mxcc` in `~/.local/bin`, makes a small convolution model, compiles it for the card and compares the result with the original on a simulated NPU:
 
@@ -45,21 +53,7 @@ A cosine near 1 means the 8-bit bundle gives almost the same output as the float
 
 Next, [compile your own ONNX model](#compile-an-onnx-model-for-the-card) or [an LLM](#compile-an-llm). To run the result on an MLA100 you need [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime).
 
-On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository and run `./scripts/install.sh`.
-
-## Quickstart for agents
-
-Start Claude Code, Codex or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/aries-open-compiler for me.
-Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
-docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
-mxcc quickstart PASS (linear)
-Ask me before you use sudo, install a driver or open a card.
-```
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
+On macOS, or to build it yourself, install Rust 1.98 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above.
 
 ## Compile an ONNX model for the card
 

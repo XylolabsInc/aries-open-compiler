@@ -50,7 +50,7 @@ Batch-1 greedy measurements on MLA100 (`aries-open-driver` before v0.1.0 (2026-1
 | W8A8, 8-core fused + `--mmap-imem` (`1,032` subgraphs) | EN / KO chat (9 / 16 out) | 6,593.31 | 6.51 | 8.37 / 8.36 | 119.48 / 117.87 / 1.60 (119.60 / 117.94 / 1.67) | Clean EOS on EN chat (`Seoul.`); Layer-0 7/7 bit-exact |
 | W8A8, 1-core (`225` subgraphs, 2026-12-16 build) | EN / KO (16 out) | 6,546.94 | 9.30 (`8.57` KO) | 6.56 / 6.54 | 152.37 / 149.42 / 2.95 (152.97 / 149.46 / 3.51) | Answers `Seoul.` on capital prompt; Layer-0 7/7 bit-exact |
 
-These runs used older `mxcc` and `aries-rt` builds, and the row labels keep their `pack-llm` flags. Current `pack-llm` maps IMEM by default (`--no-mmap-imem` turns it off) and has no `--parallel-qkv` flag.
+The row labels name the `pack-llm` flags of the builds that were measured. `pack-llm` maps IMEM by default (`--no-mmap-imem` turns it off) and has no `--parallel-qkv` flag.
 
 Moving `mxcc` to fused on-chip MXQv8 graphs requires decoding `VEC_EXEC` (`0x14`), `SFU` (`0x18`), and multi-core coordinator barriers ([isa.md](isa.md#what-is-still-open)).
 

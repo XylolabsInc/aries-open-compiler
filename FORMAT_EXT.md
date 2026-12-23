@@ -101,7 +101,7 @@ Three optional records describe how `mxcc compile-llm` chose the weights:
 - `xylo_quant.bits_map`, present only when `--bits-map FILE` built the pack: `{"sha256": "<hex>", "rules": [{"layers": "*", "role": "gate_up_proj", "bits": 6}, ...]}`. `sha256` is the SHA-256 of the map file, and `rules` are its rules in file order with `layers` as written and canonical role names, so `{"rules": ...}` is again a valid `--bits-map` file. The width of each projection stays in `LayerQuantMeta.weight_bits`.
 - `xylo_quant.gptq_prior`, present when GPTQ added the Hessian prior built from the calibration alone (a calibrated Llama or Qwen build with `--weights gptq` and without `--imatrix`, unless `--imatrix-lambda 0`): `{"lambda": 1.0}`, the strength of that prior. With `--imatrix`, the strength is `xylo_quant.imatrix.lambda` and this record is absent. Gemma 4 and Raon-1-nano packs never carry it.
 
-Builds without `--imatrix` and `--bits-map` carry none of these fields, and keep their bytes, unless GPTQ added the calibration prior; `--imatrix-lambda 0` leaves it out. `aries-ext` (`aries-open-runtime`) deserializes `xylo_quant` without `deny_unknown_fields` and checks the manifest CRC over its raw bytes, so runtimes that predate the fields load these packs and ignore them.
+Builds without `--imatrix` and `--bits-map` carry none of these fields, unless GPTQ added the calibration prior (`--imatrix-lambda 0` leaves it out). `aries-ext` (`aries-open-runtime`) deserializes `xylo_quant` without `deny_unknown_fields` and checks the manifest CRC over its raw bytes, so runtimes that predate the fields load these packs and ignore them.
 
 ### 1.7 `xylo_mesh`
 

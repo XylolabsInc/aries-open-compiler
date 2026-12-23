@@ -116,14 +116,14 @@ section_sent: u32                   // 0x78563412
 
 ### 5.3 Activation lookup tables, depthwise, and coefficient records (`0xFF48`)
 
-Stores 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GELU, SiLU, Softmax; absent on ReLU-only CNNs) as well as depthwise conv records (`1,088` / `1,216` / `2,240` B, detailed below). Unmerged development branch `feat/isa-truth-global4-mixed-v2` also documents 17-line (`1,088 B`) VEC/SFU coefficient records and 8/9-line (`512 B` / `576 B`) SFU records.
+Stores 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GELU, SiLU, Softmax; absent on ReLU-only CNNs) as well as depthwise conv records (`1,088` / `1,216` / `2,240` B, detailed below).
 
 | Vision field | Observations and compiler convention |
 | --- | --- |
 | Image I/O | NCHW at import; logical HWC at `@IPT`/`@OPT`. Width-padded input rows scatter to 64-pixel multiples. Classifier logits gather 1000 of 1024 bytes. |
 | Detection `@OPT` | `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by logical channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
 | Classifier `0xFF4C` | 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`, and the same order over 32 blocks for 2,048 inputs (`IC >= 128` linear interleaving; Conv tiling stays sequential). |
-| Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`). New plans set `paired_shifts=true`. |
+| Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`). The compiler sets `paired_shifts=true`. |
 | Depthwise `0xFF48` | Each 64-ch group stores 512 parameter bytes then `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). SiLU adds 128 reserved bytes before weights (`1216` B 3x3, `2240` B 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
 | Weight and activation scales | Symmetric per-OC INT8 (or W4 `OC_pair_B32`) weights via MinMax, MSE clip, SmoothQuant, or GPTQ. Activations use scalar symmetric INT8 (`zp=0`, `[-128,127]`, `max(threshold/127, 1e-6)`) from MinMax or sampled percentile/MSE. Unfused terminal convs in multi-output graphs use per-channel MinMax. |
 | Host arithmetic | Wide MAC accumulator with `i24` bias and sign-selected Q0.16 multipliers. Pool, residual, and SE products use fixed 32-fractional-bit scale ratios. Host sim executes `@MMA.mxcc_sim` from packed DDR blobs and tracks live DDR slot lifetimes. |
@@ -141,29 +141,15 @@ Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi
 | `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Hardware scoreboard dependency descriptor (`lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]`) |
 | `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`), plus `DMA_SYNC` (`lo = 0x0001_0000`) |
 | `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x9..0xe`) | Activation SRAM region word (channels `0x9` ActLoad, `0xa/0xb` Act->MAC, `0xd` MAC out, `0xe` Store) |
-| `0x10..0x13`, `0x14`, `0x18` | `MAC_EXEC`, `VEC_EXEC`, `SFU` | `0x10..0x13` silicon-confirmed on `main` | 10-register `MAC_EXEC` (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong); `VEC_EXEC` and `SFU` major op confirmed on `main` (sub-modes probed on unmerged `feat/isa-truth-global4-mixed-v2`) |
+| `0x10..0x13`, `0x14`, `0x18` | `MAC_EXEC`, `VEC_EXEC`, `SFU` | `0x10..0x13` silicon-confirmed | 10-register `MAC_EXEC` (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong); `VEC_EXEC` and `SFU` major op confirmed |
 | `0x2C`, `0x2E` | `MOV_PAIR`, `MOV_REG` | Silicon-confirmed | Register-to-register move (`0x2E`: single; `0x2C`: dual move) |
 | `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Function not established |
 | `0x48`, `0x4C`, `0x4D`, `0x50` | `ALU_IMM`, `ALU_REG` | `0x48` (`+`, `<<`, `>>`) silicon-confirmed | Scalar register arithmetic (`r0..r63`) |
 | `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Function not established |
 | `0x68`, `0x6A`, `0x6B` | `BRANCH` / `NOP_STALL`, `BEQ`, `BLT` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x6800_0040_0000_0000` is stall/NOP; `0x6A`/`0x6B` drive `BR_6b` hardware loops |
 | `0x6C` | `FENCE` | Silicon-confirmed | Our programs place it after the program-load DMA in the loader, after the entry branch and after the doorbell write; it hung inside a counted loop |
-| `0x70` | `CTRL` / `GLOBAL_70` | Major op confirmed on `main` | Sub-fields not established on `main`; unmerged branch `feat/isa-truth-global4-mixed-v2` confirms `0x70` = `GLOBAL_70` cluster barrier (`lo = (sig << 16) \| wait`) |
+| `0x70` | `CTRL` / `GLOBAL_70` | Silicon-confirmed | Cluster barrier (`lo = (sig << 16) \| wait`) in the start-up and completion of `Global4` and `Global8` programs |
 | `0x77` | `CTRL_77` | Silicon-confirmed | Function not established. `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) right after the start-up |
 | `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
 
 The 128-byte `0xFF14` loader uses 9 instructions to copy `0xFF40` from DDR into IMEM (`0x0080_0000`, or `0x0880_0000` on the global core) and continues at word 8 of the copied program. See [the loader and start-up](docs/isa.md#program-loader-start-up-completion-and-global4--global8-launch).
-
-## 7. MLA100 silicon bringup status
-
-Completed milestones on physical MLA100 silicon (`fw 1.2.8`, via `aries-open-driver` + `aries-open-runtime`):
-
-1. Container and loader smoke: `00_pure_halt` completes cleanly with hardware completion IRQ.
-2. DDR <-> ActSRAM <-> DDR DMA loopback: `01a..01d` pass bit-exact (`max_err = 0`, cosine `1.000000`) across units `0`, `1`, `3`, and `5`.
-3. MAC (`INT8` and `W4xA8`): `02a..11` pass bit-exact (`max_err = 0`, cosine `1.000000`) from `64 x 64` through `4096 x 4096`, `10880 x 4096`, and `4096 x 10880` with hardware loop tiling, Param SRAM reload barriers, and Weight SRAM `B0`/`B1` ping-pong.
-4. Real LLM projections and 32-layer execution: 14/14 real `skt/A.X-3.1-Light` Layer-0 W4/W8 projections run bit-exact against host sim (`262..635 us` W4, `372..977 us` W8 per-projection NPU compute), and full 32-layer `skt/A.X-3.1-Light` runs end-to-end across 4 LPDDR4X banks.
-
-Open milestones (not yet lowered on `main`):
-
-5. Multi-core (`Global4` / `Global8`) coordinator sync emission (`0x70` `GLOBAL_70` cluster barriers): open on `main` (gang-dispatch probes confirmed on unmerged branch `feat/isa-truth-global4-mixed-v2`).
-6. MXQv8 LLM `@CAD` + `@IVG` multi-variant KV-cache lowering: open in `mxcc`.
