@@ -340,6 +340,9 @@ impl State {
             },
             0x6c => self.reset(),
             0x10..=0x13 => {
+                // The low two bits belong to the first register's number and say nothing about the
+                // shape. The recorded runs have both set.
+                let opcode = opcode | 3;
                 let independent = &self.open[self.waited..];
                 let replayed = regs[51] == 0;
                 if !replayed && independent.is_empty() && census.is_none() {
@@ -1067,6 +1070,42 @@ mod tests {
     }
 
     #[test]
+    fn register_numbers_do_not_change_a_replay() {
+        let clean = CARD_RUNS
+            .iter()
+            .find(|k| k.mode == ReplayMode::Global8 && k.widths == [8, 16, 16])
+            .expect("a known replay");
+        let [_, m, k, r52, r53, r56, r60, r61] = clean.geometry;
+        let check = |[first, rows, inputs, weights]: [u8; 4], k| {
+            let mut regs = [0; 64];
+            regs[usize::from(first)] = 0x3000;
+            regs[usize::from(rows)] = m;
+            regs[usize::from(inputs)] = k;
+            [regs[52], regs[53], regs[56], regs[60], regs[61]] = [r52, r53, r56, r60, r61];
+            regs[63] = 0x0001_0001;
+            let word =
+                Instruction::mac_exec_10([first, rows, 0, 0, 0, inputs, weights, 0, 0, 0], 0);
+            let site = Site {
+                modes: &[ReplayMode::Global8],
+                core: "test",
+                pc: 0,
+            };
+            let straight = || Ok(Context::Straight);
+            let result = State::default().observe(site, word, &regs, straight, None);
+            (word.major_opcode(), result.is_ok())
+        };
+        for (registers, opcode) in [
+            ([5, 2, 3, 4], 0x10),
+            ([13, 21, 22, 23], 0x11),
+            ([21, 9, 10, 11], 0x12),
+            ([29, 2, 3, 4], 0x13),
+        ] {
+            assert_eq!(check(registers, k), (opcode, true));
+            assert_eq!(check(registers, k + 64), (opcode, false));
+        }
+    }
+
+    #[test]
     fn only_shifted_replays_that_ran_pass() {
         // regs[0] flags, regs[9], weight field, rows, K, r56, r63
         type Case = (u32, u32, u32, u32, u32, u32, u32);
@@ -1076,7 +1115,6 @@ mod tests {
             let r53 = if reg0 & 0x1000 != 0 { 128 * m } else { 64 * m };
             [regs[53], regs[56], regs[60], regs[61]] = [r53, r56, 64 * m, 64 * m];
             regs[63] = r63;
-            // Registers 24 to 31 in the first operand make the opcode byte 19, as in the recorded runs.
             let word = Instruction::mac_exec_10([29, 2, 0, 0, 0, 3, 4, 0, 0, 6], 0);
             let site = Site {
                 modes: &[mode],
