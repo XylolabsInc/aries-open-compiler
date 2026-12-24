@@ -964,10 +964,10 @@ fn gemm_reads(mxq: &MxqFile, input: &[i8]) -> Result<String> {
                 Op::Region(region) => {
                     writeln!(out, "{region:x?} {fixed:x?}")?;
                 }
-                Op::Dependency(dependency) => writeln!(out, "{dependency:x?}")?,
+                // The opcode tells the first, a middle and the last wait of a group apart.
+                Op::Dependency(dependency) => writeln!(out, "{:x} {dependency:x?}", word >> 56)?,
                 Op::Branch { taken, .. } => writeln!(out, "branch {taken}")?,
                 Op::Scalar { opcode, .. } if opcode != 0x77 => {}
-                Op::Stall => {}
                 _ => writeln!(out, "{word:x}")?,
             }
         }
@@ -979,10 +979,10 @@ fn gemm_reads(mxq: &MxqFile, input: &[i8]) -> Result<String> {
 }
 
 /// Needs no archive. Two settings of different registers may change places, unless a loop jumps
-/// between them. Every other change to a word shows, except in an add or a move whose result nothing
-/// reads any more.
+/// between them. One changed bit in each word shows, and so does a middle wait in place of the last
+/// one. A few adds and moves are the exception: nothing reads their result any more.
 #[test]
-fn gemm_reads_see_every_change_but_the_order_of_settings() {
+fn gemm_reads_ignore_only_the_order_of_settings() {
     let probe = mxcc_target::generate_w4b_probe_suite()[0].build(1).unwrap();
     let input: Vec<i8> = probe.raw_input.iter().map(|&b| b as i8).collect();
     let blob = probe.mxq.bundles[0]
@@ -1009,7 +1009,7 @@ fn gemm_reads_see_every_change_but_the_order_of_settings() {
         .map(|w| w.lo as usize / 8)
         .collect();
     let setting = |w: &mxcc_isa::Instruction| (w.major_opcode() == 0x20).then_some(w.hi & 63);
-    let (mut swapped, mut seen) = (0, 0);
+    let (mut swapped, mut waits, mut unseen) = (0, 0, 0);
     for i in start..=end {
         if let (Some(a), Some(b)) = (setting(&words[i]), setting(&words[i + 1]))
             && a != b
@@ -1020,17 +1020,29 @@ fn gemm_reads_see_every_change_but_the_order_of_settings() {
             assert_eq!(reads(&words).as_ref(), Some(&expected), "swap at {i}");
             swapped += 1;
         }
-        // One bit of an immediate, a wait, a length or a flag.
+        let op = words[i].major_opcode();
+        if matches!(op, 0x05 | 0x06) {
+            let mut words = words.clone();
+            words[i].hi ^= 0x0300_0000;
+            assert_ne!(reads(&words).as_ref(), Some(&expected), "wait at {i}");
+            waits += 1;
+        }
+        // One bit of an immediate, a source register, a wait, a length or a flag.
         let mut changed = words.clone();
-        changed[i].lo ^= if setting(&words[i]).is_some() { 64 } else { 1 };
-        if reads(&changed).as_ref() != Some(&expected) {
-            seen += 1;
-        } else {
-            let op = words[i].major_opcode();
+        changed[i].lo ^= match op {
+            0x20 => 64,
+            0x2e => 1 << 26,
+            _ => 1,
+        };
+        if reads(&changed).as_ref() == Some(&expected) {
             assert!(matches!(op, 0x2e | 0x48), "unseen change at {i}");
+            unseen += 1;
         }
     }
-    assert!(swapped > 50 && seen > (end - start) * 9 / 10);
+    assert!(
+        swapped > 50 && waits > 10 && unseen <= 8,
+        "{swapped} {waits} {unseen}"
+    );
 }
 
 #[test]

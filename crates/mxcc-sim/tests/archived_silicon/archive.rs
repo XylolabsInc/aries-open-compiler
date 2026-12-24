@@ -377,7 +377,7 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
             ..run("_a", 3, 1)
         }],
     ),
-    // Programs with the compiler's own register plan (2026-12-24): six carriers converted to it and
+    // Programs with a new register plan (2026-12-24): six carriers converted to it and
     // 26 GEMMs compiled with it, in all three core modes, one cold and one warm call each.
     (
         "plan1",
