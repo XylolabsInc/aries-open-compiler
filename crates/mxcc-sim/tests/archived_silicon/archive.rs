@@ -367,6 +367,16 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
             ..run("_a", 3, 1)
         }],
     ),
+    // The start-up for VEC and SFU as the compiler has written it since 2026-12-23: its first load
+    // no longer waits for the load unit's own credit. Once per core mode, 501 calls in Single and
+    // 3,001 in each cluster mode.
+    (
+        "ship1",
+        &[Run {
+            calls: 501 + 2 * 3001,
+            ..run("_a", 3, 1)
+        }],
+    ),
     // Replayed GEMMs in the core modes, widths, rows and K that models use (2026-12-22), one
     // window per hold.
     (
