@@ -127,7 +127,7 @@ static CLEAN: LazyLock<CleanData> = LazyLock::new(|| {
     serde_json::from_str(data).expect("rule 5 clean data")
 });
 
-/// Replays from whole-pack card runs, which the census can't rebuild from the probe archive.
+/// Replays from card runs of whole packs and later probes, which the census does not read.
 static CARD_RUNS: LazyLock<BTreeSet<ReplayKey>> = LazyLock::new(|| {
     let (_, data) = include_str!("../rule5_card_runs.txt")
         .split_once("\n\n")

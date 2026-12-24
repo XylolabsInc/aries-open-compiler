@@ -1,4 +1,4 @@
-# Replays that ran on an MLA100 inside whole model packs, with every compared output equal to the simulator bit for bit.
+# Replays that ran on an MLA100 in whole model packs or in later probe programs, with every compared output equal to the simulator bit for bit.
 # The census rebuilds rule5_clean.txt from the probe archive and does not touch this file. See docs/simulator.md, "Rule 5".
 # Replays are [core mode, weight bits, input bits, output bits, [opcode, M, K, r52, r53, r56, r60, r61]].
 
@@ -54,8 +54,15 @@
   ["global8",4,16,16,[19,1,4096,0,128,4096,64,64]],
   ["global8",4,16,16,[19,1,5376,0,0,5376,64,64]],
   ["global8",4,16,16,[19,1,5376,0,128,128,64,64]],
+  ["global8",4,16,16,[19,1,5376,0,128,5376,64,64]],
+  ["global8",4,16,16,[19,1,8192,0,128,8192,64,64]],
+  ["global8",4,16,16,[19,1,10752,0,128,10752,64,64]],
+  ["global8",4,16,16,[19,1,16384,0,128,16384,64,64]],
   ["global8",4,16,16,[19,1,20480,0,0,20480,64,64]],
   ["global8",4,16,16,[19,1,20480,0,128,128,64,64]],
+  ["global8",4,16,16,[19,1,21504,0,0,21504,64,64]],
+  ["global8",4,16,16,[19,1,21504,0,128,128,64,64]],
+  ["global8",4,16,16,[19,1,21504,0,128,21504,64,64]],
   ["global8",4,16,16,[19,1,30720,0,0,30720,64,64]],
   ["global8",4,16,16,[19,1,30720,0,128,128,64,64]],
   ["global8",4,16,16,[19,4,1856,0,0,7168,256,256]],
