@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use mxcc_container::{BinBlob, BlobKind, Bundle, MxqFile, TailSection};
 use mxcc_isa::{
@@ -138,6 +138,24 @@ static CARD_RUNS: LazyLock<BTreeSet<ReplayKey>> = LazyLock::new(|| {
 /// Whether this replay has a clean card run with an exactly compared output.
 fn has_precedent(key: &ReplayKey) -> bool {
     CLEAN.replays.contains(key) || CARD_RUNS.contains(key)
+}
+
+/// Say once per shape that a replay let through by `MXCC_ALLOW_NEW_RULE5B=1` is unproven.
+fn warn_unproven(key: ReplayKey) {
+    static WARNED: Mutex<BTreeSet<ReplayKey>> = Mutex::new(BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    if warned.insert(key) {
+        eprintln!("{}", unproven_message(&key));
+    }
+}
+
+fn unproven_message(key: &ReplayKey) -> String {
+    let [w, a, o] = key.widths;
+    let [_, rows, inputs, ..] = key.geometry;
+    format!(
+        "warning: a multiply with M={rows}, K={inputs}, W{w} A{a} O{o} in {:?} has not run on an MLA100. It can hang the card until a power cycle (MXCC_ALLOW_NEW_RULE5B=1, replay {:?})",
+        key.mode, key.geometry
+    )
 }
 
 /// Let every test of this process compile and run replays without a card precedent. Only for tests
@@ -398,7 +416,7 @@ impl State {
                     geometry,
                 };
                 let unproven_ok = UNPROVEN_REPLAYS.load(std::sync::atomic::Ordering::Relaxed);
-                if census.is_none() && replayed && !allow_canonical_new && !unproven_ok {
+                if census.is_none() && replayed && !unproven_ok {
                     let clean = |mode| has_precedent(&key(mode));
                     let known = [ReplayMode::Single, ReplayMode::Global4, ReplayMode::Global8];
                     let precedent = if modes.is_empty() {
@@ -406,7 +424,17 @@ impl State {
                     } else {
                         modes.iter().all(|&m| m != ReplayMode::Unknown && clean(m))
                     };
-                    if !precedent {
+                    if !precedent && allow_canonical_new {
+                        // Bare instruction words name no mode.
+                        let named = if modes.is_empty() {
+                            &[ReplayMode::Unknown]
+                        } else {
+                            modes
+                        };
+                        for &mode in named.iter().filter(|&&mode| !clean(mode)) {
+                            warn_unproven(key(mode));
+                        }
+                    } else if !precedent {
                         return Err(unsupported(format!(
                             "rule 5b replay geometry {geometry:x?} with W/A/O bits {widths:?} in {modes:?} has no clean silicon precedent"
                         )));
@@ -920,6 +948,17 @@ mod tests {
             assert_ne!(key.mode, ReplayMode::Unknown, "{key:?}");
             assert!(!CLEAN.replays.contains(key), "listed twice: {key:?}");
         }
+    }
+
+    #[test]
+    fn unproven_replays_name_their_shape_and_the_risk() {
+        let message = unproven_message(&ReplayKey {
+            mode: ReplayMode::Global8,
+            widths: [4, 16, 16],
+            geometry: [19, 1, 22_016, 0, 128, 128, 64, 64],
+        });
+        assert!(message.contains("M=1, K=22016, W4 A16 O16 in Global8 has not run on an MLA100"));
+        assert!(message.contains("can hang the card"));
     }
 
     #[test]
