@@ -377,6 +377,21 @@ pub(super) const RUNS: &[(&str, &[Run])] = &[
             ..run("_a", 3, 1)
         }],
     ),
+    // Programs with the compiler's own register plan (2026-12-24): six carriers converted to it and
+    // 26 GEMMs compiled with it, in all three core modes, one cold and one warm call each.
+    (
+        "plan1",
+        &[
+            Run {
+                calls: 6 * 2,
+                ..run("_r", 6, 1)
+            },
+            Run {
+                calls: 26 * 2,
+                ..run("_c", 26, 1)
+            },
+        ],
+    ),
     // Replayed GEMMs in the core modes, widths, rows and K that models use (2026-12-22), one
     // window per hold.
     (

@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use mxcc_container::{BlobKind, MxqFile};
+use mxcc_container::{BlobKind, MxqFile, TailSection};
+use mxcc_sim::timing::{self, Dispatch, Op, trace::Work};
 use mxcc_sim::{AriesVm, LoadedProgram, VmConfig, VmMode, VmRunResult};
 use mxcc_target::CharMode;
 use rayon::prelude::*;
@@ -396,7 +397,7 @@ fn replay_offload(windows: &[(&str, bool, bool, Vec<Replay>)]) -> Result<()> {
 /// FF44 bytes and a regs[0] half that do nothing, the 64-byte shift table of regs[0] bit 14, and
 /// the regs[9] shift of one A16 tile. The two grid windows hold 92 replayed GEMMs, with the same
 /// canary first in each.
-const EXACT_WINDOWS: [(&str, usize); 18] = [
+const EXACT_WINDOWS: [(&str, usize); 19] = [
     ("gs-fsb", 12),
     ("gs-b14s", 14),
     ("gs-acc", 12),
@@ -413,6 +414,7 @@ const EXACT_WINDOWS: [(&str, usize); 18] = [
     ("start8", 9),
     ("start9", 3),
     ("ship1", 3),
+    ("plan1", 32),
     ("grid2", 82),
     ("grid2-long", 12),
 ];
@@ -769,7 +771,15 @@ fn w4_a16_pass_crossings() {
 // descriptors. Only varying scalar immediates and branch targets are ignored.
 fn instruction_shapes(mxq: &MxqFile) -> Result<BTreeSet<(u32, u32)>> {
     let mut shapes = BTreeSet::new();
-    for blob in mxq.bundles.iter().flat_map(|bundle| &bundle.blobs) {
+    // Version 8 files keep their programs behind the blobs.
+    let blobs = mxq.bundles.iter().flat_map(|bundle| {
+        let inb = match &bundle.tail {
+            TailSection::V8InbIvg { inb, .. } => inb.as_slice(),
+            TailSection::V7Rlc(_) => &[],
+        };
+        bundle.blobs.iter().chain(inb.iter().map(|e| &e.blob))
+    });
+    for blob in blobs {
         if !matches!(blob.kind, BlobKind::Instructions | BlobKind::Bootstrap) {
             continue;
         }
@@ -799,7 +809,7 @@ fn w4_uses_archived_instruction_shapes() -> Result<()> {
                 "N1" | "N2" | "N3" | "N4" | "N5" | "N6"
             )
         })
-        .chain(collect(&root, &["start3", "start8", "ship1"])?)
+        .chain(collect(&root, &["start3", "start8", "ship1", "plan1"])?)
         .map(|job| job.entry.mxq.clone())
         .collect();
     let mut known = BTreeSet::new();
@@ -898,45 +908,131 @@ fn operand_values(
     Ok(values)
 }
 
-/// The words of a single-core stream from the `CTRL_77` pair after its start-up through its last
-/// store. The loader, start-up and completion around them have their own card runs and changed
-/// since the archive was recorded. Branch targets count from the start of the body.
-fn gemm_body(code: &[u8]) -> Result<Vec<(u32, u32)>> {
-    let words = mxcc_isa::decode_stream(code)?;
-    let start = words
-        .iter()
-        .position(|w| w.major_opcode() == 0x77)
-        .ok_or("no CTRL_77 after the start-up")?;
-    let is_store = |w: &mxcc_isa::Instruction| {
-        w.major_opcode() == 0x0c && w.hi >> 21 & 7 == 5 && *w != mxcc_isa::Instruction::dma_sync(5)
+/// A store to DDR, not a sync of its unit.
+fn is_store(word: u64) -> bool {
+    word >> 56 == 0x0c && word >> 53 & 7 == 5 && word & 0x1_0000 == 0
+}
+
+/// What a one-core program does from the `CTRL_77` pair after its start-up through its last store:
+/// every instruction but scalar ones, in the order of execution, with the values it reads. Register
+/// numbers and the order in which registers are set are left out, because the compiler may choose
+/// them anew. Everything else counts: K, pass lengths, accumulator offsets, DMA addresses and
+/// lengths, waits, flags and branches taken. The loader, start-up and completion around the body
+/// have their own card runs.
+fn gemm_reads(mxq: &MxqFile, input: &[i8]) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut vm = AriesVm::new_for_numerics_test(VmConfig::default())?;
+    let mut program = vm.load_mxq(mxq)?;
+    let (_, trace) = timing::capture(&mut vm, &mut program, &[input], &Dispatch::default())?;
+    let [core] = trace.cores.as_slice() else {
+        return Err("expected a one-core program".into());
     };
-    let end = words.iter().rposition(is_store).ok_or("no store")?;
-    words[start..=end]
+    let steps = &core.steps;
+    let start = steps
         .iter()
-        .map(|w| match w.major_opcode() {
-            0x6a | 0x6b | 0x68 if w.hi != 0x6800_0040 => {
-                let target = (w.lo as usize / 8)
-                    .checked_sub(start)
-                    .ok_or("branch out of the body")?;
-                Ok((w.hi, u32::try_from(target)?))
+        .position(|s| s.word >> 56 == 0x77)
+        .ok_or("no CTRL_77 after the start-up")?;
+    let end = steps
+        .iter()
+        .rposition(|s| is_store(s.word))
+        .ok_or("no store")?;
+    let mut regs = [0u32; 64];
+    let mut out = String::new();
+    for (i, step) in steps[..=end].iter().enumerate() {
+        if i >= start {
+            // The units also read r5 and r48 to r63, without naming them.
+            let fixed = (regs[5], &regs[48..]);
+            let word = step.word;
+            match step.op {
+                Op::Mac(flags) | Op::Vec(flags) | Op::Sfu(flags) => {
+                    let named: [u32; 10] =
+                        std::array::from_fn(|i| regs[(word >> (53 - 5 * i) & 31) as usize]);
+                    writeln!(out, "{:x} {flags:x} {named:x?} {fixed:x?}", word >> 58)?;
+                }
+                // The word without its register fields.
+                Op::Dma(_) if word & 0x1_0000 == 0 => {
+                    let Work::Dma { geometry, .. } = &step.work else {
+                        return Err(format!("no transfer at {:#x}", step.pc).into());
+                    };
+                    let rest = word & !((1 << 53) - (1 << 17));
+                    writeln!(out, "{rest:x} {geometry:x?} {fixed:x?}")?;
+                }
+                Op::Region(region) => {
+                    writeln!(out, "{region:x?} {fixed:x?}")?;
+                }
+                Op::Dependency(dependency) => writeln!(out, "{dependency:x?}")?,
+                Op::Branch { taken, .. } => writeln!(out, "branch {taken}")?,
+                Op::Scalar { opcode, .. } if opcode != 0x77 => {}
+                Op::Stall => {}
+                _ => writeln!(out, "{word:x}")?,
             }
-            _ => Ok((w.hi, w.lo)),
-        })
-        .collect()
+        }
+        for register in &step.writes {
+            regs[usize::from(register.index)] = register.value;
+        }
+    }
+    Ok(out)
+}
+
+/// Needs no archive. Two settings of different registers may change places, unless a loop jumps
+/// between them. Every other change to a word shows, except in an add or a move whose result nothing
+/// reads any more.
+#[test]
+fn gemm_reads_see_every_change_but_the_order_of_settings() {
+    let probe = mxcc_target::generate_w4b_probe_suite()[0].build(1).unwrap();
+    let input: Vec<i8> = probe.raw_input.iter().map(|&b| b as i8).collect();
+    let blob = probe.mxq.bundles[0]
+        .blobs
+        .iter()
+        .position(|b| b.kind == BlobKind::Instructions)
+        .unwrap();
+    let words = mxcc_isa::decode_stream(&probe.mxq.bundles[0].blobs[blob].data).unwrap();
+    let reads = |words: &[mxcc_isa::Instruction]| {
+        let mut mxq = probe.mxq.clone();
+        mxq.bundles[0].blobs[blob].data = mxcc_isa::encode_stream(words);
+        mxq.recompute_checksums();
+        gemm_reads(&mxq, &input).ok()
+    };
+    let expected = reads(&words).expect("the probe runs");
+    let start = words.iter().position(|w| w.major_opcode() == 0x77).unwrap();
+    let end = words
+        .iter()
+        .rposition(|w| is_store(u64::from(w.hi) << 32 | u64::from(w.lo)))
+        .unwrap();
+    let targets: BTreeSet<_> = words
+        .iter()
+        .filter(|w| matches!(w.major_opcode(), 0x6a | 0x6b))
+        .map(|w| w.lo as usize / 8)
+        .collect();
+    let setting = |w: &mxcc_isa::Instruction| (w.major_opcode() == 0x20).then_some(w.hi & 63);
+    let (mut swapped, mut seen) = (0, 0);
+    for i in start..=end {
+        if let (Some(a), Some(b)) = (setting(&words[i]), setting(&words[i + 1]))
+            && a != b
+            && !targets.contains(&(i + 1))
+        {
+            let mut words = words.clone();
+            words.swap(i, i + 1);
+            assert_eq!(reads(&words).as_ref(), Some(&expected), "swap at {i}");
+            swapped += 1;
+        }
+        // One bit of an immediate, a wait, a length or a flag.
+        let mut changed = words.clone();
+        changed[i].lo ^= if setting(&words[i]).is_some() { 64 } else { 1 };
+        if reads(&changed).as_ref() != Some(&expected) {
+            seen += 1;
+        } else {
+            let op = words[i].major_opcode();
+            assert!(matches!(op, 0x2e | 0x48), "unseen change at {i}");
+        }
+    }
+    assert!(swapped > 50 && seen > (end - start) * 9 / 10);
 }
 
 #[test]
 fn w4_followups_reuse_archived_streams_and_operand_values() -> Result<()> {
-    // Include the full immediates: K, pass lengths, accumulator offsets, DMA
-    // lengths and branch targets must all match a single recorded carrier.
-    let streams = |mxq: &MxqFile| -> Result<Vec<_>> {
-        mxq.bundles
-            .iter()
-            .flat_map(|b| &b.blobs)
-            .filter(|b| b.kind == BlobKind::Instructions)
-            .map(|b| gemm_body(&b.data))
-            .collect()
-    };
+    // Everything that an instruction reads must match a single recorded carrier.
+    let bytes = |input: &[u8]| input.iter().map(|&b| b as i8).collect::<Vec<_>>();
     let Some(root) = corpus_root()? else {
         return Ok(());
     };
@@ -954,10 +1050,9 @@ fn w4_followups_reuse_archived_streams_and_operand_values() -> Result<()> {
         ) && seen.insert(e.mxq.clone())
         {
             let mxq = job.mxq()?;
-            known.insert(streams(&mxq).map_err(|err| job.error(err))?);
-            operands.extend(
-                operand_values(&mxq, &job.input()?, &e.params).map_err(|err| job.error(err))?,
-            );
+            let input = job.input()?;
+            known.insert(gemm_reads(&mxq, &bytes(&input)).map_err(|err| job.error(err))?);
+            operands.extend(operand_values(&mxq, &input, &e.params).map_err(|err| job.error(err))?);
         }
     }
     for (window, cases) in [
@@ -966,12 +1061,8 @@ fn w4_followups_reuse_archived_streams_and_operand_values() -> Result<()> {
     ] {
         for case in &cases {
             let probe = case.build(1).unwrap();
-            let instructions = streams(&probe.mxq)?;
-            assert!(
-                !instructions.is_empty() && known.contains(&instructions),
-                "{}",
-                probe.id
-            );
+            let reads = gemm_reads(&probe.mxq, &bytes(&probe.raw_input))?;
+            assert!(known.contains(&reads), "{}", probe.id);
             let values = operand_values(&probe.mxq, &probe.raw_input, &probe.params)?;
             let new: Vec<_> = values.difference(&operands).collect();
             assert!(new.is_empty(), "{}: new operands {new:?}", probe.id);
