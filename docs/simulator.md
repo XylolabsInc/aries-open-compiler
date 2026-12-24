@@ -35,6 +35,8 @@ The `vm` engine runs all programs that `mxcc` writes for the card: matrix multip
 
 It stops with an error at an instruction or a combination of fields it does not support, at accesses outside a program's memory, and when cores wait for each other forever. Many files from Mobilint's own compiler use such instructions.
 
+The simulator runs matrix multiplications without waiting for the signals between the units. A program with a wrong signal can therefore pass here and still fail on a card; `mxcc validate` checks the signals.
+
 ## Accuracy
 
 The outputs of matrix multiplications are identical to those recorded on an MLA100 (firmware 1.2.8), bit for bit. The `plan` engine can differ by 1 in an 8-bit output that lies exactly between two negative values.

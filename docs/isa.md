@@ -87,7 +87,7 @@ With 16-bit values, `r63` holds the distance between the high and the low bytes 
 
 In global4 and global8 programs the global core loads the programs of the local cores, starts them and reports the end of the run. Each local core computes its own share of the outputs.
 
-If you change the code generator, run `mxcc validate` and `mxcc sim` on its output. The validator refuses programs whose units wait for a signal that never comes, whose start-up leaves the inputs and weights out of step, or whose addresses are not covered by a relocation.
+A wrong program can give wrong results without an error or hang the card until it is powered off and on. If you change the code generator, run both `mxcc validate` and `mxcc sim` on its output before it goes on a card. The validator refuses programs whose units wait for a signal that never comes, whose start-up leaves the inputs and weights out of step, or whose addresses are not covered by a relocation.
 
 ## Trademarks
 
