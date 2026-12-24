@@ -510,6 +510,8 @@ fn extra(name: &str) -> Option<Spec> {
         }
         ["mac", "L", "floor", "A8" | "A16"] => Some(slope("cycle/tile")),
         ["mac", "L", "floor_row", "A8" | "A16"] => Some(slope("cycle/row/tile")),
+        ["out", "L", "over_row", "O8" | "O16"] => Some(slope("cycle/row")),
+        ["out", "L", "over_from", "O8" | "O16"] => Some(slope("row")),
         ["Q" | "A", unit] if UNITS.iter().any(|u| u.to_string() == *unit) => Some(COUNT),
         ["fit", "scalar", "add" | "loop" | "stall"] => Some(DELAY),
         [

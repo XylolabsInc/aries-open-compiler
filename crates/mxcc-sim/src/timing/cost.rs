@@ -206,14 +206,20 @@ pub(crate) fn cost(
         (Op::Mac(flags), Work::Mac { o16, rows, .. }, Part::Out) => {
             let o = if o16 { 16 } else { 8 };
             affine("MAC_OUT", |x| {
-                sum(
+                let base = sum(
                     cal,
                     [
                         (format!("out.{x}.out0.O{o}"), 1),
                         (format!("out.{x}.out_row.O{o}"), rows),
                         (format!("out.{x}.post.{flags:02x}"), rows),
                     ],
-                )
+                )?;
+                let over = if x == "L" {
+                    many_rows(cal, o, rows)?
+                } else {
+                    0.0
+                };
+                Ok(base + over)
             })?
         }
         (
@@ -342,11 +348,12 @@ pub(crate) fn cost(
 
 /// Extra latency when the activation side limits a MAC pass. Each K tile after the first costs
 /// at least `mac.L.floor.A{a}` + `mac.L.floor_row.A{a}` x rows cycles, whatever the weight width;
-/// the affine `kt` term already charges the weight side. The floor was measured on GEMM passes of
-/// 4 to 64 rows, so larger row counts (and convolution pixel counts) use the 64-row value.
+/// the affine `kt` term already charges the weight side. The floor was measured on W8 A8 O8 GEMM
+/// passes of 64 to 512 rows and on the other widths at 4 to 64 rows; the same line fits both.
+/// Larger row counts use the 512-row value, and so do larger convolution pixel counts.
 /// Calibrations without both terms keep the plain affine cost.
 /// Largest row count the activation-side floor was measured at.
-const FLOOR_MAX_ROWS: u64 = 64;
+const FLOOR_MAX_ROWS: u64 = 512;
 
 fn tile_floor(
     cal: &Calibration,
@@ -362,6 +369,20 @@ fn tile_floor(
     let floor = cal.get(&fixed)? + cal.get(&per_row)? * rows.min(FLOOR_MAX_ROWS) as f64;
     let weight = cal.get(&format!("mac.L.kt{group}"))?;
     Ok((floor - weight).max(0.0) * (tiles - 1) as f64)
+}
+
+/// Extra latency of an output pass with many rows: `out.L.over_row.O{o}` cycles for every row beyond
+/// `out.L.over_from.O{o}`. Up to there the rest of the pass hides it. Calibrations without both
+/// terms have none.
+fn many_rows(cal: &Calibration, o: u32, rows: u64) -> Result<f64, TimingError> {
+    let (per_row, from) = (
+        format!("out.L.over_row.O{o}"),
+        format!("out.L.over_from.O{o}"),
+    );
+    if !cal.contains(&per_row) || !cal.contains(&from) {
+        return Ok(0.0);
+    }
+    Ok(cal.get(&per_row)? * (rows as f64 - cal.get(&from)?).max(0.0))
 }
 
 fn affine(
