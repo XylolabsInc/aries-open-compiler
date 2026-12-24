@@ -4,8 +4,8 @@
 //! Timing predictions for the arch-gap characterization suites (`mxcc probe-suite-char
 //! --arch-gap dma|mac|o8`), one tab-separated row per program.
 //!
-//! For every program the warm dispatch is captured in the VM and replayed with the default
-//! calibration (`mla100_fw128_fit.json`) and the opt-in arch calibration
+//! For every program the warm dispatch is captured in the VM and replayed with the
+//! earlier calibration (`mla100_fw128_fit.json`) and the default one
 //! (`mla100_fw128_arch.json`). The driver window is predicted from the replayed HALT: 11.0 µs at
 //! or below the first completion threshold, otherwise the larger of the second completion level
 //! (21.4 µs) and HALT plus the 13.06 µs tail measured on the stock driver. Slopes are per loop

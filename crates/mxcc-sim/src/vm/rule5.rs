@@ -341,7 +341,7 @@ impl State {
             0x6c => self.reset(),
             0x10..=0x13 => {
                 // The low two bits belong to the first register's number and say nothing about the
-                // shape. The recorded runs have both set.
+                // shape. The recorded replays have both set.
                 let opcode = opcode | 3;
                 let independent = &self.open[self.waited..];
                 let replayed = regs[51] == 0;
