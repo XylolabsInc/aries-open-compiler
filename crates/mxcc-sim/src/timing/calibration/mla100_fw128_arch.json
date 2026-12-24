@@ -3,7 +3,7 @@
   "platform": {"board":"MLA100","clock_trace":"sampled stable stratum","compiler":"archived open probe stage manifest digests","driver":"aries_open E34E5E4D466F9A20E8095AE","firmware":"1.2.8","fit_rev":"archived-replay-v2 with arch-mac, arch-gap, line-window, stream, per-core SRAM, A16 tile, vector, engine-start and many-row output terms","host":"archived open runtime characterization host","iommu":"DMA","pcie":"Gen4 x8","runtime":"aries-open-runtime d9037c0"},
   "train": "55ae21e1cebfd1cf22c2f8675ae65703dc6cacc654c89cafb67397a7a8edca2a",
   "holdout": "75bd83308a4707defe92e2a1cb5eef3387fd079084a4f62a9cf0145962053beb",
-  "policy": {"arbiter":"max_min","completion":"quantized_halt","credit":"completion","hazard":"strict","mac_join":"joint","queues":"unbounded","retire":"fifo"},
+  "policy": {"arbiter":"max_min","completion":"quantized_halt","credit":"completion","hazard":"exploratory","mac_join":"joint","queues":"unbounded","retire":"fifo"},
   "params": {
     "A.70": {"unit":"count","range":[1.0,256.0],"estimate":null,"ci95":null,"status":"assumed","evidence":["Initial parameter search range","0 independently identifying observations. Value is a replay scenario."]},
     "A.MAC0": {"unit":"count","range":[1.0,256.0],"estimate":null,"ci95":null,"status":"assumed","evidence":["Initial parameter search range","0 independently identifying observations. Value is a replay scenario."]},

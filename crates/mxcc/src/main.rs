@@ -244,16 +244,19 @@ enum Command {
         /// Print the legacy approximate latency estimate.
         #[arg(long)]
         latency: bool,
-        /// Replay device execution using this cycle calibration JSON.
-        #[arg(long, value_name = "CAL.json")]
+        /// Replay device execution with a cycle calibration: `default`, another built-in one by name
+        /// (`mla100_fw128_arch`, the default, or `mla100_fw128_fit`, the default before v0.4.0), or
+        /// a JSON file.
+        #[arg(long, value_name = "CAL")]
         cycle: Option<PathBuf>,
         /// Write the cycle execution timeline as Perfetto-compatible JSON.
         #[arg(long, requires = "cycle", value_name = "OUT.json")]
         cycle_trace: Option<PathBuf>,
-        /// Set the constant clock for cycle-to-ns conversion. Defaults to clock.mhz in CAL.json.
+        /// Set the constant clock for cycle-to-ns conversion. Defaults to clock.mhz in the calibration.
         #[arg(long, requires = "cycle")]
         cycle_clock_mhz: Option<f64>,
-        /// Expected platform identity JSON. Defaults to the MLA100 firmware 1.2.8 device-only identity.
+        /// Expected platform identity JSON for a calibration file. Defaults to the MLA100 firmware
+        /// 1.2.8 device-only identity. Built-in calibrations bring their own.
         #[arg(long, requires = "cycle")]
         cycle_platform: Option<PathBuf>,
         /// Emit structured JSON summary on stdout.
@@ -1373,17 +1376,34 @@ fn main() -> Result<()> {
                     bail!("--cycle requires a runnable ISA stream and the VM engine");
                 }
                 timing::check_container_mode(&mxq)?;
-                let platform = match cycle_platform {
-                    Some(ref p) => serde_json::from_slice(&std::fs::read(p)?)?,
-                    None => timing::Platform::mla100_fw128(),
+                let built_in = path.to_str().and_then(timing::Calibration::built_in);
+                let mut cal = if let Some(cal) = built_in {
+                    if cycle_platform.is_some() {
+                        bail!("--cycle-platform needs a calibration file, not a built-in name");
+                    }
+                    cal
+                } else {
+                    let platform = match cycle_platform {
+                        Some(ref p) => serde_json::from_slice(&std::fs::read(p)?)?,
+                        None => timing::Platform::mla100_fw128(),
+                    };
+                    let json = std::fs::read(path).with_context(|| {
+                        format!(
+                            "reading cycle calibration {} (built in: default, {})",
+                            path.display(),
+                            timing::Calibration::BUILT_IN.join(", ")
+                        )
+                    })?;
+                    timing::load(&json, &platform)
+                        .with_context(|| format!("loading cycle calibration {}", path.display()))?
                 };
-                let mut cal = timing::load(&std::fs::read(path)?, &platform)
-                    .with_context(|| format!("loading cycle calibration {}", path.display()))?;
                 if let Some(mhz) = cycle_clock_mhz {
                     cal.set_clock_mhz(mhz)?;
                 }
                 if cal.clock_mhz.is_none() {
-                    bail!("cycle timing requires clock.mhz in CAL.json or --cycle-clock-mhz");
+                    bail!(
+                        "cycle timing requires clock.mhz in the calibration or --cycle-clock-mhz"
+                    );
                 }
                 Some(cal)
             } else {

@@ -186,6 +186,23 @@ impl Calibration {
         Ok(())
     }
 
+    /// Names that [`Self::built_in`] knows. The first one is `default`.
+    pub const BUILT_IN: [&str; 2] = ["mla100_fw128_arch", "mla100_fw128_fit"];
+
+    /// A calibration that comes with this crate, for the platform it was fitted on: `default` or
+    /// one of [`Self::BUILT_IN`]. `None` for any other name.
+    pub fn built_in(name: &str) -> Option<Self> {
+        let json: &[u8] = match name {
+            "default" | "mla100_fw128_arch" => {
+                include_bytes!("calibration/mla100_fw128_arch.json")
+            }
+            "mla100_fw128_fit" => include_bytes!("calibration/mla100_fw128_fit.json"),
+            _ => return None,
+        };
+        let doc: File = serde_json::from_slice(json).expect("built-in calibration");
+        Some(load(json, &doc.platform).expect("built-in calibration"))
+    }
+
     #[cfg(test)]
     pub(crate) fn unit() -> Self {
         let mut cal = load(

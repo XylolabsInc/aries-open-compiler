@@ -569,6 +569,51 @@ fn cli_sim_loads_the_fitted_calibration_with_its_platform() {
 }
 
 #[test]
+fn cli_sim_replays_with_built_in_calibrations() {
+    let root = unique_temp_dir("cycle_built_in");
+    // Two activation loads into the same slot: the strict mode can't prove their order.
+    let probe = mxcc_target::generate_replay_grid_probe_suite(mxcc_target::ReplayGrid::Ladder)
+        .into_iter()
+        .map(|case| case.build(1).unwrap())
+        .find(|probe| probe.id.ends_with("single_w8a16o16_m1_k4096_n1"))
+        .unwrap();
+    let (mxq, input) = (root.join("probe.mxq"), root.join("probe.i8"));
+    std::fs::write(&mxq, probe.mxq.to_bytes()).unwrap();
+    std::fs::write(&input, probe.raw_input).unwrap();
+    let sim = |calibration: &str| {
+        Command::new(mxcc_bin())
+            .args(["sim", mxq.to_str().unwrap(), "--inputs"])
+            .arg(&input)
+            .args(["--cycle", calibration, "--json"])
+            .output()
+            .unwrap()
+    };
+    let cycles = |calibration| {
+        let out = sim(calibration);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["cycle"].clone()
+    };
+    assert_eq!(cycles("default"), cycles("mla100_fw128_arch"));
+    for (calibration, message) in [
+        ("mla100_fw128_fit", "unverified memory ordering"),
+        (
+            "mla100",
+            "built in: default, mla100_fw128_arch, mla100_fw128_fit",
+        ),
+    ] {
+        let out = sim(calibration);
+        assert!(!out.status.success());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains(message), "{error}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn cli_sim_preserves_cold_only_experimental_e8_status_on_warm_dispatch() {
     use mxcc_container::BlobKind;
     use mxcc_isa::{Instruction, decode_stream, encode_stream};
