@@ -127,15 +127,15 @@ mxcc eval-llm-kl --model-dir ./Qwen3-1.7B --pack qwen3-1.7b-w8a16.mxqpack \
 
 ## Documentation
 
+- [docs/llm-and-validation.md](docs/llm-and-validation.md): options of
+  `compile-llm` and how to check a pack.
 - [docs/quantization.md](docs/quantization.md): weight and activation
-  widths, quantizers, calibration and mixed precision.
-- [docs/gemma4.md](docs/gemma4.md): Gemma 4 decoders and multimodal sidecars.
-- [docs/llm-and-validation.md](docs/llm-and-validation.md): LLM lowering and
-  the silicon micro-probes.
-- [docs/simulator.md](docs/simulator.md): the functional simulator and
-  `mxcc sim`.
-- [docs/isa.md](docs/isa.md), [docs/container-format.md](docs/container-format.md),
-  [FORMAT.md](FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md): ISA and file formats.
+  widths, calibration and mixed precision.
+- [docs/gemma4.md](docs/gemma4.md): Gemma 4 decoders and encoders.
+- [docs/simulator.md](docs/simulator.md): `mxcc sim`.
+- [docs/container-format.md](docs/container-format.md),
+  [FORMAT.md](FORMAT.md), [FORMAT_EXT.md](FORMAT_EXT.md),
+  [docs/isa.md](docs/isa.md): file formats and instructions.
 - [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite): the
   driver, runtime and compiler together, with measured results.
 

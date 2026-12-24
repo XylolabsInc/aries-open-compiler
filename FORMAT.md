@@ -1,19 +1,12 @@
-# Mobilint ARIES `.MXQ` container and ISA format
+# The `.mxq` file format
 
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-Binary format spec for `.MXQ` v7/v8 containers, native weight and quantization parameter layouts, and 64-bit instruction streams on Mobilint ARIES (MLA100 / `aries-rb`) NPUs.
+Versions 7 and 8 of the `.mxq` container for the Mobilint ARIES NPU (MLA100, `aries-rb`), as `mxcc` writes and reads them. [FORMAT_EXT.md](FORMAT_EXT.md) covers the `xylo_ext` metadata and `.mxqpack`, and [docs/isa.md](docs/isa.md) the instructions.
 
-## 1. Encryption, compression, and integrity
+Integers are little-endian, except in the MessagePack data of `@MMA`, which is big-endian. Every checksum is the sum of all bytes modulo 2^32. Records and sections end with the sentinel `0x7856_3412` (bytes `12 34 56 78`).
 
-In a plain `.mxq` file:
-
-- Header `flags` (`0x10..0x14`) is `0x0000_0000`.
-- Payload blocks are unencrypted and uncompressed.
-- Every integrity field is a wrapping 32-bit unsigned byte sum (`sum(bytes) & 0xFFFF_FFFF`).
-- Records and sections end with sentinel `0x7856_3412` (wire bytes `12 34 56 78`). All container integers are little-endian except the big-endian MsgPack payload in `@MMA`.
-
-## 2. File header and top-level layout
+## File header
 
 ```text
 Offset  Size  Type     Field
@@ -29,17 +22,11 @@ Offset  Size  Type     Field
 0x18    4     u32      component_count
 ```
 
-`component_count` entries follow immediately, each storing `name_len: u32`, `name: [u8; name_len]`, and an 8-byte ASCII git short revision.
+`component_count` entries follow, each with `name_len: u32`, the name and an 8-byte git revision in ASCII. Then come `@MMA` (metadata), `@GCX` (version 8 only: 20 bytes and a sentinel) and `@BDY` (the programs and data).
 
-Top-level sections follow in fixed order:
+`mxcc compile` writes `.MXS` files. They hold no card program, and only the simulator runs them.
 
-1. `@MMA` (model metadata)
-2. `@GCX` (20 bytes + sentinel, MXQv8 only)
-3. `@BDY` (Compiled Subgraph Body)
-
-## 3. Section grammar
-
-### 3.1 `@MMA`
+## `@MMA`: metadata
 
 ```text
 tag:          "@MMA"
@@ -53,103 +40,122 @@ entries[entry_count]:
 section_sent: u32                   // 0x78563412
 ```
 
-### 3.2 `@BDY` bundle sections
+## `@BDY`: programs and data
 
-`@BDY` starts with `"@BDY"` + `bundle_count: u32`. Each bundle contains:
+`@BDY` starts with its tag and `bundle_count: u32`. Every section in a bundle starts with a 4-byte tag, and all but `@MTA` continue with `count: u32`. The sections of a bundle, in this order:
 
-1. `@MTA`: `"@MTA"` + `u32` + `u32` + `sentinel`.
-2. `@CRE`: `"@CRE"` + `count: u32`, then `count` core-slot records `(core_id: i16, cluster_id: u16, mode_mask: u32, sentinel)`, followed by `sentinel`.
-   - `core_id`: `1..=4` for local compute cores, `-2` (`0xFFFE`) for the cluster global coordinator.
-   - `cluster_id`: `1` (cluster 0) or `2` (cluster 1).
-   - `mode_mask` low nibble: `0 = Single`, `1 = Multi`, `3 = Global4`, `4 = Global8`; bits `0x20 / 0x40 / 0x80 / 0x100` select local cores `0..3`.
-3. `@IPT` and `@OPT`: `"@IPT"` / `"@OPT"` + `count: u32`. Each tensor stores:
-   - `name_len: u32`, `name: [u8; name_len]`
-   - `loc_count: u32`, `locs: [TargetLoc; loc_count]` (24 bytes each: `core_id: i16, cluster_id: u16, mode_mask: u32, mem_flags: u32, reserved: u32, npu_addr: u64`)
-   - 68-byte tensor geometry block: `u0: u32, u1: u32, tensor_flags: u32, dtype_code: u16, layout_ver: u16, orig_shape: [u32; 3], logical_shape: [u32; 3], padded_shape: [u32; 3], dynamic_axes: [i32; 3], quant_mode: u32`
-   - `scales: [f32; n_scales]` (`n_scales = logical_shape[2]` when `(tensor_flags & 0x0001) != 0`, else `1`) + `scales_checksum: u32`
-   - `zero_points: [i8; n_zp]` (`n_zp = 1` when `(tensor_flags & 0x2000) != 0`, else `0`) + `zp_checksum: u32`
-   - Optional scatter-gather host copy map when `(tensor_flags & 0x0002) != 0`: `map_count: u32`, `seg_count: u32`, `src_offsets: [u32; seg_count]`, `lengths: [u32; seg_count]`, `dst_offsets: [u32; seg_count]`, `checksum: u32`, `sentinel`
-   - `entry_sentinel`, followed by `section_sentinel` after the last tensor.
-4. `@SQL`: `"@SQL"` + `count: u32`. When `count > 0`, each entry holds 6 `u32` fields `(id, prefill_chunk, max_seq_len, max_cache_len, reserved0, reserved1)`, an input dynamic-dim list, an output dynamic-dim list, trailing flag `u32`s up to `entry_sentinel`, and `section_sentinel`.
-5. `@BIN`: `"@BIN"` + `count: u32`. Each blob holds `blob_id: u32`, `loc_count: u32`, `locs: [TargetLoc; loc_count]`, `byte_len: u64`, `data: [u8; byte_len]`, `checksum: u32`, `sentinel`, followed by `section_sentinel`.
-   - `0xFF4C`: Quantized weights (DDR)
-   - `0xFF44`: Per-channel post-MAC parameters (DDR)
-   - `0xFF48`: activation / SFU lookup tables, depthwise conv records, and VEC/SFU coefficient records (DDR)
-   - `0xFF40`: 64-bit ARIES instruction stream (DDR in MXQv7; moved to `@INB` in MXQv8)
-   - `0xFF14`: 128-byte program loader (some files have a longer one, for example 320 B)
-6. `@RMI`: `"@RMI"` + `count: u32`, entries `(id: u32, index: u32, scale: f32, zero_point: u32, sentinel)`, `section_sentinel`.
-7. `@CAD`: `"@CAD"` + `count: u32` (KV cache buffer descriptors on LLMs), entries `(kind: u32, name, byte_size: u64, slots: u32, locs, reserved: u64, sentinel)`, `section_sentinel`.
-8. Tail section:
-   - MXQv7 (`@RLC`): `"@RLC"` + `group_count: u32`. Each group holds `regions` (`npu_addr: u64, size: u64, kind: u32, sentinel`), `patches` (`base_addr: u64`, 3 `u32` lists `L0`/`L1`/`L2`, `sentinel`), and `target_blobs` (`blob_addr: u64, blob_slot: u32`). Ends with `section_sentinel` + `bundle_sentinel`.
-   - MXQv8 (`@INB` + `@IVG`): `"@INB"` + `count: u32`, each entry containing a `@BIN`-shaped blob followed immediately by inline `regions`, `patches`, and `variant_id: u32`. `"@IVG"` maps core modes (`0x80=Single`, `0x83=Global4`, `0x84=Global8`) to named prefill/decode/cache variants and predicate conditions. Ends with `section_sentinel` + `bundle_sentinel`.
-
-## 4. NPU physical address map
-
-`TargetLoc.npu_addr` and `@RLC` region addresses encode NPU physical addresses (36 bits, `<= 0xF_FFFF_FFFF`; DMA bank nibbles carry bits `35:32`):
-
-| Range | Purpose |
+| Tag | Each entry holds |
 | --- | --- |
-| `0x8_0000_0000 .. 0xF_FFFF_FFFF` | On-card DDR (address space and driver allow up to 8 x 4 GiB banks = 32 GiB; 16 GiB MLA100 has 4 banks and `aries-open-runtime` caps at 4 banks) |
-| `0x1_0080_0000 + core * 0x0100_0000` | Cluster 0 local core `0..3` IMEM |
-| `0x1_0880_0000` | Cluster 0 global core IMEM |
-| `0x1_1080_0000 + core * 0x0100_0000` | Cluster 1 local core `0..3` IMEM |
-| `0x1_1880_0000` | Cluster 1 global core IMEM |
-| `0x1_0900_0000 .. 0x1_0A00_0000`, `0x1_1900_0000 .. 0x1_1A00_0000` | Cluster L2 SRAM (rejected for host DMA) |
+| `@MTA` | Two `u32` and a sentinel, no count |
+| `@CRE` | A core: `core_id: i16`, `cluster_id: u16`, `mode_mask: u32`, sentinel |
+| `@IPT`, `@OPT` | An input or output tensor, see [below](#tensors) |
+| `@SQL` | Sequence limits: `id`, `prefill_chunk`, `max_seq_len`, `max_cache_len` and two reserved `u32`, then the dynamic dimensions of the inputs and outputs |
+| `@BIN` | A data block, see [below](#data-blocks) |
+| `@RMI` | A run-time value: `id: u32`, `index: u32`, `scale: f32`, `zero_point: u32`, sentinel |
+| `@CAD` | A cache buffer: `kind: u32`, name, `byte_size: u64`, `slots: u32`, locations, `reserved: u64`, sentinel |
+| `@RLC` (version 7) | [Relocations](#relocations) |
+| `@INB`, `@IVG` (version 8) | Programs with their relocations, and the table that picks one of them |
 
-## 5. Native payload formats
+- `core_id` is 1 to 4 for a local core and `-2` for the global core of a cluster. `cluster_id` is 1 or 2.
+- The low four bits of `mode_mask` are the core mode: 0 single, 1 multi, 3 global4, 4 global8. Bits `0x20`, `0x40`, `0x80` and `0x100` stand for local cores 1 to 4.
+- An `@INB` entry is a data block followed by its regions, its patches and `variant_id: u32`. `@IVG` lists, for each core mode (`0x80` single, `0x83` global4, `0x84` global8), the named variants and the conditions for choosing them.
 
-### 5.1 Weight tiling (`0xFF4C`)
+### Locations
 
-- Native MAC tile geometry: `64` output channels x `64` input channels.
-- Standard INT8 conv/linear layout: `[OC / 64, IC / 64, KH, KW, 64_ic, 64_oc]` (innermost 64 bytes hold 64 OCs for one IC; bit-exact on MLA100 silicon `03_gemm_64x64_i8_known`, `05_gemm_256x256_tiled`, `08_gemm_4096x4096_i8_ax31`).
-- Native W4 (`0xFF4C`) layout (`2048` bytes per `64 x 64` tile, bit-exact on MLA100 silicon `04`, `06`, `07`, `09`..`11`): within each `ic` row (`0..64`), adjacent OC pairs pack into `byte[ic * 32 + c]` (`c = 0..32`) with `oc = 2*c` in `[3:0]` and `oc = 2*c + 1` in `[7:4]` (signed 4-bit two's complement `-8..=7`).
-- Multi-tile linear layers (`IC >= 128`) apply 2-way even/odd `ic_blk` bank interleaving per 32-block (2048-IC) super-tile (confirmed on MLA100 silicon).
+A location (`TargetLoc`) says where a block goes. It has 24 bytes: `core_id: i16`, `cluster_id: u16`, `mode_mask: u32`, `mem_flags: u32`, `reserved: u32`, `npu_addr: u64`.
 
-### 5.2 Per-channel post-MAC parameters (`0xFF44`)
-
-512 bytes per 64 output channels in 8 channel-planar 64-byte stripes (Single-mode `0xFF44` blobs are zero-padded to 4 KiB page multiples so cold and single-tile `u=1` Param SRAM DMA loads transfer `4096 B` lines):
-
-- Stripes `0..2` (`+0x000..+0x0BF`): 24-bit signed two's-complement accumulator bias (`i24`, planar `b0[64], b1[64], b2[64]`)
-- Stripes `3..4` (`+0x0C0..+0x13F`): 16-bit unsigned normalized Q0.16 positive multiplier (`[32768..65535]`)
-- Stripes `5..6` (`+0x140..+0x1BF`): 16-bit unsigned normalized Q0.16 negative multiplier
-- Stripe `7` (`+0x1C0..+0x1FF`): packed paired 4-bit relative shift nibbles at `bytes[448 + lane/2]` (even `2k` in `[3:0]`, odd `2k+1` in `[7:4]`, range `0..=15`), zeros at `480..496` and `497..512`, and per-tile `base_shift_hw = blk_min_sh + 23` at `byte[496]` (`eff_scale = mult_u16 * 2^-(byte[496] + nib - 7)`; bit-exact on MLA100 silicon for uniform and per-channel `@OPT` output scales).
-
-### 5.3 Activation lookup tables, depthwise, and coefficient records (`0xFF48`)
-
-Stores 256-entry INT8/INT16 tables for piecewise non-linear ops (Clip/ReLU6, GELU, SiLU, Softmax; absent on ReLU-only CNNs) as well as depthwise conv records (`1,088` / `1,216` / `2,240` B, detailed below).
-
-| Vision field | Observations and compiler convention |
+| Address | Memory |
 | --- | --- |
-| Image I/O | NCHW at import; logical HWC at `@IPT`/`@OPT`. Width-padded input rows scatter to 64-pixel multiples. Classifier logits gather 1000 of 1024 bytes. |
-| Detection `@OPT` | `[80,160,64]` physical yields `[80,80,80]` logical classes (stride 128, copy len 80). Flag bit 0 counts scales by logical channels. Each resolution stores 64-ch box logits then 80-ch class logits. |
-| Classifier `0xFF4C` | 2-way even/odd IC-block order (`0,2,...,18` then `1,3,...,19`) for `1000x1280`, and the same order over 32 blocks for 2,048 inputs (`IC >= 128` linear interleaving; Conv tiling stays sequential). |
-| Linear `0xFF44` stripe 7 | Even/odd shift nibbles pack into `byte[448 + lane/2]`. `byte[496]` stores per-64-OC-tile `blk_min_sh + 23` (`eff_scale = mult * 2^-(byte[496] + nib - 7)`). The compiler sets `paired_shifts=true`. |
-| Depthwise `0xFF48` | Each 64-ch group stores 512 parameter bytes then `[KH,KW,64]` weight bytes (`1088` B stride for 3x3 ReLU6). SiLU adds 128 reserved bytes before weights (`1216` B 3x3, `2240` B 5x5); `mxcc` zero-fills those 128 bytes and emits a separate 256-byte host LUT. |
-| Weight and activation scales | Symmetric per-OC INT8 (or W4 `OC_pair_B32`) weights via MinMax, MSE clip, SmoothQuant, or GPTQ. Activations use scalar symmetric INT8 (`zp=0`, `[-128,127]`, `max(threshold/127, 1e-6)`) from MinMax or sampled percentile/MSE. Unfused terminal convs in multi-output graphs use per-channel MinMax. |
-| Host arithmetic | Wide MAC accumulator with `i24` bias and sign-selected Q0.16 multipliers. Pool, residual, and SE products use fixed 32-fractional-bit scale ratios. Host sim executes `@MMA.mxcc_sim` from packed DDR blobs and tracks live DDR slot lifetimes. |
-| Programs and modes | `--mode all` emits Single, Multi, Global4, and Global8 with shared DDR payload addresses and per-mode locations (`@RLC` in v7; `@INB` + `@IVG` IDs `0x80/0x81/0x83/0x84` in v8). |
-| Execution status | General ONNX vision streams set `@MMA.provenance.programStatus=host-reference-only` and `sg1.isUnsupported=true` until vector/pool/depthwise lowering lands; run under `--mock`. Native single-core DMA and dense GEMM streams (`mxcc probe-suite`, `mxcc compile-llm`) emit runnable programs (`isUnsupported=false`). |
+| From `0x8_0000_0000` | Card DRAM, in banks of 4 GiB. The MLA100 has four |
+| `0x1_0080_0000 + core * 0x0100_0000` | Program memory of local core 0 to 3, cluster 0 |
+| `0x1_0880_0000` | Program memory of the global core, cluster 0 |
+| `0x1_1080_0000 + core * 0x0100_0000` | Program memory of local core 0 to 3, cluster 1 |
+| `0x1_1880_0000` | Program memory of the global core, cluster 1 |
 
-## 6. 64-bit ARIES instruction set (`0xFF40` / `0xFF14`)
+### Tensors
 
-Fixed-width 64-bit little-endian words `(lo: u32, hi: u32)`, major opcode in `hi[31:24]`. `@RLC` patch sites index 64-bit words (`byte_offset = index * 8`).
+An `@IPT` or `@OPT` entry holds, in this order:
 
-| Opcode (`hi[31:24]`) | Mnemonic | Status | Semantics |
-| --- | --- | --- | --- |
-| `0x20` | `MOVI` | Silicon-confirmed | `r[hi[5:0]] = lo` (relocation `L0` target) |
-| `0x24` | `MOVI_PAIR` | Silicon-confirmed | `r[hi[11:6]] = lo[31:16]; r[hi[5:0]] = lo[15:0]` (DMA 4 KiB chunk count/size) |
-| `0x04`, `0x05`, `0x06` | `DEP_FIRST`, `DEP_MID`, `DEP_LAST` | Silicon-confirmed | Hardware scoreboard dependency descriptor (`lo = (SIGNAL << 16) \| WAIT`; channel `hi[23:20]`, flags `hi[19:0]`) |
-| `0x0C` | `DMA_2D` / `DMA_SYNC` | Silicon-confirmed | 6-reg 2-D strided DDR <-> SRAM DMA load (`L1`, units `0`/`1`) and store (`L2`, unit `5`), plus `DMA_SYNC` (`lo = 0x0001_0000`) |
-| `0x08` | `SRAM_08` | Silicon-confirmed (channels `0x9..0xe`) | Activation SRAM region word (channels `0x9` ActLoad, `0xa/0xb` Act->MAC, `0xd` MAC out, `0xe` Store) |
-| `0x10..0x13`, `0x14`, `0x18` | `MAC_EXEC`, `VEC_EXEC`, `SFU` | `0x10..0x13` silicon-confirmed | 10-register `MAC_EXEC` (`INT8` / `W4xA8`, `SRAM_WEIGHT_B0`/`B1` ping-pong); `VEC_EXEC` and `SFU` major op confirmed |
-| `0x2C`, `0x2E` | `MOV_PAIR`, `MOV_REG` | Silicon-confirmed | Register-to-register move (`0x2E`: single; `0x2C`: dual move) |
-| `0x30`, `0x32` | `LOOP_AGEN` | Major op confirmed | Function not established |
-| `0x48`, `0x4C`, `0x4D`, `0x50` | `ALU_IMM`, `ALU_REG` | `0x48` (`+`, `<<`, `>>`) silicon-confirmed | Scalar register arithmetic (`r0..r63`) |
-| `0x54`, `0x56` | `PARAM_CFG` | Major op confirmed | Function not established |
-| `0x68`, `0x6A`, `0x6B` | `BRANCH` / `NOP_STALL`, `BEQ`, `BLT` | Silicon-confirmed | Byte-PC jump `lo` (8-byte aligned); `0x6800_0040_0000_0000` is stall/NOP; `0x6A`/`0x6B` drive `BR_6b` hardware loops |
-| `0x6C` | `FENCE` | Silicon-confirmed | Our programs place it after the program-load DMA in the loader, after the entry branch and after the doorbell write; it hung inside a counted loop |
-| `0x70` | `CTRL` / `GLOBAL_70` | Silicon-confirmed | Cluster barrier (`lo = (sig << 16) \| wait`) in the start-up and completion of `Global4` and `Global8` programs |
-| `0x77` | `CTRL_77` | Silicon-confirmed | Function not established. `hi = 0x7700_0000 \| (reg & 0x3F)`, `lo = mode`; Single streams emit `7700002d_00000000` (`r45=0`) and `7700002c_00000001` (`r44=1`) right after the start-up |
-| `0x7C` | `HALT` | Silicon-confirmed | Program terminator (7 consecutive words at end of stream) |
+1. `name_len: u32`, the name, `loc_count: u32` and the locations.
+2. 68 bytes: `u0: u32`, `u1: u32`, `tensor_flags: u32`, `dtype_code: u16`, `layout_ver: u16`, `orig_shape: [u32; 3]`, `logical_shape: [u32; 3]`, `padded_shape: [u32; 3]`, `dynamic_axes: [i32; 3]`, `quant_mode: u32`.
+3. The scales (`f32`) and their checksum.
+4. The zero points (`i8`) and their checksum.
+5. With flag `0x0002`, a copy map: `map_count: u32`, `seg_count: u32`, then `src_offsets`, `lengths` and `dst_offsets` with `seg_count` `u32` each, a checksum and a sentinel.
+6. A sentinel.
 
-The 128-byte `0xFF14` loader uses 9 instructions to copy `0xFF40` from DDR into IMEM (`0x0080_0000`, or `0x0880_0000` on the global core) and continues at word 8 of the copied program. See [the loader and start-up](docs/isa.md#program-loader-start-up-completion-and-global4--global8-launch).
+| Field | Value | Meaning |
+| --- | --- | --- |
+| `dtype_code` | `0x0007` | Signed INT8 |
+| `dtype_code` | `0x8003` | FP16 (IEEE-754) |
+| `tensor_flags` | `0x0001` | One scale per channel (`logical_shape[2]` values), otherwise one |
+| `tensor_flags` | `0x0002` | A copy map follows |
+| `tensor_flags` | `0x0008` | Outputs with several tokens are stored in blocks of 64 channels |
+| `tensor_flags` | `0x2000` | One zero point follows, otherwise it is 0 |
+
+### Data blocks
+
+An entry of `@BIN` holds `blob_id: u32`, `loc_count: u32`, the locations, `byte_len: u64`, the data, a checksum and a sentinel.
+
+| `blob_id` | Content |
+| --- | --- |
+| `0xFF4C` | [Weights](#weights) |
+| `0xFF44` | [Output parameters](#output-parameters) |
+| `0xFF48` | Lookup tables and depthwise weights. `mxcc` writes them only to `.MXS` files |
+| `0xFF40` | A program. In `@INB` in version 8 |
+| `0xFF14` | The 128-byte loader that copies the program into the core. In `@INB` in version 8 |
+
+## Relocations
+
+The card's memory is assigned at load time, so the loader adds an offset to every DRAM address in a program. An `@RLC` group holds:
+
+- `regions`: `npu_addr: u64`, `size: u64`, `kind: u32`, sentinel. Kinds 1 and 2 are inputs and outputs, 5 and 6 are weights, and 6 is also used for parameters and programs.
+- `patches`: `base_addr: u64` and three lists of word numbers. A word has 64 bits, so its byte offset is the number times 8.
+- `target_blobs`: `blob_addr: u64`, `blob_slot: u32`.
+
+| List | Instruction | What the loader changes |
+| --- | --- | --- |
+| `L0` | `MOVI` | Adds the offset to the low 32 bits of the address |
+| `L1` | `DMA_2D`, load | The memory bank of the source (`lo[11:8]`) |
+| `L2` | `DMA_2D`, store | The memory bank of the destination (`lo[3:0]`) |
+
+## Weights
+
+A weight tile covers 64 inputs and 64 outputs. All weights are signed, and each output channel has one scale.
+
+| Bits | Bytes per tile | Order in the bytes of one input |
+| ---: | ---: | --- |
+| 8 | 4,096 | One output per byte |
+| 4 | 2,048 | Byte `c`: output `2c` in the low half, `2c + 1` in the high half |
+| 2 | 1,024 | Byte `c`: outputs `4c` to `4c + 3`, from the lowest bits up |
+| 6 | 3,072 | A 4-bit and a 2-bit tile, see [FORMAT_EXT.md](FORMAT_EXT.md#w6-planes-weight_bits--6) |
+
+The tiles are ordered `[outputs / 64, inputs / 64, 64 inputs, 64 outputs]`. With 128 or more inputs, the input tiles of each group of up to 32 are reordered: first the even ones (0, 2, 4, ...), then the odd ones.
+
+## Output parameters
+
+Each group of 64 outputs has 512 bytes. They turn the sum of a matrix multiplication into the 8- or 16-bit output.
+
+| Bytes | Content |
+| --- | --- |
+| 0-191 | Bias, 24-bit signed: 64 low bytes, 64 middle bytes, 64 high bytes |
+| 192-319 | Multiplier for positive sums, 16-bit unsigned: 64 low bytes, 64 high bytes |
+| 320-447 | Multiplier for negative sums, in the same layout |
+| 448-479 | Shift per output, 4 bits. The even output is in the low half |
+| 496 | Base shift of the group, 6 bits |
+| Others | 0 |
+
+```text
+p   = (sum + bias) * multiplier            chosen by the sign of sum + bias
+e   = max(0, base + shift - d)             d = 7 for 8-bit, 15 for 16-bit outputs
+out = clamp((p + 2^(e-1)) >> e)            out = clamp(p) if e = 0
+```
+
+`mxcc` writes only blocks with `e <= 48`. In single-core files the block is padded to a multiple of 4 KiB.
+
+## 16-bit inputs and outputs
+
+A 16-bit tile of 64 channels takes 128 bytes: 64 signed high bytes, then 64 signed low bytes. The value is `256 * high + low`, from -32,768 to 32,639. To encode a value `v`: `high = (v + 128) >> 8`, `low = v - 256 * high`.
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Mobilint, Inc. Mobilint and ARIES are trademarks or registered trademarks of Mobilint, Inc.
