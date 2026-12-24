@@ -375,7 +375,9 @@ impl State {
                             && (r56 == 64 * m
                                 || r56 == 128 * m
                                 || r56 == m.saturating_mul(k)
-                                || r56 == m.saturating_mul(k) / 2)
+                                || r56 == m.saturating_mul(k) / 2
+                                // An odd tile count leaves its last tile to a pass of its own.
+                                || (k % 128 == 64 && r56 == m.saturating_mul(k - 64)))
                     };
                 let key = |mode| ReplayKey {
                     mode,

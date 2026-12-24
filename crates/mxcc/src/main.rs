@@ -457,9 +457,9 @@ enum Command {
         /// expected outputs; `qkt`: q·Kᵀ on the GEMM generator, with AriesVm expected outputs).
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm", "offload_cmax"])]
         offload_vec: Option<String>,
-        /// Generate only one phase of the replay grid: `decode`, `batched`, `served` or `long`
-        /// (GEMMs over core modes, widths, rows and K). A phase needs `MXCC_ALLOW_NEW_RULE5B=1`
-        /// until its replays have run on the card.
+        /// Generate only one phase of the replay grid (GEMMs over core modes, widths, rows and K):
+        /// `decode`, `batched`, `served`, `long`, `unchecked`, `widths`, `rows`, `wide` or `ladder`.
+        /// A phase needs `MXCC_ALLOW_NEW_RULE5B=1` until its replays have run on the card.
         #[arg(long, conflicts_with_all = ["family", "w4b", "w4c", "arch_mac", "arch_dma", "arch_spm", "arch_gap", "offload_cmax", "offload_vec"])]
         replay_grid: Option<String>,
         /// Stop after at most this many qualified programs.
