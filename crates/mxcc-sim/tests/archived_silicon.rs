@@ -921,7 +921,11 @@ fn is_store(word: u64) -> bool {
 /// have their own card runs.
 fn gemm_reads(mxq: &MxqFile, input: &[i8]) -> Result<String> {
     use std::fmt::Write as _;
-    let mut vm = AriesVm::new_for_numerics_test(VmConfig::default())?;
+    // The trace keeps every step, so a program that never ends must stop early.
+    let mut vm = AriesVm::new_for_numerics_test(VmConfig {
+        max_steps_per_core: 100_000,
+        ..VmConfig::default()
+    })?;
     let mut program = vm.load_mxq(mxq)?;
     let (_, trace) = timing::capture(&mut vm, &mut program, &[input], &Dispatch::default())?;
     let [core] = trace.cores.as_slice() else {
