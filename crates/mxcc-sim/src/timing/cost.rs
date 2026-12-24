@@ -346,15 +346,15 @@ pub(crate) fn cost(
     Ok(demand)
 }
 
+/// Largest row count the activation-side floor was measured at.
+const FLOOR_MAX_ROWS: u64 = 512;
+
 /// Extra latency when the activation side limits a MAC pass. Each K tile after the first costs
 /// at least `mac.L.floor.A{a}` + `mac.L.floor_row.A{a}` x rows cycles, whatever the weight width;
 /// the affine `kt` term already charges the weight side. The floor was measured on W8 A8 O8 GEMM
 /// passes of 64 to 512 rows and on the other widths at 4 to 64 rows; the same line fits both.
 /// Larger row counts use the 512-row value, and so do larger convolution pixel counts.
 /// Calibrations without both terms keep the plain affine cost.
-/// Largest row count the activation-side floor was measured at.
-const FLOOR_MAX_ROWS: u64 = 512;
-
 fn tile_floor(
     cal: &Calibration,
     group: &str,

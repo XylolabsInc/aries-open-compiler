@@ -152,9 +152,13 @@ fn warn_unproven(key: ReplayKey) {
 fn unproven_message(key: &ReplayKey) -> String {
     let [w, a, o] = key.widths;
     let [_, rows, inputs, ..] = key.geometry;
+    let mode = match key.mode {
+        ReplayMode::Unknown => "an unnamed core mode".into(),
+        mode => format!("{mode:?}"),
+    };
     format!(
-        "warning: a multiply with M={rows}, K={inputs}, W{w} A{a} O{o} in {:?} has not run on an MLA100. It can hang the card until a power cycle (MXCC_ALLOW_NEW_RULE5B=1, replay {:?})",
-        key.mode, key.geometry
+        "warning: a multiply with M={rows}, K={inputs}, W{w} A{a} O{o} in {mode} has no recorded clean run on an MLA100. It can hang the card until a power cycle (MXCC_ALLOW_NEW_RULE5B=1, replay {:?})",
+        key.geometry
     )
 }
 
@@ -952,13 +956,20 @@ mod tests {
 
     #[test]
     fn unproven_replays_name_their_shape_and_the_risk() {
-        let message = unproven_message(&ReplayKey {
-            mode: ReplayMode::Global8,
-            widths: [4, 16, 16],
-            geometry: [19, 1, 22_016, 0, 128, 128, 64, 64],
-        });
-        assert!(message.contains("M=1, K=22016, W4 A16 O16 in Global8 has not run on an MLA100"));
-        assert!(message.contains("can hang the card"));
+        for (mode, named) in [
+            (ReplayMode::Global8, "Global8"),
+            (ReplayMode::Unknown, "an unnamed core mode"),
+        ] {
+            let message = unproven_message(&ReplayKey {
+                mode,
+                widths: [4, 16, 16],
+                geometry: [19, 1, 22_016, 0, 128, 128, 64, 64],
+            });
+            assert!(message.contains(&format!(
+                "M=1, K=22016, W4 A16 O16 in {named} has no recorded clean run on an MLA100"
+            )));
+            assert!(message.contains("can hang the card"));
+        }
     }
 
     #[test]

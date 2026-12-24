@@ -38,8 +38,7 @@ pub enum ReplayGrid {
     Rows,
     /// Like `Widths`, with a MAC K above 16,384.
     Wide,
-    /// `Single` decode rows in proven shapes over 3 to 24 output tiles, for the fixed time of small
-    /// programs.
+    /// `Single` decode rows over 3 to 24 output tiles, for the fixed time of small programs.
     Ladder,
 }
 
@@ -351,7 +350,7 @@ pub fn generate_replay_grid_probe_suite(grid: ReplayGrid) -> Vec<CharCase> {
 mod tests {
     use super::*;
 
-    /// Every program compiles, names its missing precedent and fails nothing but rule 5b.
+    /// The programs of every phase break no rule but 5b.
     #[test]
     fn grid_programs_fail_no_rule_but_5b() {
         for (grid, programs) in ReplayGrid::ALL
