@@ -127,6 +127,19 @@ static CLEAN: LazyLock<CleanData> = LazyLock::new(|| {
     serde_json::from_str(data).expect("rule 5 clean data")
 });
 
+/// Replays from whole-pack card runs, which the census can't rebuild from the probe archive.
+static CARD_RUNS: LazyLock<BTreeSet<ReplayKey>> = LazyLock::new(|| {
+    let (_, data) = include_str!("../rule5_card_runs.txt")
+        .split_once("\n\n")
+        .expect("rule 5 card run header");
+    serde_json::from_str(data).expect("rule 5 card run data")
+});
+
+/// Whether this replay has a clean card run with an exactly compared output.
+fn has_precedent(key: &ReplayKey) -> bool {
+    CLEAN.replays.contains(key) || CARD_RUNS.contains(key)
+}
+
 /// Let every test of this process compile and run replays without a card precedent. Only for tests
 /// of quantization, packing and numerics on small synthetic shapes.
 #[cfg(any(test, feature = "test-numerics"))]
@@ -386,7 +399,7 @@ impl State {
                 };
                 let unproven_ok = UNPROVEN_REPLAYS.load(std::sync::atomic::Ordering::Relaxed);
                 if census.is_none() && replayed && !allow_canonical_new && !unproven_ok {
-                    let clean = |mode| CLEAN.replays.contains(&key(mode));
+                    let clean = |mode| has_precedent(&key(mode));
                     let known = [ReplayMode::Single, ReplayMode::Global4, ReplayMode::Global8];
                     let precedent = if modes.is_empty() {
                         known.into_iter().any(clean)
@@ -813,7 +826,7 @@ impl Census {
 
     /// Replayed MACs seen here that the compiled clean data does not clear.
     pub fn replays_without_precedent(&self) -> impl Iterator<Item = &ReplayKey> {
-        self.replays.difference(&CLEAN.replays)
+        self.replays.iter().filter(|key| !has_precedent(key))
     }
 
     pub fn summary(&self) -> String {
@@ -901,6 +914,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn card_runs_name_their_mode_and_add_to_the_census() {
+        assert!(!CARD_RUNS.is_empty());
+        for key in &*CARD_RUNS {
+            assert_ne!(key.mode, ReplayMode::Unknown, "{key:?}");
+            assert!(!CLEAN.replays.contains(key), "listed twice: {key:?}");
+        }
+    }
+
+    #[test]
     fn standalone_cold_branch_needs_the_bootstrap_registers() {
         let mut words = [Instruction::halt(); 10];
         words[0] = Instruction::branch(0, 8);
@@ -954,7 +976,7 @@ mod tests {
                     widths,
                     geometry: clean.geometry,
                 };
-                let expected = mode != ReplayMode::Unknown && CLEAN.replays.contains(&key);
+                let expected = mode != ReplayMode::Unknown && has_precedent(&key);
                 refused += usize::from(!expected);
                 assert_eq!(check(&[mode], widths).is_ok(), expected, "{key:?}");
             }
