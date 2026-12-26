@@ -25,7 +25,7 @@ cat input.i8 | mxcc sim model.mxq --inputs - --raw-i8 --raw-output out.i8
 | `--json` | Print a summary as JSON |
 | `--latency` | Print an estimate of the run time |
 | `--trace FILE.json` | Write the estimated timeline for Perfetto or Chrome Trace |
-| `--cycle CAL.json` | Estimate the run time with a calibration file |
+| `--cycle default` | Estimate the run time with the built-in calibration. `mla100_fw128_fit` selects the earlier one, and a file name one of your own |
 | `--cycle-trace FILE.json`, `--cycle-clock-mhz MHZ`, `--cycle-platform FILE.json` | Timeline, clock and platform for `--cycle` |
 | `--experimental-e8` | Allow vector products that have no comparison with a card. The output marks the results |
 
@@ -41,13 +41,13 @@ The simulator runs matrix multiplications without waiting for the signals betwee
 
 The outputs of matrix multiplications are identical to those recorded on an MLA100 (firmware 1.2.8), bit for bit. The `plan` engine can differ by 1 in an 8-bit output that lies exactly between two negative values.
 
-Run times are estimates. With the calibration `mla100_fw128_fit.json` and a fixed host time per call, the median error over the programs of three LLMs was 2 to 17 %. Single programs were off by more than 60 %.
+Run times are estimates, and single programs can be far off. With the earlier calibration `mla100_fw128_fit` and a fixed host time per call, the median error over the programs of three LLMs was 2 to 17 %. Single programs were off by more than 60 %.
 
 ```sh
-fit=crates/mxcc-sim/src/timing/calibration/mla100_fw128_fit.json
-jq .platform "$fit" > platform.json
-mxcc sim model.mxq --inputs x.npy --cycle "$fit" --cycle-platform platform.json
+mxcc sim model.mxq --inputs x.npy --cycle default
 ```
+
+If `default` can't prove the order of two memory accesses, it takes the program's order and reports them. `--cycle mla100_fw128_fit` ends with an error there. A calibration file of your own needs its platform: `--cycle FILE.json --cycle-platform PLATFORM.json`.
 
 ## Tests
 

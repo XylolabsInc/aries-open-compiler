@@ -145,7 +145,7 @@ Header `flags` bits:
 - `bit 5 (0x0020)`: 16-bit inputs or outputs (`a16_s8s8_v1`).
 - `bit 6 (0x0040)`: programs for several rows (`batched_gemm_v1`).
 
-Bundles that use one of the last three, `w6_planes_v1` or `onnx_plan_v2` have version 2 and name them in `required_features` of the manifest. A reader refuses a bundle with a feature it does not know.
+Bundles that use one of the last three, `w6_planes_v1`, `onnx_plan_v2` or `onnx_plan_v3` have version 2 and name them in `required_features` of the manifest. A reader refuses a bundle with a feature it does not know.
 
 ### 2.3 Binary TOC entry (72 bytes)
 
@@ -173,6 +173,14 @@ Splits large payloads into chunks of at most 64 MiB. Each chunk has `file_offset
 ### 2.5 Expert table (`ExpertTable`)
 
 For mixture-of-experts models: maps `(layer_idx, expert_idx)` to `file_offset`, `comp_len`, `raw_len`, `npu_ddr_size`, `compression`, `crc32` and `sha256`. `hot_ddr_budget_bytes` and `slot_stride_bytes` set how many experts stay in card memory.
+
+### 2.6 ONNX graph plan (`onnx_pack_plan.json`)
+
+`mxcc compile-onnx-pack` stores the host and NPU ops of a model in this entry. Its `version` is the lowest one that has all the ops of the plan:
+
+- Version 1 runs on every release of `aries-open-runtime`.
+- Version 2 adds the op `host_unary` with `func.type` `gelu_erf` (ONNX `Gelu` with `approximate = "none"`, the default), `trunc` (casts to an integer type and integer division), `wrap` (casts to a narrower integer type) or `non_zero` (casts to BOOL). It needs `aries-open-runtime` v0.4.1 or later (`onnx_plan_v2`).
+- Version 3 adds more `host_unary` functions (`exp`, `log`, `erf`, `sin`, `cos`, `tan`, `abs`, `reciprocal`, `softplus`, `mish`, `hard_swish`, `hard_sigmoid`, `leaky_relu`, `celu`, `quick_gelu`) and the ops `host_binary` (`max`, `min`, `p_relu` and comparisons), `host_reduce_min`, `host_group_norm`, `host_conv_transpose2d`, `host_resample` (linear and cubic `Resize`, one axis at a time) and `host_recurrent` (`RNN`, `GRU`, `LSTM`). It needs v0.5.0 or later (`onnx_plan_v3`).
 
 ## Trademarks
 

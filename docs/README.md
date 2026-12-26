@@ -8,6 +8,7 @@ Reference pages for `mxcc`. Installation and a first run are in the
 
 | Page | Contents |
 | --- | --- |
+| [onnx-operators.md](onnx-operators.md) | ONNX operators that `compile-onnx-pack` accepts, their limits, and where each one runs |
 | [llm-and-validation.md](llm-and-validation.md) | Options of `compile-llm`, checking a pack, testing a card |
 | [quantization.md](quantization.md) | Weight and activation widths, importance matrices, mixed precision |
 | [gemma4.md](gemma4.md) | Gemma 4 decoders and encoders |

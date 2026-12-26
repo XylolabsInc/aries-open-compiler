@@ -65,11 +65,10 @@ aries-rt pack-onnx model.mxqpack --inputs input.npy --cpu-sim
 
 `calib.npy` holds float32 calibration samples with the batch on axis 0;
 without `--calib`, `mxcc` calibrates on 4 synthetic samples. Dense `Conv2d`,
-`Linear` and `Gemm` layers run on the NPU. Depthwise convolutions,
-elementwise ops, normalization, `Concat`, `Split`, `Slice` and `Resize` run on
-the host. `check-onnx-pack` compares the simulated bundle with FP32, and
-`aries-rt pack-onnx --cpu-sim` runs it on the host CPU; drop `--cpu-sim` to
-run it on the card.
+`Linear` and `Gemm` layers run on the NPU, all other operators on the host
+([list of operators](docs/onnx-operators.md)). `check-onnx-pack` compares the
+simulated bundle with FP32, and `aries-rt pack-onnx --cpu-sim` runs it on the
+host CPU; drop `--cpu-sim` to run it on the card.
 
 `mxcc compile` writes a single file for `mxcc sim` and `mxcc check` instead. It
 holds no card program, and `aries-rt` refuses it.

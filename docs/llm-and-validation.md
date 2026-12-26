@@ -36,7 +36,7 @@ mxcc inspect-bundle qwen3-1.7b-w8a16.mxqpack --verify
 
 `eval-llm-kl` runs the pack on the simulator and prints its KL divergence from the original model and the perplexity. `--seq-len` (default 512) and `--max-chunks` (default 4) set how much text it reads.
 
-`mxcc` refuses matrix sizes that have not yet run correctly on a card in the same core mode and with the same widths. Global8 covers the most sizes. `MXCC_ALLOW_NEW_RULE5B=1` turns the check off for common sizes. Such a pack can give wrong results or hang the card until it is powered off and on, so use the variable only for tests with `--cpu-sim`, or on a card you can power off.
+`mxcc` refuses matrix sizes that have not yet run correctly on a card in the same core mode and with the same widths. Global8 covers the most sizes. The check covers calls whose inputs fit into the cores' memory at once. Larger ones, for example more than 2,048 16-bit values per row with 64 rows or more than 1,024 with 128 rows, load their inputs in parts, and `mxcc` builds them without this check. Compare the first card run of such a size with the simulator. `MXCC_ALLOW_NEW_RULE5B=1` turns the check off for common sizes. Such a pack can give wrong results or hang the card until it is powered off and on, so use the variable only for tests with `--cpu-sim`, or on a card you can power off.
 
 ## Testing a card
 
