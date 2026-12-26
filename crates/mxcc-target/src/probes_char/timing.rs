@@ -14,7 +14,9 @@ use mxcc_isa::{
 use mxcc_quant::align_up;
 use serde_json::json;
 
-use super::{CHAR_LOOPS, CharCase, CharFamily, CharMode, begin_loop, end_loop, mac, vec_probe};
+use super::{
+    CHAR_LOOPS, CharCase, CharFamily, CharMode, begin_loop, begin_loop_in, end_loop, mac, vec_probe,
+};
 use crate::gemm::{
     StartUp, emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
     global_cluster_core_cfgs, global_core_loc,
@@ -621,7 +623,8 @@ fn insert_broadcast_loop(
         dep,
         copy,
     ]);
-    let skip = begin_loop(insts, count);
+    // The core starts below read r10 and r11, which the controller has set before the copies.
+    let skip = begin_loop_in(insts, count, (36, 38));
     insts.extend([dep, copy]);
     end_loop(insts, skip);
     insts.extend(suffix);
@@ -1129,5 +1132,32 @@ pub(super) fn add_cases(family: CharFamily, cases: &mut Vec<CharCase>) {
             ).stream(0, 2 * 6 * offsets.len() * 64));
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The core starts read r10 to r14. A copy loop in front of them has to leave these alone.
+    #[test]
+    fn the_broadcast_loop_keeps_the_registers_of_the_core_starts() {
+        let (before, _) =
+            emit_global_controller_stream(&[crate::ARIES_DRAM_BASE_ADDR; 4], 4096, false, 0);
+        let sets = |insts: &[Instruction]| -> Vec<Instruction> {
+            insts
+                .iter()
+                .filter(|w| matches!(w.major_opcode(), 0x20 | 0x48))
+                .filter(|w| (10..=14).contains(&(w.hi & 0x3f)))
+                .copied()
+                .collect()
+        };
+        assert!(!sets(&before).is_empty());
+        for count in [0, 1, 16] {
+            let mut after = before.clone();
+            insert_broadcast_loop(&mut after, count, None).unwrap();
+            assert!(after.len() > before.len());
+            assert_eq!(sets(&after), sets(&before), "{count} copies");
+        }
     }
 }
