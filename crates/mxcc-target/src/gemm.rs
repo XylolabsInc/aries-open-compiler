@@ -1077,11 +1077,65 @@ pub(crate) fn emit_epilogue(insts: &mut Vec<Instruction>) {
     }
 }
 
-/// Emit one OC-tile step (across all `k_chunks`) using runtime pointers:
-/// - `r34`: DDR weight offset for this OC tile (advanced in-place by `oc_w_bytes`)
-/// - `r33`: DDR output offset for this OC tile (advanced in-place by `64`)
-/// - `r31`: Param SRAM 64B-line pointer (advanced in-place by `8`)
-/// - `r5`: OC-tile counter (advanced in-place by `1`)
+/// Registers of a matrix body, one block of eight per job (calculation, input, weights, parameters,
+/// output) with the same role at the same place in every block that serves a transfer.
+/// `STEP` (`r5`) and `r48` to `r63` are read by the units themselves and are not part of the plan.
+mod reg {
+    pub const STEP: u8 = 5;
+    pub const LOOP_END: u8 = 6;
+
+    pub const ROWS: u8 = 8;
+    pub const INPUTS_TOTAL: u8 = 9;
+    pub const WIDE_INPUT: u8 = 10;
+    pub const PARAM_POINTER: u8 = 11;
+    pub const PASS_WIDTH: u8 = 12;
+    pub const PASS_COUNT: u8 = 13;
+    pub const WEIGHT_SELECT: u8 = 14;
+    pub const PROGRESS: u8 = 15;
+
+    pub const INPUT_PLACE: u8 = 16;
+    pub const INPUT_SOURCE: u8 = 17;
+    pub const INPUT_LINE: u8 = 18;
+    pub const INPUT_LINES: u8 = 19;
+    pub const INPUT_STEP: u8 = 20;
+    pub const INPUT_SIZE: u8 = 21;
+    pub const INPUT_USERS: u8 = 22;
+
+    pub const WEIGHT_PLACE: u8 = 24;
+    pub const WEIGHT_SOURCE: u8 = 25;
+    pub const WEIGHT_LINE: u8 = 26;
+    pub const WEIGHT_LINES: u8 = 27;
+    pub const WEIGHT_PART: u8 = 28;
+
+    pub const PARAM_PLACE: u8 = 32;
+    pub const PARAM_SOURCE: u8 = 33;
+    pub const PARAM_LINE: u8 = 34;
+    pub const PARAM_LINES: u8 = 35;
+
+    pub const OUTPUT_PLACE: u8 = 40;
+    pub const OUTPUT_TARGET: u8 = 41;
+    pub const OUTPUT_LINE: u8 = 42;
+    pub const OUTPUT_LINES: u8 = 43;
+    pub const OUTPUT_SIZE: u8 = 45;
+    pub const OUTPUT_USERS_CALC: u8 = 46;
+    pub const OUTPUT_USERS_STORE: u8 = 47;
+
+    /// `MAC_EXEC` names each register with five bits, and the encoder drops the rest.
+    const _: () = assert!(
+        STEP < 32
+            && ROWS < 32
+            && INPUTS_TOTAL < 32
+            && WIDE_INPUT < 32
+            && PARAM_POINTER < 32
+            && PASS_WIDTH < 32
+            && PASS_COUNT < 32
+            && WEIGHT_SELECT < 32
+            && PROGRESS < 32
+    );
+}
+
+/// Emit one OC-tile step (across all `k_chunks`) using runtime pointers.
+/// `WEIGHT_SOURCE`, `OUTPUT_TARGET`, `PARAM_POINTER` and `STEP` advance in place.
 #[allow(clippy::too_many_arguments)]
 fn emit_one_oc_tile_step(
     insts: &mut Vec<Instruction>,
@@ -1100,7 +1154,7 @@ fn emit_one_oc_tile_step(
     let in_is_16 = knobs.in_is_16();
     let in_tile_bytes = knobs.in_tile_bytes();
     let out_tile_bytes = knobs.out_tile_bytes();
-    let r_reg9 = if in_is_16 { 20u8 } else { 0u8 };
+    let r_reg9 = if in_is_16 { reg::WIDE_INPUT } else { 0u8 };
     let act_bank_a = if in_is_16 && k_tiles >= 2 {
         SRAM_ACT_2A
     } else {
@@ -1117,9 +1171,16 @@ fn emit_one_oc_tile_step(
         SRAM_ACT_0B
     };
 
-    insts.push(Instruction::movi(36, out_sram));
+    insts.push(Instruction::movi(reg::OUTPUT_PLACE, out_sram));
     // r5 holds the global OC-tile index and serves as the hardware SRAM_08 ch=0xd slot register
-    insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+    insts.push(Instruction::sram_region(
+        0xd,
+        reg::STEP,
+        reg::OUTPUT_USERS_CALC,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
 
     let mut k_acc_start = 0u32;
     let mut act_half_off = 0u32;
@@ -1154,13 +1215,13 @@ fn emit_one_oc_tile_step(
         // In Global4/Global8 local streams, every u=1 Weight SRAM load must fence through local
         // CTRL_70 (0x0840/0x0840) + DMA_SYNC(u=1) before releasing MAC_W (0x0042).
         let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
+        insts.push(Instruction::movi(reg::WEIGHT_PLACE, w_sram_dst));
         insts.push(Instruction::movi_pair(
-            41,
-            42,
-            chunk_tiles as u16,
+            reg::WEIGHT_LINE,
+            reg::WEIGHT_LINES,
             tile_bytes as u16,
+            chunk_tiles as u16,
         ));
-        insts.push(Instruction::movi(43, w_sram_dst));
         if is_global {
             insts.push(Instruction::dep_first(
                 0x0,
@@ -1169,7 +1230,13 @@ fn emit_one_oc_tile_step(
                 DEP_DMA_SYS_LOAD | DEP_MAC1,
             ));
             let w_dma = insts.len();
-            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
+            insts.push(Instruction::dma_load_1d_bank(
+                reg::WEIGHT_SOURCE,
+                reg::WEIGHT_PLACE,
+                reg::WEIGHT_LINES,
+                reg::WEIGHT_LINE,
+                w_bank_src,
+            ));
             patches.dma_load(w_addr, w_dma);
             insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
             insts.push(Instruction::dep_first(
@@ -1187,10 +1254,20 @@ fn emit_one_oc_tile_step(
                 DEP_DMA_SYS_LOAD | DEP_MAC1,
             ));
             let w_dma = insts.len();
-            insts.push(Instruction::dma_load_1d_bank(34, 43, 41, 42, w_bank_src));
+            insts.push(Instruction::dma_load_1d_bank(
+                reg::WEIGHT_SOURCE,
+                reg::WEIGHT_PLACE,
+                reg::WEIGHT_LINES,
+                reg::WEIGHT_LINE,
+                w_bank_src,
+            ));
             patches.dma_load(w_addr, w_dma);
         }
-        insts.push(Instruction::alu_add_imm(34, 34, chunk_w_bytes));
+        insts.push(Instruction::alu_add_imm(
+            reg::WEIGHT_SOURCE,
+            reg::WEIGHT_SOURCE,
+            chunk_w_bytes,
+        ));
 
         // 2. Pass A (Bank A: even K-tiles of this chunk)
         let wait_u3_a = is_first_global && is_first_chunk;
@@ -1275,15 +1352,26 @@ fn emit_one_oc_tile_step(
         } else {
             even_tiles
         };
-        insts.push(Instruction::movi(23, mac_v2_a));
-        insts.push(Instruction::movi(25, (even_tiles - 1) << 16));
+        insts.push(Instruction::movi(reg::PASS_WIDTH, mac_v2_a));
+        insts.push(Instruction::movi(reg::PASS_COUNT, (even_tiles - 1) << 16));
+        insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6_a));
         insts.push(Instruction::movi(
-            28,
+            reg::PROGRESS,
             if a_commits { k_tiles - 1 } else { k_acc_start },
         ));
-        insts.push(Instruction::movi(26, w_reg6_a));
         insts.push(Instruction::mac_exec_10(
-            [31, 1, 23, 28, 5, 24, 26, 0, 25, r_reg9],
+            [
+                reg::PARAM_POINTER,
+                1,
+                reg::PASS_WIDTH,
+                reg::PROGRESS,
+                reg::STEP,
+                reg::INPUTS_TOTAL,
+                reg::WEIGHT_SELECT,
+                0,
+                reg::PASS_COUNT,
+                r_reg9,
+            ],
             0x00,
         ));
 
@@ -1363,13 +1451,24 @@ fn emit_one_oc_tile_step(
             } else {
                 odd_tiles
             };
-            insts.push(Instruction::movi(23, mac_v2_b));
-            insts.push(Instruction::movi(25, (odd_tiles - 1) << 16));
+            insts.push(Instruction::movi(reg::PASS_WIDTH, mac_v2_b));
+            insts.push(Instruction::movi(reg::PASS_COUNT, (odd_tiles - 1) << 16));
         }
-        insts.push(Instruction::movi(30, k_acc_b));
-        insts.push(Instruction::movi(26, w_reg6_b));
+        insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6_b));
+        insts.push(Instruction::movi(reg::PROGRESS, k_acc_b));
         insts.push(Instruction::mac_exec_10(
-            [31, 1, 23, 30, 5, 24, 26, 0, 25, r_reg9],
+            [
+                reg::PARAM_POINTER,
+                1,
+                reg::PASS_WIDTH,
+                reg::PROGRESS,
+                reg::STEP,
+                reg::INPUTS_TOTAL,
+                reg::WEIGHT_SELECT,
+                0,
+                reg::PASS_COUNT,
+                r_reg9,
+            ],
             0x00,
         ));
 
@@ -1377,7 +1476,7 @@ fn emit_one_oc_tile_step(
         act_half_off += even_tiles * in_tile_bytes;
     }
 
-    // 4. Sync u=4 -> Store 64B (O8) or 128B (O16) OC tile from out_sram -> DDR[r33] via u=5
+    // 4. Sync u=4 -> Store 64B (O8) or 128B (O16) OC tile from out_sram -> DDR[OUTPUT_TARGET] via u=5
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -1385,10 +1484,17 @@ fn emit_one_oc_tile_step(
         DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
     ));
     insts.push(Instruction::dma_sync(4));
-    insts.push(Instruction::sram_region(0xe, 5, 39, 0, 36, 29));
+    insts.push(Instruction::sram_region(
+        0xe,
+        reg::STEP,
+        reg::OUTPUT_USERS_STORE,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
     insts.push(Instruction::movi(54, out_sram));
     insts.push(Instruction::movi(56, out_tile_bytes));
-    insts.push(Instruction::mov_reg(62, 5));
+    insts.push(Instruction::mov_reg(62, reg::STEP));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -1396,13 +1502,25 @@ fn emit_one_oc_tile_step(
         DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
     ));
     let out_dma = insts.len();
-    insts.push(Instruction::dma_store_1d_contig(36, 29, 33));
+    insts.push(Instruction::dma_store_1d_contig(
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+        reg::OUTPUT_TARGET,
+    ));
     patches.dma_store(out_addr, out_dma);
 
     // Advance DDR output pointer, param line pointer, and OC-tile index
-    insts.push(Instruction::alu_add_imm(33, 33, out_tile_bytes));
-    insts.push(Instruction::alu_add_imm(31, 31, 8));
-    insts.push(Instruction::alu_add_imm(5, 5, 1));
+    insts.push(Instruction::alu_add_imm(
+        reg::PARAM_POINTER,
+        reg::PARAM_POINTER,
+        8,
+    ));
+    insts.push(Instruction::alu_add_imm(
+        reg::OUTPUT_TARGET,
+        reg::OUTPUT_TARGET,
+        out_tile_bytes,
+    ));
+    insts.push(Instruction::alu_add_imm(reg::STEP, reg::STEP, 1));
 }
 
 /// Emit compact local-core GEMM body for `M = 1, K >= 64, slice_oc_tiles >= 1` using
@@ -1451,9 +1569,11 @@ fn emit_general_gemm_m1_body(
     let k_chunks = m1_k_chunks(bits, k_tiles, super_lim);
 
     // 1. Load all even K-tiles into ActSRAM Bank A and all odd K-tiles into Bank B
-    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
-    insts.push(Instruction::movi(27, 2 * in_tile_bytes)); // DDR stride between same-parity K-tiles
-    insts.push(Instruction::movi(29, in_tile_bytes)); // 64B (A8) or 128B (A16) per K-tile
+    insts.push(Instruction::movi(reg::INPUT_STEP, 2 * in_tile_bytes)); // DDR stride between same-parity K-tiles
+    insts.push(Instruction::movi(
+        reg::INPUT_USERS,
+        u32::from(DEP_DMA_ACT_LOAD),
+    ));
 
     for parity in 0u32..2 {
         let n_lines = if parity == 0 {
@@ -1467,15 +1587,26 @@ fn emit_general_gemm_m1_body(
         let sram_dst = if parity == 0 { act_bank_a } else { act_bank_b };
         let parity_bytes = n_lines * in_tile_bytes;
         let slot_reg = parity as u8;
-        insts.push(Instruction::movi(23, n_lines));
-        insts.push(Instruction::movi(38, parity_bytes));
-        insts.push(Instruction::movi(43, sram_dst));
+        insts.push(Instruction::movi(reg::INPUT_PLACE, sram_dst));
         let in_movi = insts.len();
         insts.push(Instruction::movi(
-            46,
+            reg::INPUT_SOURCE,
             (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + parity * in_tile_bytes,
         ));
-        insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+        if parity == 0 {
+            // 64B (A8) or 128B (A16) per K-tile, the same for both halves
+            insts.push(Instruction::movi(reg::INPUT_LINE, in_tile_bytes));
+        }
+        insts.push(Instruction::movi(reg::INPUT_LINES, n_lines));
+        insts.push(Instruction::movi(reg::INPUT_SIZE, parity_bytes));
+        insts.push(Instruction::sram_region(
+            0x9,
+            slot_reg,
+            reg::INPUT_USERS,
+            0,
+            reg::INPUT_PLACE,
+            reg::INPUT_SIZE,
+        ));
         insts.push(Instruction::movi(54, sram_dst));
         insts.push(Instruction::movi(56, parity_bytes));
         insts.push(Instruction::movi(62, parity));
@@ -1486,11 +1617,28 @@ fn emit_general_gemm_m1_body(
             DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
         ));
         let in_dma = insts.len();
-        insts.push(Instruction::dma_2d(0, 46, 27, 29, 23, 43, 29, 8, 0));
+        insts.push(Instruction::dma_2d(
+            0,
+            reg::INPUT_SOURCE,
+            reg::INPUT_STEP,
+            reg::INPUT_LINE,
+            reg::INPUT_LINES,
+            reg::INPUT_PLACE,
+            reg::INPUT_LINE,
+            8,
+            0,
+        ));
         patches.movi(in_addr, in_movi);
         patches.dma_load(in_addr, in_dma);
 
-        insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+        insts.push(Instruction::sram_region(
+            0xa,
+            slot_reg,
+            0,
+            0,
+            reg::INPUT_PLACE,
+            reg::INPUT_SIZE,
+        ));
         insts.push(Instruction::dep_first(
             0x0,
             0,
@@ -1501,50 +1649,67 @@ fn emit_general_gemm_m1_body(
     }
 
     // Initialize runtime pointers shared across all Param Chunks & OC tiles
+    insts.push(Instruction::movi(reg::INPUTS_TOTAL, k_pad as u32));
+    if in_is_16 {
+        insts.push(Instruction::movi(reg::WIDE_INPUT, knobs.reg9_m1(k_tiles)));
+    }
     let w_base_movi = insts.len();
-    insts.push(Instruction::movi(34, (w_addr & 0xffff_ffff) as u32));
+    insts.push(Instruction::movi(
+        reg::WEIGHT_SOURCE,
+        (w_addr & 0xffff_ffff) as u32,
+    ));
     patches.movi(w_addr, w_base_movi);
     if w_byte_off > 0 {
-        insts.push(Instruction::alu_add_imm(34, 34, w_byte_off));
+        insts.push(Instruction::alu_add_imm(
+            reg::WEIGHT_SOURCE,
+            reg::WEIGHT_SOURCE,
+            w_byte_off,
+        ));
+    }
+    insts.push(Instruction::movi(reg::PARAM_PLACE, SRAM_PARAM_BASE));
+    let p_base_movi = insts.len();
+    insts.push(Instruction::movi(
+        reg::PARAM_SOURCE,
+        (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    patches.movi(p_addr, p_base_movi);
+    if p_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(
+            reg::PARAM_SOURCE,
+            reg::PARAM_SOURCE,
+            p_byte_off,
+        ));
     }
     let out_base_movi = insts.len();
     insts.push(Instruction::movi(
-        33,
+        reg::OUTPUT_TARGET,
         (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
     patches.movi(out_addr, out_base_movi);
     if out_byte_off > 0 {
-        insts.push(Instruction::alu_add_imm(33, 33, out_byte_off));
+        insts.push(Instruction::alu_add_imm(
+            reg::OUTPUT_TARGET,
+            reg::OUTPUT_TARGET,
+            out_byte_off,
+        ));
     }
+    insts.push(Instruction::movi(reg::OUTPUT_SIZE, out_tile_bytes));
+    insts.push(Instruction::movi_pair(
+        reg::OUTPUT_USERS_CALC,
+        reg::OUTPUT_USERS_STORE,
+        DEP_MAC_OUT,
+        DEP_DMA_STORE,
+    ));
 
-    insts.push(Instruction::movi(24, k_pad as u32)); // reg5 = K
-    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(39, u32::from(DEP_DMA_STORE)));
-    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     insts.push(Instruction::movi(60, 0x40));
     insts.push(Instruction::movi(61, 0x40));
     insts.push(Instruction::movi(63, knobs.r63_m1()));
-    insts.push(Instruction::movi(5, 0)); // local OC-tile index
-    if out_tile_bytes != in_tile_bytes {
-        insts.push(Instruction::movi(29, out_tile_bytes));
-    }
-    if in_is_16 {
-        insts.push(Instruction::movi(20, knobs.reg9_m1(k_tiles)));
-    }
+    insts.push(Instruction::movi(reg::STEP, 0)); // local OC-tile index
 
     // Partition OC-tiles into <= 128-tile (<= 64 KiB) Param SRAM chunks.
     let p_chunk_max = knobs
         .max_param_oc_tiles_per_chunk
         .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
-    let p_base_movi = insts.len();
-    insts.push(Instruction::movi(
-        44,
-        (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
-    ));
-    patches.movi(p_addr, p_base_movi);
-    if p_byte_off > 0 {
-        insts.push(Instruction::alu_add_imm(44, 44, p_byte_off));
-    }
 
     let mut global_done = 0usize;
     while global_done < oc_tiles {
@@ -1571,15 +1736,29 @@ fn emit_general_gemm_m1_body(
             } else {
                 DEP_DMA_SYS_LOAD
             };
-            insts.push(Instruction::movi_pair(41, 42, chunk_oc as u16, 512));
+            insts.push(Instruction::movi_pair(
+                reg::PARAM_LINE,
+                reg::PARAM_LINES,
+                512,
+                chunk_oc as u16,
+            ));
             insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, p_wait));
             insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
             insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
             let p_dma = insts.len();
-            insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
+            insts.push(Instruction::dma_load_1d(
+                reg::PARAM_SOURCE,
+                reg::PARAM_PLACE,
+                reg::PARAM_LINES,
+                reg::PARAM_LINE,
+            ));
             patches.dma_load(p_addr, p_dma);
-            insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
-            insts.push(Instruction::movi(31, reg0_width_bits)); // reset param 64B-line ptr (+ A16/O16 width bits)
+            insts.push(Instruction::movi(reg::PARAM_POINTER, reg0_width_bits)); // first line, with the width bits
+            insts.push(Instruction::alu_add_imm(
+                reg::PARAM_SOURCE,
+                reg::PARAM_SOURCE,
+                chunk_p_bytes,
+            ));
 
             insts.push(Instruction::dep_first(
                 0x0,
@@ -1628,7 +1807,12 @@ fn emit_general_gemm_m1_body(
             } else {
                 (chunk_oc as u16, 512u16)
             };
-            insts.push(Instruction::movi_pair(41, 42, p_lines, p_line_bytes));
+            insts.push(Instruction::movi_pair(
+                reg::PARAM_LINE,
+                reg::PARAM_LINES,
+                p_line_bytes,
+                p_lines,
+            ));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -1636,10 +1820,19 @@ fn emit_general_gemm_m1_body(
                 p_wait,
             ));
             let p_dma = insts.len();
-            insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
+            insts.push(Instruction::dma_load_1d(
+                reg::PARAM_SOURCE,
+                reg::PARAM_PLACE,
+                reg::PARAM_LINES,
+                reg::PARAM_LINE,
+            ));
             patches.dma_load(p_addr, p_dma);
-            insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
-            insts.push(Instruction::movi(31, reg0_width_bits)); // reset param 64B-line ptr (+ A16/O16 width bits)
+            insts.push(Instruction::movi(reg::PARAM_POINTER, reg0_width_bits)); // first line, with the width bits
+            insts.push(Instruction::alu_add_imm(
+                reg::PARAM_SOURCE,
+                reg::PARAM_SOURCE,
+                chunk_p_bytes,
+            ));
 
             insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
             insts.push(Instruction::movi(62, 0));
@@ -1700,7 +1893,7 @@ fn emit_general_gemm_m1_body(
         let pairs = (loop_end_raw.saturating_sub(cur)) / 2;
         if pairs > 0 {
             let pair_target = (cur + pairs * 2) as u32;
-            insts.push(Instruction::movi(45, pair_target));
+            insts.push(Instruction::movi(reg::LOOP_END, pair_target));
             let loop_pc = (insts.len() * 8) as u32;
             emit_one_oc_tile_step(
                 insts, patches, w_addr, out_addr, k_tiles, &k_chunks, knobs, 0, false, false,
@@ -1710,7 +1903,7 @@ fn emit_general_gemm_m1_body(
                 insts, patches, w_addr, out_addr, k_tiles, &k_chunks, knobs, 1, false, false,
                 false, is_global,
             );
-            insts.push(Instruction::branch_lt(5, 45, loop_pc));
+            insts.push(Instruction::branch_lt(reg::STEP, reg::LOOP_END, loop_pc));
             cur += pairs * 2;
         }
 
@@ -1796,13 +1989,18 @@ fn emit_single_tile_stream(
 
     // Load 4096B page of 0xFF44 into Param SRAM 0x0090_0000 via u=1 (r54=0x0060_0040)
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
+    insts.push(Instruction::movi(reg::PARAM_PLACE, SRAM_PARAM_BASE));
     let p_movi = insts.len();
     insts.push(Instruction::movi(
-        44,
+        reg::PARAM_SOURCE,
         (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::movi_pair(7, 6, 1, 4096));
+    insts.push(Instruction::movi_pair(
+        reg::PARAM_LINE,
+        reg::PARAM_LINES,
+        4096,
+        1,
+    ));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -1810,20 +2008,35 @@ fn emit_single_tile_stream(
         DEP_DMA_SYS_LOAD,
     ));
     let p_dma = insts.len();
-    insts.push(Instruction::dma_load_1d(44, 22, 7, 6));
+    insts.push(Instruction::dma_load_1d(
+        reg::PARAM_SOURCE,
+        reg::PARAM_PLACE,
+        reg::PARAM_LINES,
+        reg::PARAM_LINE,
+    ));
     patches.movi(p_addr, p_movi);
     patches.dma_load(p_addr, p_dma);
 
     // Load input activations first (SRAM_08 order: 9, a, d, e)
-    insts.push(Instruction::movi(43, SRAM_ACT_1A));
-    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
-    insts.push(Instruction::movi(38, in_bytes));
+    insts.push(Instruction::movi(
+        reg::INPUT_USERS,
+        u32::from(DEP_DMA_ACT_LOAD),
+    ));
+    insts.push(Instruction::movi(reg::INPUT_PLACE, SRAM_ACT_1A));
     let in_movi = insts.len();
     insts.push(Instruction::movi(
-        46,
+        reg::INPUT_SOURCE,
         (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+    insts.push(Instruction::movi(reg::INPUT_SIZE, in_bytes));
+    insts.push(Instruction::sram_region(
+        0x9,
+        0,
+        reg::INPUT_USERS,
+        0,
+        reg::INPUT_PLACE,
+        reg::INPUT_SIZE,
+    ));
     insts.push(Instruction::movi(54, SRAM_ACT_1A));
     insts.push(Instruction::movi(56, in_bytes));
     insts.push(Instruction::movi(62, 0));
@@ -1834,11 +2047,23 @@ fn emit_single_tile_stream(
         DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
     ));
     let in_dma = insts.len();
-    insts.push(Instruction::dma_load_1d_contig(0, 46, 38, 43));
+    insts.push(Instruction::dma_load_1d_contig(
+        0,
+        reg::INPUT_SOURCE,
+        reg::INPUT_SIZE,
+        reg::INPUT_PLACE,
+    ));
     patches.movi(in_addr, in_movi);
     patches.dma_load(in_addr, in_dma);
 
-    insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+    insts.push(Instruction::sram_region(
+        0xa,
+        0,
+        0,
+        0,
+        reg::INPUT_PLACE,
+        reg::INPUT_SIZE,
+    ));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -1848,13 +2073,13 @@ fn emit_single_tile_stream(
     insts.push(Instruction::dma_sync(3));
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi(reg::WEIGHT_PLACE, SRAM_WEIGHT_B0));
     let w_movi = insts.len();
     insts.push(Instruction::movi(
-        46,
+        reg::WEIGHT_SOURCE,
         (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::movi(42, w_bytes));
-    insts.push(Instruction::movi(43, SRAM_WEIGHT_B0));
+    insts.push(Instruction::movi(reg::WEIGHT_LINE, w_bytes));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -1862,7 +2087,12 @@ fn emit_single_tile_stream(
         DEP_DMA_SYS_LOAD | DEP_MAC1,
     ));
     let w_dma = insts.len();
-    insts.push(Instruction::dma_load_1d_contig(1, 46, 42, 43));
+    insts.push(Instruction::dma_load_1d_contig(
+        1,
+        reg::WEIGHT_SOURCE,
+        reg::WEIGHT_LINE,
+        reg::WEIGHT_PLACE,
+    ));
     patches.movi(w_addr, w_movi);
     patches.dma_load(w_addr, w_dma);
 
@@ -1874,10 +2104,22 @@ fn emit_single_tile_stream(
     ));
     insts.push(Instruction::dma_sync(3));
 
-    insts.push(Instruction::movi(36, SRAM_ACT_0A));
-    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(29, out_bytes));
-    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
+    insts.push(Instruction::movi(reg::OUTPUT_PLACE, SRAM_ACT_0A));
+    insts.push(Instruction::movi(reg::OUTPUT_SIZE, out_bytes));
+    insts.push(Instruction::movi_pair(
+        reg::OUTPUT_USERS_CALC,
+        reg::OUTPUT_USERS_STORE,
+        DEP_MAC_OUT,
+        DEP_DMA_STORE,
+    ));
+    insts.push(Instruction::sram_region(
+        0xd,
+        0,
+        reg::OUTPUT_USERS_CALC,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
 
     insts.push(Instruction::movi(51, 1));
     insts.push(Instruction::movi(48, SRAM_ACT_1A));
@@ -1891,7 +2133,7 @@ fn emit_single_tile_stream(
     insts.push(Instruction::movi(61, row_stride_val));
     insts.push(Instruction::movi(63, knobs.r63_m1()));
     // Hardware-reserved SRAM_08 ch=0xd slot register for MAC_OUT (must match ch=0xd slot=0!)
-    insts.push(Instruction::movi(5, 0));
+    insts.push(Instruction::movi(reg::STEP, 0));
 
     insts.push(Instruction::dep_first(
         0x9,
@@ -1925,18 +2167,32 @@ fn emit_single_tile_stream(
         DEP_MAC_OUT,
     ));
 
+    insts.push(Instruction::movi(reg::ROWS, m_rows));
+    insts.push(Instruction::movi(reg::INPUTS_TOTAL, 64));
     let r_reg9 = if in_is_16 {
-        insts.push(Instruction::movi(30, knobs.reg9_m1(1)));
-        30u8
+        insts.push(Instruction::movi(reg::WIDE_INPUT, knobs.reg9_m1(1)));
+        reg::WIDE_INPUT
     } else {
         0u8
     };
-    insts.push(Instruction::movi(31, knobs.reg0_width_bits()));
-    insts.push(Instruction::movi(20, m_rows));
-    insts.push(Instruction::movi(24, 64));
-    insts.push(Instruction::movi(26, w_reg6));
+    insts.push(Instruction::movi(
+        reg::PARAM_POINTER,
+        knobs.reg0_width_bits(),
+    ));
+    insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6));
     insts.push(Instruction::mac_exec_10(
-        [31, 20, 1, 0, 0, 24, 26, 0, 0, r_reg9],
+        [
+            reg::PARAM_POINTER,
+            reg::ROWS,
+            1,
+            0,
+            0,
+            reg::INPUTS_TOTAL,
+            reg::WEIGHT_SELECT,
+            0,
+            0,
+            r_reg9,
+        ],
         0x00,
     ));
 
@@ -1948,13 +2204,19 @@ fn emit_single_tile_stream(
     ));
     insts.push(Instruction::dma_sync(4));
 
-    insts.push(Instruction::movi(27, u32::from(DEP_DMA_STORE)));
     let out_movi = insts.len();
     insts.push(Instruction::movi(
-        47,
+        reg::OUTPUT_TARGET,
         (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::sram_region(0xe, 0, 27, 0, 36, 29));
+    insts.push(Instruction::sram_region(
+        0xe,
+        0,
+        reg::OUTPUT_USERS_STORE,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
     insts.push(Instruction::movi(54, SRAM_ACT_0A));
     insts.push(Instruction::movi(56, out_bytes));
     insts.push(Instruction::movi(62, 0));
@@ -1965,7 +2227,11 @@ fn emit_single_tile_stream(
         DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
     ));
     let out_dma = insts.len();
-    insts.push(Instruction::dma_store_1d_contig(36, 29, 47));
+    insts.push(Instruction::dma_store_1d_contig(
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+        reg::OUTPUT_TARGET,
+    ));
     patches.movi(out_addr, out_movi);
     patches.dma_store(out_addr, out_dma);
 
@@ -2938,10 +3204,10 @@ struct BatchedKChunk {
     odd_tiles: u32,
     /// `None` = combined even+odd 32-tile block; `Some(0)` = even-only sub-pass; `Some(1)` = odd-only sub-pass.
     parity_pass: Option<u8>,
-    /// Relative byte offset from `r34` (current 32-tile packed block base) to this chunk's
+    /// Relative byte offset from `WEIGHT_SOURCE` (current 32-tile packed block base) to this chunk's
     /// contiguous weight run.
     w_rel_bytes: u32,
-    /// Bytes to advance `r34` after this chunk (`pack_len * tile_bytes` on the last sub-pass of
+    /// Bytes to advance `WEIGHT_SOURCE` after this chunk (`pack_len * tile_bytes` on the last sub-pass of
     /// each 32-tile packed block, `0` on earlier sub-passes of the same packed block).
     advance_w_bytes: u32,
 }
@@ -3072,7 +3338,7 @@ fn emit_one_oc_tile_step_batched(
     let in_tile_bytes = knobs.in_tile_bytes();
     let out_tile_bytes = knobs.out_tile_bytes();
     let out_sram_bytes = m_rows * out_tile_bytes;
-    let r_reg9 = if in_is_16 { 20u8 } else { 0u8 };
+    let r_reg9 = if in_is_16 { reg::WIDE_INPUT } else { 0u8 };
     let act_bank_a = if in_is_16 && k_tiles >= 2 {
         SRAM_ACT_2A
     } else {
@@ -3090,8 +3356,15 @@ fn emit_one_oc_tile_step_batched(
     };
 
     if !act_reload_per_chunk {
-        insts.push(Instruction::movi(36, out_sram));
-        insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+        insts.push(Instruction::movi(reg::OUTPUT_PLACE, out_sram));
+        insts.push(Instruction::sram_region(
+            0xd,
+            reg::STEP,
+            reg::OUTPUT_USERS_CALC,
+            0,
+            reg::OUTPUT_PLACE,
+            reg::OUTPUT_SIZE,
+        ));
     }
 
     let mut k_acc_start = 0u32;
@@ -3119,19 +3392,23 @@ fn emit_one_oc_tile_step_batched(
         };
 
         let w_bank_src = ((w_addr >> 32) & 0xf) as u8;
-        let src_reg = if chunk.w_rel_bytes == 0 {
-            34
-        } else {
-            insts.push(Instruction::alu_add_imm(47, 34, chunk.w_rel_bytes));
-            47
-        };
+        insts.push(Instruction::movi(reg::WEIGHT_PLACE, w_sram_dst));
         insts.push(Instruction::movi_pair(
-            41,
-            42,
-            chunk_tiles as u16,
+            reg::WEIGHT_LINE,
+            reg::WEIGHT_LINES,
             tile_bytes as u16,
+            chunk_tiles as u16,
         ));
-        insts.push(Instruction::movi(43, w_sram_dst));
+        let src_reg = if chunk.w_rel_bytes == 0 {
+            reg::WEIGHT_SOURCE
+        } else {
+            insts.push(Instruction::alu_add_imm(
+                reg::WEIGHT_PART,
+                reg::WEIGHT_SOURCE,
+                chunk.w_rel_bytes,
+            ));
+            reg::WEIGHT_PART
+        };
         if is_global {
             insts.push(Instruction::dep_first(
                 0x0,
@@ -3141,7 +3418,11 @@ fn emit_one_oc_tile_step_batched(
             ));
             let w_dma = insts.len();
             insts.push(Instruction::dma_load_1d_bank(
-                src_reg, 43, 41, 42, w_bank_src,
+                src_reg,
+                reg::WEIGHT_PLACE,
+                reg::WEIGHT_LINES,
+                reg::WEIGHT_LINE,
+                w_bank_src,
             ));
             patches.dma_load(w_addr, w_dma);
             insts.push(Instruction::global_barrier(0, 0x0840, 0x0840));
@@ -3161,12 +3442,20 @@ fn emit_one_oc_tile_step_batched(
             ));
             let w_dma = insts.len();
             insts.push(Instruction::dma_load_1d_bank(
-                src_reg, 43, 41, 42, w_bank_src,
+                src_reg,
+                reg::WEIGHT_PLACE,
+                reg::WEIGHT_LINES,
+                reg::WEIGHT_LINE,
+                w_bank_src,
             ));
             patches.dma_load(w_addr, w_dma);
         }
         if chunk.advance_w_bytes > 0 {
-            insts.push(Instruction::alu_add_imm(34, 34, chunk.advance_w_bytes));
+            insts.push(Instruction::alu_add_imm(
+                reg::WEIGHT_SOURCE,
+                reg::WEIGHT_SOURCE,
+                chunk.advance_w_bytes,
+            ));
         }
 
         // Single-parity sub-pass (M > 64 A16): executes all even sub-passes of each 32-tile block
@@ -3182,16 +3471,23 @@ fn emit_one_oc_tile_step_batched(
                 even_total_bytes + act_off_b
             };
             let (in_lines, in_line_len) = contiguous_dma_2d_shape(slice_bytes);
-            insts.push(Instruction::movi(14, in_line_len));
-            insts.push(Instruction::movi(15, in_lines));
-            insts.push(Instruction::movi(38, slice_bytes));
-            insts.push(Instruction::movi(43, act_bank));
+            insts.push(Instruction::movi(reg::INPUT_PLACE, act_bank));
             let in_movi = insts.len();
             insts.push(Instruction::movi(
-                46,
+                reg::INPUT_SOURCE,
                 (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
             ));
-            insts.push(Instruction::sram_region(0x9, bank_id, 35, 0, 43, 38));
+            insts.push(Instruction::movi(reg::INPUT_LINE, in_line_len));
+            insts.push(Instruction::movi(reg::INPUT_LINES, in_lines));
+            insts.push(Instruction::movi(reg::INPUT_SIZE, slice_bytes));
+            insts.push(Instruction::sram_region(
+                0x9,
+                bank_id,
+                reg::INPUT_USERS,
+                0,
+                reg::INPUT_PLACE,
+                reg::INPUT_SIZE,
+            ));
             insts.push(Instruction::movi(54, act_bank));
             insts.push(Instruction::movi(56, slice_bytes));
             insts.push(Instruction::movi(62, u32::from(bank_id)));
@@ -3202,10 +3498,27 @@ fn emit_one_oc_tile_step_batched(
                 DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
             ));
             let in_dma = insts.len();
-            insts.push(Instruction::dma_2d(0, 46, 14, 14, 15, 43, 14, 8, 0));
+            insts.push(Instruction::dma_2d(
+                0,
+                reg::INPUT_SOURCE,
+                reg::INPUT_LINE,
+                reg::INPUT_LINE,
+                reg::INPUT_LINES,
+                reg::INPUT_PLACE,
+                reg::INPUT_LINE,
+                8,
+                0,
+            ));
             patches.movi(in_addr, in_movi);
             patches.dma_load(in_addr, in_dma);
-            insts.push(Instruction::sram_region(0xa, bank_id, 0, 0, 43, 38));
+            insts.push(Instruction::sram_region(
+                0xa,
+                bank_id,
+                0,
+                0,
+                reg::INPUT_PLACE,
+                reg::INPUT_SIZE,
+            ));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -3215,8 +3528,15 @@ fn emit_one_oc_tile_step_batched(
             insts.push(Instruction::dma_sync(3));
 
             if is_last_chunk {
-                insts.push(Instruction::movi(36, out_sram));
-                insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+                insts.push(Instruction::movi(reg::OUTPUT_PLACE, out_sram));
+                insts.push(Instruction::sram_region(
+                    0xd,
+                    reg::STEP,
+                    reg::OUTPUT_USERS_CALC,
+                    0,
+                    reg::OUTPUT_PLACE,
+                    reg::OUTPUT_SIZE,
+                ));
             }
 
             insts.push(Instruction::movi(62, u32::from(bank_id)));
@@ -3282,19 +3602,30 @@ fn emit_one_oc_tile_step_batched(
             } else {
                 chunk_tiles
             };
-            insts.push(Instruction::movi(23, mac_v2));
-            insts.push(Instruction::movi(25, (chunk_tiles - 1) << 16));
+            insts.push(Instruction::movi(reg::PASS_WIDTH, mac_v2));
+            insts.push(Instruction::movi(reg::PASS_COUNT, (chunk_tiles - 1) << 16));
+            insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6));
             insts.push(Instruction::movi(
-                28,
+                reg::PROGRESS,
                 if is_last_chunk {
                     k_tiles - 1
                 } else {
                     k_acc_start
                 },
             ));
-            insts.push(Instruction::movi(26, w_reg6));
             insts.push(Instruction::mac_exec_10(
-                [31, 21, 23, 28, 5, 24, 26, 0, 25, r_reg9],
+                [
+                    reg::PARAM_POINTER,
+                    reg::ROWS,
+                    reg::PASS_WIDTH,
+                    reg::PROGRESS,
+                    reg::STEP,
+                    reg::INPUTS_TOTAL,
+                    reg::WEIGHT_SELECT,
+                    0,
+                    reg::PASS_COUNT,
+                    r_reg9,
+                ],
                 0x00,
             ));
 
@@ -3317,16 +3648,23 @@ fn emit_one_oc_tile_step_batched(
         // Optional K-chunk ActSRAM reload for Pass A (when total activations > 128 KiB/slot)
         if act_reload_per_chunk {
             let (in_lines_a, in_line_len_a) = contiguous_dma_2d_shape(slice_bytes_a);
-            insts.push(Instruction::movi(14, in_line_len_a));
-            insts.push(Instruction::movi(15, in_lines_a));
-            insts.push(Instruction::movi(38, slice_bytes_a));
-            insts.push(Instruction::movi(43, act_bank_a));
+            insts.push(Instruction::movi(reg::INPUT_PLACE, act_bank_a));
             let in_movi = insts.len();
             insts.push(Instruction::movi(
-                46,
+                reg::INPUT_SOURCE,
                 (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + act_off_a,
             ));
-            insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+            insts.push(Instruction::movi(reg::INPUT_LINE, in_line_len_a));
+            insts.push(Instruction::movi(reg::INPUT_LINES, in_lines_a));
+            insts.push(Instruction::movi(reg::INPUT_SIZE, slice_bytes_a));
+            insts.push(Instruction::sram_region(
+                0x9,
+                0,
+                reg::INPUT_USERS,
+                0,
+                reg::INPUT_PLACE,
+                reg::INPUT_SIZE,
+            ));
             insts.push(Instruction::movi(54, act_bank_a));
             insts.push(Instruction::movi(56, slice_bytes_a));
             insts.push(Instruction::movi(62, 0));
@@ -3337,10 +3675,27 @@ fn emit_one_oc_tile_step_batched(
                 DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
             ));
             let in_dma = insts.len();
-            insts.push(Instruction::dma_2d(0, 46, 14, 14, 15, 43, 14, 8, 0));
+            insts.push(Instruction::dma_2d(
+                0,
+                reg::INPUT_SOURCE,
+                reg::INPUT_LINE,
+                reg::INPUT_LINE,
+                reg::INPUT_LINES,
+                reg::INPUT_PLACE,
+                reg::INPUT_LINE,
+                8,
+                0,
+            ));
             patches.movi(in_addr, in_movi);
             patches.dma_load(in_addr, in_dma);
-            insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+            insts.push(Instruction::sram_region(
+                0xa,
+                0,
+                0,
+                0,
+                reg::INPUT_PLACE,
+                reg::INPUT_SIZE,
+            ));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -3351,8 +3706,15 @@ fn emit_one_oc_tile_step_batched(
 
             if is_last_chunk {
                 // Declare output ch=0xd AFTER input ch=0x9/0xa so Single-mode 9,a,d,e holds.
-                insts.push(Instruction::movi(36, out_sram));
-                insts.push(Instruction::sram_region(0xd, 5, 37, 0, 36, 29));
+                insts.push(Instruction::movi(reg::OUTPUT_PLACE, out_sram));
+                insts.push(Instruction::sram_region(
+                    0xd,
+                    reg::STEP,
+                    reg::OUTPUT_USERS_CALC,
+                    0,
+                    reg::OUTPUT_PLACE,
+                    reg::OUTPUT_SIZE,
+                ));
             }
         }
 
@@ -3442,15 +3804,26 @@ fn emit_one_oc_tile_step_batched(
         } else {
             even_tiles
         };
-        insts.push(Instruction::movi(23, mac_v2_a));
-        insts.push(Instruction::movi(25, (even_tiles - 1) << 16));
+        insts.push(Instruction::movi(reg::PASS_WIDTH, mac_v2_a));
+        insts.push(Instruction::movi(reg::PASS_COUNT, (even_tiles - 1) << 16));
+        insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6_a));
         insts.push(Instruction::movi(
-            28,
+            reg::PROGRESS,
             if a_commits { k_tiles - 1 } else { k_acc_start },
         ));
-        insts.push(Instruction::movi(26, w_reg6_a));
         insts.push(Instruction::mac_exec_10(
-            [31, 21, 23, 28, 5, 24, 26, 0, 25, r_reg9],
+            [
+                reg::PARAM_POINTER,
+                reg::ROWS,
+                reg::PASS_WIDTH,
+                reg::PROGRESS,
+                reg::STEP,
+                reg::INPUTS_TOTAL,
+                reg::WEIGHT_SELECT,
+                0,
+                reg::PASS_COUNT,
+                r_reg9,
+            ],
             0x00,
         ));
 
@@ -3463,16 +3836,23 @@ fn emit_one_oc_tile_step_batched(
         // Optional K-chunk ActSRAM reload for Pass B
         if act_reload_per_chunk {
             let (in_lines_b, in_line_len_b) = contiguous_dma_2d_shape(slice_bytes_b);
-            insts.push(Instruction::movi(14, in_line_len_b));
-            insts.push(Instruction::movi(15, in_lines_b));
-            insts.push(Instruction::movi(38, slice_bytes_b));
-            insts.push(Instruction::movi(43, act_bank_b));
+            insts.push(Instruction::movi(reg::INPUT_PLACE, act_bank_b));
             let in_movi = insts.len();
             insts.push(Instruction::movi(
-                46,
+                reg::INPUT_SOURCE,
                 (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + even_total_bytes + act_off_b,
             ));
-            insts.push(Instruction::sram_region(0x9, 1, 35, 0, 43, 38));
+            insts.push(Instruction::movi(reg::INPUT_LINE, in_line_len_b));
+            insts.push(Instruction::movi(reg::INPUT_LINES, in_lines_b));
+            insts.push(Instruction::movi(reg::INPUT_SIZE, slice_bytes_b));
+            insts.push(Instruction::sram_region(
+                0x9,
+                1,
+                reg::INPUT_USERS,
+                0,
+                reg::INPUT_PLACE,
+                reg::INPUT_SIZE,
+            ));
             insts.push(Instruction::movi(54, act_bank_b));
             insts.push(Instruction::movi(56, slice_bytes_b));
             insts.push(Instruction::movi(62, 1));
@@ -3483,10 +3863,27 @@ fn emit_one_oc_tile_step_batched(
                 DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
             ));
             let in_dma = insts.len();
-            insts.push(Instruction::dma_2d(0, 46, 14, 14, 15, 43, 14, 8, 0));
+            insts.push(Instruction::dma_2d(
+                0,
+                reg::INPUT_SOURCE,
+                reg::INPUT_LINE,
+                reg::INPUT_LINE,
+                reg::INPUT_LINES,
+                reg::INPUT_PLACE,
+                reg::INPUT_LINE,
+                8,
+                0,
+            ));
             patches.movi(in_addr, in_movi);
             patches.dma_load(in_addr, in_dma);
-            insts.push(Instruction::sram_region(0xa, 1, 0, 0, 43, 38));
+            insts.push(Instruction::sram_region(
+                0xa,
+                1,
+                0,
+                0,
+                reg::INPUT_PLACE,
+                reg::INPUT_SIZE,
+            ));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -3570,13 +3967,24 @@ fn emit_one_oc_tile_step_batched(
             } else {
                 odd_tiles
             };
-            insts.push(Instruction::movi(23, mac_v2_b));
-            insts.push(Instruction::movi(25, (odd_tiles - 1) << 16));
+            insts.push(Instruction::movi(reg::PASS_WIDTH, mac_v2_b));
+            insts.push(Instruction::movi(reg::PASS_COUNT, (odd_tiles - 1) << 16));
         }
-        insts.push(Instruction::movi(30, k_acc_b));
-        insts.push(Instruction::movi(26, w_reg6_b));
+        insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6_b));
+        insts.push(Instruction::movi(reg::PROGRESS, k_acc_b));
         insts.push(Instruction::mac_exec_10(
-            [31, 21, 23, 30, 5, 24, 26, 0, 25, r_reg9],
+            [
+                reg::PARAM_POINTER,
+                reg::ROWS,
+                reg::PASS_WIDTH,
+                reg::PROGRESS,
+                reg::STEP,
+                reg::INPUTS_TOTAL,
+                reg::WEIGHT_SELECT,
+                0,
+                reg::PASS_COUNT,
+                r_reg9,
+            ],
             0x00,
         ));
 
@@ -3586,7 +3994,7 @@ fn emit_one_oc_tile_step_batched(
     }
 
     // Sync u=4 -> contiguous per-OC-tile planar store `[HI: M x 64 B][LO: M x 64 B]` (or `[M x 64 B]`)
-    // `r19 = out_line_len` (<= 4096 B), `r27 = out_lines`, `r33 = out_ddr_off` advancing by `out_sram_bytes`.
+    // The line is at most 4096 B; the target advances by `out_sram_bytes`.
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -3594,10 +4002,17 @@ fn emit_one_oc_tile_step_batched(
         DEP_SYNC_MAC_OUT | DEP_MAC_OUT,
     ));
     insts.push(Instruction::dma_sync(4));
-    insts.push(Instruction::sram_region(0xe, 5, 39, 0, 36, 29));
+    insts.push(Instruction::sram_region(
+        0xe,
+        reg::STEP,
+        reg::OUTPUT_USERS_STORE,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
     insts.push(Instruction::movi(54, out_sram));
     insts.push(Instruction::movi(56, out_sram_bytes));
-    insts.push(Instruction::mov_reg(62, 5));
+    insts.push(Instruction::mov_reg(62, reg::STEP));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -3605,12 +4020,30 @@ fn emit_one_oc_tile_step_batched(
         DEP_SRAM_REGION | DEP_DMA_STORE | DEP_SYNC_MAC_OUT,
     ));
     let out_dma = insts.len();
-    insts.push(Instruction::dma_2d(5, 36, 19, 19, 27, 33, 19, 0, 8));
+    insts.push(Instruction::dma_2d(
+        5,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_LINE,
+        reg::OUTPUT_LINE,
+        reg::OUTPUT_LINES,
+        reg::OUTPUT_TARGET,
+        reg::OUTPUT_LINE,
+        0,
+        8,
+    ));
     patches.dma_store(out_addr, out_dma);
 
-    insts.push(Instruction::alu_add_imm(33, 33, out_sram_bytes));
-    insts.push(Instruction::alu_add_imm(31, 31, 8));
-    insts.push(Instruction::alu_add_imm(5, 5, 1));
+    insts.push(Instruction::alu_add_imm(
+        reg::PARAM_POINTER,
+        reg::PARAM_POINTER,
+        8,
+    ));
+    insts.push(Instruction::alu_add_imm(
+        reg::OUTPUT_TARGET,
+        reg::OUTPUT_TARGET,
+        out_sram_bytes,
+    ));
+    insts.push(Instruction::alu_add_imm(reg::STEP, reg::STEP, 1));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3656,7 +4089,10 @@ fn emit_general_gemm_batched_body(
 
     let even_total_bytes = m_rows * total_even_k * in_tile_bytes;
     let act_reload_per_chunk = even_total_bytes > MAX_ACTSRAM_SLOT_BYTES;
-    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
+    insts.push(Instruction::movi(
+        reg::INPUT_USERS,
+        u32::from(DEP_DMA_ACT_LOAD),
+    ));
 
     // 1. In resident mode (<= 128 KiB/slot), preload all even/odd activation K-tiles once before
     // the OC loop. When total activations exceed the physical 128 KiB per-slot ActSRAM limit,
@@ -3678,16 +4114,23 @@ fn emit_general_gemm_batched_body(
                     let (n_lines, line_len) = contiguous_dma_2d_shape(parity_bytes);
                     let ddr_off = if parity == 0 { 0 } else { even_total_bytes };
                     let slot_reg = parity as u8;
-                    insts.push(Instruction::movi(29, line_len));
-                    insts.push(Instruction::movi(23, n_lines));
-                    insts.push(Instruction::movi(38, parity_bytes));
-                    insts.push(Instruction::movi(43, sram_dst));
+                    insts.push(Instruction::movi(reg::INPUT_PLACE, sram_dst));
                     let in_movi = insts.len();
                     insts.push(Instruction::movi(
-                        46,
+                        reg::INPUT_SOURCE,
                         (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
                     ));
-                    insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+                    insts.push(Instruction::movi(reg::INPUT_LINE, line_len));
+                    insts.push(Instruction::movi(reg::INPUT_LINES, n_lines));
+                    insts.push(Instruction::movi(reg::INPUT_SIZE, parity_bytes));
+                    insts.push(Instruction::sram_region(
+                        0x9,
+                        slot_reg,
+                        reg::INPUT_USERS,
+                        0,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_SIZE,
+                    ));
                     insts.push(Instruction::movi(54, sram_dst));
                     insts.push(Instruction::movi(56, parity_bytes));
                     insts.push(Instruction::movi(62, parity));
@@ -3698,11 +4141,28 @@ fn emit_general_gemm_batched_body(
                         DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
                     ));
                     let in_dma = insts.len();
-                    insts.push(Instruction::dma_2d(0, 46, 29, 29, 23, 43, 29, 8, 0));
+                    insts.push(Instruction::dma_2d(
+                        0,
+                        reg::INPUT_SOURCE,
+                        reg::INPUT_LINE,
+                        reg::INPUT_LINE,
+                        reg::INPUT_LINES,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_LINE,
+                        8,
+                        0,
+                    ));
                     patches.movi(in_addr, in_movi);
                     patches.dma_load(in_addr, in_dma);
 
-                    insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+                    insts.push(Instruction::sram_region(
+                        0xa,
+                        slot_reg,
+                        0,
+                        0,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_SIZE,
+                    ));
                     insts.push(Instruction::dep_first(
                         0x0,
                         0,
@@ -3713,7 +4173,7 @@ fn emit_general_gemm_batched_body(
                 }
             }
             BatchedActLayout::RowMajor | BatchedActLayout::ParityChunkRow => {
-                insts.push(Instruction::movi(29, in_tile_bytes));
+                insts.push(Instruction::movi(reg::INPUT_LINE, in_tile_bytes));
                 let src_stride = match batched.act_layout {
                     BatchedActLayout::ParityChunkRow => in_tile_bytes,
                     BatchedActLayout::RowMajor => {
@@ -3727,7 +4187,7 @@ fn emit_general_gemm_batched_body(
                         unreachable!()
                     }
                 };
-                insts.push(Instruction::movi(27, src_stride));
+                insts.push(Instruction::movi(reg::INPUT_STEP, src_stride));
                 for parity in 0u32..2 {
                     let n_parity_tiles = if parity == 0 {
                         total_even_k
@@ -3754,15 +4214,22 @@ fn emit_general_gemm_batched_body(
                         }
                     };
                     let slot_reg = parity as u8;
-                    insts.push(Instruction::movi(23, n_lines));
-                    insts.push(Instruction::movi(38, parity_bytes));
-                    insts.push(Instruction::movi(43, sram_dst));
+                    insts.push(Instruction::movi(reg::INPUT_PLACE, sram_dst));
                     let in_movi = insts.len();
                     insts.push(Instruction::movi(
-                        46,
+                        reg::INPUT_SOURCE,
                         (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
                     ));
-                    insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+                    insts.push(Instruction::movi(reg::INPUT_LINES, n_lines));
+                    insts.push(Instruction::movi(reg::INPUT_SIZE, parity_bytes));
+                    insts.push(Instruction::sram_region(
+                        0x9,
+                        slot_reg,
+                        reg::INPUT_USERS,
+                        0,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_SIZE,
+                    ));
                     insts.push(Instruction::movi(54, sram_dst));
                     insts.push(Instruction::movi(56, parity_bytes));
                     insts.push(Instruction::movi(62, parity));
@@ -3773,11 +4240,28 @@ fn emit_general_gemm_batched_body(
                         DEP_SRAM_REGION | DEP_DMA_ACT_LOAD,
                     ));
                     let in_dma = insts.len();
-                    insts.push(Instruction::dma_2d(0, 46, 27, 29, 23, 43, 29, 8, 0));
+                    insts.push(Instruction::dma_2d(
+                        0,
+                        reg::INPUT_SOURCE,
+                        reg::INPUT_STEP,
+                        reg::INPUT_LINE,
+                        reg::INPUT_LINES,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_LINE,
+                        8,
+                        0,
+                    ));
                     patches.movi(in_addr, in_movi);
                     patches.dma_load(in_addr, in_dma);
 
-                    insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+                    insts.push(Instruction::sram_region(
+                        0xa,
+                        slot_reg,
+                        0,
+                        0,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_SIZE,
+                    ));
                     insts.push(Instruction::dep_first(
                         0x0,
                         0,
@@ -3788,9 +4272,9 @@ fn emit_general_gemm_batched_body(
                 }
             }
             BatchedActLayout::TileMajor => {
-                insts.push(Instruction::movi(29, in_tile_bytes));
-                insts.push(Instruction::movi(27, k_tiles * in_tile_bytes));
-                insts.push(Instruction::movi(23, m_rows));
+                insts.push(Instruction::movi(reg::INPUT_LINE, in_tile_bytes));
+                insts.push(Instruction::movi(reg::INPUT_STEP, k_tiles * in_tile_bytes));
+                insts.push(Instruction::movi(reg::INPUT_LINES, m_rows));
                 for parity in 0u32..2 {
                     let n_parity_tiles = if parity == 0 {
                         total_even_k
@@ -3803,9 +4287,16 @@ fn emit_general_gemm_batched_body(
                     let sram_dst = if parity == 0 { act_bank_a } else { act_bank_b };
                     let parity_bytes = m_rows * n_parity_tiles * in_tile_bytes;
                     let slot_reg = parity as u8;
-                    insts.push(Instruction::movi(38, parity_bytes));
-                    insts.push(Instruction::movi(43, sram_dst));
-                    insts.push(Instruction::sram_region(0x9, slot_reg, 35, 0, 43, 38));
+                    insts.push(Instruction::movi(reg::INPUT_SIZE, parity_bytes));
+                    insts.push(Instruction::movi(reg::INPUT_PLACE, sram_dst));
+                    insts.push(Instruction::sram_region(
+                        0x9,
+                        slot_reg,
+                        reg::INPUT_USERS,
+                        0,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_SIZE,
+                    ));
                     insts.push(Instruction::movi(54, sram_dst));
                     insts.push(Instruction::movi(56, parity_bytes));
                     insts.push(Instruction::movi(62, parity));
@@ -3814,10 +4305,10 @@ fn emit_general_gemm_batched_body(
                         let is_last = j + 1 == n_parity_tiles;
                         let ddr_off = (parity + 2 * j) * in_tile_bytes;
                         let tile_sram = sram_dst + j * m_rows * in_tile_bytes;
-                        insts.push(Instruction::movi(43, tile_sram));
+                        insts.push(Instruction::movi(reg::INPUT_PLACE, tile_sram));
                         let in_movi = insts.len();
                         insts.push(Instruction::movi(
-                            46,
+                            reg::INPUT_SOURCE,
                             (in_addr - ARIES_DRAM_BASE_ADDR) as u32 + ddr_off,
                         ));
                         let wait = if is_first {
@@ -3832,12 +4323,29 @@ fn emit_general_gemm_batched_body(
                         };
                         insts.push(Instruction::dep_first(0x0, 0, sig, wait));
                         let in_dma = insts.len();
-                        insts.push(Instruction::dma_2d(0, 46, 27, 29, 23, 43, 29, 8, 0));
+                        insts.push(Instruction::dma_2d(
+                            0,
+                            reg::INPUT_SOURCE,
+                            reg::INPUT_STEP,
+                            reg::INPUT_LINE,
+                            reg::INPUT_LINES,
+                            reg::INPUT_PLACE,
+                            reg::INPUT_LINE,
+                            8,
+                            0,
+                        ));
                         patches.movi(in_addr, in_movi);
                         patches.dma_load(in_addr, in_dma);
                     }
-                    insts.push(Instruction::movi(43, sram_dst));
-                    insts.push(Instruction::sram_region(0xa, slot_reg, 0, 0, 43, 38));
+                    insts.push(Instruction::movi(reg::INPUT_PLACE, sram_dst));
+                    insts.push(Instruction::sram_region(
+                        0xa,
+                        slot_reg,
+                        0,
+                        0,
+                        reg::INPUT_PLACE,
+                        reg::INPUT_SIZE,
+                    ));
                     insts.push(Instruction::dep_first(
                         0x0,
                         0,
@@ -3852,32 +4360,63 @@ fn emit_general_gemm_batched_body(
 
     // 2. Runtime pointers & silicon-confirmed batched MAC constants (`r60 = r61 = M * 64`,
     // `r63 = ((out_is_16 ? M : 0) << 16) | (in_is_16 ? M : 0)`).
+    let (out_lines, out_line_len) = contiguous_dma_2d_shape(out_sram_bytes);
+    let default_stride = m_rows * 64;
+    insts.push(Instruction::movi(reg::ROWS, m_rows));
+    insts.push(Instruction::movi(reg::INPUTS_TOTAL, k_pad as u32));
+    if in_is_16 {
+        insts.push(Instruction::movi(reg::WIDE_INPUT, knobs.reg9_m1(k_tiles)));
+    }
     let w_base_movi = insts.len();
-    insts.push(Instruction::movi(34, (w_addr & 0xffff_ffff) as u32));
+    insts.push(Instruction::movi(
+        reg::WEIGHT_SOURCE,
+        (w_addr & 0xffff_ffff) as u32,
+    ));
     patches.movi(w_addr, w_base_movi);
     if w_byte_off > 0 {
-        insts.push(Instruction::alu_add_imm(34, 34, w_byte_off));
+        insts.push(Instruction::alu_add_imm(
+            reg::WEIGHT_SOURCE,
+            reg::WEIGHT_SOURCE,
+            w_byte_off,
+        ));
+    }
+    insts.push(Instruction::movi(reg::PARAM_PLACE, SRAM_PARAM_BASE));
+    let p_base_movi = insts.len();
+    insts.push(Instruction::movi(
+        reg::PARAM_SOURCE,
+        (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
+    ));
+    patches.movi(p_addr, p_base_movi);
+    if p_byte_off > 0 {
+        insts.push(Instruction::alu_add_imm(
+            reg::PARAM_SOURCE,
+            reg::PARAM_SOURCE,
+            p_byte_off,
+        ));
     }
     let out_base_movi = insts.len();
     insts.push(Instruction::movi(
-        33,
+        reg::OUTPUT_TARGET,
         (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
     patches.movi(out_addr, out_base_movi);
     if out_byte_off > 0 {
-        insts.push(Instruction::alu_add_imm(33, 33, out_byte_off));
+        insts.push(Instruction::alu_add_imm(
+            reg::OUTPUT_TARGET,
+            reg::OUTPUT_TARGET,
+            out_byte_off,
+        ));
     }
+    insts.push(Instruction::movi(reg::OUTPUT_LINE, out_line_len));
+    insts.push(Instruction::movi(reg::OUTPUT_LINES, out_lines));
+    insts.push(Instruction::movi(reg::OUTPUT_SIZE, out_sram_bytes));
+    insts.push(Instruction::movi_pair(
+        reg::OUTPUT_USERS_CALC,
+        reg::OUTPUT_USERS_STORE,
+        DEP_MAC_OUT,
+        DEP_DMA_STORE,
+    ));
 
-    let (out_lines, out_line_len) = contiguous_dma_2d_shape(out_sram_bytes);
-    let default_stride = m_rows * 64;
-    insts.push(Instruction::movi(19, out_line_len)); // DMA(5) contiguous line len & stride (<= 4096)
-    insts.push(Instruction::movi(21, m_rows)); // MAC regs[1] = M
-    insts.push(Instruction::movi(24, k_pad as u32)); // MAC regs[5] = K
-    insts.push(Instruction::movi(27, out_lines)); // DMA(5) contiguous line count
-    insts.push(Instruction::movi(29, out_sram_bytes)); // SRAM_08 ch=0xd/0xe len = M*Y
-    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(39, u32::from(DEP_DMA_STORE)));
-    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
     insts.push(Instruction::movi(
         60,
         batched.r60_override.unwrap_or(default_stride),
@@ -3887,23 +4426,11 @@ fn emit_general_gemm_batched_body(
         batched.r61_override.unwrap_or(default_stride),
     ));
     insts.push(Instruction::movi(63, knobs.r63_batched(m_rows)));
-    insts.push(Instruction::movi(5, 0));
-    if in_is_16 {
-        insts.push(Instruction::movi(20, knobs.reg9_m1(k_tiles)));
-    }
+    insts.push(Instruction::movi(reg::STEP, 0));
 
     let p_chunk_max = knobs
         .max_param_oc_tiles_per_chunk
         .clamp(2, MAX_PARAM_OC_TILES_PER_CHUNK);
-    let p_base_movi = insts.len();
-    insts.push(Instruction::movi(
-        44,
-        (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
-    ));
-    patches.movi(p_addr, p_base_movi);
-    if p_byte_off > 0 {
-        insts.push(Instruction::alu_add_imm(44, 44, p_byte_off));
-    }
 
     let mut global_done = 0usize;
     while global_done < oc_tiles {
@@ -3926,15 +4453,29 @@ fn emit_general_gemm_batched_body(
             } else {
                 DEP_DMA_SYS_LOAD
             };
-            insts.push(Instruction::movi_pair(41, 42, chunk_oc as u16, 512));
+            insts.push(Instruction::movi_pair(
+                reg::PARAM_LINE,
+                reg::PARAM_LINES,
+                512,
+                chunk_oc as u16,
+            ));
             insts.push(Instruction::dep_first(0x0, 0, DEP_DMA_SYS_LOAD, p_wait));
             insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
             insts.push(Instruction::movi(55, SRAM_DUMMY_SCRATCH));
             let p_dma = insts.len();
-            insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
+            insts.push(Instruction::dma_load_1d(
+                reg::PARAM_SOURCE,
+                reg::PARAM_PLACE,
+                reg::PARAM_LINES,
+                reg::PARAM_LINE,
+            ));
             patches.dma_load(p_addr, p_dma);
-            insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
-            insts.push(Instruction::movi(31, reg0_width_bits));
+            insts.push(Instruction::movi(reg::PARAM_POINTER, reg0_width_bits)); // first line, with the width bits
+            insts.push(Instruction::alu_add_imm(
+                reg::PARAM_SOURCE,
+                reg::PARAM_SOURCE,
+                chunk_p_bytes,
+            ));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -3979,7 +4520,12 @@ fn emit_general_gemm_batched_body(
             } else {
                 (chunk_oc as u16, 512u16)
             };
-            insts.push(Instruction::movi_pair(41, 42, p_lines, p_line_bytes));
+            insts.push(Instruction::movi_pair(
+                reg::PARAM_LINE,
+                reg::PARAM_LINES,
+                p_line_bytes,
+                p_lines,
+            ));
             insts.push(Instruction::dep_first(
                 0x0,
                 0,
@@ -3987,10 +4533,19 @@ fn emit_general_gemm_batched_body(
                 p_wait,
             ));
             let p_dma = insts.len();
-            insts.push(Instruction::dma_load_1d(44, 22, 41, 42));
+            insts.push(Instruction::dma_load_1d(
+                reg::PARAM_SOURCE,
+                reg::PARAM_PLACE,
+                reg::PARAM_LINES,
+                reg::PARAM_LINE,
+            ));
             patches.dma_load(p_addr, p_dma);
-            insts.push(Instruction::alu_add_imm(44, 44, chunk_p_bytes));
-            insts.push(Instruction::movi(31, reg0_width_bits));
+            insts.push(Instruction::movi(reg::PARAM_POINTER, reg0_width_bits)); // first line, with the width bits
+            insts.push(Instruction::alu_add_imm(
+                reg::PARAM_SOURCE,
+                reg::PARAM_SOURCE,
+                chunk_p_bytes,
+            ));
             insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
             insts.push(Instruction::movi(62, 0));
             let p_sync_sig = if global_done > 0 && !act_reload_per_chunk {
@@ -4082,7 +4637,7 @@ fn emit_general_gemm_batched_body(
         let pairs = (loop_end_raw.saturating_sub(cur)) / 2;
         if pairs > 0 {
             let pair_target = (cur + pairs * 2) as u32;
-            insts.push(Instruction::movi(45, pair_target));
+            insts.push(Instruction::movi(reg::LOOP_END, pair_target));
             let loop_pc = (insts.len() * 8) as u32;
             emit_one_oc_tile_step_batched(
                 insts,
@@ -4120,7 +4675,7 @@ fn emit_general_gemm_batched_body(
                 false,
                 is_global,
             );
-            insts.push(Instruction::branch_lt(5, 45, loop_pc));
+            insts.push(Instruction::branch_lt(reg::STEP, reg::LOOP_END, loop_pc));
             cur += pairs * 2;
         }
 
@@ -4177,13 +4732,18 @@ fn emit_single_tile_stream_batched(
     let (w_bytes, _reg6_shift, w_reg6) = gemm_weight_mode(bits, knobs);
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
-    insts.push(Instruction::movi(22, SRAM_PARAM_BASE));
+    insts.push(Instruction::movi(reg::PARAM_PLACE, SRAM_PARAM_BASE));
     let p_movi = insts.len();
     insts.push(Instruction::movi(
-        44,
+        reg::PARAM_SOURCE,
         (p_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::movi_pair(7, 6, 1, 4096));
+    insts.push(Instruction::movi_pair(
+        reg::PARAM_LINE,
+        reg::PARAM_LINES,
+        4096,
+        1,
+    ));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -4191,27 +4751,42 @@ fn emit_single_tile_stream_batched(
         DEP_DMA_SYS_LOAD,
     ));
     let p_dma = insts.len();
-    insts.push(Instruction::dma_load_1d(44, 22, 7, 6));
+    insts.push(Instruction::dma_load_1d(
+        reg::PARAM_SOURCE,
+        reg::PARAM_PLACE,
+        reg::PARAM_LINES,
+        reg::PARAM_LINE,
+    ));
     patches.movi(p_addr, p_movi);
     patches.dma_load(p_addr, p_dma);
 
     // Load input activations (multi-line 2D when in_bytes > 4096; 4 KiB is the largest line we have run)
-    insts.push(Instruction::movi(43, SRAM_ACT_1A));
-    insts.push(Instruction::movi(35, u32::from(DEP_DMA_ACT_LOAD)));
-    insts.push(Instruction::movi(38, in_bytes));
+    insts.push(Instruction::movi(
+        reg::INPUT_USERS,
+        u32::from(DEP_DMA_ACT_LOAD),
+    ));
+    insts.push(Instruction::movi(reg::INPUT_PLACE, SRAM_ACT_1A));
     let in_movi = insts.len();
     insts.push(Instruction::movi(
-        46,
+        reg::INPUT_SOURCE,
         (in_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::sram_region(0x9, 0, 35, 0, 43, 38));
+    insts.push(Instruction::movi(reg::INPUT_SIZE, in_bytes));
+    insts.push(Instruction::sram_region(
+        0x9,
+        0,
+        reg::INPUT_USERS,
+        0,
+        reg::INPUT_PLACE,
+        reg::INPUT_SIZE,
+    ));
     insts.push(Instruction::movi(54, SRAM_ACT_1A));
     insts.push(Instruction::movi(56, in_bytes));
     insts.push(Instruction::movi(62, 0));
     let (in_lines, in_line_len) = contiguous_dma_2d_shape(in_bytes);
     if in_lines > 1 {
-        insts.push(Instruction::movi(19, in_line_len));
-        insts.push(Instruction::movi(21, in_lines));
+        insts.push(Instruction::movi(reg::INPUT_LINE, in_line_len));
+        insts.push(Instruction::movi(reg::INPUT_LINES, in_lines));
     }
     insts.push(Instruction::dep_first(
         0x0,
@@ -4221,14 +4796,36 @@ fn emit_single_tile_stream_batched(
     ));
     let in_dma = insts.len();
     if in_lines > 1 {
-        insts.push(Instruction::dma_2d(0, 46, 19, 19, 21, 43, 19, 8, 0));
+        insts.push(Instruction::dma_2d(
+            0,
+            reg::INPUT_SOURCE,
+            reg::INPUT_LINE,
+            reg::INPUT_LINE,
+            reg::INPUT_LINES,
+            reg::INPUT_PLACE,
+            reg::INPUT_LINE,
+            8,
+            0,
+        ));
     } else {
-        insts.push(Instruction::dma_load_1d_contig(0, 46, 38, 43));
+        insts.push(Instruction::dma_load_1d_contig(
+            0,
+            reg::INPUT_SOURCE,
+            reg::INPUT_SIZE,
+            reg::INPUT_PLACE,
+        ));
     }
     patches.movi(in_addr, in_movi);
     patches.dma_load(in_addr, in_dma);
 
-    insts.push(Instruction::sram_region(0xa, 0, 0, 0, 43, 38));
+    insts.push(Instruction::sram_region(
+        0xa,
+        0,
+        0,
+        0,
+        reg::INPUT_PLACE,
+        reg::INPUT_SIZE,
+    ));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -4238,13 +4835,13 @@ fn emit_single_tile_stream_batched(
     insts.push(Instruction::dma_sync(3));
 
     insts.push(Instruction::movi(54, SRAM_DUMMY_SCRATCH));
+    insts.push(Instruction::movi(reg::WEIGHT_PLACE, SRAM_WEIGHT_B0));
     let w_movi = insts.len();
     insts.push(Instruction::movi(
-        46,
+        reg::WEIGHT_SOURCE,
         (w_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::movi(42, w_bytes));
-    insts.push(Instruction::movi(43, SRAM_WEIGHT_B0));
+    insts.push(Instruction::movi(reg::WEIGHT_LINE, w_bytes));
     insts.push(Instruction::dep_first(
         0x0,
         0,
@@ -4252,7 +4849,12 @@ fn emit_single_tile_stream_batched(
         DEP_DMA_SYS_LOAD | DEP_MAC1,
     ));
     let w_dma = insts.len();
-    insts.push(Instruction::dma_load_1d_contig(1, 46, 42, 43));
+    insts.push(Instruction::dma_load_1d_contig(
+        1,
+        reg::WEIGHT_SOURCE,
+        reg::WEIGHT_LINE,
+        reg::WEIGHT_PLACE,
+    ));
     patches.movi(w_addr, w_movi);
     patches.dma_load(w_addr, w_dma);
 
@@ -4264,10 +4866,22 @@ fn emit_single_tile_stream_batched(
     ));
     insts.push(Instruction::dma_sync(3));
 
-    insts.push(Instruction::movi(36, SRAM_ACT_0A));
-    insts.push(Instruction::movi(37, u32::from(DEP_MAC_OUT)));
-    insts.push(Instruction::movi(29, out_bytes));
-    insts.push(Instruction::sram_region(0xd, 0, 37, 0, 36, 29));
+    insts.push(Instruction::movi(reg::OUTPUT_PLACE, SRAM_ACT_0A));
+    insts.push(Instruction::movi(reg::OUTPUT_SIZE, out_bytes));
+    insts.push(Instruction::movi_pair(
+        reg::OUTPUT_USERS_CALC,
+        reg::OUTPUT_USERS_STORE,
+        DEP_MAC_OUT,
+        DEP_DMA_STORE,
+    ));
+    insts.push(Instruction::sram_region(
+        0xd,
+        0,
+        reg::OUTPUT_USERS_CALC,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
 
     insts.push(Instruction::movi(51, 1));
     insts.push(Instruction::movi(48, SRAM_ACT_1A));
@@ -4280,7 +4894,7 @@ fn emit_single_tile_stream_batched(
     insts.push(Instruction::movi(60, r60_val));
     insts.push(Instruction::movi(61, r61_val));
     insts.push(Instruction::movi(63, knobs.r63_batched(m_rows)));
-    insts.push(Instruction::movi(5, 0));
+    insts.push(Instruction::movi(reg::STEP, 0));
 
     insts.push(Instruction::dep_first(
         0x9,
@@ -4314,18 +4928,32 @@ fn emit_single_tile_stream_batched(
         DEP_MAC_OUT,
     ));
 
+    insts.push(Instruction::movi(reg::ROWS, m_rows));
+    insts.push(Instruction::movi(reg::INPUTS_TOTAL, 64));
     let r_reg9 = if in_is_16 {
-        insts.push(Instruction::movi(30, knobs.reg9_m1(1)));
-        30u8
+        insts.push(Instruction::movi(reg::WIDE_INPUT, knobs.reg9_m1(1)));
+        reg::WIDE_INPUT
     } else {
         0u8
     };
-    insts.push(Instruction::movi(31, knobs.reg0_width_bits()));
-    insts.push(Instruction::movi(20, m_rows));
-    insts.push(Instruction::movi(24, 64));
-    insts.push(Instruction::movi(26, w_reg6));
+    insts.push(Instruction::movi(
+        reg::PARAM_POINTER,
+        knobs.reg0_width_bits(),
+    ));
+    insts.push(Instruction::movi(reg::WEIGHT_SELECT, w_reg6));
     insts.push(Instruction::mac_exec_10(
-        [31, 20, 1, 0, 0, 24, 26, 0, 0, r_reg9],
+        [
+            reg::PARAM_POINTER,
+            reg::ROWS,
+            1,
+            0,
+            0,
+            reg::INPUTS_TOTAL,
+            reg::WEIGHT_SELECT,
+            0,
+            0,
+            r_reg9,
+        ],
         0x00,
     ));
 
@@ -4337,20 +4965,26 @@ fn emit_single_tile_stream_batched(
     ));
     insts.push(Instruction::dma_sync(4));
 
-    insts.push(Instruction::movi(27, u32::from(DEP_DMA_STORE)));
     let out_movi = insts.len();
     insts.push(Instruction::movi(
-        47,
+        reg::OUTPUT_TARGET,
         (out_addr - ARIES_DRAM_BASE_ADDR) as u32,
     ));
-    insts.push(Instruction::sram_region(0xe, 0, 27, 0, 36, 29));
+    insts.push(Instruction::sram_region(
+        0xe,
+        0,
+        reg::OUTPUT_USERS_STORE,
+        0,
+        reg::OUTPUT_PLACE,
+        reg::OUTPUT_SIZE,
+    ));
     insts.push(Instruction::movi(54, SRAM_ACT_0A));
     insts.push(Instruction::movi(56, out_bytes));
     insts.push(Instruction::movi(62, 0));
     let (out_lines, out_line_len) = contiguous_dma_2d_shape(out_bytes);
     if out_lines > 1 {
-        insts.push(Instruction::movi(19, out_line_len));
-        insts.push(Instruction::movi(21, out_lines));
+        insts.push(Instruction::movi(reg::OUTPUT_LINE, out_line_len));
+        insts.push(Instruction::movi(reg::OUTPUT_LINES, out_lines));
     }
     insts.push(Instruction::dep_first(
         0x0,
@@ -4360,9 +4994,23 @@ fn emit_single_tile_stream_batched(
     ));
     let out_dma = insts.len();
     if out_lines > 1 {
-        insts.push(Instruction::dma_2d(5, 36, 19, 19, 21, 47, 19, 0, 8));
+        insts.push(Instruction::dma_2d(
+            5,
+            reg::OUTPUT_PLACE,
+            reg::OUTPUT_LINE,
+            reg::OUTPUT_LINE,
+            reg::OUTPUT_LINES,
+            reg::OUTPUT_TARGET,
+            reg::OUTPUT_LINE,
+            0,
+            8,
+        ));
     } else {
-        insts.push(Instruction::dma_store_1d_contig(36, 29, 47));
+        insts.push(Instruction::dma_store_1d_contig(
+            reg::OUTPUT_PLACE,
+            reg::OUTPUT_SIZE,
+            reg::OUTPUT_TARGET,
+        ));
     }
     patches.movi(out_addr, out_movi);
     patches.dma_store(out_addr, out_dma);

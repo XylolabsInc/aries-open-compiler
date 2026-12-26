@@ -8563,8 +8563,8 @@ mod tests {
         ]
     }
 
-    /// The default headroom keeps O16 packs byte-identical. The hashes hold for the program openings
-    /// of 2026-12-23.
+    /// The default headroom keeps O16 packs byte-identical. The hashes hold for the matrix registers
+    /// of 2026-12-24.
     #[test]
     fn o16_default_headroom_keeps_packs_byte_identical() {
         mxcc_sim::vm::rule5::allow_unproven_replays_in_tests();
@@ -8572,22 +8572,22 @@ mod tests {
             (
                 "qwen3_a16o16_calibrated",
                 1_680_064,
-                "81c265e9fe59c14e08ae62e1b2d7d4f1d95d1fc9f0ad17806becba0f86418100",
+                "869fd75e59a92a401e998814588421511d690fe23df28ac8624f8a20af37e38f",
             ),
             (
                 "qwen3_a16o16_uncalibrated",
                 1_680_064,
-                "606ef53e46fd05f4961260fd949302e5587a2d719a91da7e90108295929cdda5",
+                "b056301167493a77ffb66ce9f7d16af26163ce44100229599de0ea1bce2b3d81",
             ),
             (
                 "qwen3_a16o16_calibrated_g8_m32",
                 1_712_832,
-                "e6c109ab658d25d90e902be989ce0116eebc71d6ec2aa49992fc62be073a37a5",
+                "9b60d6343b7528344e513c7794c3b1badb88c15752de89f268d7d9f24480f6d5",
             ),
             (
                 "gemma4_e2b_a16o16_g8_m32",
                 4_285_367,
-                "69022fab543f62f148ec9c8a2cb79fdc0ec045386eb35a41cbaed68c35986f29",
+                "2bb3e3fde69eafa879b39bac67949a4c351aabddb54e046b660fcaa413490e92",
             ),
         ];
         for ((name, pack), (want_name, want_len, want_sha)) in
@@ -8942,7 +8942,7 @@ mod tests {
         assert_eq!(pack.len(), 1_680_064);
         assert_eq!(
             mxcc_ext::hex_encode(&mxcc_ext::sha256_bytes(&pack)),
-            "7f0692fb2dc6ca170bd95941fe6ccbad77505affb2604e612a73a22904ba0993",
+            "d7f293ba596d934d8e50d9a85613727aea18d05d4c928e4297966073457694d5",
             "Single unfused Qwen3 pack must stay byte-identical"
         );
         let reader = MxqPackReader::parse(&pack).expect("parse single unfused qwen3 pack");

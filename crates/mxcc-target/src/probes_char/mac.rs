@@ -285,10 +285,10 @@ impl Partner {
     ) {
         patches.movi(addr, insts.len());
         insts.extend([
-            Instruction::movi(8, addr as u32),
-            Instruction::movi(9, self.bytes() as u32),
+            Instruction::movi(4, addr as u32),
+            Instruction::movi(39, self.bytes() as u32),
             Instruction::movi(
-                12,
+                30,
                 if matches!(self, Self::WeightLoad) {
                     SRAM_WEIGHT_B1
                 } else {
@@ -304,7 +304,7 @@ impl Partner {
                 DEP_DMA_ACT_LOAD,
             ));
             patches.dma_load(addr, insts.len());
-            insts.push(Instruction::dma_load_1d_contig(0, 8, 9, 12));
+            insts.push(Instruction::dma_load_1d_contig(0, 4, 39, 30));
             insts.push(Instruction::dep_first(
                 0,
                 0,
@@ -312,7 +312,7 @@ impl Partner {
                 DEP_DMA_STORE | DEP_DMA_ACT_LOAD,
             ));
             patches.dma_store(addr, insts.len());
-            insts.push(Instruction::dma_store_1d_contig(12, 9, 8));
+            insts.push(Instruction::dma_store_1d_contig(30, 39, 4));
         }
     }
 
@@ -331,12 +331,12 @@ impl Partner {
                     DEP_DMA_ACT_LOAD,
                 ));
                 patches.dma_load(addr, insts.len());
-                insts.push(Instruction::dma_load_1d_contig(0, 8, 9, 12));
+                insts.push(Instruction::dma_load_1d_contig(0, 4, 39, 30));
             }
             Self::Store => {
                 insts.push(Instruction::dep_first(0, 0, DEP_DMA_STORE, DEP_DMA_STORE));
                 patches.dma_store(addr, insts.len());
-                insts.push(Instruction::dma_store_1d_contig(12, 9, 8));
+                insts.push(Instruction::dma_store_1d_contig(30, 39, 4));
             }
             Self::WeightLoad => {
                 insts.extend([
@@ -344,16 +344,16 @@ impl Partner {
                     Instruction::dep_first(0, 0, DEP_DMA_SYS_LOAD, DEP_DMA_SYS_LOAD),
                 ]);
                 patches.dma_load(addr, insts.len());
-                insts.push(Instruction::dma_load_1d(8, 12, 1, 9));
+                insts.push(Instruction::dma_load_1d(4, 30, 1, 39));
             }
             Self::Vec => {
                 // The P2-08a copy uses disjoint SRAM from the G2 MAC and its output.
                 insts.extend([
-                    Instruction::movi(13, SRAM_ACT_1A + 4096),
-                    Instruction::movi(14, u32::from(DEP_DMA_ACT_LOAD)),
-                    Instruction::movi(15, u32::from(DEP_VEC)),
-                    Instruction::movi(16, u32::from(DEP_DMA_STORE)),
-                    Instruction::sram_region(0x9, 0, 14, 0, 12, 9),
+                    Instruction::movi(31, SRAM_ACT_1A + 4096),
+                    Instruction::movi(29, u32::from(DEP_DMA_ACT_LOAD)),
+                    Instruction::movi(23, u32::from(DEP_VEC)),
+                    Instruction::movi(7, u32::from(DEP_DMA_STORE)),
+                    Instruction::sram_region(0x9, 0, 29, 0, 30, 39),
                     Instruction::movi(54, SRAM_ACT_2A),
                     Instruction::movi(56, 64),
                     Instruction::movi(62, 0),
@@ -365,10 +365,10 @@ impl Partner {
                     ),
                 ]);
                 patches.dma_load(addr, insts.len());
-                insts.push(Instruction::dma_load_1d_contig(0, 8, 9, 12));
+                insts.push(Instruction::dma_load_1d_contig(0, 4, 39, 30));
                 insts.extend([
-                    Instruction::sram_region(0x0, 0, 0, 0, 12, 9),
-                    Instruction::sram_region(0x3, 0, 15, 0, 13, 9),
+                    Instruction::sram_region(0x0, 0, 0, 0, 30, 39),
+                    Instruction::sram_region(0x3, 0, 23, 0, 31, 39),
                     Instruction::movi(55, SRAM_ACT_1A + 4096),
                     Instruction::movi(57, 64),
                     Instruction::movi_pair(62, 63, 0, 0),
@@ -378,7 +378,7 @@ impl Partner {
                         DEP_DMA_STORE | DEP_VEC,
                         DEP_SRAM_REGION | DEP_DMA_ACT_LOAD | DEP_VEC,
                     ),
-                    Instruction::vec_exec_10([0, 1, 1, 12, 13, 1, 1, 0, 0, 0], 0),
+                    Instruction::vec_exec_10([0, 1, 1, 30, 31, 1, 1, 0, 0, 0], 0),
                 ]);
             }
         }
@@ -392,7 +392,7 @@ impl Partner {
     ) {
         if matches!(self, Self::Vec) {
             insts.extend([
-                Instruction::sram_region(0xe, 0, 16, 0, 13, 9),
+                Instruction::sram_region(0xe, 0, 7, 0, 31, 39),
                 Instruction::movi(54, SRAM_ACT_1A + 4096),
                 Instruction::movi(56, 64),
                 Instruction::movi(62, 0),
@@ -404,7 +404,7 @@ impl Partner {
                 ),
             ]);
             patches.dma_store(addr, insts.len());
-            insts.push(Instruction::dma_store_1d_contig(13, 9, 8));
+            insts.push(Instruction::dma_store_1d_contig(31, 39, 4));
         }
     }
 

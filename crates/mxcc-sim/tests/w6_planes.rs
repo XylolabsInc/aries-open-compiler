@@ -164,7 +164,8 @@ fn run_m1(mxq: &MxqFile, rows: Option<usize>, x: &[i32], n: usize, strict: bool)
     outs.pop().unwrap()
 }
 
-/// `regs[6]` weight widths the instruction streams load into `r26` (`MOVI r26`).
+/// `regs[6]` weight widths the instruction streams load into `r14` (`MOVI r14`), in the programs
+/// that calculate: a controller uses `r14` for something else.
 fn reg6_widths(mxq: &MxqFile) -> std::collections::BTreeSet<u32> {
     let bundle = &mxq.bundles[0];
     let inb: Vec<_> = match &bundle.tail {
@@ -173,13 +174,16 @@ fn reg6_widths(mxq: &MxqFile) -> std::collections::BTreeSet<u32> {
     };
     let mut out = std::collections::BTreeSet::new();
     for blob in bundle.blobs.iter().chain(inb) {
-        if blob.kind != BlobKind::Instructions {
+        let calculates = |w: &[u8; 8]| (0x10..=0x13).contains(&w[7]);
+        if blob.kind != BlobKind::Instructions
+            || !blob.data.as_chunks::<8>().0.iter().any(calculates)
+        {
             continue;
         }
         for w in blob.data.as_chunks::<8>().0 {
             let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
             let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
-            if hi >> 24 == 0x20 && hi & 0x3f == 26 {
+            if hi >> 24 == 0x20 && hi & 0x3f == 14 {
                 out.insert(lo & 0xc000);
             }
         }

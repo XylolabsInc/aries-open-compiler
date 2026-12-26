@@ -14,9 +14,7 @@ use mxcc_isa::{
 use mxcc_quant::align_up;
 use serde_json::json;
 
-use super::{
-    CHAR_LOOPS, CharCase, CharFamily, CharMode, begin_loop, begin_loop_in, end_loop, mac, vec_probe,
-};
+use super::{CHAR_LOOPS, CharCase, CharFamily, CharMode, begin_loop, end_loop, mac, vec_probe};
 use crate::gemm::{
     StartUp, emit_global_controller_stream, emit_global_local_epilogue, emit_global_local_prologue,
     global_cluster_core_cfgs, global_core_loc,
@@ -623,8 +621,7 @@ fn insert_broadcast_loop(
         dep,
         copy,
     ]);
-    // The core starts below read r10 and r11, which the controller has set before the copies.
-    let skip = begin_loop_in(insts, count, (36, 38));
+    let skip = begin_loop(insts, count);
     insts.extend([dep, copy]);
     end_loop(insts, skip);
     insts.extend(suffix);

@@ -510,28 +510,21 @@ pub fn check_ddr_relocation_taint(mxq: &MxqFile) -> Result<(), String> {
     Ok(())
 }
 
-// P2-06 uses r10/r11 as the counter and limit. An unconditional branch selects the empty path
+// r36 and r38 hold the counter and the limit. An unconditional branch selects the empty path
 // at generation time, so no descriptor with a zero width or height is needed.
 struct LoopEntry {
-    regs: (u8, u8),
     branch: usize,
     empty: bool,
 }
 
 fn begin_loop(insts: &mut Vec<Instruction>, count: usize) -> LoopEntry {
-    begin_loop_in(insts, count, (10, 11))
-}
-
-/// [`begin_loop`] with other registers for the counter and the limit.
-fn begin_loop_in(insts: &mut Vec<Instruction>, count: usize, regs: (u8, u8)) -> LoopEntry {
     insts.extend([
-        Instruction::movi(regs.0, 0),
-        Instruction::movi(regs.1, count as u32),
+        Instruction::movi(36, 0),
+        Instruction::movi(38, count as u32),
     ]);
     let branch = insts.len();
     insts.push(Instruction::branch(0, 0));
     LoopEntry {
-        regs,
         branch,
         empty: count == 0,
     }
@@ -539,9 +532,8 @@ fn begin_loop_in(insts: &mut Vec<Instruction>, count: usize, regs: (u8, u8)) -> 
 
 fn end_loop(insts: &mut Vec<Instruction>, entry: LoopEntry) {
     let start = entry.branch + 1;
-    let (counter, limit) = entry.regs;
-    insts.push(Instruction::alu_add_imm(counter, counter, 1));
-    insts.push(Instruction::branch_lt(counter, limit, (start * 8) as u32));
+    insts.push(Instruction::alu_add_imm(36, 36, 1));
+    insts.push(Instruction::branch_lt(36, 38, (start * 8) as u32));
     let target = if entry.empty { insts.len() } else { start };
     insts[entry.branch] = Instruction::branch(0, (target * 8) as u32);
 }

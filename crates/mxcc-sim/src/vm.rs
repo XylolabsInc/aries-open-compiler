@@ -4880,11 +4880,11 @@ mod tests {
         {
             let blob = &mut inb[local_idxs[0]].blob;
             let mut insts = mxcc_isa::decode_stream(&blob.data).unwrap();
-            // Find the first u=0 DDR->SRAM DMA_2D (uses r29 as src_stride=4096, chunk_len=4096,
-            // num_lines=4 in r23). Change its src_stride_reg to r45 after setting r45 = 65536
+            // Find the first u=0 DDR->SRAM DMA_2D (src_stride=4096, chunk_len=4096,
+            // num_lines=4). Change its src_stride_reg to r45 after setting r45 = 65536
             // using the unused NOP slot right before the DMA (or replace an adjacent scratch reg).
             // Easier & exact: find the u=0 DMA_2D and point its src_stride_reg to a register
-            // holding a larger value (e.g. r38 = parity_bytes = 16384 > 4096 -> 3*16384+4096 = 53248 > 24576!).
+            // holding a larger value (e.g. r21 = parity_bytes = 16384 > 4096 -> 3*16384+4096 = 53248 > 24576!).
             let dma_pos = insts
                 .iter()
                 .position(|x| {
@@ -4895,9 +4895,9 @@ mod tests {
                         && (x.lo & 0xf) == 0
                 })
                 .expect("u=0 DMA_LOAD");
-            // r38 holds parity_bytes (16384); setting src_stride_reg = 38 keeps chunk_len*lines=16384
+            // r21 holds parity_bytes (16384); setting src_stride_reg = 21 keeps chunk_len*lines=16384
             // unchanged while pushing last_end = base + 3*16384 + 4096 = 53248 > 24576 input window!
-            insts[dma_pos].hi = (insts[dma_pos].hi & !(0x3f << 9)) | (38u32 << 9);
+            insts[dma_pos].hi = (insts[dma_pos].hi & !(0x3f << 9)) | (21u32 << 9);
             blob.data = mxcc_isa::encode_stream(&insts);
             blob.checksum = recompute_cksum(&blob.data);
         }
@@ -4916,7 +4916,7 @@ mod tests {
 
         // 2. Inflate u=5 DMA_STORE dst_stride so chunk_len*num_lines fits, but strided extent
         // exceeds the M=64 output window (each local core writes 2 lines x 4096 B; point
-        // dst_stride_reg to r38 = 16384 on the last core, pushing last_end past out_limit!).
+        // dst_stride_reg to r21 = 16384 on the last core, pushing last_end past out_limit!).
         let mut bad_out_stride = valid.clone();
         let local_idxs = find_local_indices(&bad_out_stride);
         if let mxcc_container::TailSection::V8InbIvg { ref mut inb, .. } =
@@ -4934,9 +4934,9 @@ mod tests {
                         && (x.lo & 0xf) == 8
                 })
                 .expect("u=5 DMA_STORE");
-            // Point dst_stride_reg (lo bits 22:17) to r38 (16384): on core 7 (dst=out+7*8192),
+            // Point dst_stride_reg (lo bits 22:17) to r21 (16384): on core 7 (dst=out+7*8192),
             // line 1 lands at out+7*8192+16384+4096 = out+77824 > out+65536!
-            insts[dma_pos].lo = (insts[dma_pos].lo & !(0x3f << 17)) | (38u32 << 17);
+            insts[dma_pos].lo = (insts[dma_pos].lo & !(0x3f << 17)) | (21u32 << 17);
             blob.data = mxcc_isa::encode_stream(&insts);
             blob.checksum = recompute_cksum(&blob.data);
         }
@@ -4953,7 +4953,7 @@ mod tests {
             rep2.findings
         );
 
-        // 3. Overlapping output stores across cores: zero core 1's initial `ALU_ADD_IMM r33, r33, out_byte_off`
+        // 3. Overlapping output stores across cores: zero core 1's initial `ALU_ADD_IMM r41, r41, out_byte_off`
         // so core 1 writes over core 0's output DDR window while total stored bytes across all 8
         // cores STILL equals 65,536 B (core 0 written twice, core 1 never written!).
         let mut overlap_out = valid.clone();
@@ -4963,17 +4963,17 @@ mod tests {
         {
             let blob1 = &mut inb[local_idxs[1]].blob;
             let mut insts1 = mxcc_isa::decode_stream(&blob1.data).unwrap();
-            let add33 = insts1
+            let add_out = insts1
                 .iter_mut()
                 .find(|x| {
                     (x.hi >> 24) == 0x48
                         && ((x.hi >> 16) & 0xff) == 0x00
-                        && ((x.hi >> 6) & 0x3f) == 33
-                        && (x.hi & 0x3f) == 33
+                        && ((x.hi >> 6) & 0x3f) == 41
+                        && (x.hi & 0x3f) == 41
                         && x.lo != 0
                 })
-                .expect("core 1 ALU_ADD_IMM r33, r33, out_byte_off");
-            add33.lo = 0;
+                .expect("core 1 ALU_ADD_IMM r41, r41, out_byte_off");
+            add_out.lo = 0;
             blob1.data = mxcc_isa::encode_stream(&insts1);
             blob1.checksum = recompute_cksum(&blob1.data);
         }
